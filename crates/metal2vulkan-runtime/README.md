@@ -731,9 +731,11 @@ at these points:
 - Before each submission, it flushes the Shared memory the submission's command buffers reach, as
   each commit found it: every buffer the command buffer keeps (bound, declared with
   `use_resource`, a blit's or a pass's), the buffer under every texture over a Shared buffer it
-  keeps, every heap it uses, and the bytes each Managed copy-in it carries reads. A Managed buffer
-  with a device copy is not among them: its commands reach the copy, and only its copy-ins (which
-  flush the bytes they read) and its synchronize (a write, below) touch the block of its bytes.
+  keeps, the image's bytes of every texture placed in a Shared heap's block it keeps, every heap
+  it uses, every block declared with `CommandBuffer::declare_read_block`, and the bytes each
+  Managed copy-in it carries reads. A Managed buffer with a device copy is not among them: its
+  commands reach the copy, and only its copy-ins (which flush the bytes they read) and its
+  synchronize (a write, below) touch the block of its bytes.
 - Before the host can see the GPU's progress, it flushes the Shared memory a command buffer may
   write, then invalidates it. That happens as the command buffer completes, before its status reads
   completed, a wait for it returns or its completed handlers run. It also happens before a shared
@@ -741,15 +743,33 @@ at these points:
   `SharedEvent::wait_until_signaled_value`, and then it covers every command buffer committed and
   not yet completed. A command buffer may write: a blit's destination, a binding its function's
   interface writes, a resource it declares with `use_resource` for writing, a render pass's
-  attachments and resolve targets, a visibility result buffer, a synchronize's buffer, the
-  whole Shared memory of every heap it uses, and every texture over a Shared buffer in an image
-  of its own. A texture over a Shared buffer among these counts as the whole buffer it lies over,
-  not only its own bytes in it. The flush comes first because Vulkan leaves a range undefined when
-  the host wrote it and it is invalidated without a flush.
+  attachments and resolve targets, a visibility result buffer, a synchronize's buffer, and the
+  whole Shared memory of every heap it uses; where a command may write through something other
+  than its bound slots (`CommandBuffer::writes_unbound`), also every texture over a Shared buffer
+  in an image of its own that it keeps. A texture over a Shared buffer among these counts as the
+  whole buffer it lies over, not only its own bytes in it, and one placed in a Shared heap's block
+  as its image's bytes there. A texture over a Shared buffer in an image of its own goes back to
+  its buffer by a copy that the command buffer which wrote it records, so that command buffer is
+  the one that may write the buffer. A block declared with `CommandBuffer::declare_read_block` is
+  not written. The flush comes first because Vulkan leaves a range undefined when the host wrote
+  it and it is invalidated without a flush.
 - Around its own host accesses: the bytes `Texture::replace_region` stages are flushed before
   their copy, and so are the bytes `Texture::upload_region` copies from a Managed texture's
   named buffer, at the call; the bytes a copy stages for `Texture::get_bytes` are flushed and
   invalidated before it reads them; the zero source of fills is flushed once, when it is made.
+
+Four calls of a command buffer, none with a Metal counterpart, answer what its commands reach,
+on every device, whether or not its Shared memory is host-coherent. Before its commit,
+`CommandBuffer::reads_unbound` and `writes_unbound` say whether a command recorded may read or
+write through something other than its bound slots (an argument buffer, an address, a resource
+ID, an indirect command buffer); `CommandBuffer::wrote_block` says whether one may write a block,
+by the rules above (a heap's block named by `use_heap` counts whatever its class, and every block
+counts where a command may write past its bound slots); each answers true once the command
+buffer is committed, or while an encoder is open. `CommandBuffer::declare_read_block` declares a
+block the commands may read through no binding and write none of: the command buffer keeps it
+until it retires, and where the Shared type is not host-coherent its submissions flush it and
+its completion settles none of it. Unlike `use_heap`, it orders no hazard and moves no heap
+texture an alias's write left stale.
 
 Each range is widened to whole multiples of the device's `nonCoherentAtomSize`, inside the
 pool's allocation, which the runtime maps whole. `Metrics::shared_flushes` and
@@ -2731,14 +2751,15 @@ that may reach one through a handle (`Metrics::two_plane_contents`,
   read of an `RGB10A8_2P_XR10` attachment whose function may use the input's alpha lane reads it
   from the attachment's alpha plane, within `1 / 510 + 2^-11` of Metal's (half a byte step and
   the roundings to `half`), under the same note. On a device with the attachment
-  feedback loop, every `RGB10A8_2P_XR10` render target's alpha plane is at home in the feedback
-  layout, read or not, and its pass renders it there; RADV keeps an image in that layout
-  uncompressed (no DCC), so a pass that renders such a plane may cost more there than one in the
-  attachment layout. A device without the loop refuses that read at creation (needing
-  `VkFeature::AttachmentFeedbackLoopLayout`, at the attachment), and a draw whose plane the
-  device's image format query did not make in that layout is `Gap::Draw` of
-  `FetchedAttachment`. Trigger for the refusal: a guest's walk or kept stream on such a device
-  that meets it.
+  feedback loop, every `RGB10A8_2P_XR10` render target the device makes (`Device::new_texture`,
+  `Device::new_heap_texture`) has its alpha plane at home in the feedback layout, read or not, and its pass renders
+  it there; RADV keeps an image in that layout uncompressed (no DCC), so a pass that renders such
+  a plane may cost more there than one in the attachment layout. A device without the loop
+  refuses that read at creation (needing `VkFeature::AttachmentFeedbackLoopLayout`, at the
+  attachment), and a draw whose plane the device's image format query did not make in that
+  layout, or whose texture lies over a surface's two planes (`Buffer::new_ycbcr_texture`, whose
+  alpha plane is never at home there), is `Gap::Draw` of `FetchedAttachment`. Trigger for the
+  refusals: a guest's walk or kept stream that meets one.
 - The runtime makes no texture of a padded 10-bit format (`R10Unorm_X6`, `RG10Unorm_X12`, their
   `_sRGB` twins, `RGB10A2Unorm_sRGB`), a bfloat format or an extended-range `_sRGB` twin
   (`BGR10_XR_sRGB`, `BGRA10_XR_sRGB`, `RGB10A8_2P_XR10_sRGB`) (`Gap::TextureFormat`, above), and
@@ -3260,12 +3281,30 @@ that may reach one through a handle (`Metrics::two_plane_contents`,
   format's own addressing; a linear sample is the device's sample of each plane converted or taken
   as it is, under `PrecisionNote::PlaneSampleConversion`; a gather is Metal's texel at each of its
   footprint's four texels, exactly; a bicubic sample is refused (`Feature::TwoPlaneBicubic`), as is,
-  by `Gap::YCbCrPlanes`, a device whose limits hold no set 2, shader-write and render-target usage,
-  a swizzle, a view and a copy of its bytes.
+  by `Gap::YCbCrPlanes`, a device whose limits hold no set 2, shader-write usage, a render pass
+  into a texture of a format other than `RGB8_444_2P` (render-target usage at its making, and a
+  pass into one of Metal's unknown usage at its start), a swizzle, a view and a copy of its bytes.
+- A texture of `RGB8_444_2P` held as its planes, of render-target usage or Metal's unknown usage,
+  renders through an image of floats of the runtime's: an `R16G16B16A16_SFLOAT` image of its size,
+  8 bytes a texel, whose `half`s hold the pass's values as Metal's tile holds them, each the
+  device's rounding of the `float` written there, made private at the first pass that attaches the
+  texture and kept for the texture's life (`Gauges::ycbcr_float_images` and
+  `Gauges::ycbcr_float_image_bytes`), its view at the texture's second element of set 1, which no
+  consumer index takes. A pass that loads the
+  texture first draws its planes' texels into the image, before its rendering
+  (`Metrics::ycbcr_load_draws`); a pass that stores it, by an action other than `DontCare`, and
+  begins its rendering draws the image into both planes at its end, over the pass's reach, keeping
+  the planes past it (`Metrics::ycbcr_store_draws`): each channel the device's conversion of its
+  `half`, clamped to `[0, 1]`, to its 8-bit code (`PrecisionNote::DeviceColorConversion`). A pass
+  that never begins its rendering stores nothing, its image holding the texels it loaded. The image
+  and both draws are copies Metal does not make. A draw's read of the planes inside the pass is
+  refused (`Gap::Draw` of `AttachmentRead`), and so is a pass into the texture once a texture made
+  later took its index (`YCbCrPlanesGap::Displaced`).
 - A texture of `RGB10A8_2P_XR10` over a `b3a8` surface's two planes (`Buffer::new_ycbcr_texture`)
   is the format's own image over the first plane, its colour words, and an `R8Unorm` texture over
   the second, its alpha bytes, whose view with its byte in every lane is the texture's element of
-  set 2. Each is the image `Buffer::new_texture` makes at its plane's start and pitch: in place
+  set 2 where its usage has `ShaderRead`; that of a texture of `RenderTarget` usage alone is
+  null. Each is the image `Buffer::new_texture` makes at its plane's start and pitch: in place
   where the device's linear image lies there, and otherwise that plane's counted copy
   (`Metrics::over_copies`, of its cause), an image of the runtime's that the submissions copy the
   surface's bytes into and back, copies Metal does not make. A pass renders both planes as two
@@ -6449,12 +6488,13 @@ cache is answered compile-required on both.
 - A fragment function's read of a colour attachment (`[[color(n)]]`, framebuffer fetch) reads the
   attachment's texture at the fragment's own pixel, through its second element, whose index the
   draw pushes (`PushField::FetchedColor`): in the feedback layout, in place through its input
-  attachment (below), or through the image's shadow, copied at the draw's scissor a pixel wider
-  each way, as above. Metal orders the read after every
+  attachment or its tile image (below), or through the image's shadow, copied at the draw's
+  scissor a pixel wider each way, as above. Metal orders the read after every
   earlier fragment of the pass at the pixel, with no barrier from the program, so a fetching draw
   after a draw of the pass pays the barrier `memory_barrier` owes (the rendering ends, one global
   barrier, and it begins again), and through a copy copies what it reads into the shadow again: a
-  pass of N fetching draws records N - 1 such barriers, or N - 1 copies. The texture is a 2D
+  pass of N fetching draws records N - 1 such barriers, or N - 1 copies. A draw whose every fetch
+  reads through a tile image pays neither. The texture is a 2D
   texture (a 2D multisample one in a multisampled pass) whose first level and slice the pass
   renders, made with an index, of a colour render target's image, read by shaders or not, with a
   storage view or not: a texture of its own image, a surface plane's (Exported surfaces), or a
@@ -6527,6 +6567,24 @@ cache is answered compile-required on both.
   (`BGRA10_XR`'s red and blue exchanged, `BGR10_XR`'s alpha read as one, a channel order a view
   rearranges), of an array, cube, 3D or multisample texture, through a stand-in, or of a colour
   from 4 on.
+- In place through tile images, on a device with the feedback loop whose coherent tile-image
+  colour reads the floor takes (`floor::Capabilities::tile_image_color_read`, Attachment reads
+  below): every render content's fragment function is the translator's tile-image variant
+  (`VariantKey::tile_image_attachments`), and a draw reads a colour attachment at the fragment's
+  own pixel (and its sample, in a multisampled pass) through the attachment's tile image
+  (`OpColorAttachmentReadEXT`), with no descriptor, no usage and no layout of its image asked,
+  where the colour is below 4, the read is a fragment function's colour read (`[[color(n)]]`) of
+  the attachment's numeric class whose image holds its format itself (or an `A8Unorm`'s alpha in
+  red), and the pass renders the attachment itself, of one plane, not through a stand-in. The
+  read is coherent: in rasterization order after the colour writes of every earlier fragment of
+  the pixel, those of its own draw included, as Metal orders it, so no barrier goes before it, the
+  rendering does not end, and the read records no `unordered-fetch-within-draw`; it records
+  `undefined-fetch-in-helpers` instead (Known gaps of render encoders). Each draw that reads so
+  counts in `Metrics::attachment_in_place_reads`. The read tests the word the draw pushes, as the
+  input attachment's does, so the draws whose read cannot go in place take the feedback loop with
+  the same pipeline. No texture slot reads in place on such a device: a slot that reads an
+  attachment of its pass takes the feedback loop, as do a colour from 4 on and an
+  `RGB10A8_2P_XR10` alpha plane.
 - `memory_barrier` after a draw of the encoder that wrote memory ends the rendering, records one
   barrier and begins the rendering again, loading what it stored. After draws that only rendered,
   in a pass that moved an image to the feedback layout, the barrier is owed to the next draw that
@@ -6729,14 +6787,24 @@ cache is answered compile-required on both.
   own draw that cover the same pixel, which Metal orders in primitive order: a fetch may read the
   texel from before its draw, so overlapping read-modify-writes of one draw may leave one
   application (`PrecisionNote::UnorderedFetchWithinDraw`). Exact for a draw whose primitives do not
-  overlap at a pixel. No kept replay stream reaches a fetching draw as translated: each colour input
-  their fragment functions declare is gated off by the function constants their pipeline states set.
-  A write the fragment function would compute over its own read of the
-  attachment, where no
-  Vulkan blend, write mask or logic operation gives Metal's, is not built: the translator refuses
-  each such state at creation on every device, an `Error::Translation` (the conformance ledger's 22
-  such rows). Each is built on the runtime's own fetch form, the attachment's pushed texture
-  (`PushField::FetchedColor`), if a guest meets it:
+  overlap at a pixel. A fetch through a tile image (below) is ordered as Metal's.
+- A fetch through a tile image (Render encoders, "In place through tile images") is undefined in a
+  helper invocation where the device's `shaderTileImageReadFromHelperInvocation` is false, where
+  the feedback loop's and the input attachment's reads are defined, so a derivative of a value
+  computed from it, or an implicit-level sample at a coordinate computed from it, may differ from
+  Metal's at a primitive's edge: every such read records `undefined-fetch-in-helpers`
+  (`PrecisionNote::UndefinedFetchInHelpers`), whatever the device answers. And the form runs on no
+  device the tests run on: none lists `VK_EXT_shader_tile_image` (the RTX 3090 under NVIDIA's
+  620.70.06 driver, the RTX 5080 Laptop under its 615.71.09, the Iris Xe under Mesa 26.2.6,
+  lavapipe in the CI image, Mesa 26.2.4, and KosmicKrisp on the M3, Mesa 26.3.1, each by its own
+  query), so the device tests' tile-image arm (`tests::fetch`'s `Form::TileImage`) runs nowhere,
+  CI included, and the read's lowering is checked by `spirv-val` alone. No kept replay stream
+  reaches a fetching draw as translated: each colour input their fragment functions declare is gated
+  off by the function constants their pipeline states set. A write the fragment function would
+  compute over its own read of the attachment, where no Vulkan blend, write mask or logic operation
+  gives Metal's, is not built: the translator refuses each such state at creation on every device,
+  an `Error::Translation` (the conformance ledger's 22 such rows). Each is built on the runtime's
+  own fetch form, the attachment's pushed texture (`PushField::FetchedColor`), if a guest meets it:
   - a padded extended-range attachment's blend (`R10Unorm_X6`, `RG10Unorm_X12`, their `_sRGB`
     twins and `RGB10A2Unorm_sRGB`), refused naming `FramebufferFetch`, not implemented;
   - a write of some of the codes one word of an extended-range attachment holds (the `_sRGB`
@@ -7584,6 +7652,7 @@ Presenting runs on the runtime's own device; nothing is exported or imported.
 | `VK_KHR_portability_enumeration` | instance, where offered | listing portability devices, each checked against the floor as any other |
 | `VK_KHR_portability_subset` | device, where listed | Vulkan requires it enabled where a device lists it; the device is asked for the portability features below |
 | `VK_EXT_attachment_feedback_loop_layout` | device, with the feedback loop | a draw's read of an attachment of its own pass through a texture, in the feedback layout, with the colour flag the pipelines of a state whose functions can read a texture take (Render encoders) |
+| `VK_EXT_shader_tile_image` | device, with the feedback loop, where listed with its colour read and coherent reads accelerated | a fragment function's colour read (`[[color(n)]]`) in place through the attachment's tile image, coherent, through the colour read feature below (Attachment reads, below) |
 | `VK_KHR_vertex_attribute_divisor` | device, where listed | a vertex layout stepped per instance at a rate above 1, through the step-rate feature below |
 | `VK_EXT_vertex_attribute_divisor` | device, where listed | the same, on a device that lists only this extension, which the KHR was promoted from with the same feature and pipeline structures |
 | `VK_EXT_external_memory_host` | device, where listed | importing host memory by its address (`Device::import_host_memory`) |
@@ -7952,6 +8021,21 @@ to take the loop, not verified in the lab (public reports of it list
 | Attachment-read feature | Structure | Used for |
 |---|---|---|
 | `attachmentFeedbackLoopLayout` | `VkPhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT` | the feedback layout and usage |
+
+On a device with the feedback loop that lists `VK_EXT_shader_tile_image`, reports its colour read
+feature and reports `shaderTileImageCoherentReadAccelerated` (that device's preference for
+coherent tile-image reads), device creation enables the extension and the feature
+(`floor::Capabilities::tile_image_color_read`), and a fragment function's colour read takes the
+attachment's tile image (Render encoders, "In place through tile images"); a device without one
+of them, or without the loop, enables neither and reads as above. Neither
+`shaderTileImageReadFromHelperInvocation` nor `shaderTileImageReadSampleFromPixelRateInvocation`
+chooses anything: every such read notes its helper invocations alike, and a multisampled read is
+per sample.
+
+| Tile-image query | Structure | Used for |
+|---|---|---|
+| `shaderTileImageColorReadAccess` | `VkPhysicalDeviceShaderTileImageFeaturesEXT` | the `TileImageColorReadAccessEXT` capability, enabled where the device takes the form |
+| `shaderTileImageCoherentReadAccelerated` | `VkPhysicalDeviceShaderTileImagePropertiesEXT` | read, never enabled: a device that answers false keeps the feedback loop's form |
 
 ### Bound kernel buffers
 

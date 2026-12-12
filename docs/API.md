@@ -1067,12 +1067,16 @@ Where Metal's rules differ from Vulkan's, the pipeline gives Metal's answer:
   of a format without the colour attachment feature takes one sample alone, and the runtime holds
   no texture in its word's format, so no pass renders or resolves one.
 - A fragment function that reads a color attachment (framebuffer fetch) reads it as an input
-  attachment without rasterization-order attachment access, on every device, and the consumer
+  attachment without rasterization-order attachment access, and the consumer
   records a barrier of the subpass's dependency on itself, by region, before each draw that reads
   input attachments after an earlier draw of the subpass, or its load operations, wrote a color,
   and before each draw that writes a color after an earlier one read them: a fetch reads what every
   earlier draw stored, Metal's answer, but the overlapping fragments of one draw are not ordered, which the fragment stage
   records (`PrecisionNote::UnorderedFetchWithinDraw`; the runtime does all of this itself). Under
+  `VariantKey::tile_image_attachments` (dynamic rendering on a device with `VK_EXT_shader_tile_image`'s
+  colour read) the read is the attachment's tile image instead, coherent, ordered as Metal's with
+  no barrier, and undefined in a helper invocation where the device's
+  `shaderTileImageReadFromHelperInvocation` is false (`PrecisionNote::UndefinedFetchInHelpers`). Under
   the identity domains the read is the pushed texture of section 1 instead, at the fragment's own
   pixel, with the same note: the consumer reads the attachment's texture there and orders each
   fetching draw after the earlier draws of its pass. Linking refuses an attachment the read
@@ -1476,7 +1480,11 @@ for dependency in &pipeline.dependencies {
   [RESOURCE-ID.md](RESOURCE-ID.md), "In-place reads"); a draw's reads after earlier draws of the
   subpass need the consumer's barrier of that self-dependency between them, and the overlapping
   fragments of one draw are unordered (`PrecisionNote::UnorderedFetchWithinDraw`). A variant
-  without the key, and one whose fragment function reads nothing in place, has no set 3.
+  without the key, and one whose fragment function reads nothing in place, has no set 3, and so
+  has a variant made under `VariantKey::tile_image_attachments`, for dynamic rendering: its
+  in-place colour reads are the colours' tile images (`TileImageEXT` variables at `Location(c)`,
+  which no descriptor holds), read coherently, in rasterization order, with no barrier
+  (`PrecisionNote::UndefinedFetchInHelpers`), and it reads no texture slot in place.
 - A heap texture sampled through one of several constexpr samplers, the one a sampler handle names
   at run time (a table of constexpr samplers read at a computed index), samples once through the
   set-1 sampler array of the use, at the index the consumer pushes for the candidate the handle
@@ -1802,7 +1810,8 @@ the translated module, the pixel format, the descriptor or the state, on every d
 - `DepthStencilState::precision_note`: `DepthDenormals` where the state tests or writes depth;
 - `RenderPassDescriptor::precision_notes` (a `PassNotes` value, which allocates nothing):
   `DeviceColorConversion` where a color attachment of a unorm, snorm or sRGB format loads by
-  `Clear`, and `DeviceRoundedResolve` where a color attachment resolves;
+  `Clear`, or one of `RGB8_444_2P` stores by an action other than `DontCare`, and
+  `DeviceRoundedResolve` where a color attachment resolves;
 - `BlitCommandEncoder::GENERATE_MIPMAPS_NOTE` (`DeviceFilteredMipmaps`, of `generate_mipmaps`),
   `RenderCommandEncoder::DEPTH_BIAS_NOTE` (`DeviceDepthBias`, of a draw of triangles under a depth
   bias), `RenderCommandEncoder::DEPTH_RANGE_NOTE` (`DeviceArithmetic`, of every draw through a depth
@@ -2140,8 +2149,9 @@ category, and says what makes an operation carry the note and what may differ. E
   measured. The sample may read another level or filter than Metal's near a boundary.
 - `metal2vulkan-degrade-unordered-fetch-within-draw` (precision).
   `PrecisionNote::UnorderedFetchWithinDraw`: A fragment function reads a color attachment
-  (framebuffer fetch), on every device. It reads the attachment as an input
-  attachment, and the runtime records a barrier of the draws' subpass's dependency on itself, by
+  (framebuffer fetch) other than in place through its tile image
+  (`LoweringInputs::tile_image_attachments`, ordered as Metal orders it). It reads the attachment
+  as an input attachment, and the runtime records a barrier of the draws' subpass's dependency on itself, by
   region, before each draw that reads input
   attachments after an earlier draw of its render pass instance, or its load operations, wrote a
   color, and before each draw that writes a color after an earlier one read them: a fetch reads what
@@ -2154,6 +2164,19 @@ category, and says what makes an operation carry the note and what may differ. E
   draw, so overlapping read-modify-writes of one draw may leave one application. Exact for a draw
   whose primitives do not overlap at a pixel. A raster order group on the color input, or on a
   color output of an attachment the function reads, takes the same form.
+- `metal2vulkan-degrade-undefined-fetch-in-helpers` (precision).
+  `PrecisionNote::UndefinedFetchInHelpers`: A fragment function reads a colour attachment in place
+  through its tile image (`VK_EXT_shader_tile_image`, `LoweringInputs::tile_image_attachments`, on
+  a device whose attachment feedback loop and coherent tile-image colour reads the runtime takes),
+  on every device it is lowered for. Vulkan makes the value the read returns in a helper
+  invocation poison where the device's `shaderTileImageReadFromHelperInvocation` is false. Metal's
+  helper threads run the fragment function to compute derivatives, which are defined outside
+  non-uniform control flow (the Metal Shading Language specification, sections 6.11.1 and
+  6.11.1.1): a derivative of a value computed from the read, or an implicit-level sample at a
+  coordinate computed from it, may differ from Metal's at a primitive's edge, where a quad holds a
+  helper. The read is coherent, in rasterization order, so it records no
+  `unordered-fetch-within-draw`; the read through the attachment's texture or its input
+  attachment, defined in a helper, records no `undefined-fetch-in-helpers`.
 - `metal2vulkan-degrade-fp8-value` (precision). `PrecisionNote::Fp8Value`: An 8-bit float converts
   to an integer from the format's documented value with Metal's saturating float-to-integer rule,
   where Metal's device here answers otherwise: Metal on Apple M3 compiles these reads but extends
@@ -2335,7 +2358,9 @@ category, and says what makes an operation carry the note and what may differ. E
   states. Near a tie between two codes the device may store the other one: the RTX 5080 Laptop
   GPU (NVIDIA 615.71.09) stores 0.5 in an 8-bit unorm channel as `0x7f`, and the lower code of
   every input up to two `f32` steps above a tie, where Metal stores `0x80` and rounds the exact
-  product to nearest, a tie up; ANV, RADV and lavapipe round the `f32` product with ties to even.
+  product to nearest, a tie up; the RTX 3090 (NVIDIA 620.70.06) stores an `RGB8_444_2P` pass's
+  0.5 as code 127 too, where Metal stores 128; ANV, RADV and lavapipe round the `f32` product with
+  ties to even.
   Also a `float` texel a function writes to a storage texture that may hold a normalized or
   half-float format, or `ARGB8Unorm`; an integer texel written into a storage texture of
   the float class that may hold a half-float or small-float format, which Metal rounds to nearest
@@ -2403,6 +2428,21 @@ category, and says what makes an operation carry the note and what may differ. E
   Two clears of the same kind carry no note yet and stay known gaps: a `Depth16Unorm` depth clear,
   which Vulkan converts the same way, and a clear of a half-float or small-float channel, which
   the device narrows from `f32` by its own rounding.
+  Also a render pass's store of an `RGB8_444_2P` attachment by an action other than `DontCare`,
+  whatever its load (the runtime's `RenderPassDescriptor::precision_notes`): the pass holds the
+  texture's values as `half`s (`FormatEmulation::YCbCrRendered`), as Metal's tile does (an M3 Max,
+  macOS 27.0.1: a pass cleared to 0.5 that blends `2^-13`, a quarter of a `half`'s unit there, one
+  and one 256 times stores what 0.5 stores, where `2^-10` adds up), each the device's rounding of
+  the `float` written there (the clear colour, the function's output, a blend's sum, a loaded
+  texel), which Vulkan leaves to the device (section 3.9.2), where Metal rounds to nearest even.
+  Its end stores them into the texture's two planes, the device converting each channel, clamped
+  to `[0, 1]`, to its 8-bit code, either code nearest the `half`'s product, where Metal re-encodes
+  the texels into the planes by its own rule (`metal::format::ycbcr_renders`), the `half`'s
+  product rounded to nearest: of the 255 `float` ties of a channel it stores the higher code at
+  128, each but 0.5 off its tie once rounded to `half`, and 0.5, the one tie among the `half`s, as
+  128. A device whose rounding to `half` is not to nearest even, whose conversion to the code is not
+  to nearest, or that stores 127 at 0.5 (the RTX 3090, NVIDIA 620.70.06), may store a code one
+  apart from Metal's.
 - `metal2vulkan-degrade-device-interpolation` (precision). `PrecisionNote::DeviceInterpolation`: A
   fragment function reads a varying the device interpolates (`center_perspective`, `centroid`,
   `sample` or `no_perspective`, not `flat`), on every device. Vulkan states no precision for

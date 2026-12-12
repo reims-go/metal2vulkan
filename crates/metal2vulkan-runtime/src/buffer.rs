@@ -680,6 +680,12 @@ pub(crate) trait BufferObject {
         self.shared_span(0, u64::MAX, atom)
     }
 
+    /// Its block, where shaders reach its bytes in Shared memory ([`is_shared`](Self::is_shared)):
+    /// what a command that writes it writes (`crate::CommandBuffer::wrote_block`).
+    fn shared_block(&self) -> Option<crate::memory::BlockId> {
+        self.is_shared().then(|| self.object().block.memory.id)
+    }
+
     /// Of [`shared_range`](Self::shared_range), the `len` bytes at `offset` in the buffer, cut at
     /// its end.
     fn shared_span(&self, offset: u64, len: u64, atom: u64) -> Option<crate::coherence::Range> {

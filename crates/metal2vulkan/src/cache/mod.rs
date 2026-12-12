@@ -60,7 +60,7 @@ mod tests;
 /// unchanged version, and its bless records the version. Independent of the crate's version and of
 /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
 /// history.
-pub const SEMANTICS_VERSION: u32 = 2452;
+pub const SEMANTICS_VERSION: u32 = 2454;
 
 /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
 /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
@@ -70,7 +70,7 @@ pub const SEMANTICS_VERSION: u32 = 2452;
 /// re-typed in an encoded type, its `codec` body or its `envelope`. A variant removed while its tag
 /// stays unused needs no bump: an entry holding it fails to decode, which is a miss. The commit that
 /// bumps it says what changed; this comment keeps no history.
-pub const ARTIFACT_FORMAT_VERSION: u32 = 626;
+pub const ARTIFACT_FORMAT_VERSION: u32 = 627;
 
 /// The version of what this crate gives a runtime for the runs of a compiled pipeline, beside the
 /// compile: the device a run opens and what it enables, the Vulkan and Metal vocabularies a runtime
@@ -93,7 +93,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 626;
 /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
 /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
 /// keeps no history.
-pub const RUNTIME_VERSION: u32 = 2609;
+pub const RUNTIME_VERSION: u32 = 2612;
 
 /// Writes a digest as lowercase hex.
 pub(crate) fn write_hex(f: &mut fmt::Formatter<'_>, name: &str, hash: &Hash256) -> fmt::Result {
@@ -287,8 +287,12 @@ pub struct VariantKey {
     /// the consumer's pushed word says so (`docs/API.md` section 5).
     #[cfg_attr(feature = "serde", serde(default))]
     pub input_attachments: bool,
-    /// Dynamic-rendering fragment shader reads color attachments via `VK_EXT_shader_tile_image`
-    /// (`OpColorAttachmentReadEXT`) instead of subpass input attachments.
+    /// The fragment function reads each colour it may read in place through the colour's tile
+    /// image (`VK_EXT_shader_tile_image`, `LoweringInputs::tile_image_attachments`), coherent, in
+    /// rasterization order, under dynamic rendering, and no texture slot in place: the variant of
+    /// every render content on a device whose attachment feedback loop and coherent tile-image
+    /// colour reads `metal2vulkan-runtime` takes. Its module declares no input attachment and
+    /// no set 3.
     #[cfg_attr(feature = "serde", serde(default))]
     pub tile_image_attachments: bool,
 }

@@ -793,7 +793,9 @@ pub enum PrecisionNote {
     /// `f32` nearest 1.5/255 as 1 and the one nearest 2.5/255 as 2, where Metal stores `0x80`, 2
     /// and 3), and Metal's code elsewhere: measured against an Apple M3 Max under macOS 27.0.1 over
     /// every code's exact value and every tie with two `f32` steps either side, in `BGRA8Unorm`
-    /// and `RGBA8Unorm`, a draw of an indirect command buffer's as a plain draw. A device may
+    /// and `RGBA8Unorm`, a draw of an indirect command buffer's as a plain draw. NVIDIA's
+    /// 620.70.06 on an RTX 3090 stores an `RGB8_444_2P` pass's 0.5 as 127 too, where Metal stores
+    /// 128. A device may
     /// round a small float channel otherwise. A NaN stores as its conversion makes it (Metal stores a normalized
     /// channel's as 0, a blended snorm channel's as -1.0's code). A 32-bit float attachment that so blends
     /// stores the device's blend arithmetic (NVIDIA's 615.71.09 one `f32` ulp from Metal's in some
@@ -881,6 +883,21 @@ pub enum PrecisionNote {
     /// of the color writes, to a color whose conversion is in question against Metal's fill
     /// packing, which rounds a normalized tie half up and takes the sRGB code whose decoded value
     /// is nearest.
+    ///
+    /// Also (the runtime records it): a render pass stores an `RGB8_444_2P` attachment, by a store
+    /// action other than `DontCare`, into its two planes. The pass holds the texture's values as
+    /// `half`s, as Metal's tile does (an M3 Max, macOS 27.0.1: a pass cleared to 0.5 that blends
+    /// `2^-13`, a quarter of a `half`'s unit there, 256 times stores what 0.5 stores), each the
+    /// device's rounding of the `float` written there (the clear colour, the function's output, a
+    /// blend's sum, a loaded texel; `metal::format::FormatEmulation::YCbCrRendered`), which
+    /// Vulkan leaves to the device, where Metal rounds to nearest even. The pass's end converts
+    /// each channel, clamped to `[0, 1]`, to its 8-bit code, either code nearest the `half`'s
+    /// product, where Metal re-encodes the texels into the planes by its own rule
+    /// (`metal::format::ycbcr_renders`), the `half`'s product rounded to nearest: of the 255
+    /// `float` ties of a channel it stores the higher code at 128, each but 0.5 off its tie once
+    /// rounded to `half`, and 0.5, the one tie among the `half`s, as 128. A device whose rounding
+    /// to `half` is not to nearest even, whose conversion to the code is not to nearest, or that
+    /// stores 127 at 0.5 (an RTX 3090, NVIDIA 620.70.06), may store a code one apart from Metal's.
     ///
     /// Validation derives no tolerance and no explanation from it: a difference stays a
     /// mismatch for review.
@@ -1686,8 +1703,10 @@ pub enum PrecisionNote {
     /// Validation derives no tolerance and no explanation from it: a difference stays a
     /// mismatch for review.
     ExtrapolatedInterpolation,
-    /// A fragment function reads a color attachment (framebuffer fetch), on every device. It
-    /// reads the attachment as an input attachment, and the consumer records a barrier of the subpass's
+    /// A fragment function reads a colour attachment (framebuffer fetch) other than in place
+    /// through its tile image (`LoweringInputs::tile_image_attachments`, which orders it as
+    /// Metal does). It reads the attachment as an input attachment, and the consumer records a
+    /// barrier of the subpass's
     /// dependency on itself, by region, from the color writes of the draws before to the input
     /// attachment reads of a draw that fetches (and from those reads to the color writes of the
     /// draws after): a fetch reads what every earlier draw stored at its pixel, Metal's answer.
@@ -2133,6 +2152,21 @@ pub enum PrecisionNote {
     /// Validation derives no tolerance from it: a difference stays a mismatch, which the note
     /// explains.
     ExtendedRangeFetch,
+    /// A fragment function reads a colour attachment in place through its tile image
+    /// (`VK_EXT_shader_tile_image`, `LoweringInputs::tile_image_attachments`), on every device it
+    /// is lowered for: Vulkan makes the value an `OpColorAttachmentReadEXT` reads in a helper
+    /// invocation poison where the device's `shaderTileImageReadFromHelperInvocation` is false
+    /// (the Vulkan specification's "Fragment Shader Tile Image Reads"). Metal's helper threads run
+    /// the fragment function's code to compute derivatives, and a derivative outside non-uniform
+    /// control flow is defined (the Metal Shading Language specification, sections 6.11.1 and
+    /// 6.11.1.1): a derivative of a value computed from the read, and an implicit-level sample at
+    /// a coordinate computed from it, may differ from Metal's at a primitive's edge, where a quad
+    /// holds a helper. The read through the attachment's texture or its input attachment, the
+    /// other forms, is defined in a helper and records nothing of it.
+    ///
+    /// Validation derives no tolerance from it: a difference stays a mismatch, which the note
+    /// explains.
+    UndefinedFetchInHelpers,
 }
 
 impl PrecisionNote {
@@ -2274,6 +2308,9 @@ impl PrecisionNote {
             }
             PrecisionNote::PlaneSampleConversion => "metal2vulkan-degrade-plane-sample-conversion",
             PrecisionNote::ExtendedRangeFetch => "metal2vulkan-degrade-extended-range-fetch",
+            PrecisionNote::UndefinedFetchInHelpers => {
+                "metal2vulkan-degrade-undefined-fetch-in-helpers"
+            }
         }
     }
 }

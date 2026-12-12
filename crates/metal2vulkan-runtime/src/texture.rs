@@ -312,17 +312,43 @@ pub(crate) struct TextureInner {
 /// use the texture hold it, and so hold the plane until they complete.
 struct Planes {
     plane: Texture,
-    /// The plane's view that is the texture's element of set 2, where that is not the plane's own
-    /// sampled view: an alpha plane's, read with its byte in every lane (the mapping
-    /// `metal::format::second_plane` names). It goes before the plane's image.
+    /// An alpha plane's view that is the texture's element of set 2, read with its byte in every
+    /// lane (the mapping `metal::format::second_plane` names), where shaders read the texture;
+    /// `None` for one they do not read, which has no element there, and for a chroma plane, whose
+    /// element is its own sampled view (`Device::texture_answered` names the element's readers).
+    /// It goes before the plane's image.
     element: Option<vk::ImageView>,
+    /// An `RGB8_444_2P` texture's image of floats, where a pass may render the texture (its
+    /// `RenderTarget` usage, or Metal's unknown usage): `None` for any other texture.
+    floats: Option<Floats>,
+}
+
+/// An `RGB8_444_2P` texture's image of floats ([`Planes`]'s `floats`), which a pass renders in the
+/// texture's place ([`Texture::ycbcr_floats`]): an `RGBA16Float` texture of the runtime's, 8 bytes
+/// a texel, made at the first pass that renders the texture and kept for its life, whose sampled
+/// view is the texture's second element of set 1, `element`.
+struct Floats {
+    /// The texture's second element: its index plus `TEXTURES`.
+    element: u32,
+    /// The image's texture, once a pass made it.
+    made: Mutex<Option<Texture>>,
 }
 
 impl Drop for Planes {
     fn drop(&mut self) {
+        let core = &self.plane.inner.core;
         if let Some(element) = self.element {
-            let core = &self.plane.inner.core;
             (core.pool).release(core, Free::PlaneView(element));
+        }
+        let made = (self.floats.as_mut()).and_then(|floats| {
+            (floats.made.get_mut())
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+                .map(|texture| texture.inner.imaged().bytes)
+        });
+        if let Some(bytes) = made {
+            core.counters.fall(Gauge::YCbCrFloatImages);
+            core.counters.fall_by(Gauge::YCbCrFloatImageBytes, bytes);
         }
     }
 }
@@ -1477,7 +1503,10 @@ impl Drop for TextureInner {
         }
         match (self.index, &self.body) {
             (Some(at), Body::Image(image)) => {
-                let second = image.attachment_reads;
+                // An `RGB8_444_2P` render target's second element holds its image of floats, once
+                // a pass made it.
+                let floats = (self.planes.as_ref()).is_some_and(|p| p.floats.is_some());
+                let second = image.attachment_reads || floats;
                 core.pool.release(core, Free::TextureIndex(at, second));
             }
             (Some(at), Body::Texels(_)) => core.pool.release(core, Free::TexelIndex(at)),
@@ -2532,16 +2561,38 @@ impl Device {
             *lock(scratch) = Some(Arc::new(Block::new(memory, Arc::clone(core))));
         }
         let shadow = ShadowView::of(&image, &plan, index, shape.view_type, whole);
-        // The texture's second plane, its element of set 2, where its format is one Metal holds
-        // in two planes: the second plane over a surface's bytes (a two-plane YCbCr texture's
-        // chroma plane, or an alpha plane through its element's mapping), or the second image of
-        // a texture whose own image holds the first plane ([`Image`]'s `plane`), its view in its
-        // image's home layout.
+        // The texture's element of set 2, a view of its second plane in that plane's home layout,
+        // where its format is one Metal holds in two planes and a reader of set 2 reads the
+        // element; elsewhere none, and the element stays null (`Arrays::place_texture`). The
+        // readers, each of which reads the plane in its home layout:
+        // - a function lowered for the texture, at a slot or a handle that reaches it
+        //   (`LoweringInputs::two_plane_slots`, `two_plane_handles`), where shaders read the
+        //   texture: its usage has `ShaderRead`, Metal's unknown usage among them;
+        // - a draw's `[[color(n)]]` read of its attachment's alpha (`PushField::FetchedPlane`),
+        //   where the plane is at home in the attachment feedback layout, as only the second image
+        //   of a texture the device makes is (`Plan::plane_loop`): `crate::render_encoder` refuses
+        //   that read of any other plane;
+        // - an `RGB8_444_2P` pass's load of the texture's planes into its image of floats
+        //   (`YCbCrDraw::LoadRgb84442p`).
+        // The second plane over a surface's bytes is the element where its view is made: a
+        // two-plane YCbCr texture's chroma plane through its own sampled view, the plane made with
+        // shader-read usage, at home shader-read-only, for the first reader and the third; an
+        // alpha plane through the view of its format's mapping (`Planes`'s `element`), made where
+        // shaders read the texture alone (`Buffer::new_ycbcr_texture`), as the second reader never
+        // reads it: one of render-target usage alone is at home in the attachment layout, which no
+        // sampled-image element may name (`VUID-VkWriteDescriptorSet-descriptorType-04149`). The
+        // second image of a texture whose own image holds the first plane ([`Image`]'s `plane`)
+        // is the element where it has a sampled view, made for the first reader or the second
+        // (`Plan::second_plane`). A reader added later names itself here, with the view it reads.
         let plane: Option<crate::arrays::Sampled> = (answered.as_ref())
             .and_then(|answered| {
                 let planes = &answered.planes;
                 let image = planes.plane.inner.imaged();
-                (planes.element.or(image.sampled)).map(|view| (view, image.home))
+                let view = match formats::second_plane(d.pixel_format) {
+                    Some(_) => planes.element,
+                    None => image.sampled,
+                };
+                view.map(|view| (view, image.home))
             })
             .or_else(|| {
                 (image.plane.as_ref())
@@ -5394,11 +5445,18 @@ impl TextureInner {
             .map(|planes| &planes.plane)
     }
 
+    /// Whether it is a two-plane YCbCr texture held as its planes ([`Buffer::new_ycbcr_texture`]),
+    /// whose texels its two planes hold: a texture over a surface's two planes without an alpha
+    /// plane of its own.
+    pub(crate) fn held_as_planes(&self) -> bool {
+        self.planes.is_some() && self.alpha_plane().is_none()
+    }
+
     /// Whether a copy of its bytes moves its own image alone: every texture's but a two-plane
     /// YCbCr texture's, whose texels its two planes hold. A texture of a format with a second
     /// plane of its own moves its colour words alone, as Metal's copies do, over a surface too.
     fn copies_own_image(&self) -> bool {
-        self.planes.is_none() || self.alpha_plane().is_some()
+        !self.held_as_planes()
     }
 
     /// Whether it is a texture buffer held as words
@@ -6017,6 +6075,72 @@ impl Texture {
     ) -> Result<Texture, Error> {
         let swizzle = Some(swizzle);
         self.view(pixel_format, texture_type, levels, slices, swizzle, index)
+    }
+
+    /// What a pass renders an `RGB8_444_2P` texture through, where one may ([`Planes`]'s
+    /// `floats`): its image of floats' element of set 1, the texture's second element, and its
+    /// chroma plane; `None` for any other texture. The image itself is made at the pass's begin
+    /// ([`ycbcr_floats`](Self::ycbcr_floats)).
+    pub(crate) fn ycbcr_target(&self) -> Option<(u32, &Texture)> {
+        let planes = self.inner.planes.as_ref()?;
+        Some((planes.floats.as_ref()?.element, &planes.plane))
+    }
+
+    /// The image of floats a pass renders an `RGB8_444_2P` texture through, made on `device` at
+    /// the first pass that renders the texture and kept for its life: an `RGBA16Float` texture of
+    /// the runtime's of the texture's size, its 16-bit floats the pass's values as Metal's tile
+    /// holds them (`metal::format::FormatEmulation::YCbCrRendered`), whose sampled view becomes
+    /// the texture's second element, which the texture's placement left null or its view through
+    /// the feedback loop; an `RGB8_444_2P` attachment is read through neither
+    /// (`DrawKind::AttachmentRead`, `DrawKind::FetchedAttachment`).
+    ///
+    /// Err: [`Gap::YCbCrPlanes`] of [`YCbCrPlanesGap::RenderTarget`] for a texture without one
+    /// ([`ycbcr_target`](Self::ycbcr_target) answers `None`), and where the image has no sampled
+    /// view; what [`Device::new_texture_for_views`] answers of the image.
+    pub(crate) fn ycbcr_floats(&self, device: &Device) -> Result<Texture, Error> {
+        let d = &self.inner.descriptor;
+        let gap = || {
+            Error::Unsupported(Gap::YCbCrPlanes {
+                pixel_format: d.pixel_format,
+                cause: YCbCrPlanesGap::RenderTarget,
+            })
+        };
+        let floats = (self.inner.planes.as_ref()).and_then(|p| p.floats.as_ref());
+        let floats = floats.ok_or_else(gap)?;
+        let mut made = lock(&floats.made);
+        if let Some(texture) = made.as_ref() {
+            return Ok(texture.clone());
+        }
+        let mut f = TextureDescriptor::new(
+            TextureType::Type2D,
+            PixelFormat::RGBA16Float,
+            d.width,
+            d.height,
+        );
+        f.usage = TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET;
+        f.storage_mode = StorageMode::Private;
+        let texture = device.new_texture_for_views(&f)?;
+        let image = texture.inner.imaged();
+        let view = (image.sampled).ok_or_else(gap)?;
+        let core = &self.inner.core;
+        if let Some(at) = self.inner.index {
+            // SAFETY: set 1 holds every index's second element; the view is of the image the
+            // texture keeps until its index is vacated with its second element (its drop), at
+            // home, shader-read-only, whenever work reads it there; the element is written where
+            // the texture still owns the index.
+            unsafe { core.arrays.place_shadow(&core.device, at, view) };
+        }
+        core.counters.rise(Gauge::YCbCrFloatImages);
+        core.counters
+            .rise_by(Gauge::YCbCrFloatImageBytes, image.bytes);
+        *made = Some(texture.clone());
+        Ok(texture)
+    }
+
+    /// Whether it still owns the index it was made at: its elements of set 1 and set 2 are its
+    /// own, not those of a texture made at the index later.
+    pub(crate) fn owns_index(&self) -> bool {
+        (self.inner.index).is_some_and(|at| self.inner.core.arrays.owns_texture(at))
     }
 
     /// The view [`Texture::new_texture_view_with_swizzle`] makes, of `swizzle` where the call
@@ -8005,10 +8129,38 @@ pub(crate) trait TextureObject {
     }
 
     /// The Shared memory of the buffer it lies over or names the bytes of, where it has one
-    /// ([`BufferObject::shared_range`]): what the flushes and invalidates of Shared memory name
-    /// (`crate::coherence`).
+    /// ([`BufferObject::shared_range`]), or of its image's bytes in a heap's block, where it is
+    /// placed in a Shared heap's (on a device with unified memory, [`Device::new_heap_texture`]):
+    /// what the flushes and invalidates of Shared memory name (`crate::coherence`).
     fn shared_range(&self, atom: u64) -> Option<crate::coherence::Range> {
-        (self.object().named.as_ref()).and_then(|named| named.buffer.shared_range(atom))
+        if let Some(named) = &self.object().named {
+            return named.buffer.shared_range(atom);
+        }
+        if let Body::Image(image) = &self.object().body {
+            if let Some(Under::Heap {
+                block,
+                at: Some(at),
+            }) = &image._under
+            {
+                return crate::coherence::Range::of_block(&block.memory, *at, image.bytes, atom);
+            }
+        }
+        None
+    }
+
+    /// The block of the Shared memory a command that writes it writes: the Shared buffer's it
+    /// lies over ([`BufferObject::shared_block`]), or the Shared heap's its image is placed in
+    /// (`crate::CommandBuffer::wrote_block`).
+    fn shared_block(&self) -> Option<crate::memory::BlockId> {
+        if let Some(named) = &self.object().named {
+            return named.buffer.shared_block();
+        }
+        if let Body::Image(image) = &self.object().body {
+            if let Some(Under::Heap { block, at: Some(_) }) = &image._under {
+                return (block.memory.class == MemoryClass::Shared).then_some(block.memory.id);
+            }
+        }
+        None
     }
 
     /// Whether the host reads the GPU's writes to it with no copy: a texture in place over a
@@ -8464,22 +8616,25 @@ impl Buffer {
     /// (`metal::format::second_plane`), `range` and `matrix` unread: the texture's own image is
     /// the format's over `planes[0]`, a colour word a texel, `BGR10_XR`'s codes, and its alpha
     /// plane an `R8Unorm` texture over `planes[1]`, an alpha byte a texel, both at `descriptor`'s
-    /// size, each in place where the device's linear image takes it and the counted copy
-    /// elsewhere, as [`Buffer::new_texture`] makes them. The alpha plane's view, its byte in every
-    /// lane, is the texture's element of the second-plane array, from which a function lowered for
-    /// the texture reads its alpha; a pass renders the texture's colour words and its alpha plane,
-    /// as two colour attachments, into the buffer's bytes (or the copies' images, which go back to
-    /// them). Its copies move its colour words alone, as Metal's do; a view of it that shaders read
-    /// or a pass renders is [`Gap::TextureView`] of [`TextureViewKind::SecondPlane`].
+    /// size, each in place where the device's linear image takes it and the counted copy elsewhere,
+    /// as [`Buffer::new_texture`] makes them. Where its usage has `ShaderRead`, the alpha plane's
+    /// view, its byte in every lane, is the texture's element of the second-plane array, from which
+    /// a function lowered for the texture reads its alpha; one of `RenderTarget` usage alone has a
+    /// null element there, and a draw's read of its alpha (`[[color(n)]]`) is [`Gap::Draw`] of
+    /// [`DrawKind::FetchedAttachment`](crate::DrawKind::FetchedAttachment), as its alpha plane is
+    /// never at home in the attachment feedback layout. A pass renders the texture's colour words and its alpha plane, as two
+    /// colour attachments, into the buffer's bytes (or the copies' images, which go back to them).
+    /// Its copies move its colour words alone, as Metal's do; a view of it that shaders read or a
+    /// pass renders is [`Gap::TextureView`] of [`TextureViewKind::SecondPlane`].
     ///
     /// Err: [`Gap::TextureFormat`] for a format not held as its planes; [`Gap::YCbCrPlanes`] on a
     /// device whose limits hold no second-plane array (`DeviceProfile::second_planes`), and for
-    /// `RenderTarget` or `ShaderWrite` usage or a swizzle other than each channel's own, which the
-    /// planes do not hold; [`Gap::TextureOverBuffer`] for a texture other than 2D of one level,
-    /// sample and slice, and for `RGB10A8_2P_XR10` with `ShaderWrite` usage (Metal's unknown usage
-    /// included); for `RGB10A8_2P_XR10`, what [`Device::new_texture`] answers of a texture of the
-    /// format ([`Gap::TwoPlaneUse`] among them); and what [`Buffer::new_texture`] answers of
-    /// either plane's texture.
+    /// `RenderTarget` (other than `RGB8_444_2P`) or `ShaderWrite` usage or a swizzle other than
+    /// each channel's own, which the planes do not hold; [`Gap::TextureOverBuffer`] for a texture
+    /// other than 2D of one level, sample and slice, and for `RGB10A8_2P_XR10` with `ShaderWrite`
+    /// usage (Metal's unknown usage included); for `RGB10A8_2P_XR10`, what [`Device::new_texture`]
+    /// answers of a texture of the format ([`Gap::TwoPlaneUse`] among them); and what
+    /// [`Buffer::new_texture`] answers of either plane's texture.
     pub fn new_ycbcr_texture(
         &self,
         descriptor: &TextureDescriptor,
@@ -8512,7 +8667,8 @@ impl Buffer {
         if !device.core().translator.profile().second_planes() {
             return planes_gap(YCbCrPlanesGap::SecondPlaneArray);
         }
-        if d.usage.contains(TextureUsage::RENDER_TARGET) {
+        let renders_444 = pf == PixelFormat::RGB84442P;
+        if !renders_444 && d.usage.contains(TextureUsage::RENDER_TARGET) {
             return planes_gap(YCbCrPlanesGap::RenderTarget);
         }
         if d.usage.contains(TextureUsage::SHADER_WRITE) {
@@ -8531,26 +8687,41 @@ impl Buffer {
             }));
         }
         let word = TextureWord::of_ycbcr(pf, d.swizzle, range, matrix).ok_or_else(gap)?;
-        let read = TextureUsage::SHADER_READ;
+        // An `RGB8_444_2P` texture a pass may render, Metal's unknown usage included, renders
+        // through its image of floats, which the pass's end stores into the planes as their
+        // attachments (`crate::render_encoder`).
+        let renders = renders_444 && usage_taken(&d).contains(TextureUsage::RENDER_TARGET);
+        let plane_usage = match renders {
+            true => TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET,
+            false => TextureUsage::SHADER_READ,
+        };
         let chroma = TextureDescriptor {
             pixel_format: chroma,
             width: d.width.div_ceil(1 + u32::from(halved[0])),
             height: d.height.div_ceil(1 + u32::from(halved[1])),
-            usage: read,
+            usage: plane_usage,
             ..d
         };
         let chroma = self.texture_over(&chroma, Reach::Views, planes[1], Unplaced::Copy, None)?;
         let luma = TextureDescriptor {
             pixel_format: luma,
-            usage: read,
+            usage: plane_usage,
             ..d
         };
+        // Its image of floats, made at its first pass, at its index's second element: where it
+        // has an index, which a texture shaders reach takes (`texture_answered` refuses one
+        // without, so no texture without one is made).
+        let floats = (index.filter(|_| renders)).map(|at| Floats {
+            element: at + crate::floor::TEXTURES,
+            made: Mutex::new(None),
+        });
         let answered = Answered {
             descriptor: d,
             word: Some(word.0),
             planes: Box::new(Planes {
                 plane: chroma,
                 element: None,
+                floats,
             }),
         };
         let (offset, bytes_per_row) = planes[0];
@@ -8563,10 +8734,12 @@ impl Buffer {
     /// (`metal::format::second_plane`, `RGB10A8_2P_XR10`): the texture's own image is `d`'s over
     /// `planes[0]`, its colour words; its alpha plane an `R8Unorm` texture of `d`'s size over
     /// `planes[1]`, its alpha bytes, of `d`'s shader-read and render-target usage, whose view
-    /// through the format's mapping (its byte in every lane) is the texture's element of set 2,
-    /// and which a pass renders as the texture's alpha attachment ([`TextureInner::alpha_plane`]).
-    /// Each is the image [`Buffer::new_texture`] makes over the buffer, in place where the
-    /// device's linear image takes it and the counted copy elsewhere.
+    /// through the format's mapping (its byte in every lane) is the texture's element of set 2
+    /// where shaders read the texture, its usage's `ShaderRead`: that view is made here alone, as
+    /// no other reader of set 2 reads an alpha plane over a surface (`Device::texture_answered`
+    /// names the readers). A pass renders the plane as the texture's alpha attachment
+    /// ([`TextureInner::alpha_plane`]). Each is the image [`Buffer::new_texture`] makes over the
+    /// buffer, in place where the device's linear image takes it and the counted copy elsewhere.
     ///
     /// Err: [`Gap::TextureOverBuffer`] for shader-write usage (Metal's unknown usage included) and
     /// for a texture other than 2D of one level, sample and slice; what [`Device::new_texture`]
@@ -8600,7 +8773,9 @@ impl Buffer {
         };
         let alpha = self.texture_over(&alpha, Reach::Views, planes[1], Unplaced::Copy, None)?;
         let image = alpha.inner.imaged();
-        let mapped = plan.second_of(d).and_then(|second| second.sampled);
+        // Its element of set 2 where shaders read the texture, and none where they do not.
+        let read = taken.contains(TextureUsage::SHADER_READ);
+        let mapped = (plan.second_of(d).and_then(|second| second.sampled)).filter(|_| read);
         let element = match (mapped, image.sampled) {
             (Some((components, aspect)), Some(_)) => {
                 // SAFETY: the alpha plane's image is bound, of its format, of one level and
@@ -8626,6 +8801,7 @@ impl Buffer {
             planes: Box::new(Planes {
                 plane: alpha,
                 element,
+                floats: None,
             }),
         };
         let (offset, bytes_per_row) = planes[0];
