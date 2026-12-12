@@ -14,8 +14,7 @@
 //! makes an empty cache first when it starts, which a creation that comes before it waits for
 //! (microseconds); then it reads the blob, makes a cache from it and makes that the cache
 //! creations take. So no creation waits for the blob's read or parse. What creations compiled in
-//! the empty cache meanwhile is not in this run's blob: the empty cache retires at the swap and is
-//! destroyed once no creation holds it, and a later run compiles those pipelines again, once. A
+//! the empty cache meanwhile can be merged into the seed once creations drain. A
 //! blob that does not check, whose data does not begin with the device's header, or that the
 //! driver refuses, is removed, and the empty cache stays.
 //!
@@ -23,7 +22,7 @@
 //! appended to, once creation is quiet (no creation running and none for [`QUIET_NANOS`]) after a
 //! creation: at most once a quiet period, and only where the size the driver gives at least
 //! doubled since the last write, so a run that makes nothing new writes nothing. The reaper's end,
-//! at a quiesce or at the device's teardown, writes it once more where the size changed at all,
+//! at a quiesce or at the device's teardown, writes it once more after a merge or a size change,
 //! so a process that ends after a quiesce, with no drop, keeps what it made: where a creation
 //! still runs, it waits for it until the quiesce's deadline, past which it is skipped and counted
 //! (`Metrics::pipeline_cache_writes_skipped`). The device's drop writes it where it changed since.
@@ -1073,6 +1072,9 @@ pub(crate) struct Caches {
     /// Whether the reaper has seeded the cache from the blob, or found none to take.
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
     seeded: AtomicBool,
+    /// Successful startup merges observed by device tests.
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    pub(crate) startup_merges: AtomicUsize,
     /// The reaper's looks at the cache.
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
     looks: AtomicUsize,
@@ -1168,6 +1170,12 @@ struct Pipelines {
     seeding: bool,
     /// The cache creations take; none where the driver made none.
     current: Option<Arc<PipelineCache>>,
+    /// A creation borrowed the startup cache before the seed was published.
+    startup_used: bool,
+    /// The startup cache to merge at the next exclusive access.
+    startup: Option<Arc<PipelineCache>>,
+    /// A merge may change the blob without changing its length.
+    merged: bool,
     /// The caches a fresh one or the blob's replaced, each destroyed once no creation holds it.
     retired: Vec<Arc<PipelineCache>>,
     /// The size of the current cache's data when the blob was last written from it, or its write
@@ -1314,7 +1322,7 @@ pub(crate) fn creation(core: &Core) -> Creation<'_> {
         pipelines = (caches.made.wait(pipelines)).unwrap_or_else(PoisonError::into_inner);
     }
     if pipelines.seeding {
-        // Through the empty cache: what it compiles is not in this run's blob.
+        pipelines.startup_used = true;
         core.counters.count(Metric::CreationsBeforeSeed);
     }
     let cache = pipelines.current.clone();
@@ -1377,6 +1385,9 @@ impl Caches {
                 made: false,
                 seeding: false,
                 current: None,
+                startup_used: false,
+                startup: None,
+                merged: false,
                 retired: Vec::new(),
                 written: 0,
             }),
@@ -1391,6 +1402,8 @@ impl Caches {
             writes_stalled: AtomicBool::new(false),
             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
             seeded: AtomicBool::new(false),
+            #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+            startup_merges: AtomicUsize::new(0),
             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
             looks: AtomicUsize::new(0),
             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
@@ -1493,7 +1506,8 @@ impl Caches {
     /// The caches a fresh one replaced and the reaper has not destroyed yet.
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
     pub(crate) fn retired(&self) -> usize {
-        lock(&self.pipelines).retired.len()
+        let pipelines = lock(&self.pipelines);
+        pipelines.retired.len() + usize::from(pipelines.startup.is_some())
     }
 
     /// Whether the reaper has seeded the cache from the blob, or found none to take.
@@ -1633,7 +1647,7 @@ impl Caches {
     /// it and makes that the cache creations take from then on. A blob that is not taken is
     /// removed. So no creation waits for the blob's read or the driver's parse of it, which for a
     /// blob of 32 MiB take tens of milliseconds: a creation meanwhile goes through the empty
-    /// cache, and what it compiles there is not in this run's blob.
+    /// cache, whose entries can be merged once creations drain.
     ///
     /// The blob is named by the whole header in hex ([`blob_name`]); before its read, the blobs
     /// past the [`BLOBS_KEPT`] most recently written are removed. A device whose cache data
@@ -1695,7 +1709,7 @@ impl Caches {
     }
 
     /// Makes `seeded`, made from the blob, the cache creations take; the empty cache retires, and
-    /// is destroyed once no creation holds it, with what creations compiled in it. `seeded`'s size
+    /// if used, it is kept for a merge once creations drain. `seeded`'s size
     /// is what the next write must grow past: the blob's.
     ///
     /// # Safety
@@ -1713,7 +1727,11 @@ impl Caches {
         let written = unsafe { data_size(device, seeded) };
         let mut pipelines = lock(&self.pipelines);
         let empty = pipelines.current.replace(Arc::new(PipelineCache(seeded)));
-        pipelines.retired.extend(empty);
+        if pipelines.startup_used {
+            pipelines.startup = empty;
+        } else {
+            pipelines.retired.extend(empty);
+        }
         pipelines.written = written;
         pipelines.seeding = false;
         drop(pipelines);
@@ -1811,6 +1829,8 @@ impl Caches {
     ) -> Option<(&Path, Vec<u8>, u64)> {
         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
         self.alone_hold.pass();
+        // SAFETY: the caller excludes creations.
+        unsafe { self.merge_startup(device) };
         let current = lock(&self.pipelines).current.clone()?;
         // SAFETY: the cache is the device's.
         let size = unsafe { data_size(device, current.0) };
@@ -1824,6 +1844,7 @@ impl Caches {
             let old = pipelines.current.replace(Arc::new(PipelineCache(fresh)));
             pipelines.retired.extend(old);
             pipelines.written = fresh_size;
+            pipelines.merged = false;
             drop(pipelines);
             counters.set(Gauge::PipelineCacheBytes, fresh_size);
             counters.count(Metric::PipelineCachesReplaced);
@@ -1838,6 +1859,25 @@ impl Caches {
         // SAFETY: the cache is the device's.
         let data = unsafe { device.get_pipeline_cache_data(current.0) }.ok()?;
         Some((path, data, size))
+    }
+
+    /// Called with creations excluded, before sampling or rotating the current cache.
+    /// The reaper alone changes the current handle until teardown.
+    unsafe fn merge_startup(&self, device: &ash::Device) {
+        let mut pipelines = lock(&self.pipelines);
+        let Some(startup) = pipelines.startup.take() else {
+            return;
+        };
+        let current = pipelines.current.as_ref().expect("published seed");
+        // SAFETY: same device, distinct handles, and all creation guards have drained.
+        pipelines.merged = unsafe { device.merge_pipeline_caches(current.0, &[startup.0]) }.is_ok();
+        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+        if pipelines.merged {
+            self.startup_merges.fetch_add(1, SeqCst);
+        }
+        drop(pipelines);
+        // SAFETY: no further creation can obtain the startup handle.
+        unsafe { destroy(device, Some(startup)) };
     }
 
     /// Destroys each replaced cache that no creation holds.
@@ -1864,20 +1904,31 @@ impl Caches {
         store.writable().then_some(path.as_path())
     }
 
+    fn skipped_size(&self, bytes: u64, size: u64, counters: &Counters) -> bool {
+        if bytes <= self.bound.load(Relaxed) {
+            return false;
+        }
+        counters.count(Metric::PipelineCacheWritesSkipped);
+        let mut pipelines = lock(&self.pipelines);
+        pipelines.written = size;
+        pipelines.merged = false;
+        true
+    }
+
     /// Writes `data`, the cache's data the driver gave at size `size`, over the device's blob at
     /// `path`, where it is within the bound; past it, the write is skipped and counted, and `size`
     /// kept as the last written, so a later write of the same data (the drop's after the reaper's
     /// last write) is neither read nor counted again.
     fn write(&self, path: &Path, data: &[u8], size: u64, counters: &Counters) {
         let len = data.len() as u64;
-        if len > self.bound.load(Relaxed) {
-            counters.count(Metric::PipelineCacheWritesSkipped);
-            lock(&self.pipelines).written = size;
+        if self.skipped_size(len, size, counters) {
             return;
         }
         if write_whole(path, &[&frame(data), data]).is_ok() {
             counters.cache_written(24 + len);
-            lock(&self.pipelines).written = size;
+            let mut pipelines = lock(&self.pipelines);
+            pipelines.written = size;
+            pipelines.merged = false;
             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
             self.writes
                 .fetch_add(1, std::sync::atomic::Ordering::Release);
@@ -1892,7 +1943,7 @@ impl Caches {
     }
 
     /// At the reaper's end, a quiesce's or the device's teardown: writes the blob where the
-    /// cache's size changed since the last write, so a process that ends after a quiesce, with no
+    /// cache was merged or its size changed since the last write, so a process ending at quiesce with no
     /// drop, keeps what it made. A creation still running holds it: it tries for
     /// [`Caches::creations`] each [`LAST_WRITE_STEP`] until `until`, and with no `until` until the
     /// creation ends. It begins no write past `until`: where `until` has passed before it takes
@@ -1924,20 +1975,29 @@ impl Caches {
             }
             std::thread::sleep(LAST_WRITE_STEP);
         };
-        let (current, written) = {
+        // SAFETY: alone excludes creations; any startup merge precedes the size query.
+        unsafe { self.merge_startup(device) };
+        let (current, written, merged) = {
             let pipelines = lock(&self.pipelines);
-            (pipelines.current.clone(), pipelines.written)
+            (
+                pipelines.current.clone(),
+                pipelines.written,
+                pipelines.merged,
+            )
         };
         let Some(current) = current else {
             return;
         };
         // SAFETY: the cache is the device's, and no creation runs while `alone` is held.
         let size = unsafe { data_size(device, current.0) };
-        if size == written {
+        if size == written && !merged {
             return;
         }
         if past() {
             counters.count(Metric::PipelineCacheWritesSkipped);
+            return;
+        }
+        if self.skipped_size(size, size, counters) {
             return;
         }
         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
@@ -1957,14 +2017,23 @@ impl Caches {
     ///
     /// `device` is the device of the caches, and no creation runs.
     pub(crate) unsafe fn close(&self, device: &ash::Device, counters: &Counters) {
-        let (current, written) = {
+        // SAFETY: the reaper ended and teardown excludes creations.
+        unsafe { self.merge_startup(device) };
+        let (current, written, merged) = {
             let mut pipelines = lock(&self.pipelines);
-            (pipelines.current.take(), pipelines.written)
+            (
+                pipelines.current.take(),
+                pipelines.written,
+                pipelines.merged,
+            )
         };
         if let Some(current) = &current {
             // SAFETY: the cache is the device's.
             let size = unsafe { data_size(device, current.0) };
-            if let Some(path) = self.blob_to_write().filter(|_| size != written) {
+            if let Some(path) = self
+                .blob_to_write()
+                .filter(|_| (size != written || merged) && !self.skipped_size(size, size, counters))
+            {
                 #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
                 counters.read_cache_data();
                 // SAFETY: the cache is the device's.
@@ -1991,3 +2060,7 @@ unsafe fn destroy(device: &ash::Device, caches: impl IntoIterator<Item = Arc<Pip
         unsafe { device.destroy_pipeline_cache(cache.0, None) };
     }
 }
+
+#[cfg(test)]
+#[path = "tests/pipeline_cache.rs"]
+mod pipeline_cache_tests;

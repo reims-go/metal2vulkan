@@ -3602,8 +3602,8 @@ pub struct Metrics {
     pub depth_range_twins: u64,
     /// `VkPipeline` creations that went through the device's empty pipeline cache while the
     /// reaper read and took in the device's blob ([`DeviceOptions::pipeline_cache_dir`]): each
-    /// compiled without the blob's data, and those pipelines are not in this run's blob, so a
-    /// later run compiles them again, once. Zero with no directory, or where the device's first
+    /// compiled without the blob's data. Once creations drain, the runtime asks the driver to
+    /// merge their cache into the seed. Zero with no directory, or where the device's first
     /// creation came after the seed.
     ///
     /// [`DeviceOptions::pipeline_cache_dir`]: crate::DeviceOptions::pipeline_cache_dir

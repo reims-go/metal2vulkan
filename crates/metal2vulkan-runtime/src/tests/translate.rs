@@ -3312,7 +3312,7 @@ attributes #1 = { convergent nounwind willreturn }
     /// cache while another holds creation open, so no look comes before the teardown, and with
     /// the bound lowered past the cache the reaper's last write, which waits for the creation held
     /// open (ended on the test's thread once the reaper is stopping, the device dropped on
-    /// another), reads the cache's data once and skips its write, counted once in
+    /// another), checks the size and skips the export, counted once in
     /// `Metrics::pipeline_cache_writes_skipped`; the drop, finding the data unchanged since,
     /// neither reads it nor counts another skip. The blob keeps the fresh cache's data.
     #[test]
@@ -3394,6 +3394,7 @@ attributes #1 = { convergent nounwind willreturn }
                 "{name}: the fourth state made its VkPipeline"
             );
             caches.set_bound(1);
+            let before_skip = std::fs::read(&blob).expect("existing blob");
             drop((a, b, c, d));
             let reads = counters.cache_data_reads();
             // The teardown's last write waits for the creation held open, so the device's last
@@ -3413,10 +3414,11 @@ attributes #1 = { convergent nounwind willreturn }
             let skipped = counters.metrics().pipeline_cache_writes_skipped;
             assert_eq!(
                 (skipped, counters.cache_data_reads() - reads),
-                (1, 1),
+                (1, 0),
                 "{name}: the drop neither reads nor skips again the data the reaper's last write \
                  skipped (skips, reads at the teardown)"
             );
+            assert_eq!(std::fs::read(&blob).expect("preserved blob"), before_skip);
             let kept = std::fs::metadata(&blob).map_or(0, |meta| meta.len());
             assert_eq!(kept, 24 + now, "{name}: the blob keeps the fresh cache");
             within("the teardown", || counters.gauges() == Gauges::default());
@@ -3839,6 +3841,7 @@ attributes #1 = { convergent nounwind willreturn }
                 let written = std::fs::read(&blob).expect("the blob the drop wrote");
                 assert_ne!(written, bytes, "{name}: replaced");
                 let device = on_directory(name, physical, &dir);
+                within("the pipeline cache", || device.core().caches.is_seeded());
                 let counters = device.counters();
                 let made = state_and_look(name, &device, &tiled);
                 let caches = &device.core().caches;
@@ -3913,9 +3916,8 @@ attributes #1 = { convergent nounwind willreturn }
     }
 
     /// A creation while the seed reads and takes in the blob goes through the empty cache and
-    /// never waits for it; it counts as a creation before the seed, and once it has ended the
-    /// empty cache, retired at the swap, is destroyed, with no creation holding the lock creations
-    /// take during a look.
+    /// never waits for it. Quiesce waits for the last startup creation, merges that cache into
+    /// the seed, and writes the merged data before it returns.
     #[test]
     fn every_device_creates_through_the_empty_cache_while_its_seed_takes_the_blob() {
         let (Some(first), Some(second)) = (
@@ -3947,6 +3949,7 @@ attributes #1 = { convergent nounwind willreturn }
             let caches = &device.core().caches;
             within("the seed", || caches.seed_hold.waiting());
             let counters = device.counters();
+            let open = crate::cache::creation(device.core());
             let before = counters.metrics().creations_before_seed;
             let (made, during) = std::thread::scope(|scope| {
                 let (ended, end) = std::sync::mpsc::channel();
@@ -3967,7 +3970,29 @@ attributes #1 = { convergent nounwind willreturn }
                 "{name}: the creation counted before the seed"
             );
             within("the seed", || caches.is_seeded());
-            within("the empty cache's destruction", || caches.retired() == 0);
+            assert_eq!(caches.retired(), 1, "{name}: startup source retained");
+            let merges = || {
+                caches
+                    .startup_merges
+                    .load(std::sync::atomic::Ordering::SeqCst)
+            };
+            assert_eq!(merges(), 0);
+            let quiesced = std::thread::scope(|scope| {
+                let stop = scope.spawn(|| device.quiesce(std::time::Duration::from_secs(30)));
+                within("stop requested with creation open", || {
+                    device.core().reaper.stopping()
+                });
+                drop(open);
+                stop.join().expect("quiesce")
+            });
+            assert!(quiesced);
+            assert_eq!(merges(), 1);
+            assert_eq!(caches.retired(), 0);
+            assert_eq!(
+                caches.looks_and_writes().1,
+                1,
+                "{name}: merged seed persisted"
+            );
             assert_eq!(caches.overlaps(), 0, "{name}: a creation during a look");
             drop(made);
             drop(device);

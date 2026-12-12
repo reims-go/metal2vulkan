@@ -4822,8 +4822,9 @@ comes before it waits for (microseconds). Then, off every guest thread, it reads
 cache from it and makes that the cache creations take; the empty one is destroyed once no creation
 holds it. So no creation waits for the blob's read or the driver's parse of it, which for a blob
 of 32 MiB take tens of milliseconds: a creation meanwhile goes through the empty cache
-(`Metrics::creations_before_seed` counts them), and what those compiled is not in this run's blob: a
-later run compiles those pipelines again, once. A blob that does not check, whose data does not
+(`Metrics::creations_before_seed` counts them). Once creations drain, the runtime asks the driver
+to merge that cache into the seed before destroying it. If the merge fails, the seed stays in use.
+A blob that does not check, whose data does not
 begin with the device's pipeline cache header (whole, the `pipelineCacheUUID` a new driver version
 changes included), or that the driver refuses, is removed, and the empty cache stays. Once pipeline
 creation has been quiet for 20 ms (no creation running and none ending) after a creation, the reaper
@@ -4841,7 +4842,7 @@ creation was quiet is skipped until creation is quiet again
 (`Metrics::pipeline_cache_looks_skipped`), and a creation that begins during a look waits for that
 look alone (`Metrics::pipeline_cache_lock_waits` counts those waits,
 `pipeline_cache_lock_wait_nanos` their time and `pipeline_cache_lock_wait_max_nanos` the longest).
-The device's drop writes the blob once more where the size changed at all, and so does a quiesce
+The device's drop writes the blob once more after a merge or a change in size, and so does a quiesce
 before it, so a process that ends with `_exit` after a quiesce keeps what it made (Quiesce and
 exit). No creation waits for a write.
 
