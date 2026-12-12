@@ -630,7 +630,7 @@ mod on_device {
             let width = u32::try_from(row / 4).expect("a width");
             let mut d = TextureDescriptor::new(TextureType::Type2D, format, width, HEIGHT);
             d.usage = TextureUsage::SHADER_READ;
-            let _grant = (device.grant_indices(IndexClass::Texture, 4096, 4))
+            let _grant = (device.grant_indices(IndexClass::Texture, 4096, 6))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             let queue = device.new_command_queue(4).expect("a queue");
             let packed = row * u64::from(HEIGHT);
@@ -658,14 +658,27 @@ mod on_device {
             };
             let mut indices = 4096..;
             let mut seeds = 1..;
-            for (form, pitch) in [("in place", row), ("an image of its own", row + align)] {
+            for (form, pitch, replay) in [
+                ("in place", row, false),
+                ("an image of its own", row + align, false),
+                ("replayable allocation", row, true),
+            ] {
                 let len = pitch * u64::from(HEIGHT);
-                let block = (device.take_block(MemoryClass::Shared, len)).expect("a block");
+                let block = if replay {
+                    device.take_block(MemoryClass::Shared, len)
+                } else {
+                    device.take_local_block(MemoryClass::Shared, len)
+                }
+                .expect("a block");
                 let buffer = (device.new_buffer(block.id, 0, len, None)).expect("a buffer");
                 let texture = (buffer.new_texture(&d, indices.next(), 0, pitch))
                     .unwrap_or_else(|error| panic!("{name}: {form}: {error}"));
                 let copied = texture.copied_over().is_some();
-                assert_eq!(copied, pitch != row, "{name}: {form}");
+                assert_eq!(
+                    copied,
+                    pitch != row || (replay && device.buffer_device_address_capture_replay()),
+                    "{name}: {form}"
+                );
                 let view = (texture.new_texture_view(
                     format,
                     TextureType::Type2D,
