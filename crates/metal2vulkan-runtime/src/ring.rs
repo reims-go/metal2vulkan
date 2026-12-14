@@ -1,4 +1,4 @@
-//! The parameter ring: memory of the floor's ring type (device-local, host-visible, coherent) that
+//! The parameter ring: host-visible, coherent memory (preferably device-local) that
 //! the host writes and the GPU reads by address. It holds parameter blocks longer than the push
 //! range and the bytes of `set_bytes`, which a draw's vertex input also reads through the block's
 //! buffer.
@@ -539,7 +539,28 @@ fn waited(core: &Core, since: Option<u64>) {
     }
 }
 
-/// Makes a ring block: a buffer with every buffer usage on an allocation of the ring type with a
+/// A small host-visible device heap can fill while host memory is still available.
+/// Ring writes have no flush, so only coherent Shared memory can stand in for it.
+pub(crate) fn allocate_ring<T>(
+    types: floor::MemoryTypes,
+    bits: u32,
+    shared_coherent: bool,
+    mut allocate: impl FnMut(u32) -> Result<T, Error>,
+) -> Result<T, Error> {
+    match allocate(types.ring) {
+        Err(error)
+            if error.is_out_of_device_memory()
+                && shared_coherent
+                && types.shared != types.ring
+                && bits & (1 << types.shared) != 0 =>
+        {
+            allocate(types.shared)
+        }
+        result => result,
+    }
+}
+
+/// Makes a ring block: a buffer with every buffer usage on a coherent allocation with a
 /// device address, mapped. Returns it with its device and host addresses. Its allocation is
 /// counted at [`Site::RingBlock`] on a consumer's thread.
 fn make(core: &Core) -> Result<(Made, u64, Mapping), Error> {
@@ -557,21 +578,27 @@ fn make(core: &Core) -> Result<(Made, u64, Mapping), Error> {
     let requirements = unsafe { device.get_buffer_memory_requirements(buffer) };
     let mut flags =
         vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
-    let allocate = vk::MemoryAllocateInfo::default()
+    let mut allocate = vk::MemoryAllocateInfo::default()
         .allocation_size(requirements.size)
-        .memory_type_index(core.memory_types.ring)
         .push_next(&mut flags);
-    // SAFETY: the floor chose the ring type for buffers of this usage, and `bufferDeviceAddress`
-    // is enabled.
-    let allocated = unsafe {
-        memory::allocate(
-            device,
-            &core.counters,
-            core.max_allocations,
-            &allocate,
-            Some(Site::RingBlock),
-        )
-    };
+    let allocated = allocate_ring(
+        core.memory_types,
+        requirements.memory_type_bits,
+        core.coherence.is_none(),
+        |index| {
+            allocate.memory_type_index = index;
+            // SAFETY: both types support this buffer and device addresses are enabled.
+            unsafe {
+                memory::allocate(
+                    device,
+                    &core.counters,
+                    core.max_allocations,
+                    &allocate,
+                    Some(Site::RingBlock),
+                )
+            }
+        },
+    );
     let memory = match allocated {
         Ok(memory) => memory,
         Err(error) => {
@@ -608,7 +635,7 @@ fn finish(device: &ash::Device, block: &Made) -> Result<(u64, Mapping), Error> {
     let info = vk::BufferDeviceAddressInfo::default().buffer(block.buffer);
     // SAFETY: the buffer has device-address usage and is bound.
     let address = unsafe { device.get_buffer_device_address(&info) };
-    // SAFETY: the ring type is host-visible, and the memory is not mapped.
+    // SAFETY: both memory types are host-visible, and the memory is not mapped.
     let pointer =
         unsafe { device.map_memory(block.memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty()) }
             .map_err(Error::vulkan("vkMapMemory"))?;

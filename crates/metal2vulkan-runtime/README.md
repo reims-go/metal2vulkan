@@ -4176,7 +4176,9 @@ while the driver's exit handler waited on a lock, with every runtime thread alre
   one of 12 buffers pushes all of its fields, and one of 24 or 30 pushes 22 addresses beside the
   block's. `Counters::metrics`' `ring_writes` counts each block and each `set_bytes` copy.
   `set_bytes` copies its bytes into the ring at the call, as Metal copies them. The ring is 2 MiB
-  blocks of the floor's ring memory type (device-local, host-visible, coherent), split into 64 KiB
+  blocks. Each allocation first uses the device-local, host-visible, coherent ring type. On
+  `VK_ERROR_OUT_OF_DEVICE_MEMORY` it retries once on the Shared type if that type is distinct,
+  coherent and compatible with the buffer. The ring splits each block into 64 KiB
   chunks that a command buffer takes as it records and gives back when it retires; a block is made
   when no chunk is free and kept for the device's life. Each chunk starts at a multiple of 16 (of
   the device's buffer base alignment where that is larger) in the device address space, wherever
