@@ -13,6 +13,49 @@
 
 use crate::ring::{chunk_starts, BLOCK, CHUNK, SPARE};
 
+#[test]
+fn ring_retries_only_on_a_distinct_usable_coherent_type_after_device_oom() {
+    use crate::error::Error;
+    use crate::floor::MemoryTypes;
+    use crate::ring::allocate_ring;
+    use ash::vk;
+
+    let types = MemoryTypes {
+        private: 0,
+        ring: 1,
+        shared: 2,
+    };
+    let mut calls = Vec::new();
+    let result = allocate_ring(types, 0b110, true, |index| {
+        calls.push(index);
+        match index {
+            1 => Err(Error::out_of_device_memory()),
+            _ => Ok(index),
+        }
+    });
+    assert_eq!(calls, [1, 2]);
+    assert_eq!(result.unwrap(), 2);
+
+    for (shared, bits, coherent) in [(1, 6, true), (2, 2, true), (2, 6, false)] {
+        calls.clear();
+        let result = allocate_ring(MemoryTypes { shared, ..types }, bits, coherent, |index| {
+            calls.push(index);
+            Err::<(), _>(Error::out_of_device_memory())
+        });
+        assert!(result.unwrap_err().is_out_of_device_memory());
+        assert_eq!(calls, [1]);
+    }
+    calls.clear();
+    let result = allocate_ring(types, 6, true, |index| {
+        calls.push(index);
+        Err::<(), _>(Error::vulkan("vkAllocateMemory")(
+            vk::Result::ERROR_DEVICE_LOST,
+        ))
+    });
+    assert!(result.is_err());
+    assert_eq!(calls, [1]);
+}
+
 /// A block whose device address is a multiple of `placed` alone (Vulkan places a buffer's address
 /// at a multiple of its memory requirements' alignment and of its usages' offset alignments,
 /// which may be 4): every chunk starts at a multiple of the ring's alignment in the device address
