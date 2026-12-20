@@ -26,14 +26,15 @@
 
 use crate::capture::CopyIn;
 use crate::command::{self, CbInner, CommandBufferError, DeviceLoss, Gpu, Handlers, Pending};
-use crate::counters::{Metric, HANDLER_STEPS};
+use crate::counters::{Gauge, Metric, HANDLER_STEPS};
 use crate::device::{lock, Core};
 use crate::error::Error;
 use crate::event::{self, EventInner, Listener};
-use crate::fault;
+use crate::fault::{self, FaultRange, LossTiming, Timed};
 use crate::queue::QueueInner;
+use crate::record::Recorder;
 use crate::submit::{Ended, Finished, Upload};
-use crate::times::{self, Calibration, OwnEnd, Spans};
+use crate::times::{self, Calibration, OwnEnd, Spans, Spent};
 use ash::vk;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -46,11 +47,14 @@ use std::time::{Duration, Instant};
 /// its retry (`crate::submit`, `crate::record`).
 pub(crate) const LOSS_POLL: Duration = Duration::from_millis(100);
 
-/// Calls `wait`, a host wait on what the GPU has pending, again until it succeeds or the device
-/// is lost: a loss it reports, or one the runtime has seen, leaves nothing pending (Lost Device:
-/// "a return value of VK_ERROR_DEVICE_LOST is equivalent to VK_SUCCESS"), while a failure for want
-/// of memory, or `VK_ERROR_UNKNOWN`, says nothing of what is pending, so the next call comes
-/// [`LOSS_POLL`] later. A failure that lasts on a live device waits as long as it lasts.
+/// Calls `wait`, a host wait on what the GPU has pending, again until it succeeds or the driver
+/// answers it `VK_ERROR_DEVICE_LOST`, after which nothing is pending (Lost Device: "a return value
+/// of VK_ERROR_DEVICE_LOST is equivalent to VK_SUCCESS"). A failure for want of memory, or
+/// `VK_ERROR_UNKNOWN`, says nothing of what is pending, whatever loss the runtime has met: a loss
+/// it only learned of (a submission's failure for want of memory, the consumer's report) leaves
+/// the driver running what it was given. So the next call comes [`LOSS_POLL`] later. A failure
+/// that lasts on a live device waits as long as it lasts; on a lost device, the driver answers
+/// each wait with success or `VK_ERROR_DEVICE_LOST` in finite time (Lost Device).
 pub(crate) fn wait_through(core: &Core, mut wait: impl FnMut() -> Result<(), vk::Result>) {
     loop {
         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
@@ -61,13 +65,13 @@ pub(crate) fn wait_through(core: &Core, mut wait: impl FnMut() -> Result<(), vk:
             .is_ok();
         #[cfg(not(all(test, any(m2v_gpu, m2v_cpu_icd))))]
         let failed = false;
+        let _ = core;
         let result = match failed {
             true => Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY),
             false => wait(),
         };
         match result {
             Ok(()) | Err(vk::Result::ERROR_DEVICE_LOST) => return,
-            Err(_) if core.work.lock().lost() => return,
             Err(_) => std::thread::sleep(LOSS_POLL),
         }
     }
@@ -108,6 +112,16 @@ struct DoneState {
     owed: bool,
     stop: bool,
     lost: bool,
+    /// The command buffers in flight: submitted, whole or in part, and not yet seen complete, each
+    /// an [`Item::Command`] of `flight`. One per command buffer, whatever its parts.
+    cbs_in_flight: u64,
+    /// The host time of the last round that saw work complete, the round's `seen_at`, with the
+    /// command buffers in flight once it took what completed from `flight`
+    /// ([`Done::loss_timing`]).
+    last_reached: Option<(u64, u64)>,
+    /// What the completion side read as it learned of the device's first loss
+    /// ([`Done::loss_timing`]), read once.
+    loss: Option<AtLoss>,
     /// For the device tests: the values the completion thread's last GPU wait waits for, in its
     /// order: the progress semaphore's where it waits for it, each watched event's next pending
     /// signal's count, then the wake semaphore's ([`Done::stall`]).
@@ -172,16 +186,27 @@ impl Done {
     /// Waits until the progress semaphore reaches `value`, a value [`Work::flush`] gave: once
     /// what that batch carries has completed.
     ///
-    /// `vkWaitSemaphores` fails with `VK_ERROR_DEVICE_LOST`, or for want of memory or with
-    /// `VK_ERROR_UNKNOWN`, which say nothing of the batch: it stays pending, and what it carries
-    /// may still write after the call returns. Such a call is made again ([`wait_through`]) until
-    /// it succeeds or the device is lost, so no caller returns while that batch may still run on
-    /// a live device: a restoring make's write-back of the host's bytes among them
-    /// (`crate::texture`). A lasting failure on a live device so waits.
+    /// `vkWaitSemaphores` fails for want of memory or with `VK_ERROR_UNKNOWN`, which say nothing
+    /// of the batch: it stays pending, and what it carries may still write after the call
+    /// returns. Such a call is made again ([`wait_through`]) until it succeeds or the driver
+    /// answers `VK_ERROR_DEVICE_LOST`, so no caller returns while that batch may still run on a
+    /// live device: a restoring make's write-back of the host's bytes among them
+    /// (`crate::texture`), and a read's copy into its staging span. A lasting failure on a live
+    /// device so waits.
+    ///
+    /// After a loss the batch's signal may never come: its submission may have failed, or never
+    /// been made. A loss the runtime only learned of (a submission's failure for want of memory,
+    /// the consumer's report) leaves the driver running what it was given, so the loss alone ends
+    /// no wait. Once the submit thread has ended its work at the loss
+    /// ([`WorkState::ended_at_loss`]), nothing more is submitted, and once the device's idle wait
+    /// returns as its driver answers it ([`Core::wait_idle`], at once on a lost device), nothing
+    /// of the batch runs: the wait ends then, as the batch's completion where the semaphore
+    /// reached `value`, else as the loss.
     ///
     /// Err: [`Error::Vulkan`] (`VK_ERROR_DEVICE_LOST`) where the device is lost first.
     ///
     /// [`Work::flush`]: crate::submit::Work::flush
+    /// [`WorkState::ended_at_loss`]: crate::submit::WorkState::ended_at_loss
     pub(crate) fn wait(&self, core: &Core, value: u64) -> Result<(), Error> {
         let semaphores = [self.progress];
         let values = [value];
@@ -199,9 +224,18 @@ impl Done {
                     reached = true;
                     return Ok(());
                 }
-                // A lost device's pending batches never signal: the work side ends them.
-                Err(vk::Result::TIMEOUT) if core.work.lock().lost() => {
-                    return Err(vk::Result::ERROR_DEVICE_LOST)
+                // Past a loss, once nothing more is submitted and the device is idle as its
+                // driver answers, nothing of the batch runs.
+                Err(vk::Result::TIMEOUT) if core.work.lock().ended_at_loss() => {
+                    core.wait_idle();
+                    reached = matches!(
+                        reached_by_wait(&core.device, self.progress, value),
+                        Ok(true)
+                    );
+                    return match reached {
+                        true => Ok(()),
+                        false => Err(vk::Result::ERROR_DEVICE_LOST),
+                    };
                 }
                 Err(vk::Result::TIMEOUT) => {}
                 Err(result) => return Err(result),
@@ -238,6 +272,9 @@ impl Done {
                 owed: false,
                 stop: false,
                 lost: false,
+                cbs_in_flight: 0,
+                last_reached: None,
+                loss: None,
                 #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
                 waits_for: Vec::new(),
             }),
@@ -271,6 +308,27 @@ impl Done {
     /// the lost device's idle wait covered.
     pub(crate) fn completed(&self) -> u64 {
         self.completed.load(Ordering::SeqCst)
+    }
+
+    /// When the device's first loss came, against the completion thread's last completion before
+    /// it; None while the completion side has not learned of a loss
+    /// ([`Device::loss_timing`](crate::Device::loss_timing)).
+    pub(crate) fn loss_timing(&self) -> Option<LossTiming> {
+        let state = self.lock();
+        let loss = state.loss.as_ref()?;
+        let (last_completion, in_flight) = match state.last_reached {
+            Some((seen, in_flight)) => (Some(seen), in_flight),
+            None => (None, 0),
+        };
+        Some(LossTiming {
+            at: loss.at,
+            last_completion,
+            in_flight,
+            call_nanos: loss.call.map(|call| call.nanos),
+            call_met_free: loss.call.and_then(|call| call.met_free),
+            frees_in_flight: loss.frees_in_flight,
+            freed: loss.freed.clone(),
+        })
     }
 
     /// For the device tests: the completion thread enters `step` of its round, which a timed-out
@@ -440,6 +498,7 @@ impl Done {
         let part = uploads.is_empty() && copy_ins.is_empty() && finished.is_empty();
         let mut state = self.lock();
         let flight_only = watch.is_empty();
+        state.cbs_in_flight += finished.len() as u64;
         if part {
             state.flight.push_back(Retiree {
                 value,
@@ -533,6 +592,7 @@ impl Done {
             if value == 0 {
                 state.ended.push(retiree);
             } else {
+                state.cbs_in_flight += 1;
                 let at = state.flight.partition_point(|other| other.value <= value);
                 state.flight.insert(at, retiree);
             }
@@ -559,21 +619,95 @@ impl Done {
     }
 }
 
-/// The device is lost, or a submission failed, from `loss`: the submit thread ends what it holds
-/// and every later commit, and the completion thread ends what is in flight once the device is
-/// idle, without waiting on the GPU again.
-pub(crate) fn lose(core: &Core, loss: DeviceLoss) {
+/// The device is lost, or a submission failed, from `loss`, whose failing call the runtime timed
+/// as `call` where it did: the submit thread ends what it holds and every later commit, and the
+/// completion thread ends what is in flight once the device is idle, without waiting on the GPU
+/// again. The loss's time and what is read with it are kept first, so they are set before
+/// [`Device::loss`](crate::Device::loss) answers the loss and before any command buffer ends with
+/// it ([`Done::loss_timing`]).
+pub(crate) fn lose(core: &Core, loss: DeviceLoss, call: Option<Timed>) {
+    core.done.lock().loss_seen(core, call);
     core.work.lose(loss);
     let mut state = core.done.lock();
     state.lost = true;
     core.done.wake(&mut state, core, false);
 }
 
+/// What the completion side reads once, as it learns of the device's first loss
+/// ([`Done::loss_timing`]).
+struct AtLoss {
+    /// The host time it learned of the loss.
+    at: u64,
+    /// The failing call, where the runtime timed it.
+    call: Option<Timed>,
+    /// `Gauges::frees_in_flight` then.
+    frees_in_flight: u64,
+    /// The ranges freed in the [`fault::TRAIL`] before it, oldest first.
+    freed: Vec<FaultRange>,
+}
+
+impl DoneState {
+    /// A loss came, its failing call timed as `call` where the runtime timed it: for the first,
+    /// its host time is read once, with the frees in flight and the ranges freed in the
+    /// [`fault::TRAIL`] before it. The device's book of ranges takes its own lock under this
+    /// one, as nothing that holds that lock takes this one.
+    fn loss_seen(&mut self, core: &Core, call: Option<Timed>) {
+        if self.loss.is_none() {
+            let at = times::host_time();
+            self.loss = Some(AtLoss {
+                at,
+                call,
+                frees_in_flight: core.counters.live(Gauge::FreesInFlight),
+                freed: core.spans.freed_since(at.saturating_sub(fault::TRAIL)),
+            });
+        }
+    }
+
+    /// The device is lost, as the completion thread finds it, at a call it timed as `call`
+    /// where it did.
+    fn lose(&mut self, core: &Core, call: Option<Timed>) {
+        self.lost = true;
+        self.loss_seen(core, call);
+    }
+}
+
+/// What an upload's or a copy-in's retirement gives back once its round's handlers and listeners
+/// returned ([`run`](Self::run)), so no handler waits for it: its recorder, whose command pool is
+/// reset (`vkResetCommandPool`), and its pair of timestamp queries, the queries its submission
+/// wrote reset first (`vkResetQueryPool`). A command buffer gives back what it used once its own
+/// handlers returned, before its wait returns (`command::retire`).
+#[derive(Default)]
+pub(crate) struct Recycle {
+    pub(crate) recorder: Option<Recorder>,
+    /// The pair, with how many of its queries are reset ([`times::recycle`]).
+    pub(crate) stamps: Option<Spent>,
+    /// An upload's semaphores of release points, whose waits completed or were never submitted
+    /// (`crate::release`), destroyed.
+    pub(crate) semaphores: Vec<vk::Semaphore>,
+}
+
+impl Recycle {
+    /// Gives it all back, the recorder first.
+    pub(crate) fn run(self, core: &Core) {
+        if let Some(recorder) = self.recorder {
+            core.recorders.give_back(core, recorder);
+        }
+        if let Some((pair, count)) = self.stamps {
+            times::recycle(core, pair, count);
+        }
+        for semaphore in self.semaphores {
+            // SAFETY: the upload that waited for it retired: its wait completed, or its
+            // submission never went.
+            unsafe { core.device.destroy_semaphore(semaphore, None) };
+        }
+    }
+}
+
 impl Retiree {
     /// Retires it, a command buffer by its `completion`; an upload or a copy-in with its
-    /// timestamps read where it completed (`times::retire_own`), which it answers where both
-    /// read.
-    fn retire(self, core: &Core, completion: Completion<'_>) -> Option<(u64, u64)> {
+    /// timestamps read where it completed (`times::read_own`), which it answers where both
+    /// read. Answers too what it gives back once the round's handlers returned.
+    fn retire(self, core: &Core, completion: Completion<'_>) -> (Option<(u64, u64)>, Recycle) {
         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
         core.done.enter(format!(
             "retiring {} of progress {}{}",
@@ -599,11 +733,11 @@ impl Retiree {
                 written,
             } => {
                 command::retire(core, cb, gpu, handlers, error, written, completion);
-                None
+                (None, Recycle::default())
             }
-            Item::Upload(upload) => upload.retire(core, end),
-            Item::CopyIn(copy_in) => copy_in.retire(core, end),
-            Item::Part => None,
+            Item::Upload(upload) => upload.answer(core, end),
+            Item::CopyIn(copy_in) => copy_in.answer(core, end),
+            Item::Part => (None, Recycle::default()),
         }
     }
 
@@ -618,6 +752,15 @@ impl Retiree {
                 ..
             } => cb.stamps(core),
             _ => None,
+        }
+    }
+
+    /// A command buffer's kernel start ([`CbInner::kernel_start`]), no later than its GPU start
+    /// (`Calibration::place`); 0 for anything else.
+    fn kernel_start(&self) -> u64 {
+        match &self.item {
+            Item::Command { cb, .. } => cb.kernel_start(),
+            _ => 0,
         }
     }
 
@@ -771,6 +914,10 @@ pub(crate) fn run(core: Arc<Core>) {
                 let idle = state
                     .flight
                     .partition_point(|retiree| retiree.value <= last);
+                let commands = (state.flight.range(..idle))
+                    .filter(|retiree| matches!(retiree.item, Item::Command { .. }))
+                    .count();
+                state.cbs_in_flight -= commands as u64;
                 retire.extend(state.flight.drain(..idle).map(Retiree::lost));
             }
         } else {
@@ -802,16 +949,27 @@ pub(crate) fn run(core: Arc<Core>) {
                 };
                 match seen {
                     Ok(Seen::Reached(reached)) => {
-                        seen_at = Some(times::host_time());
+                        let seen = times::host_time();
+                        seen_at = Some(seen);
                         behind = None;
                         // Before the submit thread's mark is read (`Work::completed`).
                         done.completed.fetch_max(reached, Ordering::SeqCst);
+                        let before = retire.len();
                         while state
                             .flight
                             .front()
                             .is_some_and(|retiree| retiree.value <= reached)
                         {
                             retire.extend(state.flight.pop_front());
+                        }
+                        // A round that took work: its time, with the command buffers still in
+                        // flight, for a loss's timing (`Done::loss_timing`).
+                        if retire.len() > before {
+                            let commands = (retire[before..].iter())
+                                .filter(|retiree| matches!(retiree.item, Item::Command { .. }))
+                                .count();
+                            state.cbs_in_flight -= commands as u64;
+                            state.last_reached = Some((seen, state.cbs_in_flight));
                         }
                     }
                     Ok(Seen::Behind(read)) => {
@@ -820,7 +978,7 @@ pub(crate) fn run(core: Arc<Core>) {
                         core.counters.count(Metric::WaitsBehindCounter);
                     }
                     Err(loss) => {
-                        state.lost = true;
+                        state.lose(&core, None);
                         newly_lost = Some(loss);
                     }
                 }
@@ -862,8 +1020,9 @@ pub(crate) fn run(core: Arc<Core>) {
             core.pool.retired();
             // Handlers and listeners run with no lock held.
             // Each completed command buffer's timestamps are placed on the host clock by the
-            // last pairing, taken again first where the period has passed since it, and moved
-            // earlier where it would place an end after the host time the thread saw it complete.
+            // last pairing, taken again first where the period has passed since it, moved
+            // earlier where it would place an end after the host time the thread saw it complete,
+            // and later where it would place a start before the command buffer's kernel start.
             // A device with clock calibration reads both clocks; one without pairs the round's
             // latest end with that host time, so the round's own command buffers are placed by
             // it, the device's first included. The round's steps are timed by clock reads around
@@ -894,6 +1053,7 @@ pub(crate) fn run(core: Arc<Core>) {
                 calibration = taken.or(calibration);
             }
             let round = Round::at(seen, read, stamped, calibrated);
+            let mut recycles = Vec::with_capacity(retire.len());
             for (retiree, stamps) in retire.into_iter().zip(stamps) {
                 #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
                 if let Some((start, end)) = stamps {
@@ -916,7 +1076,10 @@ pub(crate) fn run(core: Arc<Core>) {
                 }
                 let times = stamps
                     .zip(calibration.as_mut())
-                    .map(|(stamps, calibration)| calibration.place(&core.ticks, stamps, seen));
+                    .map(|(stamps, calibration)| {
+                        let within = (retiree.kernel_start(), seen);
+                        calibration.place(&core.ticks, stamps, within)
+                    });
                 let gpu_run = stamps.map(|(start, end)| core.ticks.span(start, end));
                 let early = retiree.value < retiree.last;
                 if !early {
@@ -935,7 +1098,8 @@ pub(crate) fn run(core: Arc<Core>) {
                 };
                 // Its GPU span joins those the later ones' spans lie under: a command buffer's as
                 // placed, an upload's or a copy-in's by the calibration as it stands.
-                let own = retiree.retire(&core, completion);
+                let (own, recycle) = retiree.retire(&core, completion);
+                recycles.push(recycle);
                 #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
                 if let Some((start, end)) = own {
                     lock(&core.stamped).push(times::Stamped {
@@ -972,6 +1136,14 @@ pub(crate) fn run(core: Arc<Core>) {
             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
             done.enter("dropping the round's fired events".to_owned());
             drop(fired);
+            // What the round's uploads and copy-ins used goes back once its handlers and listeners
+            // returned, so none of them waited for it: their command pools and timestamp queries
+            // reset.
+            #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+            done.enter(format!("recycling {} retirees", recycles.len()));
+            for recycle in recycles {
+                recycle.run(&core);
+            }
             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
             done.enter("taking the completion side's lock at the round's end".to_owned());
             state = done.lock();
@@ -1015,9 +1187,22 @@ pub(crate) fn run(core: Arc<Core>) {
             .flags(vk::SemaphoreWaitFlags::ANY)
             .semaphores(&semaphores)
             .values(&values);
+        // The wait's start, which a loss at it names: how long the failing wait was in the driver
+        // (`LossTiming::call_nanos`), a read at the loss alone giving its end.
+        let began = times::host_time();
         // SAFETY: every semaphore is a timeline semaphore of the device, live while the state
         // holds its event or the core lives.
         let result = unsafe { device.wait_semaphores(&wait, u64::MAX) };
+        // For the device tests: the wait fails as out of host memory once the driver's call
+        // returned (`Core::fail_gpu_waits`).
+        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+        let result =
+            match (core.fail_gpu_waits).try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                left.checked_sub(1)
+            }) {
+                Ok(_) => Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY),
+                Err(_) => result,
+            };
         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
         core.counters.event_read(crate::counters::event_step::WAKE);
         state = done.lock();
@@ -1027,7 +1212,9 @@ pub(crate) fn run(core: Arc<Core>) {
         match result {
             Err(vk::Result::TIMEOUT) | Ok(()) => {}
             Err(result) => {
-                state.lost = true;
+                let nanos = times::host_time().saturating_sub(began);
+                let met_free = None;
+                state.lose(&core, Some(Timed { nanos, met_free }));
                 drop(state);
                 core.work.lose(fault::report(
                     &core,

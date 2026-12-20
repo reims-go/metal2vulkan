@@ -1152,36 +1152,76 @@ mod on_device {
     /// A state's make counts the time of its `vkCreateComputePipelines` calls in
     /// `Metrics::pipeline_creation_nanos` and of its calls into the translator in
     /// `translation_nanos`: each above 0, and the two, made on the make's own thread, within the
-    /// make's time.
+    /// make's time. Over the makes of three kernels' states, `pipeline_creation_max_nanos` keeps
+    /// the longest call: at least the mean call of each make, and at most the total. The calls
+    /// whose creation feedback the driver marked valid count as the pipeline cache's hits or
+    /// misses, together no more than the pipelines made; the counts are printed, since Vulkan
+    /// leaves the feedback and its cache-hit bit to the driver.
     #[test]
     fn every_device_times_a_make_s_pipeline_creation_apart_from_its_translation() {
-        let Some(descriptor) = descriptor("a1_bool_from_float") else {
+        let kernels = [
+            "a1_bool_from_float",
+            "a1_sign_and_division",
+            "a1_sign_and_division_precise",
+        ];
+        let Some(descriptors) = (kernels.iter())
+            .map(|kernel| descriptor(kernel))
+            .collect::<Option<Vec<_>>>()
+        else {
             return;
         };
         each_device(Label::ComputeMakeTimes, |name, _, device| {
             crate::tests::blit::on_device::settled(&device);
             let counters = device.counters();
-            let before = counters.metrics();
-            let began = host_time();
-            let made = state(name, &device, &descriptor);
-            let wall = host_time() - began;
-            let after = counters.metrics();
-            let creation = after.pipeline_creation_nanos - before.pipeline_creation_nanos;
-            let translation = after.translation_nanos - before.translation_nanos;
+            let first = counters.metrics();
+            let mut made = Vec::new();
+            let mut longest_mean = 0;
+            for (kernel, descriptor) in kernels.iter().zip(&descriptors) {
+                let before = counters.metrics();
+                let began = host_time();
+                made.push(state(name, &device, descriptor));
+                let wall = host_time() - began;
+                let after = counters.metrics();
+                let creation = after.pipeline_creation_nanos - before.pipeline_creation_nanos;
+                let translation = after.translation_nanos - before.translation_nanos;
+                let calls = (after.pipelines_created + after.libraries_made)
+                    - (before.pipelines_created + before.libraries_made);
+                assert!(calls > 0, "{name}: {kernel}: the make created a pipeline");
+                assert!(
+                    creation > 0 && translation > 0,
+                    "{name}: {kernel}: creation {creation} ns, translation {translation} ns"
+                );
+                assert!(
+                    creation + translation < wall,
+                    "{name}: {kernel}: creation {creation} ns and translation {translation} ns \
+                     within {wall} ns"
+                );
+                longest_mean = longest_mean.max(creation / calls);
+                println!(
+                    "{name}: {kernel}: the make took {wall} ns: creation {creation} ns in {calls} \
+                     calls, translation {translation} ns"
+                );
+            }
+            let last = counters.metrics();
+            let longest = last.pipeline_creation_max_nanos;
             assert!(
-                after.pipelines_created > before.pipelines_created,
-                "{name}: the make created a pipeline"
+                longest >= longest_mean && longest <= last.pipeline_creation_nanos,
+                "{name}: the longest creation {longest} ns against the longest make's mean call \
+                 {longest_mean} ns and the total {} ns",
+                last.pipeline_creation_nanos
             );
+            let calls = (last.pipelines_created + last.libraries_made)
+                - (first.pipelines_created + first.libraries_made);
+            let hits = last.pipeline_cache_hits - first.pipeline_cache_hits;
+            let misses = last.pipeline_cache_misses - first.pipeline_cache_misses;
             assert!(
-                creation > 0 && translation > 0,
-                "{name}: creation {creation} ns, translation {translation} ns"
-            );
-            assert!(
-                creation + translation < wall,
-                "{name}: creation {creation} ns and translation {translation} ns within {wall} ns"
+                hits + misses <= calls,
+                "{name}: {hits} cache hits and {misses} misses of {calls} pipelines made"
             );
             println!(
-                "{name}: the make took {wall} ns: creation {creation} ns, translation {translation} ns"
+                "{name}: the longest creation {longest} ns; creation feedback of {calls} \
+                 pipelines made: {hits} cache hits, {misses} misses, {} not reported",
+                calls - hits - misses
             );
             drop((made, device));
         });
@@ -4222,11 +4262,14 @@ attributes #1 = { convergent nounwind willreturn }
 
     /// A state's variants of buffers bound at a multiple of 4 below their argument's alignment
     /// (`LoweringInputs::word_bound_buffers`) live in the device's bounded map of contents under
-    /// the state's key with their slots' mask (`KernelKey::words`): `vwp_vec16` with both its
-    /// `float4` buffers 4 and 8 bytes past a multiple of 16 lowers one variant at its first
-    /// dispatch and none at its second; with only `a` so bound, another. Filled past a cap of 2,
-    /// the map holds 2, and a variant it forgot lowers again at its next dispatch. Each make
-    /// counts once in `Metrics::translations_at_encode`, a reuse not at all.
+    /// the state's key with their slots' mask (`KernelKey::words`), and the state keeps the last
+    /// two it took: `vwp_vec16` with both its `float4` buffers 4 and 8 bytes past a multiple of
+    /// 16 lowers one variant at its first dispatch and none at its second; with only `a` so
+    /// bound, another. Filled past a cap of 2, the map holds 2, and a variant it forgot that the
+    /// state keeps lowers nothing at its next dispatch; with only `b` so bound, a third, which
+    /// lets the state's least recently used go, and that one, which the map forgot too, lowers
+    /// again at its next dispatch. Each make counts once in `Metrics::translations_at_encode`, a
+    /// reuse not at all.
     #[test]
     fn every_device_keeps_a_word_bound_variant_in_the_bounded_map_of_contents() {
         use metal2vulkan_devtools::vector_word_phases::{inputs, FIXTURE, THREADS, VEC16, WORDS};
@@ -4296,26 +4339,46 @@ attributes #1 = { convergent nounwind willreturn }
                 "{name}: a second variant lowered"
             );
             assert_eq!(entries(), 2, "{name}: the map holds its cap");
-            // Another kernel's content forgets the least recently used, the first variant.
+            // Another kernel's content forgets the least recently used, the first variant, which
+            // the state keeps.
             let words = state(name, &device, &phased);
             assert_eq!(entries(), 2, "{name}: the map holds its cap");
             let forgotten = lowered();
             run([4, 8]);
             assert_eq!(
-                lowered() - forgotten,
-                each,
-                "{name}: a forgotten variant lowered again"
+                lowered(),
+                forgotten,
+                "{name}: a variant the map forgot and its state keeps lowers nothing"
             );
             assert_eq!(
                 at_encode() - encoded,
-                3,
-                "{name}: the second mask's and the forgotten variant's makes at encode"
+                2,
+                "{name}: the two masks' makes at encode"
+            );
+            // A third mask lets the state's least recently used, the second, go; the map forgets
+            // it too, so it lowers again.
+            run([16, 8]);
+            assert_eq!(
+                lowered() - forgotten,
+                each,
+                "{name}: a third variant lowered"
+            );
+            run([4, 64]);
+            assert_eq!(
+                lowered() - forgotten,
+                2 * each,
+                "{name}: a variant its state let go and the map forgot lowered again"
+            );
+            assert_eq!(
+                at_encode() - encoded,
+                4,
+                "{name}: the three masks' makes and the second's again at encode"
             );
             assert_eq!(entries(), 2, "{name}: the map holds its cap");
             drop((vec16, words));
             println!(
-                "{name}: one variant a mask, kept in a map of 2 filled past its cap, a forgotten \
-                 one lowered again"
+                "{name}: one variant a mask, kept in a map of 2 filled past its cap and by its \
+                 state, two at most; one both let go lowered again"
             );
         });
     }

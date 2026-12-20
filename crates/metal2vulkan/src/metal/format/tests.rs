@@ -1707,9 +1707,9 @@ fn rgbx_formats_are_held_in_their_rgba_twins() {
     want_uint.x_channel = true;
     assert_eq!(choice(P::RGBX8Uint), Ok(want_uint));
     // Where the device stores the sRGB format itself (without a declared format: SPIR-V names
-    // none for sRGB), the twin stores into it, but the RGBX format's writes keep the UNORM alias:
-    // the device would store the fourth lane, green's X, linearly; a slot that only reads it
-    // views the sRGB image.
+    // none for sRGB), an 8-bit sRGB format still takes its UNORM twin, for every use: one form on
+    // every device, whose encode and decode are the MSL transfer (an RGBX format's writes would
+    // otherwise store the fourth lane, green's X, linearly).
     let mut desc = floor_with(&[(F::R8G8B8A8_UNORM, storage), (F::R8G8B8A8_SRGB, storage)]);
     if let Some(srgb) = desc.formats.formats.get_mut(&F::R8G8B8A8_SRGB) {
         srgb.optimal_tiling |= vk::FormatFeatureFlags2::STORAGE_READ_WITHOUT_FORMAT
@@ -1723,8 +1723,8 @@ fn rgbx_formats_are_held_in_their_rgba_twins() {
     let srgb_storage = device(desc);
     let profile = srgb_storage.profile();
     assert_eq!(
-        storage_image_choice(P::RGBA8UnormSRGB, profile).map(|c| c.class),
-        Ok(StorageImageClass::Identity)
+        storage_image_choice(P::RGBA8UnormSRGB, profile).map(|c| (c.class, c.alias.is_some())),
+        Ok((StorageImageClass::SrgbEncode, true))
     );
     assert_eq!(storage_image_choice(P::RGBX8UnormSRGB, profile), Ok(want));
     assert_eq!(
@@ -1733,7 +1733,7 @@ fn rgbx_formats_are_held_in_their_rgba_twins() {
             c.alias.is_some(),
             c.x_channel
         )),
-        Ok((StorageImageClass::Identity, false, true))
+        Ok((StorageImageClass::SrgbEncode, true, true))
     );
     // A texture buffer: its view cannot read alpha as one.
     assert_eq!(
@@ -1929,6 +1929,21 @@ fn queries_cover_candidates_and_neutrals() {
     }
     // No Metal format maps to `R64_UINT`, and nothing else queries it.
     assert!(!set.contains(&vk::Format::R64_UINT));
+}
+
+#[test]
+fn a_block_compressed_texture_never_asks_for_an_attachment_format() {
+    let render = TextureUsage::RENDER_TARGET;
+    for &pf in PixelFormat::ALL {
+        if block_extent(pf).is_some() {
+            assert!(texture_usages(pf, render).is_empty(), "{pf:?}");
+            assert_eq!(
+                texture_usages(pf, TextureUsage::SHADER_READ | render),
+                usages(&[FormatUsage::SampledImage]),
+                "{pf:?}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -2350,7 +2365,31 @@ fn a_pass_renders_only_the_ycbcr_formats_whose_store_is_matched() {
             assert_eq!(m.format, format, "{stem} {pf:?}");
             assert_eq!(m.emulation, emulation, "{stem} {pf:?}");
             assert_eq!(color_output_components(pf), Some(3), "{pf:?}");
-            assert_eq!(write_conversion(pf), Some(WriteConversion::Exact), "{pf:?}");
+            // A pass's image holds red, green and blue as their nearest-even `half`s, which the
+            // function rounds; a packed format's pass is refused.
+            let nearest = Some(ChannelWrite::FloatNearestEven {
+                mantissa: 10,
+                signed: true,
+            });
+            let conversion = match emulation {
+                FormatEmulation::YCbCrRendered => {
+                    WriteConversion::Rules([nearest, nearest, nearest, None])
+                }
+                _ => WriteConversion::Exact,
+            };
+            assert_eq!(write_conversion(pf), Some(conversion), "{pf:?}");
+            match emulation {
+                FormatEmulation::YCbCrRendered => {
+                    let clear = ycbcr_clear(pf, [0.5, f64::from(175.5f32 / 255.0), 1e9, -0.0]);
+                    let clear = clear.map(|c| c.map(f32::to_bits));
+                    assert_eq!(
+                        clear,
+                        Some([0x3f00_0000, 0x3f30_4000, 0x7f80_0000, 0x8000_0000]),
+                        "{pf:?}"
+                    );
+                }
+                _ => assert_eq!(ycbcr_clear(pf, [0.5; 4]), None, "{pf:?}"),
+            }
             let sampled = vk_format(pf, &usages(&[U::SampledImage]), dev.profile());
             assert_eq!(
                 sampled.map(|m| m.emulation),

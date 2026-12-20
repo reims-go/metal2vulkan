@@ -684,7 +684,7 @@ pub enum Feature {
     /// A kernel's partial-threadgroups variant (`LoweringInputs::partial_threadgroups`) that the
     /// lowering cannot make, its cause named (`PartialThreadgroupsCause`): a tile function, one
     /// with compute derivatives, a body whose uniform barriers need a vote word that the stage's workgroup memory cannot hold beside its
-    /// static arena, or the input beside `flat_grid`, `folded_groups` or `replay_bindings`. The
+    /// static arena, or the input beside `flat_grid` or `folded_groups`. The
     /// kernel's dispatches keep the plain module's exact split.
     PartialThreadgroups,
     /// An irreducible region containing a convergent instruction.
@@ -1565,8 +1565,9 @@ pub enum FormatCause {
     /// Vulkan blend cannot: the destination alpha, which its alpha plane holds (a source or
     /// destination factor of it, or the saturated source alpha); the source color as a destination
     /// factor, or a factor of Metal's second output, which needs a second output Vulkan takes at
-    /// color attachment 0 alone, with no attachment past it; the destination color, or the blend
-    /// color; or a reverse subtraction of the color.
+    /// color attachment 0 alone, with no attachment past it; the destination color outside a
+    /// multiply (`DestinationColor` and `Zero`, added), or the blend color; or a reverse
+    /// subtraction of the color.
     TwoPlaneBlend,
     /// A fragment function reads an `RGB10A8_2P_XR10` attachment (`[[color(n)]]`) through a 2D
     /// array view (`LoweringInputs::arrayed_fetches`) and may use its alpha lane, which the
@@ -1592,8 +1593,7 @@ pub enum PartialThreadgroupsCause {
     /// Compute derivatives: the quads of a threadgroup whose invocations past the grid return
     /// would be left partial.
     ComputeDerivatives,
-    /// The variant asked beside `LoweringInputs::flat_grid`, `folded_groups` or `replay_bindings`:
-    /// each runs a dispatch other than the direct `dispatchThreads` whose invocations past the
+    /// The variant asked beside `LoweringInputs::flat_grid` or `folded_groups`: each runs a dispatch other than the direct `dispatchThreads` whose invocations past the
     /// grid the variant walks.
     OtherForm,
     /// A tile function (`LoweringInputs::tile_attachments`): its threadgroups are its tile's.
@@ -1755,9 +1755,9 @@ pub enum RuntimeInput {
     /// A fragment function writes a color attachment whose format converts its float output (a
     /// normalized, sRGB or half-float format) and was compiled for other attachments, another
     /// blend state, or another device's conversion: its map of how each such output reaches the
-    /// attachment (`LoweringInputs::color_writes`: which conversion records a note, and a
-    /// half-float channel's rounding under `TextureWriteRoundingMode::NearestEven`) is not the
-    /// pipeline's. It is compiled for the pipeline again.
+    /// attachment (`LoweringInputs::color_writes`: a half-float channel's rounding under
+    /// `TextureWriteRoundingMode::NearestEven`) is not the pipeline's. It is compiled for the
+    /// pipeline again.
     ColorWrites,
     /// A call to a function, or a use of a variable, that the stage's module imports from a
     /// dynamic library (a declaration its `air.dyld_flat_table` names) survived specialization,

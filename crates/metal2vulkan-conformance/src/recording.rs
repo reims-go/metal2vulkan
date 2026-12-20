@@ -1,8 +1,7 @@
 //! What a case's Metal answer is stored as.
 //!
 //! A recording is one file per case, keyed by the oracle it was taken from: the chip, the macOS
-//! build, and the macOS release whose Metal the answer is of, the one the runtime answers as
-//! ([`OracleKey`], [`MACOS_RELEASE`]).
+//! build, and the macOS release whose Metal the answer is of ([`OracleKey`], [`MACOS_RELEASE`]).
 //!
 //! Each answer holds **two** Metal facts, kept apart. Plain Metal is the behavioural oracle, because
 //! that is how a consumer runs the runtime, and its transcript is what comparison uses. The same
@@ -20,8 +19,11 @@
 use crate::transcript::Transcript;
 use serde::{Deserialize, Serialize};
 
-/// The macOS release whose Metal the runtime answers as, on every host, as macOS names it: the
-/// release every recording's answer is of, where Metal's answers differ by release.
+/// The macOS release the committed answers are of, as macOS names it: the release every
+/// recording's answer is of (its `metal_level`), and the one a run looks a case's answer up at.
+///
+/// The runtime answers as macOS 27.3 (26C62) (its README's section on the macOS release); the
+/// committed answers are not yet re-taken there.
 pub const MACOS_RELEASE: &str = "27.0.1";
 
 /// The recording file's format. Bump it when a stored field changes meaning; a recording of another
@@ -43,11 +45,18 @@ pub const ORACLE_CHIP: &str = "apple-m3-max";
 /// recordings say which chip they came from rather than implying the oracle's.
 pub const APPLE_M4: &str = "apple-m4";
 
-/// The discrete Mac GPU two families' carried answers were measured on: the Managed-buffer family's
-/// table ([`crate::cases::managed_naming`]), as the oracle keeps one copy of a Managed buffer and
-/// this one two, and the sample positions family's rows at 8 samples
-/// ([`crate::cases::sample_positions`]), as the oracle renders no 8 samples and this one does.
+/// The discrete Mac GPU three families' carried answers were measured on: the Managed-buffer
+/// family's table ([`crate::cases::managed_naming`]), as the oracle keeps one copy of a Managed
+/// buffer and this one two, the sample positions family's rows at 8 samples
+/// ([`crate::cases::sample_positions`]), as the oracle renders no 8 samples and this one does, and
+/// the tiled textures family ([`crate::cases::tiled_textures`]), as the oracle's buffers do not
+/// answer the tiled form.
 pub const AMD_RADEON_PRO_5300M: &str = "amd-radeon-pro-5300m";
+
+/// The integrated Mac GPU, beside the 5300M in the same Mac, that the tiled textures family's
+/// over-Managed row was measured on ([`crate::cases::tiled_textures`]): it keeps one copy of a
+/// Managed buffer and makes the tiled form over one, where the 5300M answers nil.
+pub const INTEL_UHD_GRAPHICS_630: &str = "intel-uhd-graphics-630";
 
 /// The macOS release this round records on, as macOS names it.
 pub const ORACLE_OS_VERSION: &str = "27.0.1";
@@ -68,13 +77,13 @@ pub struct OracleKey {
     /// The macOS build (`26A434`).
     pub os_build: String,
     /// The macOS release whose Metal the answer is of, as macOS names it: a fact of the
-    /// recording, which a run compares with the release the runtime answers as
+    /// recording, which a run compares with the release the committed answers are of
     /// ([`MACOS_RELEASE`]).
     pub metal_level: String,
 }
 
 impl OracleKey {
-    /// The oracle this round records on, at the release the runtime answers as.
+    /// The oracle this round records on, at the release the committed answers are of.
     pub fn current() -> Self {
         Self {
             chip: ORACLE_CHIP.to_owned(),
@@ -343,14 +352,14 @@ impl Recording {
         self
     }
 
-    /// The answer at the release the runtime answers as ([`MACOS_RELEASE`]), or why there is
-    /// none.
+    /// The answer at the release the committed answers are of ([`MACOS_RELEASE`]), or why there
+    /// is none.
     ///
     /// The two outcomes are kept apart because they mean different things. A recording of another
     /// chip, macOS release, macOS build, file format or suite version is **stale**: it fails,
     /// because a recording taken under one Metal and compared under another proves nothing.
-    /// A recording that holds answers for this oracle but none at the runtime's release, or none
-    /// at all, is simply **unrecorded** there: a gap to fill rather than a failure to blame on the
+    /// A recording that holds answers for this oracle but none at that release, or none at all,
+    /// is simply **unrecorded** there: a gap to fill rather than a failure to blame on the
     /// venue.
     pub fn answer(&self) -> Result<&Answer, Lookup> {
         if self.format != RECORDING_FORMAT_VERSION {
@@ -374,8 +383,8 @@ impl Recording {
             .iter()
             .map(|answer| answer.key.clone())
             .collect();
-        // An answer of this oracle of another release's Metal leaves the case unrecorded at the
-        // runtime's; anything else is a recording of another Metal.
+        // An answer of this oracle of another release's Metal leaves the case unrecorded at
+        // MACOS_RELEASE; anything else is a recording of another Metal.
         let other_release = recorded.iter().any(|key| {
             key.chip == wanted.chip
                 && key.os_version == wanted.os_version
@@ -395,7 +404,8 @@ impl Recording {
 pub enum Lookup {
     /// The recording is not current evidence: it fails.
     Stale(Stale),
-    /// The case has no answer at the release the runtime answers as: it is unrecorded there.
+    /// The case has no answer at the release the committed answers are of: it is unrecorded
+    /// there.
     Unrecorded { release: String },
 }
 

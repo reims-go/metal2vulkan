@@ -43,6 +43,8 @@ struct StubSide {
     device: &'static str,
     /// The macOS release and build the side stands for (`Side::macos_release`): the oracle's,
     /// so record mode's logic runs on any Mac, where a test does not move it (`on_release`).
+    /// Record mode holds the device too, so a test that records states the oracle's
+    /// (`on(ORACLE_DEVICE)`).
     #[cfg(target_os = "macos")]
     release: (&'static str, &'static str),
     made: u32,
@@ -232,6 +234,8 @@ struct WordsCase {
     input: Vec<u8>,
     /// Whether the output site holds its digest alone, as a case whose probe kept one does.
     digest_only: bool,
+    /// The notices the case asserts its work announces ([`Case::asserted_notices`]).
+    asserted: Vec<Degradation>,
 }
 
 impl WordsCase {
@@ -243,6 +247,7 @@ impl WordsCase {
             allowances: Vec::new(),
             input: vec![0u8; 4],
             digest_only: false,
+            asserted: Vec::new(),
         }
     }
 
@@ -304,6 +309,10 @@ impl Case for WordsCase {
 
     fn allowances(&self) -> Vec<Allowance> {
         self.allowances.clone()
+    }
+
+    fn asserted_notices(&self) -> Vec<Degradation> {
+        self.asserted.clone()
     }
 
     fn run(&self, side: &mut dyn Side, sites: &mut Sites) -> Result<(), Abort> {
@@ -1273,6 +1282,47 @@ fn a_native_note_is_declared_for_every_case() {
     );
     assert_eq!(replayed.allowances.named, 0);
     assert_eq!(replayed.allowances.unfired, Vec::new());
+}
+
+/// A notice the case asserts its work announces holds a known-gaps row to the note it rests on: a
+/// run that announces it, every value Metal's, is announced; the same run without it diverges at
+/// the notices site, naming the code, so a row resting on the note cannot cover that run.
+#[test]
+fn a_run_without_an_asserted_notice_diverges_at_the_notices_site() {
+    let asserted = Degradation::DeviceColorConversion;
+    let bytes = words(&[1, 2]);
+    let case = WordsCase {
+        asserted: vec![asserted],
+        ..WordsCase::new("words", 2)
+    };
+    let recording = recording_of(&case, case.transcript(bytes.clone(), "Completed", &[]), 3);
+    let mut side = StubSide::new(bytes.clone()).announcing(&[asserted]);
+    let replayed = replay_against(&case, &mut side, &recording).unwrap();
+    assert!(
+        matches!(replayed.verdict, Verdict::Announced { .. }),
+        "{}",
+        replayed.verdict
+    );
+
+    let mut side = StubSide::new(bytes);
+    let replayed = replay_against(&case, &mut side, &recording).unwrap();
+    let Verdict::Divergent { found, .. } = &replayed.verdict else {
+        panic!("not divergent: {}", replayed.verdict);
+    };
+    let missing: Vec<(&str, &str)> = found
+        .iter()
+        .filter_map(|divergence| match &divergence.kind {
+            DivergenceKind::AssertedNoticeMissing { code } => {
+                Some((divergence.path.as_str(), code.as_str()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        missing,
+        vec![("case/notices", asserted.code())],
+        "{found:?}"
+    );
 }
 
 /// The standing declaration is of the notice and of nothing else. A value the device's answer
@@ -2329,7 +2379,9 @@ fn record_mode_refuses_a_case_whose_metal_run_stopped() {
     {
         // A refusal at the site the case makes with `made`: the run stops, and no recording is
         // written. The site is named, and the refusal in the words a ledger row uses.
-        let mut stops = StubSide::new(words(&[7])).refusing("library", refusal.clone());
+        let mut stops = StubSide::new(words(&[7]))
+            .on(ORACLE_DEVICE)
+            .refusing("library", refusal.clone());
         let error = record(&case, &mut stops, 1, Validated::Ran).unwrap_err();
         let RecordError::Refused {
             case: named,
@@ -2350,7 +2402,9 @@ fn record_mode_refuses_a_case_whose_metal_run_stopped() {
         // The other direction, so this cannot become a blanket ban on recording a refusal: the
         // same case, the same refusal, at the site it carries past. The transcript is the whole
         // case with one query Metal answered nil for, which is Metal's answer, so it records.
-        let mut carries = StubSide::new(words(&[7])).refusing("texture", refusal);
+        let mut carries = StubSide::new(words(&[7]))
+            .on(ORACLE_DEVICE)
+            .refusing("texture", refusal);
         let answer = record(&case, &mut carries, 1, Validated::Ran)
             .expect("a refusal a sweep carries past is Metal's answer, not a truncated run");
         assert_eq!(answer.provenance, Provenance::MetalRun);
@@ -2382,7 +2436,7 @@ fn record_mode_counts_the_outcomes_it_saw_with_their_runs() {
     #[cfg(target_os = "macos")]
     {
         let case = WordsCase::new("words", 2);
-        let mut side = StubSide::new(words(&[1, 2]));
+        let mut side = StubSide::new(words(&[1, 2])).on(ORACLE_DEVICE);
         let answer = record(&case, &mut side, 3, Validated::Ran).unwrap();
         assert_eq!(answer.runs, 3);
         assert_eq!(
@@ -2404,12 +2458,14 @@ fn record_mode_counts_the_outcomes_it_saw_with_their_runs() {
 fn record_mode_refuses_a_host_that_is_not_the_oracle() {
     use crate::recording::{ORACLE_CHIP, ORACLE_OS_BUILD, ORACLE_OS_VERSION};
     let case = WordsCase::new("words", 2);
-    let mut moved = StubSide::new(words(&[1, 2])).on_release("26.7.2", "25G332");
+    let mut moved = StubSide::new(words(&[1, 2]))
+        .on(ORACLE_DEVICE)
+        .on_release("26.7.2", "25G332");
     let error = record(&case, &mut moved, 1, Validated::Ran).unwrap_err();
     assert_eq!(
         error,
         RecordError::HostMoved {
-            found: "macOS 26.7.2 (25G332)".to_owned(),
+            found: format!("{ORACLE_DEVICE} on macOS 26.7.2 (25G332)"),
             named: format!("{ORACLE_CHIP} on macOS {ORACLE_OS_VERSION} ({ORACLE_OS_BUILD})"),
         }
     );
@@ -2418,11 +2474,48 @@ fn record_mode_refuses_a_host_that_is_not_the_oracle() {
         "{error}"
     );
     // The oracle's release on another build is moved too: a recording is keyed by both.
-    let mut rebuilt = StubSide::new(words(&[1, 2])).on_release(ORACLE_OS_VERSION, "26A999");
+    let mut rebuilt = StubSide::new(words(&[1, 2]))
+        .on(ORACLE_DEVICE)
+        .on_release(ORACLE_OS_VERSION, "26A999");
     assert!(matches!(
         record(&case, &mut rebuilt, 1, Validated::Ran),
         Err(RecordError::HostMoved { .. })
     ));
+}
+
+/// The oracle's Metal device as Metal names it (`MTLDevice.name`), the chip the suite names
+/// `ORACLE_CHIP`.
+const ORACLE_DEVICE: &str = "Apple M3 Max";
+
+/// Record mode refuses a host whose Metal device is not the oracle's chip, on the oracle's macOS
+/// release and build as on any other: a virtual machine on that release, whose Metal is a
+/// paravirtual device, would otherwise file that device's answers under the oracle's key. The
+/// comparison is held directly (`check_oracle`), so this runs on every host, not only on a Mac.
+#[test]
+fn record_mode_refuses_a_device_that_is_not_the_oracle_chip() {
+    use crate::record::check_oracle;
+    use crate::recording::{ORACLE_CHIP, ORACLE_OS_BUILD, ORACLE_OS_VERSION};
+    let named = format!("{ORACLE_CHIP} on macOS {ORACLE_OS_VERSION} ({ORACLE_OS_BUILD})");
+    let paravirtual = "Apple Paravirtual device";
+    assert_eq!(
+        check_oracle(paravirtual, ORACLE_OS_VERSION, ORACLE_OS_BUILD),
+        Err(RecordError::HostMoved {
+            found: format!("{paravirtual} on macOS {ORACLE_OS_VERSION} ({ORACLE_OS_BUILD})"),
+            named: named.clone(),
+        })
+    );
+    // The oracle's own device on its release and build records; on another build it does not.
+    assert_eq!(
+        check_oracle(ORACLE_DEVICE, ORACLE_OS_VERSION, ORACLE_OS_BUILD),
+        Ok(())
+    );
+    assert_eq!(
+        check_oracle(ORACLE_DEVICE, ORACLE_OS_VERSION, "26A999"),
+        Err(RecordError::HostMoved {
+            found: format!("{ORACLE_DEVICE} on macOS {ORACLE_OS_VERSION} (26A999)"),
+            named,
+        })
+    );
 }
 
 #[test]
@@ -2958,12 +3051,15 @@ fn a_carried_answer_taken_on_another_chip_names_it() {
     //   buffer's named range to its second copy, which the oracle, keeping one copy, cannot give.
     // - `sample-positions-8x-*`: the 5300M's resolved texels of the sample positions family's pass
     //   at 8 samples, which the oracle, rendering no 8 samples, cannot give.
-    const KNOWN: [&str; 5] = [
+    // - `tiled-texture-*`: the 5300M's and the UHD 630's answers for a texture of a buffer's tiled
+    //   form, whose selector the oracle's buffers do not answer.
+    const KNOWN: [&str; 6] = [
         "texture-fills-",
         crate::cases::compute_threadgroups::PAST_METALS_LIMIT,
         "sample-positions-fewer-",
         "managed-named-",
         "sample-positions-8x-",
+        "tiled-texture-",
     ];
     for family in KNOWN {
         assert!(

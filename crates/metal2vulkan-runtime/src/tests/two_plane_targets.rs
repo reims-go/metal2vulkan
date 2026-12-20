@@ -2,7 +2,7 @@
 //! 8 targets of the format at colour attachments 0 and 2 of one pass, beside an `RGBA32Float`
 //! attachment 1, drawn by `color_groups`' `cg_five` (colours 0 to 4 from the interpolated varying
 //! `tint`; colours 3 and 4 stored nowhere, where the targets' alpha planes render), both under
-//! premultiplied source-over (one and one minus the source alpha, added):
+//! premultiplied source-over or multiply (destination colour and zero, added):
 //!
 //! - a pass that clears them stores Metal's clear: each colour word the clear's codes through
 //!   `half`, its two top bits zeros, and each alpha plane the alpha's byte;
@@ -19,6 +19,9 @@
 //!   placed at the target's size and alignment answer
 //!   ([`Device::heap_texture_size_and_align`](crate::Device::heap_texture_size_and_align)) are
 //!   cleared in one pass, and each keeps its own clear: the answer holds the target's alpha plane;
+//! - a target placed in a heap over another texture's bytes moves its image and its alpha plane
+//!   from undefined at its first use, each to its own home layout (`crate::alias`), and the plane
+//!   then holds the pass's clear;
 //! - a copy between a buffer and a texture of the format at a layout of Metal's 2-byte texels that
 //!   its colour words do not fill is `Gap::TwoPlaneUse` of `TwoPlaneGap::TexelPitch`;
 //! - a surface's texture of the format over a Shared buffer (`Buffer::new_ycbcr_texture`), its
@@ -54,6 +57,7 @@ mod on_device {
         StorageMode, Texture, TextureDescriptor, TexturePlace, TextureSwizzle,
         TextureSwizzleChannels, TextureType, TextureUsage,
     };
+    use ash::vk::Handle;
     use metal2vulkan::error::Feature;
     use metal2vulkan::metal::format::ExtendedRange;
     use metal2vulkan::metal::BlendFactor;
@@ -198,6 +202,34 @@ mod on_device {
 
     #[test]
     fn every_device_renders_two_plane_targets_at_colours_0_and_2_under_source_over() {
+        render_targets(
+            Label::TwoPlaneTargets,
+            BlendFactor::One,
+            BlendFactor::OneMinusSourceAlpha,
+            over,
+        );
+    }
+
+    #[test]
+    fn every_device_multiplies_two_plane_targets() {
+        render_targets(
+            Label::TwoPlaneMultiply,
+            BlendFactor::DestinationColor,
+            BlendFactor::Zero,
+            |s, (d, da)| {
+                let rgb = d.map(|v| (v as f32 - 384.0) / 510.0);
+                let [r, g, b, a] = s.map(through_half);
+                codes([r * rgb[0], g * rgb[1], b * rgb[2], a * da as f32 / 255.0])
+            },
+        );
+    }
+
+    fn render_targets(
+        label: Label,
+        src: BlendFactor,
+        dst: BlendFactor,
+        blend: impl Fn([f32; 4], ([u32; 3], u32)) -> ([u32; 3], u32),
+    ) {
         let Some(groups) = library(&engine_dir().join("color_groups.ll")) else {
             return;
         };
@@ -209,23 +241,23 @@ mod on_device {
                 groups.function(name).expect("the function"),
             ))
         };
-        let over_attachment = || {
+        let attachment = || {
             let mut a = ColorAttachmentDescriptor::new(TWO);
             a.blending_enabled = true;
-            a.source_rgb_blend_factor = BlendFactor::One;
-            a.source_alpha_blend_factor = BlendFactor::One;
-            a.destination_rgb_blend_factor = BlendFactor::OneMinusSourceAlpha;
-            a.destination_alpha_blend_factor = BlendFactor::OneMinusSourceAlpha;
+            a.source_rgb_blend_factor = src;
+            a.source_alpha_blend_factor = src;
+            a.destination_rgb_blend_factor = dst;
+            a.destination_alpha_blend_factor = dst;
             a
         };
         let mut d = RenderPipelineDescriptor::new(function("cg_cover"));
         d.fragment = Some(function("cg_five"));
-        d.color_attachments[0] = Some(over_attachment());
+        d.color_attachments[0] = Some(attachment());
         d.color_attachments[1] = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA32Float));
-        d.color_attachments[2] = Some(over_attachment());
+        d.color_attachments[2] = Some(attachment());
         // The clear's codes: each value through `half`.
         let cleared = codes(CLEAR.map(|v| through_half(v as f32)));
-        each_device(Label::TwoPlaneTargets, |name, _, device| {
+        each_device(label, |name, _, device| {
             let state = state(name, &device, &d);
             let _textures = (device.grant_indices(IndexClass::Texture, 1, 4))
                 .unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -321,7 +353,7 @@ mod on_device {
                     let (color, top) = word(&words, i);
                     assert_eq!(top, 0, "{name}: target {at} texel {i}: the draw's top bits");
                     let got = (color, u32::from(plane[i]));
-                    let want = over(s, cleared);
+                    let want = blend(s, cleared);
                     assert!(
                         near(got, want),
                         "{name}: target {at} texel {i}: {got:?}, Metal's {want:?}, of {s:?}"
@@ -329,7 +361,7 @@ mod on_device {
                 }
             }
             drop((state, command_buffer, queue));
-            println!("{name}: two-plane targets at colours 0 and 2 blended under source-over");
+            println!("{name}: two-plane targets at colours 0 and 2 blended with {src:?}, {dst:?}");
         });
     }
 
@@ -602,6 +634,116 @@ mod on_device {
             );
             drop((target, neighbour, command_buffer, queue));
             println!("{name}: a two-plane target's alpha plane lies in its heap answer");
+        });
+    }
+
+    /// A target placed in a heap over the bytes of an `RGBA8Unorm` render target a pass cleared
+    /// (`crate::alias`), of render-target usage alone and with shader-read usage too: unmoved
+    /// from its making, its first use, a pass that clears it, moves its own image and its alpha
+    /// plane from undefined, each to its own home layout and aspects, which the move names (the
+    /// plane's is the attachment feedback layout on a device whose query makes it so,
+    /// `Plan::plane_loop`, while the image's is another), and counts both moves; the target
+    /// that shaders read then holds the clear's alpha byte in its plane, as a kernel reads it.
+    /// Under the validation layer, a plane moved to another home than its own raises a message
+    /// where the pass renders it in its own.
+    #[test]
+    fn every_device_moves_a_two_plane_heap_target_s_planes_each_to_its_own_home() {
+        let Some(reads) = library(&engine_dir().join("fpv_swizzled_reads.ll")) else {
+            return;
+        };
+        each_device(Label::TwoPlaneHeapAlias, |name, _, device| {
+            let block = (device.take_block(MemoryClass::Private, MemoryClass::Private.block_len()))
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            let _textures = (device.grant_indices(IndexClass::Texture, 1, 2))
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            let queue = device.new_command_queue(4).expect("a queue");
+            let moves = || device.counters().metrics().heap_moves;
+            let clear = [0.5, 0.25, 0.75, 0.25];
+            // Each usage's images as its move names them, beside their own homes.
+            let mut named = Vec::new();
+            for (index, usage) in [(1, TextureUsage::RENDER_TARGET), (2, TARGET)] {
+                let what = format!("{name}: {usage:?}");
+                let mut d = TextureDescriptor::new(TextureType::Type2D, TWO, SIDE, SIDE);
+                d.usage = usage;
+                d.storage_mode = StorageMode::Private;
+                let fit = (device.heap_texture_size_and_align(&d))
+                    .unwrap_or_else(|e| panic!("{what}: {e}"));
+                let heap = HeapRange {
+                    block: block.id,
+                    offset: 0,
+                    len: fit.size,
+                };
+                let mut n = d;
+                n.pixel_format = PixelFormat::RGBA8Unorm;
+                n.usage = TextureUsage::RENDER_TARGET;
+                let under = (device.new_heap_texture_for_views(&n, heap, 0))
+                    .unwrap_or_else(|e| panic!("{what}: the texture under it: {e}"));
+                let command_buffer = queue.command_buffer().expect("a command buffer");
+                let encoder = (command_buffer
+                    .render_command_encoder(&pass(&[Some(&under)], Some([1.0, 0.0, 1.0, 1.0]))))
+                .unwrap_or_else(|e| panic!("{what}: {e}"));
+                encoder.end_encoding();
+                run(&what, &command_buffer);
+                let target = (device.new_heap_texture(&d, Some(index), heap, 0))
+                    .unwrap_or_else(|e| panic!("{what}: {e}"));
+                let place = (target.object().placement()).expect("a heap texture's placement");
+                assert!(
+                    place.unmoved(),
+                    "{what}: placed over another's bytes, unmoved"
+                );
+                // Each image's own home and aspects: its attachment's, as a pass renders it.
+                let own =
+                    (target.attachment(0, 0, None, 1)).unwrap_or_else(|e| panic!("{what}: {e}"));
+                let plane = (target.plane_attachment(&own))
+                    .unwrap_or_else(|e| panic!("{what}: {e}"))
+                    .expect("the alpha plane's attachment");
+                // Raw (`VkImage`, `VkImageLayout`, `VkImageAspectFlags`): ash's types implement
+                // no `Debug` without its `debug` feature.
+                let homes =
+                    [&own, &plane].map(|a| (a.image.as_raw(), a.home.as_raw(), a.aspects.as_raw()));
+                // The form: the loop, under which a plane may be at home in the feedback layout
+                // (`Plan::plane_loop`), or, without it, the image's input attachment usage, under
+                // which a target's image not read is at home in the general layout.
+                println!(
+                    "two_plane_heap_alias: {what}: the attachment feedback loop {}, the image's \
+                     input attachment usage {}: the image at home in layout {}, its alpha plane \
+                     in layout {}",
+                    device.core().feedback_loop,
+                    target.takes_input(),
+                    homes[0].1,
+                    homes[1].1
+                );
+                let before = moves();
+                let command_buffer = queue.command_buffer().expect("a command buffer");
+                let encoder = (command_buffer
+                    .render_command_encoder(&pass(&[Some(&target)], Some(clear))))
+                .unwrap_or_else(|e| panic!("{what}: {e}"));
+                encoder.end_encoding();
+                run(&what, &command_buffer);
+                assert_eq!(moves() - before, 2, "{what}: the moves of its two images");
+                assert!(!place.unmoved(), "{what}: moved at its first use");
+                if usage.contains(TextureUsage::SHADER_READ) {
+                    let byte = codes(clear.map(|v| through_half(v as f32))).1;
+                    let bytes = plane_bytes(&what, &device, &reads, &target);
+                    assert!(
+                        bytes.iter().all(|&b| u32::from(b) == byte),
+                        "{what}: the alpha plane's clear, {byte}: {bytes:?}"
+                    );
+                }
+                let moved: Vec<_> = (place.moves().into_iter())
+                    .map(|(image, home, aspects)| (image.as_raw(), home.as_raw(), aspects.as_raw()))
+                    .collect();
+                named.push((what, moved, homes));
+                drop((own, plane, target, under, command_buffer));
+            }
+            // Each usage's run first, so a run under the validation layer shows its messages for
+            // both.
+            for (what, got, homes) in named {
+                assert_eq!(got, homes, "{what}: the move's images, homes and aspects");
+            }
+            drop(queue);
+            (device.release_block(block)).unwrap_or_else(|e| panic!("{name}: {e}"));
+            println!("{name}: a two-plane heap target's images each move to their own home");
         });
     }
 

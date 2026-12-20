@@ -57,6 +57,7 @@ mod render;
 mod state_facts;
 mod states;
 mod tables;
+mod tiled_textures;
 mod work;
 
 /// How long a wait for a command buffer waits before the side records that it never returned.
@@ -471,9 +472,65 @@ pub struct RtSide<'a> {
     argument_residents: Vec<(Handle, Vec<Handle>)>,
     /// Each surface a texture of the case lies over ([`Side::surface_texture`]).
     surfaces: Vec<rt::Surface>,
+    /// Each texture over a surface's planes the case made ([`Side::plane_texture`],
+    /// [`Side::plane_target`], [`Side::plane_texture_of_usage`]), with the buffer it lies over,
+    /// whose bytes [`Side::read_plane`] reads.
+    plane_buffers: Vec<(Handle, Handle)>,
 }
 
 impl<'a> RtSide<'a> {
+    /// A texture over the buffer itself, the buffer's `newTextureWithDescriptor:offset:bytesPerRow:`
+    /// of one 2D level at its first plane's offset and pitch, readable and writable by shaders, as
+    /// the old side makes it. A texture over a surface's plane the buffer stands for is one of
+    /// Metal's two-plane YCbCr formats, which converts the codes of both planes as it reads: the
+    /// runtime's `Buffer::new_ycbcr_texture` over both planes, by the range and matrix the case
+    /// states beside the surface, and unavailable where it states none; another format over a
+    /// surface's plane is [`Side::surface_texture`]'s. A texture over a surface takes `usage`:
+    /// shader read for [`Side::plane_texture`], the [`Side::plane_target`] usage's, or
+    /// [`Side::plane_texture_of_usage`]'s own.
+    fn texture_over_planes(
+        &mut self,
+        buffer: Handle,
+        over: &crate::case::PlaneTexture,
+        usage: rt::TextureUsage,
+    ) -> Answer<Handle> {
+        let format = rt::PixelFormat::try_from(over.format).map_err(|problem| {
+            Failure::named("NoSuchPixelFormat", format!("{}: {problem}", over.format))
+        })?;
+        let [width, height] = over.size;
+        if over.ostype.is_some() {
+            // A texture of a two-plane YCbCr format over the surface the buffer stands for, made
+            // as the runtime holds one: over both planes, converted by the range and matrix the
+            // case states beside the surface, as a consumer does.
+            let Some(conversion) = over.conversion else {
+                return Err(Failure::unavailable(
+                    "newTextureWithDescriptor:iosurface:plane: of a two-plane YCbCr format",
+                ));
+            };
+            let mut descriptor =
+                rt::TextureDescriptor::new(rt::TextureType::Type2D, format, width, height);
+            // Metal's `MTLTextureUsageUnknown` is the runtime descriptor's empty usage.
+            descriptor.usage = usage;
+            let index = (self.on).texture_index(descriptor.pixel_format, descriptor.usage);
+            let texture = (self.held(buffer)?)
+                .new_ycbcr_texture(&descriptor, index, over.planes, conversion)
+                .map_err(|error| self.on.failure(&error))?;
+            let handle = self.keep_texture(texture);
+            self.plane_buffers.push((handle, buffer));
+            return Ok(handle);
+        }
+        let mut descriptor =
+            rt::TextureDescriptor::new(rt::TextureType::Type2D, format, width, height);
+        descriptor.usage = rt::TextureUsage::SHADER_READ | rt::TextureUsage::SHADER_WRITE;
+        let index = (self.on).texture_index(descriptor.pixel_format, descriptor.usage);
+        let (offset, bytes_per_row) = over.planes[0];
+        let texture = (self
+            .held(buffer)?
+            .new_texture(&descriptor, index, offset, bytes_per_row))
+        .map_err(|error| self.on.failure(&error))?;
+        Ok(keep(&mut self.textures, texture))
+    }
+
     /// A side of one case on `on`.
     pub fn new(on: &'a RtDevice) -> Self {
         Self {
@@ -494,6 +551,7 @@ impl<'a> RtSide<'a> {
             encoder_notes: BTreeSet::new(),
             argument_residents: Vec::new(),
             surfaces: Vec::new(),
+            plane_buffers: Vec::new(),
         }
     }
 
@@ -1948,12 +2006,10 @@ impl Side for RtSide<'_> {
             ),
         };
         let make = |handle| {
-            on.device.new_exported_surface(&rt::SurfaceSpec {
-                handle,
-                pitch_multiple,
-                start_multiple,
-                planes: &planes,
-            })
+            let mut spec = rt::SurfaceSpec::new(handle, &planes);
+            spec.pitch_multiple = pitch_multiple;
+            spec.start_multiple = start_multiple;
+            on.device.new_exported_surface(&spec)
         };
         let unexported = |answer: &Result<(rt::Surface, rt::SurfaceExport), rt::Error>| {
             matches!(
@@ -1988,50 +2044,59 @@ impl Side for RtSide<'_> {
         Ok(self.keep_texture(texture))
     }
 
-    /// A texture over the buffer itself, the buffer's `newTextureWithDescriptor:offset:bytesPerRow:`
-    /// of one 2D level at its first plane's offset and pitch, readable and writable by shaders, as
-    /// the old side makes it. A texture over a surface's plane the buffer stands for is one of
-    /// Metal's two-plane YCbCr formats, which converts the codes of both planes as it reads: the
-    /// runtime's `Buffer::new_ycbcr_texture` over both planes, by the range and matrix the case
-    /// states beside the surface, and unavailable where it states none; another format over a
-    /// surface's plane is [`Side::surface_texture`]'s.
     fn plane_texture(
         &mut self,
         buffer: Handle,
         over: &crate::case::PlaneTexture,
     ) -> Answer<Handle> {
-        let format = rt::PixelFormat::try_from(over.format).map_err(|problem| {
-            Failure::named("NoSuchPixelFormat", format!("{}: {problem}", over.format))
-        })?;
-        let [width, height] = over.size;
-        if over.ostype.is_some() {
-            // A texture of a two-plane YCbCr format over the surface the buffer stands for, made
-            // as the runtime holds one: over both planes, converted by the range and matrix the
-            // case states beside the surface, as a consumer does.
-            let Some(conversion) = over.conversion else {
-                return Err(Failure::unavailable(
-                    "newTextureWithDescriptor:iosurface:plane: of a two-plane YCbCr format",
-                ));
-            };
-            let mut descriptor =
-                rt::TextureDescriptor::new(rt::TextureType::Type2D, format, width, height);
-            descriptor.usage = rt::TextureUsage::SHADER_READ;
-            let index = (self.on).texture_index(descriptor.pixel_format, descriptor.usage);
-            let texture = (self.held(buffer)?)
-                .new_ycbcr_texture(&descriptor, index, over.planes, conversion)
-                .map_err(|error| self.on.failure(&error))?;
-            return Ok(self.keep_texture(texture));
+        self.texture_over_planes(buffer, over, rt::TextureUsage::SHADER_READ)
+    }
+
+    fn plane_target(
+        &mut self,
+        buffer: Handle,
+        over: &crate::case::PlaneTexture,
+        usage: crate::case::TargetUsage,
+    ) -> Answer<Handle> {
+        if over.ostype.is_none() {
+            return Err(Failure::named(
+                "NotOverASurface",
+                "a render target over the buffer itself is not plane_target's".to_owned(),
+            ));
         }
-        let mut descriptor =
-            rt::TextureDescriptor::new(rt::TextureType::Type2D, format, width, height);
-        descriptor.usage = rt::TextureUsage::SHADER_READ | rt::TextureUsage::SHADER_WRITE;
-        let index = (self.on).texture_index(descriptor.pixel_format, descriptor.usage);
-        let (offset, bytes_per_row) = over.planes[0];
-        let texture = (self
-            .held(buffer)?
-            .new_texture(&descriptor, index, offset, bytes_per_row))
-        .map_err(|error| self.on.failure(&error))?;
-        Ok(keep(&mut self.textures, texture))
+        self.texture_over_planes(buffer, over, usage.usage())
+    }
+
+    fn plane_texture_of_usage(
+        &mut self,
+        buffer: Handle,
+        over: &crate::case::PlaneTexture,
+        usage: rt::TextureUsage,
+    ) -> Answer<Handle> {
+        if over.ostype.is_none() {
+            return Err(Failure::unavailable(
+                "plane_texture_of_usage of a texture over the buffer itself",
+            ));
+        }
+        self.texture_over_planes(buffer, over, usage)
+    }
+
+    fn texture_usage(&mut self, texture: Handle) -> Answer<u64> {
+        Ok(u64::from(
+            self.held_texture(texture)?.descriptor().usage.as_raw(),
+        ))
+    }
+
+    /// The bytes of the buffer a texture over a surface's planes lies over, whole: where the
+    /// runtime's texture holds the planes, so what a pass stored into them.
+    fn read_plane(&mut self, target: Handle) -> Answer<Vec<u8>> {
+        let Some(&(_, buffer)) =
+            (self.plane_buffers.iter()).find(|(texture, _)| *texture == target)
+        else {
+            return Err(Failure::unavailable("read_plane"));
+        };
+        let length = self.held(buffer)?.length() as usize;
+        self.read_buffer(buffer, 0, length)
     }
 
     fn managed_naming(
@@ -2040,6 +2105,14 @@ impl Side for RtSide<'_> {
         libraries: crate::managed_naming::Libraries,
     ) -> Answer<Vec<u8>> {
         self.managed_naming_run(way, libraries)
+    }
+
+    fn tiled_texture(
+        &mut self,
+        row: crate::tiled_textures::Row,
+        examples: Option<Handle>,
+    ) -> Answer<Vec<(&'static str, crate::tiled_textures::Seen)>> {
+        self.tiled_texture_run(row, examples)
     }
 
     fn empty_command_buffers(&mut self) -> Answer<EmptyCommandBuffers> {

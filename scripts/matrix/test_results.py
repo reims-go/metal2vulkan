@@ -345,6 +345,57 @@ class RuleTests(unittest.TestCase):
                          [f"{self.SUBMIT} 10003, base 10004 (-0.010%), band 0.1% either way"])
         self.assertEqual(results.play_band_lines({self.ENCODE: 510_601}, {self.ENCODE: 510_600}), [])
 
+    # The RTX 5080's submit_barriers of stream 3989224 read 25917 at 951f9fe8df and 25890 at
+    # 44bce65f9c, with the runtime and the replay player byte-identical between them: -0.104%, past
+    # the 0.1% band. Its measured spread over six pins, 25890 to 25917, passes where the value and
+    # the base both lie in it; outside it the band holds as on every card.
+    SPREAD_KEY = "replay-rt/3989224/whole/submit_barriers"
+
+    def spread_problems(self, value, was, leg_id):
+        leg = leg_of(recs(metric={self.SPREAD_KEY: value}))
+        records, problems = results.leg_records(leg)
+        return problems + results.leg_problems(leg, records, recs(metric={self.SPREAD_KEY: was}), leg_id)
+
+    def test_a_card_s_measured_spread_passes_a_play_total_whose_value_and_base_lie_in_it(self):
+        band = f"metric {self.SPREAD_KEY}: 25917 -> 25890 (-0.104%): past the 0.1% band either way"
+        self.assertEqual(self.spread_problems(25_890, 25_917, "10de:2c19"), [])
+        self.assertEqual(self.spread_problems(25_917, 25_890, "10de:2c19"), [])
+        # An extra leg of the card (card@node) has its card's spread.
+        self.assertEqual(self.spread_problems(25_890, 25_917, "10de:2c19@msi-laptop"), [])
+        # Another card, or no leg named, has none: the band alone, as before.
+        self.assertEqual(self.spread_problems(25_890, 25_917, "10de:2204"), [band])
+        self.assertEqual(self.spread_problems(25_890, 25_917, None), [band])
+        # Past the spread's edges the band holds: 30 over a base of 25890, and a base outside it.
+        self.assertEqual(self.spread_problems(25_920, 25_890, "10de:2c19"),
+                         [f"metric {self.SPREAD_KEY}: 25890 -> 25920 (+0.116%): past the 0.1% band either way"])
+        self.assertEqual(self.spread_problems(25_900, 26_500, "10de:2c19"),
+                         [f"metric {self.SPREAD_KEY}: 26500 -> 25900 (-2.264%): past the 0.1% band either way"])
+        # Within the band, outside the spread: it passes as on every card.
+        self.assertEqual(self.spread_problems(25_885, 25_890, "10de:2c19"), [])
+
+    def test_every_measured_spread_is_a_banded_play_total_s_with_its_why(self):
+        for card, rows in results.PLAY_SPREADS.items():
+            self.assertEqual(results.card_of(card), card)
+            for key, (low, high, why) in rows.items():
+                self.assertTrue(results.play_banded(key), key)
+                self.assertLessEqual(low, high, key)
+                self.assertTrue(why, key)
+
+    def test_the_round_shows_a_card_s_measured_spread_beside_its_banded_total(self):
+        encode = "replay-rt/3989224/whole/encode_barriers"
+        now, base = {encode: 611_609, self.SPREAD_KEY: 25_890}, {encode: 611_609, self.SPREAD_KEY: 25_917}
+        self.assertEqual(results.play_band_lines(now, base, "10de:2c19"),
+                         ["replay-rt/3989224/whole/encode_barriers + submit_barriers 637499, base 637526 (-27, "
+                          "-0.004%), band 0.01% (63) either way; encode_barriers 611609, base 611609 (+0.000%); "
+                          "submit_barriers 25890, base 25917 (-0.104%), measured spread 25890 to 25917 on "
+                          "10de:2c19; each part band 0.1% either way"])
+        self.assertEqual(results.play_band_lines({self.SPREAD_KEY: 25_890}, {self.SPREAD_KEY: 25_917}, "10de:2c19"),
+                         [f"{self.SPREAD_KEY} 25890, base 25917 (-0.104%), band 0.1% either way, measured spread "
+                          "25890 to 25917 on 10de:2c19"])
+        # Another card shows none.
+        self.assertEqual(results.play_band_lines({self.SPREAD_KEY: 25_890}, {self.SPREAD_KEY: 25_917}, "10de:2204"),
+                         [f"{self.SPREAD_KEY} 25890, base 25917 (-0.104%), band 0.1% either way"])
+
     def test_the_round_shows_each_banded_play_count_beside_its_base_s(self):
         key = "replay-rt/s/whole/submissions"
         self.assertEqual(results.play_band_lines({key: 70_526, "replay-rt/s/whole/passes": 9}, {key: 70_525}),
@@ -623,6 +674,23 @@ class RuleTests(unittest.TestCase):
         self.assertEqual(results.outliers_to_retime(results.outlier_keys(times, bases)), {})
         self.assertEqual(self.problems(recs(metric={key: 40 for key in counts}), recs(metric={key: 9 for key in counts})),
                          [])
+
+    def test_two_queues_crossed_gaps_are_recorded_shown_on_the_leg_s_line_and_fail_nothing(self):
+        # A gap of the two-queue row's backlog whose placed GPU times cross (its next start before
+        # its last end) is counted apart in each part: recorded, shown on the leg's line, judged by
+        # nothing. A count of 1 over a base's 0 passes.
+        row = results.HARNESS_NEW + "two_queues/"
+        crossed = {f"{row}a_gap_crossed_count": 0, f"{row}wait_a_gap_crossed_count": 1}
+        for key in crossed:
+            self.assertTrue(key.startswith(results.PARKED_RECORDS), key)
+        self.assertEqual(self.problems(recs(metric=crossed), recs(metric={key: 0 for key in crossed})), [])
+        leg = dict(verdict="pass", device="Intel(R) Iris(R) Xe Graphics (RPL-P)", driver="Mesa", node="n",
+                   suites={"harness": dict(exit=0, run=0, passed=0)}, records=recs(metric=crossed),
+                   base={"harness": "0123456789abc"}, jobs=["m3-max-1"], problems=[], parked=[])
+        self.assertEqual(results.verdict_line("8086:a7a0", leg),
+                         "PASS 8086:a7a0  Intel(R) Iris(R) Xe Graphics (RPL-P) Mesa on n: "
+                         "harness exit 0; 2 records; base 0123456789; jobs m3-max-1; two_queues crossed gaps: "
+                         "a_gap_crossed_count 0, wait_a_gap_crossed_count 1")
 
     def test_two_queues_gaps_without_a_b_fail_as_any_harness_row_s_time(self):
         row = results.HARNESS_NEW + "two_queues/"

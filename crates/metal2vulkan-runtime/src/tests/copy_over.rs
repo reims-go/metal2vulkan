@@ -7,11 +7,14 @@
 //!   after a fill of the buffer takes the filled bytes, in the fill's command buffer or the next
 //!   one's; a blit's write to the texture is in the buffer for the host once the command buffer
 //!   completes.
+//! - Such textures' images are counted as each is made and, as each goes, by the copies it took:
+//!   three over one Shared buffer, copied 0, 5 and 11 times, fall one in each of the three counts.
 //! - Over a Managed buffer's device copy, where the device keeps one (and, on a device that keeps
 //!   none, through the two-copy view, `command::on_device::each_device_in_both_forms`), only at
 //!   Metal's Managed events: 100 command buffers using the texture copy it in once; a didModifyRange over part of
-//!   its range copies it again once, and one outside it not at all; a kernel that writes the
-//!   buffer owes one copy in the next submission, one that only reads it none; a texture written
+//!   its range copies it again once, and one outside it not at all, each copy in the commit's
+//!   copy-in (`Metrics::over_copies_captured`); a kernel that writes the buffer owes one copy in
+//!   the next submission, not the copy-in's, one that only reads it none; a texture written
 //!   and then read through its buffer by a blit shows the written texels; a synchronize of the
 //!   texture or of its buffer after a blit or a kernel wrote the texture puts its texels in the
 //!   consumer's bytes, in place and in an image of its own, the texture's leaving the host's
@@ -50,7 +53,7 @@
 //!     dispatch within a tenth of those of a command buffer that keeps none, the textures alive in
 //!     both, measured in an optimised build where the kernel offers the counter (Linux);
 //!   - a draw and a dispatch that each write two buffers, bind no texture and meet no texture
-//!     over a buffer cost, while one such texture lives over a block of its own, at most 348
+//!     over a buffer cost, while one such texture lives over a block of its own, at most 346
 //!     user-space instructions more than while none lives, the same draw and dispatch in both,
 //!     measured the same way on a device opened without the validation layer.
 //!
@@ -188,6 +191,11 @@ pub(crate) mod on_device {
         device.counters().metrics().over_copies
     }
 
+    /// Of [`copies`], those the commits' copy-ins made (`Metrics::over_copies_captured`).
+    fn captured(device: &Device) -> u64 {
+        device.counters().metrics().over_copies_captured
+    }
+
     fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
         let deadline = Instant::now() + Duration::from_secs(120);
         while !done() {
@@ -227,6 +235,11 @@ pub(crate) mod on_device {
                     after.over_copies - before.over_copies,
                     1,
                     "{name}: round {round}"
+                );
+                assert_eq!(
+                    after.over_copy_batches - before.over_copy_batches,
+                    1,
+                    "{name}: round {round}: one batch, between one pair of barriers"
                 );
                 // The copy's bytes, the texture's texels, count in both byte metrics.
                 let bytes = TEXELS as u64;
@@ -309,6 +322,71 @@ pub(crate) mod on_device {
         });
     }
 
+    /// The images of textures over a buffer in an image of their own are counted as each is made,
+    /// and as each goes, by the copies it took in its life (`Metrics::textures_copied_over_made`
+    /// and the three `textures_copied_over_gone_copied_` fields): three such textures over one
+    /// Shared buffer, copied in by 0, 5 and 11 command buffers that each blit it alone in their
+    /// submission, the host writing the buffer before each, count three made, and once all three
+    /// are dropped, one gone in each of the three counts (none or one copy, 2 to 10, over 10).
+    #[test]
+    fn every_device_counts_a_texture_over_a_buffer_by_its_copies_when_it_goes() {
+        each_device(Label::OverCopiedLife, |name, _, device| {
+            let pitch = pitch(&device);
+            let cpu = (device.take_block(MemoryClass::Shared, 1))
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            let buffer = (device.new_buffer(cpu.id, 0, LEN, Some(0)))
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            let counts = || {
+                let m = device.counters().metrics();
+                [
+                    m.textures_copied_over_made,
+                    m.textures_copied_over_gone_copied_at_most_once,
+                    m.textures_copied_over_gone_copied_2_to_10,
+                    m.textures_copied_over_gone_copied_over_10,
+                ]
+            };
+            let before = counts();
+            // A colour render target takes an index: each texture its own.
+            (device.grant_indices(IndexClass::Texture, 4096, 3)).expect("a grant");
+            let textures: Vec<Texture> = (4096..4099)
+                .map(|index| {
+                    let texture = (buffer.new_texture(&descriptor(), Some(index), 0, pitch))
+                        .unwrap_or_else(|e| panic!("{name}: {e}"));
+                    assert!(
+                        texture.copied_over().is_some(),
+                        "{name}: an image of its own"
+                    );
+                    texture
+                })
+                .collect();
+            let made = counts();
+            assert_eq!(made[0] - before[0], 3, "{name}: three made");
+            let scratch = plain(name, &device, &texels(0));
+            let queue = device.new_command_queue(4).expect("a queue");
+            let mut now: Vec<u8> = (0..LEN).map(|i| (i % 251) as u8).collect();
+            for (texture, runs) in textures.iter().zip([0, 5, 11]) {
+                for run_ in 0..runs {
+                    now.iter_mut().for_each(|byte| *byte = byte.wrapping_add(1));
+                    write(&buffer, &now);
+                    let before = copies(&device);
+                    run(name, &queue, |cb| blit(cb, texture, &scratch));
+                    assert_eq!(copies(&device) - before, 1, "{name}: run {run_}: one copy");
+                }
+            }
+            assert_eq!(counts(), made, "{name}: none gone while they live");
+            drop(textures);
+            let gone = |counts: [u64; 4]| [1, 2, 3].map(|at| counts[at] - before[at]);
+            wait_until("the three images gone", || gone(counts()) == [1, 1, 1]);
+            println!(
+                "over copied life: {name}: made {}, gone by copies {:?}",
+                counts()[0] - before[0],
+                gone(counts())
+            );
+            drop((scratch, buffer, queue));
+            (device.release_block(cpu)).unwrap_or_else(|e| panic!("{name}: {e}"));
+        });
+    }
+
     #[test]
     fn every_device_copies_a_texture_over_a_managed_buffer_at_its_events() {
         each_device_in_both_forms(Label::OverManaged, |name, _, device| {
@@ -346,18 +424,29 @@ pub(crate) mod on_device {
             // What the device copy holds.
             let mut side = bytes.clone();
             let texture = over(&buffer);
-            let used = |what: &str, expected: u64| {
-                let before = copies(&device);
+            // A use's copies, and of them the capture's.
+            let used = |what: &str, expected: u64, by_capture: u64| {
+                let (before, taken) = (copies(&device), captured(&device));
                 run(name, &queue, |cb| blit(cb, &texture, &scratch));
                 assert_eq!(copies(&device) - before, expected, "{name}: {what}");
+                assert_eq!(
+                    captured(&device) - taken,
+                    by_capture,
+                    "{name}: {what}: the capture's"
+                );
             };
 
-            // 100 command buffers with no event: one copy in.
-            let before = copies(&device);
+            // 100 command buffers with no event: one copy in, the first commit's capture's.
+            let (before, taken) = (copies(&device), captured(&device));
             for _ in 0..100 {
                 run(name, &queue, |cb| blit(cb, &texture, &scratch));
             }
             assert_eq!(copies(&device) - before, 1, "{name}: 100 uses");
+            assert_eq!(
+                captured(&device) - taken,
+                1,
+                "{name}: 100 uses: the capture's"
+            );
             assert!(
                 image(name, &scratch) == rows(&side, 0, pitch),
                 "{name}: first copy"
@@ -368,7 +457,7 @@ pub(crate) mod on_device {
             write(&buffer, &bytes);
             (buffer.did_modify_range(pitch, 16)).unwrap_or_else(|e| panic!("{name}: {e}"));
             side[pitch as usize..pitch as usize + 16].fill(0xEE);
-            used("a modify over the range", 1);
+            used("a modify over the range", 1, 1);
             assert!(
                 image(name, &scratch) == rows(&side, 0, pitch),
                 "{name}: modified"
@@ -377,7 +466,7 @@ pub(crate) mod on_device {
             write(&buffer, &bytes);
             (buffer.did_modify_range(LEN - 64, 64)).unwrap_or_else(|e| panic!("{name}: {e}"));
             side[LEN as usize - 64..].fill(0x11);
-            used("a modify outside the range", 0);
+            used("a modify outside the range", 0, 0);
 
             // A kernel that writes the buffer owes a copy; one that only reads it, none.
             let state = step(&device);
@@ -395,7 +484,7 @@ pub(crate) mod on_device {
                     .wrapping_add(1)
                     .to_le_bytes();
             }
-            used("a kernel's write", 1);
+            used("a kernel's write", 1, 0);
             assert!(
                 image(name, &scratch) == rows(&side, 0, pitch),
                 "{name}: kernel's write"
@@ -417,7 +506,7 @@ pub(crate) mod on_device {
                 });
             };
             read(name, &buffer);
-            used("a kernel's read", 0);
+            used("a kernel's read", 0, 0);
 
             // A texture written, then its buffer read by a blit: the written texels.
             let written = plain(name, &device, &texels(0x21));
@@ -1752,14 +1841,14 @@ entry:
 
     /// The most user-space instructions a draw or a dispatch that writes two buffers may retire
     /// while a texture over a buffer in an image of its own lives past what the same command
-    /// retires while none lives: the most measured, lavapipe's 316 for the dispatch (299 for the
-    /// draw) on Mesa 26.2.4, at 256-bit and at 128-bit vectors alike, plus a tenth, rounded up.
-    /// The work it holds is the runtime's own, the walk of the command's written slots and each
+    /// retires while none lives: lavapipe's 314 for the dispatch (310 for the draw) in the lavapipe
+    /// image (llvmpipe, LLVM 23.1.1, 128 bits, on an AMD Zen 4), measured at the runtime of
+    /// 3c13d71e93, plus a tenth, rounded up. The work it holds is the runtime's own, the walk of the command's written slots and each
     /// written span recorded for the segment (`over::Overs::after`): both arms make the same
     /// Vulkan calls, though a driver's own instructions on the encoding thread for them may differ
     /// between two arms that are alike (the RTX 5080 Laptop's two untracked dispatch arms under
     /// 615.71.09: 8,651 and 8,564), which the test allows as the untracked arms' spread.
-    const TRACKED_TWO_WRITES_INSTRUCTIONS: u64 = 348;
+    const TRACKED_TWO_WRITES_INSTRUCTIONS: u64 = 346;
 
     /// The user-space instructions a draw and a dispatch retire on the encoding thread, each
     /// writing two buffers ([`TWO_WRITES`]), binding no texture and meeting no texture over a

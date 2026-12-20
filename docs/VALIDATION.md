@@ -15,7 +15,7 @@ A valid SPIR-V module proves neither. Choose the smallest route that proves the 
 | A behavior-preserving translator change | The gate, and unchanged golden output hashes |
 | An intentional change of output | A synthetic regression test, the reviewed golden drift (and a `SEMANTICS_VERSION` bump), and the affected authored cases rerun on Metal and Vulkan |
 | A corpus-wide support or performance claim | A resumable indexed `corpus-triage` audit, with its completion, read and time summaries |
-| A runtime instruction budget (CPU instructions an encoder call retires) | `scripts/instruction-budgets` on Linux, an optimised build's figures, on lavapipe and on a card per vendor ("The instruction budgets" below) |
+| A runtime instruction budget (CPU instructions an encoder call retires) | `scripts/instruction-budgets` on Linux, an optimised build's figures, on lavapipe in the lavapipe image on an AMD Zen 4 and on a card per vendor ("The instruction budgets" below) |
 
 Validation lives in the unpublished crate `crates/metal2vulkan-validation`. Paths below are
 relative to it unless they start with `crates/`, `docs/` or `scripts/`. Each tool's `--help` lists
@@ -49,20 +49,47 @@ hang the host. So everything that opens a device is explicit, bounded and refusa
 | `--cfg m2v_cpu_icd` | Vulkan execution tests | a CPU ICD only (lavapipe) | Linux CI, with `LP_NUM_THREADS=1` |
 | `--cfg m2v_gpu` | Vulkan and Metal execution tests | a real GPU | explicitly, on a host with a GPU |
 | `--cfg m2v_gpu --cfg m2v_gpu_hazards` | the GPU hazards too | a real GPU | only to test that feature, by name |
-| `--cfg m2v_gpu --cfg m2v_shared_view` | `metal2vulkan-runtime`'s devices read their memory types as the refused device's | a real GPU | to test Shared memory's coherence, in its own target directory |
 
 `m2v_cpu_icd` and `m2v_gpu` are mutually exclusive; `m2v_gpu_hazards` adds to `m2v_gpu` and means
-nothing alone. So does `m2v_shared_view`: every device `metal2vulkan-runtime`'s tests make with no
-memory view of their own (`DeviceOptions`'s test-only `memory`) reads its memory types through
-`tests::command::on_device::cached_types_incoherent`, which takes `HOST_COHERENT` from every
-host-visible, host-coherent, host-cached type, as a Meteor Lake GPU under Mesa's Intel driver and
-i915 lists them. Shared storage then takes a cached type that is not coherent, so the unchanged
-device suite runs Shared memory's flushes and invalidates (the runtime README, "Shared memory's
-coherence") on a GPU whose memory is coherent in fact; Vulkan allows both calls on a coherent type.
-Lavapipe cannot run it: its one memory type also holds the parameter ring, which needs a coherent
-type. Under the view every card refuses every dma-buf import (`Limit::ImportCoherence`), and a
-card whose host-pointer query offers only its cached types refuses every pointer import too; run
-it with the import families filtered.
+nothing alone.
+
+Shared memory's coherence needs no cfg. Its flushes and invalidates (the runtime README, "Shared
+memory's coherence") run only on a device whose Shared type is cached and not coherent, which none
+of ours is, and a test run reaches them on a real GPU through devtools' driver shim
+`cached_types_incoherent_icd`
+(`crates/metal2vulkan-devtools/examples/cached_types_incoherent_icd.rs`, Linux alone): a driver
+for the loader that wraps the driver `M2V_SHIM_DRIVER` names and answers its memory properties
+queries with `HOST_COHERENT` taken from every host-visible, host-coherent, host-cached type, as a
+Meteor Lake GPU under Mesa's Intel driver and i915 lists them, every other entry point and object
+the driver's. Any test build takes it, a consumer's among them. Build it
+with `cargo build -p metal2vulkan-devtools --example cached_types_incoherent_icd`, write a
+manifest that names the built library,
+
+```json
+{"file_format_version": "1.0.1", "ICD": {"library_path": "/abs/target/debug/examples/libcached_types_incoherent_icd.so", "api_version": "1.3.0"}}
+```
+
+and run the tests with `VK_DRIVER_FILES` naming that manifest and `M2V_SHIM_DRIVER` naming the
+driver's library (the `library_path` of the driver's own manifest, such as
+`/usr/lib/libvulkan_intel.so`). Nothing in a published crate reads either variable. Every device
+the process makes through the loader then reads its types so, the floor's check among them: Shared
+storage takes a cached type that is not coherent, so the unchanged `--cfg m2v_gpu` suite runs the
+calls on a GPU whose memory is coherent in fact; Vulkan allows both calls on a coherent type.
+
+The view is on only in a job that runs the shim, and such a job proves it or fails. Before the
+suite, `vulkaninfo` under the job's variables shows no memory type that is both `HOST_CACHED` and
+`HOST_COHERENT`. After it, `tests::coherence`'s
+`every_device_flushes_and_invalidates_only_where_its_shared_type_is_not_coherent` prints
+`coherence state built` for the device, and flush and invalidate counts above 0 over the device's
+life. A run without the shim passes that test with the state never built, so only these two checks
+tell it from a run through the shim.
+
+The view changes only what the device answers: the memory stays coherent, so a run shows which
+flushes and invalidates are made and counted, never that a missed one loses bytes. Lavapipe cannot
+take it: its one memory type also holds the parameter ring, which needs a coherent type, so through
+the shim it is below the floor. Under the view every card refuses every dma-buf import
+(`Limit::ImportCoherence`), and a card whose host-pointer query offers only its cached types
+refuses every pointer import too.
 
 A Managed buffer's two copies need no cfg. Under `m2v_cpu_icd` and `m2v_gpu` alike, the device
 tests of `metal2vulkan-runtime` whose work a Managed buffer's form decides (those of
@@ -78,11 +105,15 @@ own. So lavapipe runs both forms. The tests of the GPU times that `tests::comman
 on the host clock, their placement by the completion seen, the pairings' period, the stage
 histograms and the empty command buffer) run the same way in the device's two forms of GPU times:
 each device in its own and, where its floor took a clock calibration extension, once more through
-the view without one (`DeviceOptions`'s test-only `without_calibration`;
+the view without one (`DeviceOptions`'s test-only `without`, the extensions the view leaves out;
 `tests::command::on_device::each_device_in_both_time_forms`), which places GPU times by its
 completions. No device the tests run on lacks clock calibration, so that view is the second form's
 only venue. Each device test prints the form it ran in: `M2V-TIMES <label> <device>: GPU times by
-<extension or completion pairings>: <n> calibrations, <n> completion pairings`.
+<extension or completion pairings>: <n> calibrations, <n> completion pairings`. The visibility
+result test of `tests::stencil_export` runs the same way in the two forms of a fragment function's
+`[[stencil]]` output: each device in its own and, where it lists `VK_EXT_shader_stencil_export`,
+once more through the view without it (`tests::command::on_device::each_device_and_without`), which
+draws the output by bits, so lavapipe runs both forms.
 
 The bound form of a compute function's buffer arguments (`DeviceProfile::binds_kernel_buffers`) has
 its evidence in the device tests on real cards whose query takes it, where each test prints the form
@@ -93,11 +124,11 @@ the 2 GiB and 15 bytes the query needs there (the harness on lavapipe: `bound_di
 
 **The instruction budgets** are optimised-build figures. The runtime's device tests that hold a
 count of CPU instructions to a bar (the twelve-slot dispatch, the dispatch after its own
-`setBytes`, the stage-in region, the patch draw, the stream-shaped draw, the three
-texture-over-buffer tests and the three lock-budget tests; `scripts/instruction-budgets` lists
-them) measure only where `debug_assertions` is off, decided when the test compiles
-(`crates/metal2vulkan-runtime/src/tests/budget.rs`). An unoptimised build counts other code: on
-lavapipe a dispatch of twelve slots retired about 74 000 or 82 000 instructions unoptimised, as
+`setBytes`, the stage-in region, the patch draw, the stream-shaped draw, a segment's encoding,
+the three texture-over-buffer tests and the three lock-budget tests;
+`scripts/instruction-budgets` lists them) measure only where `debug_assertions` is off, decided
+when the test compiles (`crates/metal2vulkan-runtime/src/tests/budget.rs`). An unoptimised build
+counts other code: on lavapipe a dispatch of twelve slots retired about 74 000 or 82 000 instructions unoptimised, as
 the serde version in the lock moved, and about 3 150 optimised with either. So in an unoptimised build each
 such test prints `INSTRUCTIONS-NOT-MEASURED <device>: unoptimised build` and passes, and the debug
 suites measure none of them; a refused counter prints the same word with the refusal.
@@ -106,13 +137,37 @@ suites measure none of them; a refused counter prints the same word with the ref
 `INSTRUCTIONS-MEASURED <test> <device>: optimised build` and none printed
 `INSTRUCTIONS-NOT-MEASURED` or `SKIPPED`. Its last line is `INSTRUCTIONS-GATE PASS: ...` or
 `INSTRUCTIONS-GATE FAIL: ...`. The counters are Linux's (`perf_event_open`), so it runs on Linux
-alone: on lavapipe under `--cfg m2v_cpu_icd`, and on a Linux card under `--cfg m2v_gpu` with the
-node's `M2V_LOCK_EVENT` named for the lock tests. macOS and Windows offer no counters, and their
-legs measure none of the budgets. CI's device tests run an unoptimised build, so they print
+alone: on lavapipe under `--cfg m2v_cpu_icd`, in the lavapipe image, and on a Linux card under
+`--cfg m2v_gpu` with the node's `M2V_LOCK_EVENT` named for the lock tests. On lavapipe a count
+holds lavapipe's code, the Vulkan loader's and the validation layer's beside the runtime's, so a
+host's own packages would move it, and code that glibc chooses by the CPU. So lavapipe's bars are
+counts in the lavapipe image, of the packages its pin names (`scripts/lavapipe-image/pin`), in
+the environment `lavapipe-image budgets` sets and prints (one llvmpipe thread, 128-bit vectors,
+and glibc's string functions held to their forms without AVX-512 and to fixed thresholds through
+`GLIBC_TUNABLES`), on an AMD Zen 4 CPU. In that environment the counts on another CPU family are
+not shown to match: an Intel Core Ultra 9 275HX read a commit's capture of 16 Managed buffers
+about 230 instructions above an AMD Ryzen 7 8745H, but that test's count moves by about 285
+between builds on one Zen 4. So `budgets` runs on an AMD Zen 4 alone, and refuses another CPU
+(`lavapipe-image budgets-cpu` says which it is), until a run on two CPU families at one commit
+shows every count agreeing. The gate runs there, over an archive of a release build made on the
+host:
+
+```sh
+RUSTFLAGS='--cfg m2v_cpu_icd' CARGO_TARGET_DIR=target/cpuicd cargo nextest archive --release \
+  -p metal2vulkan-runtime --all-features --archive-file target/cpuicd/budgets.tar.zst
+scripts/lavapipe-image/lavapipe-image ensure
+scripts/lavapipe-image/lavapipe-image budgets target/cpuicd/budgets.tar.zst
+```
+
+The container runtime's default seccomp profile refuses `perf_event_open` to a container without
+`CAP_PERFMON`, so `budgets` adds that capability to its container, and nothing more; the command
+runs as the user, so the host's `perf_event_paranoid`, at 2 or below, decides what it may count
+(`scripts/lavapipe-image/lavapipe-image`). macOS and Windows offer no counters, and their legs
+measure none of the budgets. CI's device tests run an unoptimised build, so they print
 `INSTRUCTIONS-NOT-MEASURED <device>: unoptimised build` for every instruction budget and hold none
 of them. The budgets are held by `scripts/instruction-budgets` in the lab's checks of each commit
-that lands on `development`: on lavapipe, and on each Linux GPU in the round (the matrix's
-`budgets` suite).
+that lands on `development`: on lavapipe in the image on an AMD Zen 4, and on each Linux GPU in
+the round (the matrix's `budgets` suite).
 
 Lint the gated code without running it, in its own target directory:
 
@@ -133,7 +188,10 @@ one version on every device (1.4.363.0), through one test helper (`src/tests/val
 product holds none of it: the helper enables the layer for its own test process with the loader's
 and the layer's own variables (`VK_INSTANCE_LAYERS`, and `VK_KHRONOS_VALIDATION_REPORT_FLAGS`
 `error,warn`, `VK_KHRONOS_VALIDATION_DEBUG_ACTION` `VK_DBG_LAYER_ACTION_LOG_MSG` and
-`VK_KHRONOS_VALIDATION_LOG_FILENAME`, one log file per process). Every device of the cfg's kind
+`VK_KHRONOS_VALIDATION_LOG_FILENAME`, one log file per process). In an unoptimised build it turns
+on the layer's synchronization validation too (`VK_KHRONOS_VALIDATION_VALIDATE_SYNC` `true`); an
+optimised build is the instruction budgets' (above), whose counts take in the layer's code and
+whose bars were set without it. Every device of the cfg's kind
 an instance lists must name an active validation tool (`vkGetPhysicalDeviceToolProperties`), or
 the test fails: the loader ignores a layer it cannot find, so a run without the layer fails rather
 than passes. Once the instance is gone, the helper reads the log: any error or warning fails the
@@ -191,8 +249,11 @@ CARGO_TARGET_DIR=target/gpuhazards RUSTFLAGS='--cfg m2v_gpu --cfg m2v_gpu_hazard
   by default; `--gpu-wait-timeout SECONDS` raises it for one command). A test fails if an
   unbounded wait appears elsewhere.
 - **The hang tripwire.** When a wait times out, or a submission ends with a device fault, the
-  process writes `~/.cache/m2v-gpu/hang` (JSON: what ran, on what, when), frees nothing and exits
-  with status 86. While the file exists every GPU open is refused; a CPU device never checks it.
+  process writes `~/.local/state/m2v-gpu/hang` (`$XDG_STATE_HOME/m2v-gpu/hang` where that is an
+  absolute path; JSON: what ran, on what, when), frees nothing and exits with status 86. While the
+  file exists every GPU open is refused, as it is while one exists at `~/.cache/m2v-gpu/hang` or
+  `/tmp/m2v-gpu.hang`, its older locations; a CPU device never checks it.
+  `scripts/rerecord-venue` and `scripts/device-lane/device-lane` read the same three paths.
 - **If a hang is suspected** (the tripwire, a device-lost, a display blink, an unresponsive UI):
   stop launching GPU work; read the tripwire; check for other GPU users on the host
   (`pgrep -fl '[c]argo'`), since another workload may fault the GPU on purpose; check the system
@@ -329,9 +390,11 @@ per leg. A line that opens with `M2V-MATRIX ` and is not a record (a key with a 
 `/`) fails its leg, as a key recorded twice does. The runtime's device tests print under the labels
 of one table (`crates/metal2vulkan-runtime/src/tests/labels.rs`): each name is lower-case letters,
 digits and `_`, each row is named by one test, and a both-forms test's second run, through the
-two-copy view, prints under its label with `_two_copies` after it, and a both-time-forms test's,
-through the view without clock calibration, with `_uncalibrated`; the table's own tests fail
-where two tests could print one key, and a test that runs one label twice on a device fails.
+two-copy view, prints under its label with `_two_copies` after it, a both-time-forms test's,
+through the view without clock calibration, with `_uncalibrated`, and a stencil export test's,
+through the view without `VK_EXT_shader_stencil_export`, with `_without_stencil_export`; the
+table's own tests fail where two tests could print one key, and a test that runs one label twice
+on a device fails.
 
 Each suite of a leg is judged against its base: the same suite's records at the nearest first-parent
 ancestor of this commit, among the last 20 commits whose records the round keeps, that holds the
@@ -350,7 +413,7 @@ that verdict in its commit's record. A round whose harness times go unjudged whe
 
 | Kind | What it counts | Fails when |
 |---|---|---|
-| `metric` | A deterministic count per frame or per command buffer: submissions, passes, barriers, bytes copied, pipelines created; the replay player's totals of a play (`replay-rt/STREAM/RANGE/NAME`, [REPLAY-STREAM.md](REPLAY-STREAM.md) section 10), each one two plays of one stream at one commit on one card gave alike, printed only by a play that finished its range and skipped nothing; the harness's idle rows' counts (`harness-new/idle_frees/...`, `harness-new/idle_frees_under_commits/...`): their frees, those passed over and those of the quiet second; a harness set's first-use count (`harness-new/<set>/first_use_waits`): how many first uses of a pipeline waited while it was made, over the set's workloads; and the slow-reuse row's counts (`harness-new/slow_reuse/...`): its long Private allocations made, its idle allocations freed and its Private allocations made again within a second of a free | It is larger than the base's; a replay total, an idle row's count or a set's first-use count, when it differs from the base's either way, or when the base has it and the leg does not (`EQUAL_METRICS`); a slow-reuse count, when it is not 3 made, 0 freed and 0 made again on any card, base or none, or when the base has it and the leg does not (`SLOW_REUSE`); but a play's `submissions` and `submit_barriers`, the barriers the runtime's submit thread records as it sends one, each only when it differs from the base's by more than 0.1% either way, or when the base has it and the leg does not (`PLAY_BANDED`): the runtime groups command buffers into submissions by the room its queue has, which completions give, so two plays of one stream at one commit on one card differ by a few (70,525 and 70,526 submissions on the RTX 5080), and the round shows each beside its base's (`play_band_lines`); and a play's barriers recorded at the program's calls (`encode_barriers`) with its `submit_barriers`, when their sum differs from the base's sum by more than 0.01% either way in whole barriers (71 of 710,878; any where the base's sum is below 10,000), or when `encode_barriers` differs from the base's by more than 0.1% either way (`PLAY_SUM`, `PLAY_SUM_BAND`): one barrier can be counted in either part by timing, and five sites of the submit thread record their barriers once for all that a submission carries (the moves home of the textures its uploads keep, its last upload's end, `order_fills`, the sides of the copies of textures over a buffer, the hand-overs of memory another API shares), so the sum follows the grouping too (710,878 and 710,871 on one stream at one commit on the RTX 5080); a change that moves a play's barriers by less than the band passes, and the round shows the sum with its delta from the base's sum, in barriers and percent, and its band, passing or not, and both parts beside the base's; a failed sum's line names the five sites (`SUM_SITES`); where the base has no `submit_barriers`, `encode_barriers` is held exact |
+| `metric` | A deterministic count per frame or per command buffer: submissions, passes, barriers, bytes copied, pipelines created; the replay player's totals of a play (`replay-rt/STREAM/RANGE/NAME`, [REPLAY-STREAM.md](REPLAY-STREAM.md) section 10), each one two plays of one stream at one commit on one card gave alike, printed only by a play that finished its range and skipped nothing; the harness's idle rows' counts (`harness-new/idle_frees/...`, `harness-new/idle_frees_under_commits/...`): their frees, those passed over and those of the quiet second; a harness set's first-use count (`harness-new/<set>/first_use_waits`): how many first uses of a pipeline waited while it was made, over the set's workloads; and the slow-reuse row's counts (`harness-new/slow_reuse/...`): its long Private allocations made, its idle allocations freed and its Private allocations made again within a second of a free | It is larger than the base's; a replay total, an idle row's count or a set's first-use count, when it differs from the base's either way, or when the base has it and the leg does not (`EQUAL_METRICS`); a slow-reuse count, when it is not 3 made, 0 freed and 0 made again on any card, base or none, or when the base has it and the leg does not (`SLOW_REUSE`); but a play's `submissions` and `submit_barriers`, the barriers the runtime's submit thread records as it sends one, each only when it differs from the base's by more than 0.1% either way, or when the base has it and the leg does not (`PLAY_BANDED`): the runtime groups command buffers into submissions by the room its queue has, which completions give, and a group about to go takes each command buffer already committed and ready behind it, which the host's thread timing decides, so two plays of one stream at one commit on one card differ by a few (70,525 and 70,526 submissions on the RTX 5080), and the round shows each beside its base's (`play_band_lines`); where a card's measured run-to-run spread of one stream's total is recorded (`PLAY_SPREADS`: the RTX 5080's `submit_barriers` of stream 3989224, 25,890 to 25,917 over six pins, 27 of it between two commits with the runtime and the replay player byte-identical), a value and a base both within that spread pass, and outside it the 0.1% band holds, and the round shows the spread beside the total; and a play's barriers recorded at the program's calls (`encode_barriers`) with its `submit_barriers`, when their sum differs from the base's sum by more than 0.01% either way in whole barriers (71 of 710,878; any where the base's sum is below 10,000), or when `encode_barriers` differs from the base's by more than 0.1% either way (`PLAY_SUM`, `PLAY_SUM_BAND`): one barrier can be counted in either part by timing, and five sites of the submit thread record their barriers once for all that a submission carries (the moves home of the textures its uploads keep, its last upload's end, `order_fills`, the sides of the copies of textures over a buffer, the hand-overs of memory another API shares), so the sum follows the grouping too (710,878 and 710,871 on one stream at one commit on the RTX 5080); a change that moves a play's barriers by less than the band passes, and the round shows the sum with its delta from the base's sum, in barriers and percent, and its band, passing or not, and both parts beside the base's; a failed sum's line names the five sites (`SUM_SITES`); where the base has no `submit_barriers`, `encode_barriers` is held exact |
 | `instructions` | User-space CPU instructions per draw or per dispatch, and per harness run, the p50 over the row's timed runs: the whole process's (`harness-<runtime>/<row>/per_run`), and where the runtime names its threads, theirs with the harness's thread (`.../own_per_run`) and the rest, a driver's own threads (`.../others_per_run`) | It is more than 1% over the base's; the harness's counts are judged by the instructions gate instead (below) |
 | `gauge` | Live objects of one resource kind, the key ending in the point it was read at: `@100` and `@200` (loop iterations: the harness's 100th and 200th runs, its churn rows' 100th and 200th iterations (`harness-RUNTIME/churn_all_day/KIND`, `harness-RUNTIME/churn_rest/KIND`, each iteration making and releasing every kind of its group, read once the device settled and went quiet, its idle memory freed and no free of its memory in flight, with what it holds back for later among them: memory given back and not yet freed, command buffers committed and not yet scheduled, the releases behind such a one, released textures over a Managed buffer whose images wait for their copy back), and a play's frames 100 and 200, where a play's record is the runtime's objects of a kind the program makes one at a time past the play's own, `replay-rt/STREAM/KIND_excess`, [REPLAY-STREAM.md](REPLAY-STREAM.md) section 10), `@busy1` and `@busy2` (the churn rows' busy reads, read once the device settled with no quiet wait: the first after the first iteration past 1,280 of the device's events since their quiet read after the 200th, the runtime's 1,024 idle events and a margin of 256; the second as many iterations past the first, or after the 1,200th where that is later; they read the pool's allocations in use, `allocations_in_use`, and the parameter ring's blocks, `ring_blocks`, and leave out the pool's `blocks`, which an idle allocation's free moves at a time no read fixes and which, read with no wait, count memory waiting for the block-maker thread), `@drop` (after the device dropped) | `@drop` is not 0, or `@200` differs from `@100`, or `@busy2` from `@busy1` (`FLAT_PAIRS`); for the memory pool's `blocks` (`POOL_GAUGES`), which frees allocations an earlier workload left idle once 250 ms and 1,024 of the device's events have passed since each went idle, only the second read over the first |
 | `time` | A duration in microseconds: what a program waits on in a harness workload's run, timed on the host: for the frame rows (`frame`, `frame_5cb`), their throughput, two runs in flight, from one run's last completed handler to the next's, and their latency from idle as rows of their own (`<row>_from_idle`), one run in flight, from its first commit to its last completed handler; for another workload that times its command buffers, its last command buffer's commit-to-complete time (the others' lateness is a column of the harness's table and no record), else the host wall time a run adds (a run's GPU time is a record of its own, `harness-gpu-<runtime>/<row>`, parked here) | Only as a cross-GPU outlier: its ratio to the base's is more than 1.25 times the median of that ratio over at least 3 GPUs. A leg with such an outlier of a harness row's time has those rows re-timed after every leg's harness is in (`harness-retime`, one job that holds its node alone): its base's carried release harness and its own, alternated, base first, in two processes of each (`RETIME_PAIRS`), each process on a fresh driver cache and store and each row behind the workloads its first pass ran before it (`ALONE_BASE_KEEP`, `ALONE_KEEP`). The stored base only flags the row; its verdict is that pair alone (`time_outliers`, `pair_line`): it fails the leg where the lowest of the tip's processes over the lowest of the base's is more than 1.25 times the first pass's median and more than 1.25 times its own base, and passes otherwise. A pair past 1.25 times a median below 1 (the row got faster on the other GPUs) and within 1.25 times its own base passes, and its line notes that cross-card spread: the GPUs' median and this card's pair. A failing pair is not yet a regression (`PAIR_CONFIRM`): one more job that holds the card's node alone alternates the two builds as the re-time does, in four processes of each, and a report of the regression quotes both. A pair that lacks a process on either side fails, and so does a row whose base's harness the carry does not hold (`base harness not carried: no like-for-like`). A first-pass outlier past the 8 harness rows furthest out (`RETIME_ROWS`), and one that is no harness row's time, which the re-time does not time, are not re-timed: the one pass decides them, and they fail the leg (`NOT_RETIMED`). The row keeps its first pass's reading, and the pair is stored beside it (`fold_retime`) |
@@ -419,7 +482,12 @@ of the commits: a gap that a run of the other queue's falls in, at least in part
 two levels, so its percentiles (`harness-new/two_queues/a_gap_with_b_p50` and `_p90`,
 `wait_a_gap_with_b_p50` and `_p90`) move between processes on unchanged code, and each part's
 counts of gaps with such a run and without (`..._count`) follow timing; a gap with none
-(`a_gap_no_b_p50` and its kin) is a time judged as any harness row's. A
+(`a_gap_no_b_p50` and its kin) is a time judged as any harness row's. Each part also counts the
+gaps whose placed GPU times cross, the next start before the last end, which it times in neither
+kind (`a_gap_crossed_count`, `wait_a_gap_crossed_count`): the count follows how the card's clock
+reads move the runtime's pairing of its GPU clock with the host's, so it is recorded only, as a
+driver's threads' instruction counts are, and each leg's line in the round shows it
+(`TWO_QUEUE_CROSSED`). A
 parked gauge's change between `@100` and `@200`, a parked count's change against the base, or a
 parked time's cross-GPU outlier, is named on the leg's line and fails no leg, and a parked time's
 outlier is never timed once more; a parked gauge's `@drop` still fails.
@@ -806,9 +874,7 @@ cargo run -p metal2vulkan-validation --release --bin corpus-vulkan -- \
   function other than `Always` and `Never` on a face, which the output decides as its reference
   (`Gap::Draw` of `StencilOutput`): such a case records `not_enabled` there, naming the extension
   and the face, read from its function's live outputs and its depth-stencil state once the state is
-  made (`DrawDepthStencil::stencil_reference_face`). The case schema expresses no visibility
-  result mode, and neither executor sets one, so the runtime's other refusal of such a draw,
-  inside a `Counting` segment, meets none. Its device
+  made (`DrawDepthStencil::stencil_reference_face`). Its device
   worker enables the
   validation layer through the loader's and the layer's variables, and any message the layer logs
   fails the row. The pipeline state's make is held to 500 MiB of peak live allocations and 20 s.

@@ -28,7 +28,7 @@
 
 use super::{BlitCommandEncoder, BlitOption, BufferLayout, Side, Span, TexturePlace};
 use crate::buffer::{Buffer, BufferObject};
-use crate::counters::Metric;
+use crate::counters::{home_moves, Metric};
 use crate::error::{Error, Gap, Refusal, TextureBytesCause};
 use crate::hazard::Access;
 use crate::over::Reached;
@@ -377,7 +377,8 @@ impl BlitCommandEncoder {
                     | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS;
                 let access = vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ
                     | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE;
-                let layout = vk::ImageLayout::ATTACHMENT_OPTIMAL;
+                // The attachment layout, or the general one, home, under unified image layouts.
+                let layout = core.home(vk::ImageLayout::ATTACHMENT_OPTIMAL);
                 let [away, back] = texture.moved(&samples.placed, layout, (stage, access));
                 let (away, back) = ([away], [back]);
                 // The draw's writes visible to every later command through any resource that
@@ -477,6 +478,7 @@ impl BlitCommandEncoder {
                 }
                 building.count(Metric::BlitBarriers);
                 building.count(Metric::BlitBarriers);
+                building.count_by(Metric::HomeMoves, home_moves(&away) + home_moves(&back));
             }
         }
         building.count(Metric::SampleCopies);

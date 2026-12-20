@@ -416,13 +416,15 @@ pub enum PrecisionNote {
     /// can carry its difference to any later value.
     DeviceDenormals,
     /// A pixel-coordinate sampler's coordinate reaches the device's normalized sampler divided by
-    /// the texture's level-0 size in the shader, and the device's sampler reads its texels from
-    /// that coordinate in its own arithmetic: the position it reads, `(x / N) N` in the device's
-    /// rounding and its sub-texel precision, lies within a few units in the last place of the
-    /// coordinate `x` as given, where Metal's sampler reads `x` itself on its own sub-texel grid. So
-    /// a linear sample or a gather reads Metal's texels and weights but where `x` lies that close
-    /// to the edge of a texel pair, a gather's 2x2 block or one of the sub-texel steps of the
-    /// filter's weight, where it may read the neighbouring pair, block or step. Recorded on every
+    /// the texture's level-0 size in the shader (through a runtime sampler slot, a texture slot's
+    /// coordinate times the size's reciprocal, `1 / N` made once per slot pair), and the device's
+    /// sampler reads its texels from that coordinate in its own arithmetic: the position it reads,
+    /// `(x / N) N` or `(x · (1 / N)) N` in the device's rounding and its sub-texel precision, lies
+    /// within a few units in the last place of the coordinate `x` as given, where Metal's sampler
+    /// reads `x` itself on its own sub-texel grid. So a linear sample or a gather reads Metal's
+    /// texels and weights but where `x` lies that close to the edge of a texel pair, a gather's 2x2
+    /// block or one of the sub-texel steps of the filter's weight, where it may read the
+    /// neighbouring pair, block or step. Recorded on every
     /// device where no other form takes the coordinate: a linear sample or a gather through a
     /// constexpr pixel sampler (whose device sampler the consumer makes normalized), a level
     /// query, and every linear sample, gather and comparison through a runtime
@@ -669,21 +671,12 @@ pub enum PrecisionNote {
     /// `-x`, `-y` and `+z` faces as Metal mirrors them. Not reproduced: the level is the device's
     /// logarithm of the footprint, where Metal's piecewise-linear one minifies only past a
     /// footprint of `1 + 3/2048` and blends levels in 256ths, and the device filters an
-    /// anisotropic footprint by its own rule (its taps and weights). The major axis is Metal's,
-    /// `x` over `y` over `z` at equal magnitudes (measured on Apple M4), its ties broken in the
-    /// direction handed to the device. A level near a filter or level boundary can therefore
+    /// anisotropic footprint by its own rule (its taps and weights). The major axis is the one
+    /// Vulkan recommends, `z` over `y` over `x` at equal magnitudes, where Metal's is `x` over `y`
+    /// over `z` (measured on Apple M4): at a tie the face is the device's
+    /// ([`PrecisionNote::DeviceSampling`]). A level near a filter or level boundary can therefore
     /// select another level or filter than Metal's. A runtime or argument buffer's sampler takes
     /// the form its word's anisotropy states.
-    ///
-    /// Also recorded for every cube access whose level comes from the fragment's derivatives (an
-    /// implicit-level sample, one whose gradients a switch-at-use hoisted, or an LOD query): its
-    /// level is the device's, of the direction handed to it, and Metal's rule there is not
-    /// measured. A tie so broken scales a component by at most `1 - 2^-23`, which moves a face
-    /// coordinate by at most `2^-24` of the face, a derivative the device takes between two lanes
-    /// by at most `2^-23` (`2^-9` texels on Metal's largest face, 16,384, so the level by at most
-    /// `log2(1 + 2^-9)`, about 0.003, where the footprint is at least a texel), and a hoisted
-    /// gradient's projection by at most `2^-24` of the major component's relative change: within
-    /// Vulkan's own level-of-detail approximation, but able to cross a level or filter boundary.
     CubeGradientFootprint,
     /// The module reads, gathers, or samples a texture with a `half` result, which is the device's
     /// `f32` texel rounded to nearest even (`narrow::round_texel`) on every device, where Metal
@@ -884,20 +877,36 @@ pub enum PrecisionNote {
     /// packing, which rounds a normalized tie half up and takes the sRGB code whose decoded value
     /// is nearest.
     ///
-    /// Also (the runtime records it): a render pass stores an `RGB8_444_2P` attachment, by a store
-    /// action other than `DontCare`, into its two planes. The pass holds the texture's values as
-    /// `half`s, as Metal's tile does (an M3 Max, macOS 27.0.1: a pass cleared to 0.5 that blends
-    /// `2^-13`, a quarter of a `half`'s unit there, 256 times stores what 0.5 stores), each the
-    /// device's rounding of the `float` written there (the clear colour, the function's output, a
-    /// blend's sum, a loaded texel; `metal::format::FormatEmulation::YCbCrRendered`), which
-    /// Vulkan leaves to the device, where Metal rounds to nearest even. The pass's end converts
-    /// each channel, clamped to `[0, 1]`, to its 8-bit code, either code nearest the `half`'s
-    /// product, where Metal re-encodes the texels into the planes by its own rule
-    /// (`metal::format::ycbcr_renders`), the `half`'s product rounded to nearest: of the 255
-    /// `float` ties of a channel it stores the higher code at 128, each but 0.5 off its tie once
-    /// rounded to `half`, and 0.5, the one tie among the `half`s, as 128. A device whose rounding
-    /// to `half` is not to nearest even, whose conversion to the code is not to nearest, or that
-    /// stores 127 at 0.5 (an RTX 3090, NVIDIA 620.70.06), may store a code one apart from Metal's.
+    /// Also (the runtime records it): a render pass stores an `RGB8_444_2P` or `RGB8_420_2P`
+    /// attachment, by a store action other than `DontCare`, into its two planes. The pass holds
+    /// the texture's values as `half`s, as Metal's tile holds an `RGB8_444_2P` pass's (an M3 Max,
+    /// macOS 27.0.1: a pass cleared to 0.5 that blends `2^-13`, a quarter of a `half`'s unit
+    /// there, 256 times stores what 0.5 stores; `metal::format::FormatEmulation::YCbCrRendered`).
+    /// The clear colour, the function's output and a loaded texel are each rounded to the
+    /// nearest-even `half` before the device's conversion, which is then exact, as Metal's tile
+    /// holds them; a blend's result is the device's: its fixed-function blending rounds the result
+    /// into the `half` by its own rounding, which Vulkan leaves to the device, where Metal rounds
+    /// to nearest even. The pass's end converts each channel, clamped to `[0, 1]`,
+    /// to its 8-bit code, either code nearest the value, where Metal re-encodes the texels into
+    /// the planes by its own rule (`metal::format::ycbcr_renders`), the value rounded to nearest:
+    /// of the 255 `float` ties of a channel it stores the higher code at 128, each but 0.5 off
+    /// its tie once rounded to `half`, and 0.5, the one tie among the `half`s, as 128. An
+    /// `RGB8_420_2P` chroma code is Metal's own rule, worked in the store's draw on every device:
+    /// each of its 2 x 2 group's four channels, clamped, rounded to its code, and the four codes'
+    /// sum rounded half up (an M3 Max, macOS 27.0.1: the conformance case
+    /// `ycbcr-plane-targets-420-sweep`), so the device converts an exact code; what stays the
+    /// device's there is a blended texel's `half`. A device whose blending rounds its result into
+    /// the `half` otherwise than to nearest even, whose conversion to the code is not to nearest,
+    /// or that stores 127 at 0.5 (an RTX 3090, NVIDIA 620.70.06), may store a code one apart from
+    /// Metal's.
+    ///
+    /// Also (the runtime records it): a render pass stores a `YCBCR8_420_2P`, `YCBCR8_444_2P` or
+    /// `YCBCR10_420_2P` attachment, by a store action other than `DontCare`, into its two planes.
+    /// The store's kernel works each texel's codes by Metal's rule in integers
+    /// ([`OwnKernel::YCbCrStore`](crate::pipeline::OwnKernel::YCbCrStore)) and writes each to its
+    /// plane's normalized storage view as a `float`, the code over its format's largest code. The
+    /// code the plane stores is the device's rounding of that value to the plane's code, which
+    /// Vulkan lets be either code nearest the value times the largest code.
     ///
     /// Validation derives no tolerance and no explanation from it: a difference stays a
     /// mismatch for review.
@@ -1178,6 +1187,22 @@ pub enum PrecisionNote {
     /// clamp-to-zero axis then reads texel 0 just outside the level, measured on an Apple M3 Max
     /// on `R32Float`).
     ///
+    /// A cube's face is the device's: the module hands it the direction as given, and Metal's own
+    /// choices (measured on an Apple M4 under macOS 27.0.1, `rgba32_float` cubes of 8x8 and 5x5
+    /// faces, nearest samples) are not reproduced. Where two or three components share the largest
+    /// magnitude, Vulkan's "Cube Map Face Selection" leaves the face to the device and recommends
+    /// `z` over `y` over `x`; Metal takes `x` over `y` over `z`. A device that follows the
+    /// recommendation reads the edge texel of the neighbouring face there: authored case
+    /// `914ba505`'s lane 239, `(-1, -0.885, -1)`, read the `-z` face on five Vulkan devices where
+    /// Metal reads `-x`. Metal reads a subnormal component as zero when it selects the face, and a
+    /// direction whose every component is zero or subnormal at face `+x`'s texel `(0, 0)`, where
+    /// Vulkan's face coordinates divide zero by zero; it reads a face coordinate as zero where its
+    /// component is below `2^-125` or the major magnitude above `2^126`. Near the top of the range
+    /// devices misread a direction (the probe `wrg_cube_ties`): RADV (Radeon 780M) read
+    /// `(2^126, 2^125, 0)` at the face's centre, where Metal reads `t = 1/4`, and ANV (Iris Xe) and
+    /// NVIDIA (RTX 5080 Laptop GPU) read face `+z` along every direction whose major magnitude is
+    /// `2^127` or more. A direction with an infinite or NaN component is the device's to read too.
+    ///
     /// The recorded bound, measured against an Apple M4 on 2D textures of one level (the deviation
     /// probe: 4,096 coordinates per case, a third near the 1/256 grid, under clamp to edge, repeat,
     /// mirrored repeat and clamp to zero, in `R8Unorm`, `RG8Unorm`, `RGBA8Unorm`, `BGRA8Unorm`,
@@ -1220,7 +1245,12 @@ pub enum PrecisionNote {
     /// (`half` `fmod(-2, 0.5)` is `-0`, where Metal answers `+0`); and `pow`, `powr` and `atan2`
     /// C99's special values around the device's instruction, decided by the device's
     /// comparisons, so `pow(x, 1)` is the device's `Pow` (Metal answers `x`) and an `f32`
-    /// denormal operand reads as the device reads it.
+    /// denormal operand reads as the device reads it. `pow`, `fast::pow`, `powr` and `fast::powr` of
+    /// a constant integer exponent from 2 to 16 are a chain of the device's products, each
+    /// correctly rounded (a `half` one's in `float`, rounded once to `half`), and keep this note:
+    /// Metal's precise `float` `pow` and `powr` are its own routine within MSL's 16 ulp, one ulp
+    /// above the chain at some operands, where its fast `float` forms and its `half` ones answer the
+    /// products.
     /// **Recorded bound:** Vulkan's precision table for the instruction, where Metal promises 4 to
     /// 6 ulp precise and its fast-math table fast (MSL Tables 8.1, 8.2): `Exp2` and `Exp` 3 + 2·|x|
     /// ulp; `Log2` and `Log` 3 ulp outside `[0.5, 2]` and `2^-21` absolute inside; `Pow` inherited
@@ -1546,7 +1576,7 @@ pub enum PrecisionNote {
     /// through its twelve-bit table: a decode answers its step `k / 4095` nearest the transfer, an
     /// encode the byte of that table's step. Also: a write of an 8-bit sRGB storage texture held
     /// through its UNORM alias (`StorageImageClass::SrgbEncode`, Vulkan having no sRGB storage
-    /// view), at a slot or held by an argument buffer, encodes by `unorm4x8_srgb`'s pack.
+    /// view), at a slot, encodes by `unorm4x8_srgb`'s pack.
     /// Recorded on every device. **Recorded bound:**
     /// Vulkan bounds the instructions by their definition (`round(clamp(c) * scale)` and
     /// `c / scale`): a packed code within one of Metal's, apart only where `clamp(c) * scale` lies
@@ -1713,8 +1743,10 @@ pub enum PrecisionNote {
     /// Under the identity domains it reads the attachment's texture at its own pixel instead
     /// ([`PushField::FetchedColor`](crate::pipeline::PushField::FetchedColor)), and the
     /// consumer orders each fetching draw after the earlier draws of its pass by a barrier between
-    /// them. Vulkan orders nothing between the overlapping fragments of one draw, where Metal
-    /// orders them in primitive order: a fetch may read the texel from before its draw, so
+    /// them. A consumer can order the input attachment reads of overlapping primitives within
+    /// a draw with rasterization-order colour attachment access. The note remains because the
+    /// draw may still take the texture path. A fetch without that ordering may read the texel
+    /// from before its draw, so
     /// overlapping read-modify-writes of one draw may leave one application. Exact for a draw
     /// whose primitives do not overlap at a pixel (one fullscreen triangle, a rectangle of two
     /// triangles, disjoint quads). A raster order group on the color input, or on a color output
@@ -2102,6 +2134,10 @@ pub enum PrecisionNote {
     /// source-over, lie more than 32 codes from Metal's (a model of the blend whose count of
     /// differing elements is lavapipe's replay's to within 11 of 32,768).
     /// Premultiplied source-over of a premultiplied extended-range source stays inside it.
+    /// An `RGB10A8_2P_XR10` multiply (`DestinationColor` and `Zero`, added) is outside it for a
+    /// mask outside `[0, 1]`: the color output carries the mask's complement, which Vulkan clamps
+    /// to `[0, 1]`, where Metal clamps the mask to the values of codes 0 and 1022,
+    /// `[-0.7529, 1.2510]`, so a result lies up to 384 codes from Metal's.
     ///
     /// Validation derives no tolerance from it: a difference stays a mismatch, which the note
     /// explains.
@@ -2128,8 +2164,9 @@ pub enum PrecisionNote {
     /// few codes a texel) the largest difference on the cards and KosmicKrisp is 0.0074 for
     /// `RGB8_420_2P`, 0.00013 for `RGB8_444_2P` and 0.021 for `YCBCR8_444_2P` (on lavapipe 0.0083,
     /// 0.0027 and 0.0225). At a texel's centre a linear sample is within one code, or
-    /// `1.022 / 2048`, of Metal's (the runtime's byte-plane values test). `YCBCR10_420_2P`'s sample
-    /// is not recorded.
+    /// `1.022 / 2048`, of Metal's for those three formats (the runtime's byte-plane values
+    /// test). For `YCBCR8_420_2P` and `YCBCR10_420_2P` the bounds by surface are in
+    /// `docs/API.md`.
     ///
     /// Validation derives no tolerance from it, and builds none, though one could bound the
     /// difference: a difference is noted, which the note explains.
@@ -2167,6 +2204,25 @@ pub enum PrecisionNote {
     /// Validation derives no tolerance from it: a difference stays a mismatch, which the note
     /// explains.
     UndefinedFetchInHelpers,
+    /// The levels past the first of a tiled texture (`newTiledTextureWithDescriptor:offset:`
+    /// `bytesPerRow:`, a form of Metal's buffer that is not in its public headers) of an integer
+    /// format or of `RGB9E5Float`, which Metal makes at each take from the first, each GPU its own
+    /// way, as the conformance crate's probe `linear_texture_pitches.m` records them (its
+    /// `tiledint` group, `RGBA8Uint` and `R32Uint` textures of two and three levels, macOS
+    /// 26.7.1): an AMD Radeon Pro 5300M makes an integer format's each texel the bottom-right one
+    /// of the 2x2 of the level above under it, and an Intel UHD Graphics 630 their mean, rounded
+    /// half up; the 5300M leaves `RGB9E5Float`'s zero, and the UHD 630 makes texels that are
+    /// neither zero nor within a unit of the last mantissa place of the 2x2's mean. No answer is
+    /// Metal's for every guest. `metal2vulkan-runtime` makes an integer format's by one
+    /// `vkCmdBlitImage` a level with `VK_FILTER_NEAREST` from a source region one texel in, each
+    /// sample strictly inside the bottom-right texel of its 2x2 (the 5300M's answer, within the
+    /// rounding errors Vulkan allows a blit's coordinates), and `RGB9E5Float`'s zero. Static per
+    /// operation: no pipeline stage records it;
+    /// `metal2vulkan-runtime`'s buffer carries it (`Buffer::TILED_LEVELS_NOTE`).
+    ///
+    /// Validation derives no tolerance from it: a difference is noted, the GPU's own answer,
+    /// which the note explains.
+    GpuDefinedTiledLevels,
 }
 
 impl PrecisionNote {
@@ -2311,6 +2367,7 @@ impl PrecisionNote {
             PrecisionNote::UndefinedFetchInHelpers => {
                 "metal2vulkan-degrade-undefined-fetch-in-helpers"
             }
+            PrecisionNote::GpuDefinedTiledLevels => "metal2vulkan-degrade-gpu-defined-tiled-levels",
         }
     }
 }

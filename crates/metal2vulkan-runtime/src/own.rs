@@ -66,8 +66,10 @@ impl OwnKernels {
         let info = vk::ComputePipelineCreateInfo::default()
             .stage(stage)
             .layout(core.layout);
-        let pipeline = made_through_cache(core, "vkCreateComputePipelines", |cache| {
-            // SAFETY: the module, the layout and the cache are the device's.
+        let pipeline = made_through_cache(core, "vkCreateComputePipelines", |cache, feedback| {
+            let info = info.push_next(feedback);
+            // SAFETY: the module, the layout and the cache are the device's; the feedback is
+            // Vulkan 1.3's.
             unsafe { core.device.create_compute_pipelines(cache, &[info], None) }
         });
         match pipeline {
@@ -177,9 +179,11 @@ impl OwnKernels {
             .dynamic_state(&dynamic)
             .layout(core.layout)
             .push_next(&mut rendering);
-        let pipeline = made_through_cache(core, "vkCreateGraphicsPipelines", |cache| {
+        let pipeline = made_through_cache(core, "vkCreateGraphicsPipelines", |cache, feedback| {
+            let info = info.push_next(feedback);
             // SAFETY: the modules, the layout and the cache are the device's; the rendering's
-            // formats are the attachment's, which renders `key`'s samples.
+            // formats are the attachment's, which renders `key`'s samples; the feedback is
+            // Vulkan 1.3's.
             unsafe { core.device.create_graphics_pipelines(cache, &[info], None) }
         });
         match pipeline {
@@ -198,7 +202,8 @@ impl OwnKernels {
         }
     }
 
-    /// Fullscreen helper pipeline for [`YCbCrDraw`] (`RGB8_444_2P` render target load/store).
+    /// Fullscreen helper pipeline for [`YCbCrDraw`] (`RGB8_444_2P` and `RGB8_420_2P` render target
+    /// load/store, and the converted formats' loads).
     pub(crate) fn ycbcr_draw(&self, core: &Core, draw: YCbCrDraw) -> Result<vk::Pipeline, Error> {
         let mut list = lock(&self.ycbcr);
         if let Some(&(_, _, pipeline)) = list.iter().find(|(held, ..)| *held == draw) {
@@ -244,13 +249,17 @@ impl OwnKernels {
         let blends_load = [att_blend];
         let formats_store = [vk::Format::R8_UNORM, vk::Format::R8G8_UNORM];
         let formats_load = [vk::Format::R16G16B16A16_SFLOAT];
+        let formats_luma = [vk::Format::R8_UNORM];
+        let formats_chroma = [vk::Format::R8G8_UNORM];
         let (attachments, formats, layout): (
             &[vk::PipelineColorBlendAttachmentState],
             &[vk::Format],
             vk::PipelineLayout,
         ) = match draw {
             YCbCrDraw::StoreRgb84442p => (&blends_store, &formats_store, core.layout),
-            YCbCrDraw::LoadRgb84442p => (
+            YCbCrDraw::StoreRgb84202pLuma => (&blends_load, &formats_luma, core.layout),
+            YCbCrDraw::StoreRgb84202pChroma => (&blends_load, &formats_chroma, core.layout),
+            YCbCrDraw::LoadRgb84442p | YCbCrDraw::LoadRgb84202p | YCbCrDraw::LoadConverted(_) => (
                 &blends_load,
                 &formats_load,
                 core.planes_layout.unwrap_or(core.layout),
@@ -273,8 +282,10 @@ impl OwnKernels {
             .dynamic_state(&dynamic)
             .layout(layout)
             .push_next(&mut rendering);
-        let pipeline = made_through_cache(core, "vkCreateGraphicsPipelines", |cache| {
-            // SAFETY: the modules, layout and cache are the device's.
+        let pipeline = made_through_cache(core, "vkCreateGraphicsPipelines", |cache, feedback| {
+            let info = info.push_next(feedback);
+            // SAFETY: the modules, layout and cache are the device's; the feedback is Vulkan
+            // 1.3's.
             unsafe { core.device.create_graphics_pipelines(cache, &[info], None) }
         });
         match pipeline {
