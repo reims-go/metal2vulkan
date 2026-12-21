@@ -130,17 +130,46 @@ pub(crate) mod on_device {
     /// [`pass_of`] over `color` from its slice `place[0]`, the pass's
     /// `render_target_array_length` `place[1]`, with `instances` overlapping triangles per draw.
     fn pass_at(
+        at: (&str, &Device, &CommandQueue),
+        state: &crate::RenderPipelineState,
+        place: (&Texture, [u32; 2]),
+        clear: ClearColor,
+        draws: u32,
+        instances: u32,
+    ) -> (Result<(), Error>, Counted) {
+        pass_with_red(at, state, place, clear, draws, instances, &[0.0])
+    }
+
+    /// All three vertices have the same red value, one for the pass or one per draw.
+    fn pass_with_red(
+        at: (&str, &Device, &CommandQueue),
+        state: &crate::RenderPipelineState,
+        place: (&Texture, [u32; 2]),
+        clear: ClearColor,
+        draws: u32,
+        instances: u32,
+        red: &[f32],
+    ) -> (Result<(), Error>, Counted) {
+        let colors: Vec<_> = red.iter().map(|&x| [x, 0.0, 0.0, 0.0]).collect();
+        pass_with_colors(at, state, place, clear, draws, instances, &colors)
+    }
+
+    /// All three vertices have the same RGBA value, one for the pass or one per draw.
+    fn pass_with_colors(
         (name, device, queue): (&str, &Device, &CommandQueue),
         state: &crate::RenderPipelineState,
         (color, [slice, layers]): (&Texture, [u32; 2]),
         clear: ClearColor,
         draws: u32,
         instances: u32,
+        rgba: &[[f32; 4]],
     ) -> (Result<(), Error>, Counted) {
         let mut buffers = Buffers::new(device);
         let whole = [-1.0, -1.0, 3.0, -1.0, -1.0, 3.0];
         let positions = buffers.of(device, &floats(&whole));
-        let colors = buffers.of(device, &floats(&[0.0; 12]));
+        assert!(rgba.len() == 1 || rgba.len() == draws as usize);
+        let values: Vec<_> = rgba.iter().flat_map(|&c| [c; 3]).collect();
+        let colors = buffers.of(device, &floats(values.as_flattened()));
         let upload = queue.command_buffer().expect("a command buffer");
         (upload.record_for_test(&[], |_, _| {})).expect("a command buffer's commands");
         run(name, &upload);
@@ -162,7 +191,11 @@ pub(crate) mod on_device {
         set(encoder.set_vertex_buffer(Some(&colors), 0, 1));
         set(encoder.set_render_pipeline_state(state));
         let mut drew = Ok(());
-        for _ in 0..draws {
+        for draw in 0..draws {
+            if rgba.len() > 1 && draw != 0 {
+                let offset = u64::from(draw) * size_of::<[[f32; 4]; 3]>() as u64;
+                set(encoder.set_vertex_buffer_offset(offset, 1));
+            }
             drew = encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, instances, 0);
             if drew.is_err() {
                 break;
@@ -467,6 +500,276 @@ pub(crate) mod on_device {
                     "{name}: {draws} draws of {instances} instances"
                 );
                 println!("{name}: {draws} draws of {instances} instances exact, {counted:?}");
+            }
+        });
+    }
+
+    /// Overlapping instances accumulate exactly, including terms too small to change
+    /// a half at 1.0 and negative terms that take the final sum below zero.
+    fn check_r32_add(name: &str, device: &Device, library: &Library, ordered: bool) {
+        use metal2vulkan::metal::{BlendFactor, ColorWriteMask};
+        let mut d = descriptor(library, "colored_fragment", PixelFormat::R32Float);
+        let c = d.color_attachments[0].as_mut().unwrap();
+        c.write_mask = ColorWriteMask::RED;
+        c.blending_enabled = true;
+        c.destination_rgb_blend_factor = BlendFactor::One;
+        device.grant_indices(IndexClass::Texture, 4096, 1).unwrap();
+        let color = readable(device, PixelFormat::R32Float, 1, 4096);
+        #[cfg(m2v_cpu_icd)]
+        assert!(
+            !ordered || color.takes_input(),
+            "{name}: lavapipe takes an R32Float input"
+        );
+        if ordered && !color.takes_input() {
+            println!("SKIPPED: {name}: R32Float takes no input attachment usage");
+            return;
+        }
+        let state = state(name, device, &d);
+        if ordered {
+            let bare = state.inner.compiled.pipeline(
+                ash::vk::PrimitiveTopology::TRIANGLE_LIST,
+                crate::render::Raster::default(),
+                false,
+                false,
+            );
+            assert!(
+                matches!(
+                    bare,
+                    Err(Error::Unsupported(Gap::Draw {
+                        kind: DrawKind::FetchedAttachment,
+                    }))
+                ),
+                "{name}: no ordered input in a bare pass"
+            );
+        }
+        let queue = device.new_command_queue(4).unwrap();
+        let clear = ClearColor {
+            red: 1.0,
+            green: 0.0,
+            blue: 0.0,
+            alpha: 1.0,
+        };
+        let small = 1.0f32 / 16384.0;
+        // Eight cancelling pairs, one more small edge and the negative of the clear.
+        let mut cancel = [small; 18];
+        for pair in cancel[..16].as_chunks_mut::<2>().0 {
+            pair[1] = -small;
+        }
+        cancel[17] = -1.0;
+        for (draws, instances, red, expected) in [
+            (1, 8, &[small][..], 1.0 + 8.0 * small),
+            (2, 3, &[-0.25], -0.5),
+            (18, 1, &cancel, small),
+        ] {
+            let (drew, counted) = pass_with_red(
+                (name, device, &queue),
+                &state,
+                (&color, [0, 0]),
+                clear,
+                draws,
+                instances,
+                red,
+            );
+            drew.unwrap_or_else(|error| panic!("{name}: {error}"));
+            assert_eq!(
+                counted.in_place_reads,
+                if ordered { u64::from(draws) } else { 0 },
+                "{name}"
+            );
+            assert_eq!(counted.copies, 0, "{name}");
+            assert_eq!(counted.interrupts, 0, "{name}");
+            let bytes = read(&color, 4);
+            assert_eq!(bytes.len(), (SIDE * SIDE * 4) as usize);
+            assert!(
+                bytes
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|pixel| *pixel == expected.to_le_bytes()),
+                "{name}: {draws} draws of {instances} instances, expected {expected}"
+            );
+            println!("{name}: R32Float addition, ordered input {ordered}, {draws} × {instances} exact, {counted:?}");
+        }
+    }
+
+    #[test]
+    fn a_device_that_blends_r32_keeps_the_native_addition() {
+        let Some(library) = examples() else { return };
+        each_device(Label::FetchNativeAdd, |name, _, device| {
+            if !device.core().translator.profile().supports_format(
+                metal2vulkan::vk::Format::R32_SFLOAT,
+                metal2vulkan::device::FormatUsage::ColorAttachmentBlend,
+            ) {
+                println!("SKIPPED: {name}: no native R32Float blending");
+                return;
+            }
+            check_r32_add(name, &device, &library, false);
+        });
+    }
+
+    /// Hide the feedback loop and 32-bit float native blending, keeping the
+    /// device's rasterization order feature and its actual attachment formats.
+    #[test]
+    fn ordered_inputs_accumulate_r32_when_its_format_cannot_blend() {
+        use metal2vulkan::metal::{BlendFactor as F, BlendOperation as O, ColorWriteMask as M};
+        use metal2vulkan::vk::{Format, FormatFeatureFlags2};
+        let Some(library) = examples() else { return };
+        let options = || DeviceOptions {
+            without: ATTACHMENT_READ_EXTENSIONS,
+            described: Some(|mut d| {
+                for fmt in [
+                    Format::R32_SFLOAT,
+                    Format::R32G32_SFLOAT,
+                    Format::R32G32B32A32_SFLOAT,
+                ] {
+                    if let Some(format) = d.formats.formats.get_mut(&fmt) {
+                        format.optimal_tiling = format
+                            .optimal_tiling
+                            .difference(FormatFeatureFlags2::COLOR_ATTACHMENT_BLEND);
+                    }
+                }
+                d
+            }),
+            ..DeviceOptions::default()
+        };
+        each_device_with(Label::FetchOrderedAdd, options, |name, _, device| {
+            assert!(!device.core().feedback_loop, "{name}");
+            #[cfg(m2v_cpu_icd)]
+            assert!(
+                device.core().raster_order,
+                "{name}: lavapipe offers raster order"
+            );
+            if !device.core().raster_order {
+                println!("SKIPPED: {name}: no rasterization-order colour attachment reads");
+                return;
+            }
+            check_r32_add(name, &device, &library, true);
+
+            let queue = device.new_command_queue(4).unwrap();
+            device.grant_indices(IndexClass::Texture, 4097, 2).unwrap();
+
+            // RG32Float premultiplied over (`One + OneMinusSourceAlpha`, `Add`), 2 draws x 2 instances.
+            let rg = readable(&device, PixelFormat::RG32Float, 1, 4097);
+            if rg.takes_input() {
+                let mut d = descriptor(&library, "colored_fragment", PixelFormat::RG32Float);
+                let c = d.color_attachments[0].as_mut().unwrap();
+                c.write_mask = M::ALL;
+                c.blending_enabled = true;
+                c.source_rgb_blend_factor = F::One;
+                c.destination_rgb_blend_factor = F::OneMinusSourceAlpha;
+                let st = state(name, &device, &d);
+                let clear = ClearColor {
+                    red: 0.0,
+                    green: 0.0,
+                    blue: 0.0,
+                    alpha: 1.0,
+                };
+                let (drew, counted) = pass_with_colors(
+                    (name, &device, &queue),
+                    &st,
+                    (&rg, [0, 0]),
+                    clear,
+                    2,
+                    2,
+                    &[[0.5, 0.25, 0.0, 0.5]],
+                );
+                drew.unwrap_or_else(|e| panic!("{name} RG32Float: {e}"));
+                assert_eq!(counted.in_place_reads, 2, "{name} RG32Float");
+                assert_eq!(counted.copies, 0, "{name} RG32Float");
+                assert_eq!(counted.interrupts, 0, "{name} RG32Float");
+                let bytes = read(&rg, 8);
+                let want = [0.9375f32.to_le_bytes(), 0.46875f32.to_le_bytes()].concat();
+                assert!(
+                    bytes
+                        .as_chunks::<8>()
+                        .0
+                        .iter()
+                        .all(|px| px.as_slice() == want.as_slice()),
+                    "{name}: RG32Float One + OneMinusSourceAlpha exact"
+                );
+                println!("{name}: RG32Float shader blend exact, {counted:?}");
+            }
+
+            // RGBA32Float source-over (`SourceAlpha + OneMinusSourceAlpha` RGB, `One + OneMinusSourceAlpha` A)
+            // and `Max` blend op.
+            let rgba = readable(&device, PixelFormat::RGBA32Float, 1, 4098);
+            if rgba.takes_input() {
+                let mut d = descriptor(&library, "colored_fragment", PixelFormat::RGBA32Float);
+                let c = d.color_attachments[0].as_mut().unwrap();
+                c.write_mask = M::ALL;
+                c.blending_enabled = true;
+                c.source_rgb_blend_factor = F::SourceAlpha;
+                c.destination_rgb_blend_factor = F::OneMinusSourceAlpha;
+                c.source_alpha_blend_factor = F::One;
+                c.destination_alpha_blend_factor = F::OneMinusSourceAlpha;
+                let st = state(name, &device, &d);
+                let clear = ClearColor {
+                    red: 1.0,
+                    green: 0.0,
+                    blue: 0.5,
+                    alpha: 0.5,
+                };
+                let (drew, counted) = pass_with_colors(
+                    (name, &device, &queue),
+                    &st,
+                    (&rgba, [0, 0]),
+                    clear,
+                    2,
+                    1,
+                    &[[0.0, 1.0, 0.5, 0.5]],
+                );
+                drew.unwrap_or_else(|e| panic!("{name} RGBA32Float over: {e}"));
+                assert_eq!(counted.in_place_reads, 2, "{name} RGBA32Float over");
+                assert_eq!(counted.copies, 0, "{name} RGBA32Float over");
+                let bytes = read(&rgba, 16);
+                let want: Vec<u8> = [0.25f32, 0.75, 0.5, 0.875]
+                    .into_iter()
+                    .flat_map(f32::to_le_bytes)
+                    .collect();
+                assert!(
+                    bytes
+                        .as_chunks::<16>()
+                        .0
+                        .iter()
+                        .all(|px| px.as_slice() == want.as_slice()),
+                    "{name}: RGBA32Float source-over exact"
+                );
+
+                let c = d.color_attachments[0].as_mut().unwrap();
+                c.rgb_blend_operation = O::Max;
+                c.alpha_blend_operation = O::Max;
+                let st_max = state(name, &device, &d);
+                let clear_max = ClearColor {
+                    red: 0.25,
+                    green: 0.75,
+                    blue: -1.0,
+                    alpha: 0.5,
+                };
+                let (drew, counted) = pass_with_colors(
+                    (name, &device, &queue),
+                    &st_max,
+                    (&rgba, [0, 0]),
+                    clear_max,
+                    1,
+                    1,
+                    &[[0.5, 0.25, -0.5, 0.75]],
+                );
+                drew.unwrap_or_else(|e| panic!("{name} RGBA32Float max: {e}"));
+                assert_eq!(counted.in_place_reads, 1, "{name} RGBA32Float max");
+                let bytes = read(&rgba, 16);
+                let want_max: Vec<u8> = [0.5f32, 0.75, -0.5, 0.75]
+                    .into_iter()
+                    .flat_map(f32::to_le_bytes)
+                    .collect();
+                assert!(
+                    bytes
+                        .as_chunks::<16>()
+                        .0
+                        .iter()
+                        .all(|px| px.as_slice() == want_max.as_slice()),
+                    "{name}: RGBA32Float Max exact"
+                );
+                println!("{name}: RGBA32Float shader blend + Max exact, {counted:?}");
             }
         });
     }

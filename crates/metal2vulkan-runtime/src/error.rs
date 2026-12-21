@@ -285,8 +285,9 @@ pub enum Refusal {
     /// buffer", "Completed handler provided after commit call" and "Scheduled handler provided
     /// after commit call").
     Committed,
-    /// A call a scheduled handler may not make
-    /// ([`CommandBuffer::add_scheduled_handler`](crate::CommandBuffer::add_scheduled_handler)):
+    /// A call a scheduled or submitted handler may not make
+    /// ([`CommandBuffer::add_scheduled_handler`](crate::CommandBuffer::add_scheduled_handler),
+    /// [`CommandBuffer::add_submitted_handler`](crate::CommandBuffer::add_submitted_handler)):
     /// [`CommandBuffer::commit`](crate::CommandBuffer::commit), the waits
     /// ([`CommandBuffer::wait_until_scheduled`](crate::CommandBuffer::wait_until_scheduled),
     /// [`CommandBuffer::wait_until_completed`](crate::CommandBuffer::wait_until_completed),
@@ -300,15 +301,14 @@ pub enum Refusal {
     /// [`Buffer::new_texture_in_place`](crate::Buffer::new_texture_in_place) and their fenced
     /// twins of a texture in place over host memory's import, whose make waits for the submission
     /// that carries its restore).
-    /// Refused on every device and whatever the runtime holds: a scheduled handler runs on the
-    /// submit thread, before its command buffer's submission, and each of these calls may wait
+    /// Refused on every device. Both kinds of handler run on the submit thread and each call may wait
     /// for that thread to submit. On Metal (Apple M3 Max, macOS 27.0.1, the conformance probe
     /// `cross_queue_handler_waits`, 10 runs a case), a scheduled handler that waits for another
     /// queue's completed handler holds neither queue back, and one queue's handlers run one at a
     /// time, on one thread.
     ///
-    /// Basis: ours (the consumer's scheduled handlers run on the submit thread, and the one
-    /// consumer's make none of these calls; a guest's scheduled handler runs in the guest).
+    /// Basis: ours (the consumer's scheduled and submitted handlers run on the submit thread.
+    /// A guest's scheduled handler runs in the guest).
     InScheduledHandler,
     /// A wait, in a handler or a listener, for what the runtime thread that runs it would have to
     /// do first, so it would never end: on the completion thread (a completed handler or a
@@ -702,12 +702,13 @@ pub enum Refusal {
         /// The sample count asked for.
         sample_count: u32,
     },
-    /// A texture with a swizzle other than each channel from itself and shader-write or
-    /// render-target usage.
+    /// A texture with a swizzle other than each channel from itself and shader-write usage (or
+    /// render-target usage on a texture buffer).
     ///
     /// Basis: metal-measured (an Apple M3 Max, macOS 27.0.1: plain Metal asserts "Texture swizzling
     /// is not compatable with MTLTextureUsageShaderWrite", where a swizzle of read usage alone is
-    /// made).
+    /// made; texture-buffer render-target usage with a swizzle stays conservatively refused without
+    /// a separate measurement).
     TextureSwizzleWithWrites,
     /// [`Texture::replace_region`](crate::Texture::replace_region) or
     /// [`Texture::get_bytes`](crate::Texture::get_bytes) of a Private or Memoryless texture.
@@ -808,14 +809,16 @@ pub enum Refusal {
         slice_count: u32,
     },
     /// [`Texture::new_texture_view`](crate::Texture::new_texture_view) of a slice count the view's
-    /// type does not take: other than one for a 2D view, other than six for a cube, or not a
+    /// type does not take: other than one for a 1D or 2D view, other than six for a cube, or not a
     /// multiple of six for a cube array.
     ///
     /// Basis: metal-documented (Apple's `makeTextureView(pixelFormat:textureType:levels:slices:)`
     /// page: "The length value of the sliceRange parameter needs to be 6 if the new texture type
     /// value is MTLTextureType.typeCube, or a multiple of 6 if the new texture type value is
     /// MTLTextureType.typeCubeArray"; and measured on an Apple M3 Max, macOS 27.0.1: plain Metal
-    /// asserts "newSliceRange.length(2) must equal (1) for textureType (MTLTextureType2D)").
+    /// asserts "newSliceRange.length(2) must equal (1) for textureType (MTLTextureType2D)",
+    /// and on an Apple M4 Pro, macOS 27.2.1, Metal validation asserts
+    /// "newSliceRange.length(2) must equal (1) for textureType (MTLTextureType1D)").
     TextureViewSlices {
         /// The view's texture type.
         texture_type: TextureType,
@@ -1119,14 +1122,16 @@ pub enum Refusal {
         /// The usage the swapchain's images lack.
         missing: u32,
     },
-    /// [`Texture::drawable_acquired`](crate::Texture::drawable_acquired) or
+    /// [`Texture::drawable_acquired`](crate::Texture::drawable_acquired),
+    /// [`CommandBuffer::acquire_drawable`](crate::CommandBuffer::acquire_drawable) or
     /// [`CommandBuffer::present_drawable`](crate::CommandBuffer::present_drawable) of a texture
     /// that is not over a swapchain's image, or a view of one.
     ///
     /// Basis: ours (only a swapchain's image is acquired and presented).
     NotDrawable,
-    /// [`Texture::drawable_acquired`](crate::Texture::drawable_acquired) of a drawable acquired
-    /// and not presented since.
+    /// [`Texture::drawable_acquired`](crate::Texture::drawable_acquired) or
+    /// [`CommandBuffer::acquire_drawable`](crate::CommandBuffer::acquire_drawable) of a drawable
+    /// acquired and not presented since.
     ///
     /// Basis: ours (a swapchain's image is acquired again only once it was presented).
     DrawableAcquired,
@@ -1137,10 +1142,12 @@ pub enum Refusal {
     /// Basis: ours (a swapchain's image is presented once for each acquire).
     DrawableNotAcquired,
     /// [`CommandBuffer::present_drawable`](crate::CommandBuffer::present_drawable) with a
-    /// semaphore the command buffer already signals for another drawable.
+    /// semaphore the command buffer already signals for another drawable, or
+    /// [`CommandBuffer::acquire_drawable`](crate::CommandBuffer::acquire_drawable) with a
+    /// semaphore the command buffer already waits on.
     ///
-    /// Basis: ours (Vulkan signals a binary semaphore only while it is unsignalled, and each
-    /// present waits on a semaphore of its own).
+    /// Basis: ours (Vulkan signals or waits on a binary semaphore once per operation, and each
+    /// acquire or present uses a semaphore of its own).
     DrawableSemaphoreRepeated,
     /// A copy between buffers
     /// ([`BlitCommandEncoder::copy_from_buffer_to_buffer`](crate::BlitCommandEncoder::copy_from_buffer_to_buffer))
@@ -1982,9 +1989,10 @@ pub enum TextureBytesCause {
     /// usage, one made without `RenderTarget` usage: the runtime's own draw writes the samples
     /// through that attachment.
     MultisampleUnrendered,
-    /// A blit copy out of a multisample texture with no element of set 1's sampled-image array,
-    /// one made without `ShaderRead` usage: the runtime's own kernel reads the samples through
-    /// that element.
+    /// A blit copy out of a multisample texture with no usable element of set 1's sampled-image
+    /// array, one made without `ShaderRead` usage or a swizzled texture without an available
+    /// unswizzled fetch-tail element: the runtime's own kernel reads the samples through that
+    /// element.
     MultisampleUnread,
     /// A blit copy out of the stencil of a multisample texture of depth and stencil both, whose
     /// element of set 1's sampled-image array reads its depth.
@@ -2458,17 +2466,17 @@ pub enum RenderPassKind {
     /// whose format the device's optimal image does not render, by its format features or its
     /// image format query at the texture's extent; a texture in place over a dma-buf's import (an
     /// imported surface's memory, whose bytes reach its image through the import's acquire); and
-    /// a view of another pixel format of a texture in place over a buffer whose linear image takes
-    /// no attachment usage (a view of its own format resolves as the texture does; where the linear
-    /// image takes the usage, a view resolves in place). A texture in place over a buffer of the
+    /// a view whose format the resolve image does not list or the device cannot render into.
+    /// A texture in place over a buffer of the
     /// runtime's own memory whose linear image takes none (of a format the device's linear tiling
     /// does not render, by its linear features or its image format query at the texture's extent,
-    /// measured on the RTX 3090 and KosmicKrisp for every format; or whose subresource reaches
+    /// measured on the RTX 3090 and KosmicKrisp for every format, or whose attachment backing reaches
     /// past its own rows or its buffer, as a resolve "may read and write back any memory locations
     /// within the image subresource bound for that attachment", Vulkan's multisample resolve
     /// operations) stays in place and is resolved into: the pass resolves into the texture's
     /// resolve image, a one-sample optimal image of its plan made at the first such pass and
-    /// freed with it, and its end copies the render area into the buffer's bytes at the texture's
+    /// freed with it. The image has one attachment view per format used for resolves.
+    /// The pass's end copies the render area into the buffer's bytes at the texture's
     /// pitch, the bytes past each row's texels untouched (`Metrics::resolve_copies`, a copy Metal
     /// does not make).
     /// Metal resolves into a texture of any usage: probe `resolve_texture_usage.m` in the
@@ -3415,7 +3423,7 @@ impl fmt::Display for Refusal {
             ),
             Refusal::Committed => f.write_str("the command buffer is already committed"),
             Refusal::InScheduledHandler => f.write_str(
-                "a scheduled handler runs on the submit thread, and this call may wait for it",
+                "this handler runs on the submit thread, and this call may wait for it",
             ),
             Refusal::WaitOnOwnThread => f.write_str(
                 "this wait, in a handler or a listener, waits for what its own thread does next",
@@ -3545,9 +3553,10 @@ impl fmt::Display for Refusal {
                 f,
                 "a sample count of {sample_count} does not suit the texture's type"
             ),
-            Refusal::TextureSwizzleWithWrites => {
-                f.write_str("a swizzled texture takes no shader-write or render-target usage")
-            }
+            Refusal::TextureSwizzleWithWrites => f.write_str(
+                "a swizzled texture takes no shader-write usage (nor a texture buffer \
+                 render-target usage)",
+            ),
             Refusal::ChromaPairs { pixel_format, rule } => write!(
                 f,
                 "a {pixel_format:?} texture breaks Metal's rule of the format: {rule:?}"
@@ -3700,7 +3709,7 @@ impl fmt::Display for Refusal {
                 "the drawable is not acquired since its last present, or a command buffer presents it already",
             ),
             Refusal::DrawableSemaphoreRepeated => f.write_str(
-                "the command buffer already signals the semaphore for another drawable's present",
+                "the command buffer already uses the semaphore for another drawable's acquire or present",
             ),
             Refusal::BufferCopyRange { offset, size, len } => write!(
                 f,

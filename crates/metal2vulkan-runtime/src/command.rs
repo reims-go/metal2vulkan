@@ -128,8 +128,11 @@ pub enum CommandBufferError {
     /// commands, its timestamps (its GPU times stay 0) or its signals. An event signal it holds
     /// is withdrawn, so the event keeps its value and a waiter waits for a later signal; a
     /// drawable it presents stays acquired, as for [`NotRun`](Self::NotRun)
-    /// ([`CommandBuffer::present_drawable`]). Segments of it in an earlier part, or an earlier
-    /// submission, ran. What the runtime submits for the command buffers runs all the same, in
+    /// ([`CommandBuffer::present_drawable`]). Any binary acquire semaphore wait
+    /// ([`CommandBuffer::acquire_drawable`]) stays on the withdrawn submission so the retry
+    /// unsignals it ([`CommandBuffer::binary_wait_submitted`] answers `true` for that semaphore
+    /// once the retry's `vkQueueSubmit2` succeeds). Segments of it in an earlier part, or an
+    /// earlier submission, ran. What the runtime submits for the command buffers runs all the same, in
     /// order: their uploads, the Managed copy-ins they take, the moves of heap textures from
     /// undefined that their commands owe, and the progress each later command buffer retires
     /// behind ([`Metrics::command_buffers_out_of_memory`](crate::Metrics::command_buffers_out_of_memory)).
@@ -241,6 +244,9 @@ pub(crate) struct CbState {
     /// Its mark in its queue's record for the fault report (`crate::fault::Recent`), from its
     /// commit; 0 for one not written there.
     recent: u64,
+    /// Binary acquire semaphores ([`CommandBuffer::acquire_drawable`]) whose segment was submitted
+    /// by a `vkQueueSubmit2` that returned `VK_SUCCESS`.
+    submitted_binary_waits: Vec<vk::Semaphore>,
     /// For the device tests: how many of its pair's queries its retirement reset
     /// ([`CommandBuffer::queries_reset`]).
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
@@ -362,12 +368,21 @@ pub(crate) struct Building {
     /// What the encoders counted since the last one ended, added to the device's counters as each
     /// ends ([`CommandBuffer::close_encoder`]).
     tally: Tally,
-    /// The drawables it presents, each with the consumer's semaphore its end signals
-    /// ([`CommandBuffer::present_drawable`]).
-    presents: Vec<(Texture, vk::Semaphore)>,
+    /// The drawables acquired by [`CommandBuffer::acquire_drawable`], each with whether it came
+    /// from a committed present (`from_present`) and its acquisition generation, for rollback if
+    /// the command buffer drops uncommitted.
+    acquires: Vec<(Texture, bool, u64)>,
+    /// The drawables it presents, each with the consumer's semaphore its end signals and the
+    /// acquisition generation it matched ([`CommandBuffer::present_drawable`]).
+    presents: Vec<(Texture, vk::Semaphore, u64)>,
+    /// The last encoder in this segment left this shadow up to date at every level
+    /// except the one it rendered. Its attachment keeps the image and shadow alive.
+    pub(crate) shadow_levels: Option<(vk::Image, u32)>,
     /// What its commands did to the heap placements with links they touched (`crate::alias`),
     /// from the first such touch.
     marks: Option<Box<Marks>>,
+    /// Recycled render-encoder binding tables kept across render passes in one command buffer.
+    render_tables: Option<[crate::render_encoder::Tables; crate::render::TABLES]>,
 }
 
 /// For the device tests: one thing a command buffer recorded that bears on the attachment feedback
@@ -524,6 +539,7 @@ fn nothing_for_the_gpu(segments: &[Segment]) -> bool {
     (segments.iter()).all(|segment| {
         segment.command.is_none()
             && segment.waits.is_empty()
+            && segment.binary_waits.is_empty()
             && segment.signals.is_empty()
             && segment.binary.is_empty()
     })
@@ -549,6 +565,9 @@ impl Gpu {
 #[derive(Default)]
 pub(crate) struct Segment {
     pub(crate) waits: Vec<(Arc<EventInner>, u64)>,
+    /// Consumer binary acquire semaphores waited on before this segment's commands
+    /// ([`CommandBuffer::acquire_drawable`]), each with its wait stage mask.
+    pub(crate) binary_waits: Vec<(vk::Semaphore, vk::PipelineStageFlags2)>,
     pub(crate) command: Option<vk::CommandBuffer>,
     /// At most one per event, the highest value.
     pub(crate) signals: Vec<(Arc<EventInner>, u64)>,
@@ -586,6 +605,8 @@ pub(crate) struct Segment {
 
 pub(crate) struct Handlers {
     pub(crate) scheduled: Vec<Handler>,
+    /// Run only once the last segment reaches the device queue.
+    pub(crate) submitted: Vec<Handler>,
     pub(crate) completed: Vec<Handler>,
 }
 
@@ -681,6 +702,7 @@ impl CommandBuffer {
                         },
                         handlers: Handlers {
                             scheduled: Vec::new(),
+                            submitted: Vec::new(),
                             completed: Vec::new(),
                         },
                         started: false,
@@ -697,8 +719,11 @@ impl CommandBuffer {
                         host_written: false,
                         vertex: Vec::new(),
                         tally: Tally::default(),
+                        acquires: Vec::new(),
                         presents: Vec::new(),
+                        shadow_levels: None,
                         marks: None,
+                        render_tables: None,
                     })),
                     ended: None,
                     times: Times::default(),
@@ -707,6 +732,7 @@ impl CommandBuffer {
                     stamps: None,
                     waiters: 0,
                     recent: 0,
+                    submitted_binary_waits: Vec::new(),
                     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
                     queries_reset: None,
                 }),
@@ -798,7 +824,8 @@ impl CommandBuffer {
     ///
     /// A command buffer may present several drawables, each signalling a semaphore of its own. The
     /// drawable is presented at the commit: from then it is the presentation engine's, until the
-    /// consumer acquires it again ([`Texture::drawable_acquired`]). A command buffer dropped
+    /// consumer acquires it again ([`Texture::drawable_acquired`] or
+    /// [`acquire_drawable`](Self::acquire_drawable)). A command buffer dropped
     /// uncommitted leaves it acquired. One that ends without running
     /// ([`CommandBufferError::NotRun`], [`CommandBufferError::DeviceLost`]) before its submission,
     /// or that its submission withdrew for want of memory ([`CommandBufferError::OutOfMemory`]),
@@ -814,11 +841,17 @@ impl CommandBuffer {
     ///
     /// # Safety
     ///
-    /// `ready` is a binary semaphore of this device. When the command buffer's submission is made
-    /// it is unsignalled, with no signal or wait pending (the last present that waited on it has
-    /// done its wait); it lives until the command buffer completes, and only the consumer's
-    /// present waits on its signal. These are Vulkan's rules on a binary semaphore's signal,
-    /// which the runtime cannot check.
+    /// - `ready` is a binary semaphore of this device. When the command buffer's submission is
+    ///   made it is unsignalled, with no signal or wait pending (the last present that waited on
+    ///   it has done its wait); it lives until the command buffer completes, and only the
+    ///   consumer's present waits on its signal.
+    /// - Where `drawable` was acquired via [`acquire_drawable`](Self::acquire_drawable) on another
+    ///   command buffer, that acquire's ordering and completion requirements apply.
+    /// - `drawable`'s swapchain stays alive until this command buffer and the consumer's present
+    ///   have completed.
+    ///
+    /// These are Vulkan's rules on a swapchain image and binary semaphore signal, which the
+    /// runtime cannot check.
     pub unsafe fn present_drawable(
         &self,
         drawable: &Texture,
@@ -828,18 +861,118 @@ impl CommandBuffer {
             if !drawable.is_of(building.device.core()) {
                 return Err(Error::Refused(Refusal::OtherDevice));
             }
-            if building
-                .presents
-                .iter()
-                .any(|&(_, signalled)| signalled == ready)
-            {
+            if building.drawable_semaphore_used(ready) {
                 return Err(Error::Refused(Refusal::DrawableSemaphoreRepeated));
             }
-            drawable.present_turn()?;
+            let generation = drawable.present_turn()?;
             building.keep_texture(drawable);
-            building.presents.push((drawable.clone(), ready));
+            building
+                .presents
+                .push((drawable.clone(), ready, generation));
             Ok(())
         })
+    }
+
+    /// No Metal counterpart: the GPU-waited form of `CAMetalLayer`'s `nextDrawable`, for a
+    /// drawable's texture ([`Device::new_drawable_texture`](crate::Device::new_drawable_texture))
+    /// whose swapchain image the consumer acquired with a binary semaphore
+    /// (`vkAcquireNextImageKHR`) rather than a CPU fence ([`Texture::drawable_acquired`]).
+    ///
+    /// Waits on `wait` at `COLOR_ATTACHMENT_OUTPUT | TRANSFER` in the current segment (earlier
+    /// segments do not stall on it), moves the image from `UNDEFINED` (first acquire) or
+    /// `PRESENT_SRC_KHR` (after a committed present, keeping its texels) to its home layout
+    /// ([`Metrics::other_barriers`](crate::Metrics::other_barriers)), and keeps `drawable` until
+    /// retirement. Dropping this command buffer uncommitted restores `drawable`'s prior turn. On
+    /// [`CommandBufferError::OutOfMemory`] withdrawal, the empty retry keeps `wait` so it is still
+    /// unsignalled; read [`binary_wait_submitted`](Self::binary_wait_submitted) after completion.
+    ///
+    /// Err: [`Refusal::Committed`]; [`Refusal::EncoderOpen`]; [`Refusal::OtherDevice`] for
+    /// another device's texture; [`Refusal::NotDrawable`] for a texture not over a swapchain's
+    /// image; [`Refusal::DrawableAcquired`] for a drawable acquired and not presented since;
+    /// [`Refusal::DrawableSemaphoreRepeated`] for a `wait` this command buffer already uses for a
+    /// drawable's acquire or present; [`Error::Vulkan`] where beginning or ending a segment's
+    /// command buffer fails.
+    ///
+    /// # Safety
+    ///
+    /// - `wait` is a binary semaphore of this device, signalled (or with a pending signal from
+    ///   `vkAcquireNextImageKHR`) for `drawable`'s swapchain image when this segment is submitted,
+    ///   with no other wait pending on it. Keep `wait` alive and do not reuse or destroy it until
+    ///   the GPU finishes the wait ([`wait_until_completed`](Self::wait_until_completed),
+    ///   `vkQueueWaitIdle` or `vkDeviceWaitIdle`); see
+    ///   [`binary_wait_submitted`](Self::binary_wait_submitted) for failure and device-loss rules.
+    /// - The consumer acquired `drawable`'s image since its texture was made or last presented,
+    ///   and its swapchain stays alive until every command buffer that acquired, encoded into or
+    ///   presented it, and each present of its image, have completed.
+    /// - Any other command buffer that uses or presents `drawable` must be committed after this
+    ///   command buffer (ordered after it on the GPU) and must not run if this command buffer is
+    ///   dropped uncommitted, abandoned, withdrawn ([`CommandBufferError::OutOfMemory`]) or lost
+    ///   before running; host copies ([`Texture::replace_region`], [`Texture::get_bytes`]) do not
+    ///   wait for this acquire and must not run until this command buffer completes.
+    ///
+    /// These are Vulkan's rules on a swapchain image and binary semaphore wait, which the runtime
+    /// cannot check.
+    pub unsafe fn acquire_drawable(
+        &self,
+        drawable: &Texture,
+        wait: vk::Semaphore,
+    ) -> Result<(), Error> {
+        let stage =
+            vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT | vk::PipelineStageFlags2::TRANSFER;
+        self.building(|building| {
+            if !drawable.is_of(building.device.core()) {
+                return Err(Error::Refused(Refusal::OtherDevice));
+            }
+            if building.drawable_semaphore_used(wait) {
+                return Err(Error::Refused(Refusal::DrawableSemaphoreRepeated));
+            }
+            let (from_present, generation) = drawable.turn_acquire()?;
+            let command = building
+                .current()
+                .inspect_err(|_| drawable.unacquire(from_present, generation))?;
+            let barrier = [drawable.acquire_barrier(from_present)];
+            let dependency = vk::DependencyInfo::default().image_memory_barriers(&barrier);
+            // SAFETY: `command` records outside a render pass; `drawable` is kept below until
+            // retirement, and `from_present` matches its layout by the caller's contract.
+            unsafe {
+                building
+                    .device
+                    .core()
+                    .device
+                    .cmd_pipeline_barrier2(command, &dependency);
+            }
+            building.tally.count(Metric::OtherBarriers);
+            building.keep_texture(drawable);
+            building.last().binary_waits.push((wait, stage));
+            building
+                .acquires
+                .push((drawable.clone(), from_present, generation));
+            Ok(())
+        })
+    }
+
+    /// No Metal counterpart: reports per semaphore whether `wait`, registered by
+    /// [`acquire_drawable`](Self::acquire_drawable), was included in a segment submitted by a
+    /// `vkQueueSubmit2` returning `VK_SUCCESS` (including an empty
+    /// [`CommandBufferError::OutOfMemory`] withdrawal retry). Answers `false` if uncommitted or
+    /// unregistered.
+    ///
+    /// Read after [`wait_until_completed`](Self::wait_until_completed) (on a presenting command
+    /// buffer, [`wait_until_scheduled`](Self::wait_until_scheduled) also observes submission,
+    /// whereas a non-presenting one may be scheduled before `vkQueueSubmit2` runs):
+    ///
+    /// - `true`: `vkQueueSubmit2` accepted `wait`; GPU completion
+    ///   ([`wait_until_completed`](Self::wait_until_completed), `vkQueueWaitIdle` or
+    ///   `vkDeviceWaitIdle`) is still required before reusing or destroying `wait`.
+    /// - `false`: no succeeding `vkQueueSubmit2` took `wait` (uncommitted, abandoned, OOM retry
+    ///   exhaustion or post-loss commit). Neither a completed `vkAcquireNextImageKHR` signal nor
+    ///   `vkDeviceWaitIdle` unsignals `wait`: submit a consuming wait and await completion to
+    ///   reuse it, or destroy it only after the pending signal completes (or after
+    ///   `vkDeviceWaitIdle` or device teardown).
+    /// - Genuine `VK_ERROR_DEVICE_LOST` from `vkQueueSubmit2` also answers `false`, yet Vulkan
+    ///   treats `wait` as potentially in use until `vkDeviceWaitIdle` or device teardown.
+    pub fn binary_wait_submitted(&self, wait: vk::Semaphore) -> bool {
+        self.state().submitted_binary_waits.contains(&wait)
     }
 
     /// `addScheduledHandler:`: runs on the submit thread once the command buffer is scheduled,
@@ -873,8 +1006,35 @@ impl CommandBuffer {
         })
     }
 
+    /// Runs on the submit thread after the last segment has passed `vkQueueSubmit2`.
+    /// A consumer can then commit a read on another queue from its own thread. All queues
+    /// submit to the device's one Vulkan queue and each segment ends with a global barrier.
+    /// A scheduled buffer can still be held for room. This hook has no Metal counterpart.
+    ///
+    /// Handlers run in registration order, after the scheduled handlers and before completion
+    /// handlers, with no runtime lock held. A buffer with no GPU work runs them at scheduling.
+    /// A buffer that ends before submission, including one abandoned partway through, drops
+    /// them uncalled before the completed handlers run. Submission does not imply completion
+    /// or success.
+    ///
+    /// The restrictions on calls from [`add_scheduled_handler`](Self::add_scheduled_handler)
+    /// apply here too ([`Refusal::InScheduledHandler`]). Later submissions on every queue wait
+    /// for the handler.
+    ///
+    /// Err: [`Refusal::Committed`].
+    pub fn add_submitted_handler(
+        &self,
+        handler: impl FnOnce(&CommandBuffer) + Send + 'static,
+    ) -> Result<(), Error> {
+        self.building(|building| {
+            building.handlers.submitted.push(Box::new(handler));
+            Ok(())
+        })
+    }
+
     /// `addCompletedHandler:`: runs on the completion thread once the command buffer has
-    /// completed or ended, after its scheduled handlers. The device has one completion thread,
+    /// completed or ended, after its scheduled and any submitted handlers. The device has one
+    /// completion thread,
     /// which runs the completed handlers and listeners of all its queues in turn, so a wait in one
     /// for what that thread has not yet done is [`Refusal::WaitOnOwnThread`], and one already met
     /// answers at once.
@@ -1059,8 +1219,8 @@ impl CommandBuffer {
         state.times.kernel_start = times::host_time();
         state.stamps = stamps;
         // Its drawables are presented: the presentation engine's once it has run.
-        for (drawable, _) in &presents {
-            drawable.presented();
+        for (drawable, _, generation) in &presents {
+            drawable.presented(*generation);
         }
         let seq = work.seq();
         // What is given back from now waits for this command buffer where it may reach past what
@@ -1479,9 +1639,9 @@ impl Building {
             self.begin()?;
         }
         let moves: Vec<vk::ImageMemoryBarrier2<'static>> = (self.presents.iter())
-            .map(|(drawable, _)| drawable.present_barrier())
+            .map(|(drawable, _, _)| drawable.present_barrier())
             .collect();
-        let ready: Vec<vk::Semaphore> = self.presents.iter().map(|&(_, ready)| ready).collect();
+        let ready: Vec<vk::Semaphore> = self.presents.iter().map(|&(_, ready, _)| ready).collect();
         self.last().binary = ready;
         let end = self.stamps;
         self.close(&moves, end)
@@ -1588,10 +1748,25 @@ impl Building {
         }
     }
 
+    /// Whether this command buffer already uses `semaphore` for a drawable's acquire wait or
+    /// present signal.
+    fn drawable_semaphore_used(&self, semaphore: vk::Semaphore) -> bool {
+        self.presents
+            .iter()
+            .any(|&(_, signalled, _)| signalled == semaphore)
+            || self
+                .gpu
+                .segments
+                .iter()
+                .flat_map(|segment| &segment.binary_waits)
+                .any(|&(waited, _)| waited == semaphore)
+    }
+
     /// Starts a new segment after the last one. What it hands over is listed at the commit
     /// ([`list_handed`](Self::list_handed)).
     fn split(&mut self) -> Result<(), Error> {
         self.close(&[], None)?;
+        self.shadow_levels = None;
         self.gpu.segments.push(Segment::default());
         Ok(())
     }
@@ -2016,6 +2191,25 @@ impl Building {
         (self.gpu.input_sets.take(core, &core.input_sets)).map(|(set, _)| set)
     }
 
+    /// Takes recycled render binding tables if a prior render pass returned them, else allocates
+    /// a fresh set once for the rest of this command buffer.
+    pub(crate) fn take_render_tables(
+        &mut self,
+    ) -> [crate::render_encoder::Tables; crate::render::TABLES] {
+        self.render_tables
+            .take()
+            .unwrap_or_else(|| std::array::from_fn(|_| crate::render_encoder::Tables::new()))
+    }
+
+    /// Returns cleared render binding tables for reuse by the next render pass in this command
+    /// buffer.
+    pub(crate) fn put_render_tables(
+        &mut self,
+        tables: [crate::render_encoder::Tables; crate::render::TABLES],
+    ) {
+        self.render_tables = Some(tables);
+    }
+
     /// Binds a set of set 0 whose first bindings hold `descriptors` into `command`, the current
     /// segment's command buffer, at the compute bind point: the set written last where it begins
     /// with them, else a new one of the command buffer's, written (`crate::bound`). Counted as
@@ -2330,14 +2524,25 @@ impl Building {
 
     /// Keeps `block` until the command buffer retires, handed over by the current segment's
     /// submission part where another API shares it ([`Segment::handed`]).
-    pub(crate) fn keep_block(&mut self, block: &Arc<Block>) {
+    /// Returns its index in [`Self::kept_blocks`], stable as recording only appends.
+    pub(crate) fn keep_block(&mut self, block: &Arc<Block>) -> usize {
         let blocks = &mut self.gpu.blocks;
-        if !blocks.iter().rev().any(|kept| Arc::ptr_eq(kept, block)) {
-            blocks.push(Arc::clone(block));
-        }
+        let index = blocks
+            .iter()
+            .rposition(|kept| Arc::ptr_eq(kept, block))
+            .unwrap_or_else(|| {
+                let next = blocks.len();
+                blocks.push(Arc::clone(block));
+                next
+            });
         // SAFETY: hold, then note: the command buffer's blocks keep `block` now, until it retires
         // or drops.
         unsafe { self.hand_block(block) };
+        index
+    }
+
+    pub(crate) fn kept_blocks(&self) -> &[Arc<Block>] {
+        &self.gpu.blocks
     }
 
     /// Keeps `block`, which the commands may read and write none of, until the command buffer
@@ -2781,6 +2986,14 @@ impl CbInner {
         lock(&self.state).ended = Some(error);
     }
 
+    /// Records `waits` from a segment of this command buffer after a `vkQueueSubmit2` that
+    /// returned `VK_SUCCESS`.
+    pub(crate) fn record_submitted_binary_waits(&self, waits: &[vk::Semaphore]) {
+        lock(&self.state)
+            .submitted_binary_waits
+            .extend_from_slice(waits);
+    }
+
     /// Its kernel start ([`CommandBuffer::kernel_start_time`]): the host time at its commit, raised
     /// as it is scheduled to the time its queue's command buffer before it was, before any of its
     /// work goes to the GPU, so its GPU times are placed no earlier (`Calibration::place`). Final
@@ -2800,11 +3013,11 @@ impl CbInner {
 }
 
 thread_local! {
-    /// Whether this thread runs a scheduled handler ([`run_scheduled`]).
+    /// Whether this thread runs scheduled or submitted handlers ([`run_submit_handlers`]).
     static IN_SCHEDULED_HANDLER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// [`Refusal::InScheduledHandler`] where this thread runs a scheduled handler: the calls that may
+/// [`Refusal::InScheduledHandler`] in a scheduled or submitted handler. The calls that may
 /// wait for the submit thread, which runs it, refuse there on every device.
 pub(crate) fn not_in_scheduled_handler() -> Result<(), Error> {
     match IN_SCHEDULED_HANDLER.get() {
@@ -2817,23 +3030,35 @@ pub(crate) fn not_in_scheduled_handler() -> Result<(), Error> {
 /// command buffer scheduled, before its submission goes to the driver (after, for one that
 /// presents a drawable) and before it is handed on to the completion thread.
 pub(crate) fn run_scheduled(inner: Arc<CbInner>, handlers: Vec<Handler>) {
-    /// As the handlers end, a panic among them too: clears the mark, and has a wait for the
-    /// command buffer's scheduling return.
-    struct Running(Arc<CbInner>);
-    impl Drop for Running {
+    /// A wait for scheduling returns after the scheduled handlers, even on a panic.
+    struct Scheduled(Arc<CbInner>);
+    impl Drop for Scheduled {
         fn drop(&mut self) {
-            IN_SCHEDULED_HANDLER.set(false);
             lock(&self.0.state).scheduled_ran = true;
             self.0.changed.notify_all();
         }
     }
-    let running = Running(Arc::clone(&inner));
+    let _scheduled = Scheduled(Arc::clone(&inner));
+    run_submit_handlers(inner, handlers);
+}
+
+/// Runs handlers on the submit thread, outside all runtime locks. Scheduled and submitted
+/// handlers must both refuse calls that could wait for this thread.
+pub(crate) fn run_submit_handlers(
+    inner: Arc<CbInner>,
+    handlers: impl IntoIterator<Item = Handler>,
+) {
+    struct Running(bool);
+    impl Drop for Running {
+        fn drop(&mut self) {
+            IN_SCHEDULED_HANDLER.set(self.0);
+        }
+    }
+    let _running = Running(IN_SCHEDULED_HANDLER.replace(true));
     let handle = CommandBuffer { inner };
-    IN_SCHEDULED_HANDLER.set(true);
     for handler in handlers {
         handler(&handle);
     }
-    drop(running);
 }
 
 /// On the completion thread: retires a command buffer that completed (`error` None), with its GPU
@@ -2968,6 +3193,9 @@ pub(crate) fn retire(
         counters.stage(Stage::GpuEndToHandler, span);
         counters.handler_steps(span, round.steps(end, retiring, handled));
     }
+    // On an early end, release the consumer's uncalled handlers before announcing the end
+    // to its completed handlers. They may use a channel the submitted handler held open.
+    drop(handlers.submitted);
     let handle = CommandBuffer { inner };
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
     let (scheduled, completed, mut at) = (handlers.scheduled.len(), handlers.completed.len(), 0);
@@ -3035,13 +3263,19 @@ impl Drop for CbInner {
             device,
             gpu,
             stamps,
+            acquires,
             presents,
             ..
         }) = state.building.take().map(|building| *building)
         {
-            // Its drawables stay acquired, for another present.
-            for (drawable, _) in &presents {
-                drawable.unpresent();
+            // Undo uncommitted presents first so a drawable both acquired and presented on this
+            // command buffer returns to its pre-acquire turn below; any other presented drawable
+            // stays acquired for another present.
+            for (drawable, _, generation) in &presents {
+                drawable.unpresent(*generation);
+            }
+            for (drawable, from_present, generation) in acquires.iter().rev() {
+                drawable.unacquire(*from_present, *generation);
             }
             let core = device.core();
             let Gpu {

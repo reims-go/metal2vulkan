@@ -400,12 +400,15 @@ pub fn graphics_state(
                             blend: None,
                         });
                     }
-                    // A `BGR10_XR` or `BGRA10_XR` attachment is its UNORM image, which the
+                    // An extended UNORM attachment uses the image itself. The
                     // function writes as the codes over their maximum
                     // (`LoweringInputs::extended_unorm_colors`): Metal's mask on the image's
-                    // channels (`BGRA10_XR`'s red and blue exchanged; `BGR10_XR`'s two alpha bits
-                    // written as ones with its codes, as Metal's store writes them), and Vulkan's
-                    // blend of the codes with a source factor of one (`pipeline::extended_blend`).
+                    // channels (single-plane XR exchanges red and blue; `BGR10_XR`'s two alpha bits
+                    // written with its codes: ones, as Metal's store writes them, or zeros under a
+                    // blend that reads the source's alpha from the first output,
+                    // `pipeline::extended_blend::lane_alpha`), and Vulkan's blend of the codes with
+                    // a source factor of one on linear formats alone. A shader blend already
+                    // includes its destination (`pipeline::extended_blend`).
                     if metal::format::extended_unorm(a.pixel_format) {
                         use vk::ColorComponentFlags as C;
                         let written_here = written.contains(&(index as u32));
@@ -418,19 +421,14 @@ pub fn graphics_state(
                             usages.insert(FormatUsage::ColorAttachmentBlend);
                         }
                         let format = vk_format(a.pixel_format, &usages, p)?.format;
-                        let mask = color_write_mask(a.write_mask)?;
+                        let mut mask = color_write_mask(a.write_mask)?;
+                        // Single-plane XR images store blue in Vulkan's red field.
+                        if ExtendedRange::of_codes(a.pixel_format).is_some() {
+                            mask = swap_red_blue(mask);
+                        }
                         let write_mask = match a.pixel_format {
                             _ if !written_here => C::empty(),
-                            metal::PixelFormat::BGRA10XR => {
-                                let mut swapped = mask & (C::G | C::A);
-                                if mask.contains(C::R) {
-                                    swapped |= C::B;
-                                }
-                                if mask.contains(C::B) {
-                                    swapped |= C::R;
-                                }
-                                swapped
-                            }
+                            metal::PixelFormat::BGRA10XR => mask,
                             _ => {
                                 let color = mask & (C::R | C::G | C::B);
                                 match color.is_empty() {
@@ -461,20 +459,59 @@ pub fn graphics_state(
                                 && color_writes::takes_metal_rule(
                                     color,
                                     &r.color_attachments,
-                                    (r.alpha_to_coverage, r.texture_write_rounding_mode),
+                                    (
+                                        r.alpha_to_coverage,
+                                        r.alpha_to_one,
+                                        r.texture_write_rounding_mode,
+                                    ),
                                     p,
                                 ))
                     });
                     let keeps_zero =
                         fs.is_some_and(|f| color_writes::keeps_zero(&f.io, index as u32, a));
-                    let replaced = stored && color_writes::replaces(a) && !keeps_zero;
+                    let written_here = written.contains(&(index as u32));
+                    let float_blend = written_here
+                        && color_writes::float_blends(
+                            index as u32,
+                            &r.color_attachments,
+                            (r.alpha_to_coverage, r.alpha_to_one),
+                            p,
+                        )
+                        && fs.is_some_and(|f| {
+                            use crate::device::requirements::VkFeature as VF;
+                            let color = index as u32;
+                            if !f
+                                .io
+                                .color_writes
+                                .get(&color)
+                                .is_some_and(|rs| rs.iter().flatten().any(|r| r.is_float_blend()))
+                            {
+                                // Compiled without this attachment's shader blend: let
+                                // `color_writes::check` return `NeedsInput(ColorWrites)` after
+                                // descriptor checks instead of misreporting an unsupported format.
+                                return true;
+                            }
+                            let has_input = f.descriptors.iter().any(|desc| {
+                                desc.slot.kind
+                                    == crate::pipeline::sym::ResourceKind::InputAttachment(color)
+                            });
+                            let feats = &p.fields().enabled.features;
+                            let ordered = if has_input {
+                                feats.contains(&VF::RasterizationOrderColorAttachmentAccess)
+                                    && !feats.contains(&VF::AttachmentFeedbackLoopLayout)
+                            } else {
+                                feats.contains(&VF::ShaderTileImageColorReadAccess)
+                            };
+                            f.in_place_colors.contains(&color) && ordered
+                        });
+                    let replaced =
+                        float_blend || (stored && color_writes::replaces(a) && !keeps_zero);
                     // An extended-range attachment no first output writes (every attachment of a
                     // pipeline without a fragment function) is left as it is, as Metal leaves an
                     // unwritten attachment (the module docs), so its blend changes nothing: it
                     // takes none, nor the blend usage its raw unsigned format lacks (a padded
                     // one's too; a bfloat one's blend is refused above).
                     let extended = ExtendedRange::of(a.pixel_format);
-                    let written_here = written.contains(&(index as u32));
                     let unwritten_extended = !written_here && extended.is_some();
                     // An attachment held with its channels rotated takes the function's rotated
                     // output, the descriptor's mask rotated, and the blend `rotated_blend`
@@ -483,7 +520,7 @@ pub fn graphics_state(
                     // alpha, the mask's alpha bit in red, and Metal's alpha blend in red.
                     let alpha_red = metal::format::alpha_in_red(a.pixel_format, p);
                     let rotated = metal::format::rotated_channels(a.pixel_format) || alpha_red;
-                    let blended = a.blending_enabled && !replaced && !unwritten_extended;
+                    let mut blended = a.blending_enabled && !replaced && !unwritten_extended;
                     // A blend into a two-plane YCbCr `_sRGB` twin a pass renders is not measured
                     // (`metal::format::ycbcr_renders`): whether Metal's tile blends the texels'
                     // linear values or their encoding.
@@ -492,10 +529,6 @@ pub fn graphics_state(
                             .is_some_and(|f| f.reads == metal::format::YCbCrReads::Srgb);
                     if blended && srgb_twin {
                         return Err(Unsupported::not_implemented(Feature::Format).into());
-                    }
-                    let mut usages = BTreeSet::from([FormatUsage::ColorAttachment]);
-                    if blended {
-                        usages.insert(FormatUsage::ColorAttachmentBlend);
                     }
                     let descriptor_mask = color_write_mask(a.write_mask)?;
                     let descriptor_mask = match (alpha_red, rotated) {
@@ -506,7 +539,7 @@ pub fn graphics_state(
                     // An extended-range attachment holds its raw texels, whose components the
                     // function writes whole (`extended_write_mask`). An unwritten attachment's mask
                     // is empty whatever the descriptor's.
-                    let write_mask = match extended {
+                    let mut write_mask = match extended {
                         _ if !written_here => vk::ColorComponentFlags::empty(),
                         // A mask of some of the codes one word holds, which the function would
                         // merge into the word over an ordered read of the attachment: not built.
@@ -542,6 +575,31 @@ pub fn graphics_state(
                             Some(RotatedBlend::Synthesized(..)) | None => None,
                         },
                     };
+                    let mut usages = BTreeSet::from([FormatUsage::ColorAttachment]);
+                    if blended
+                        && extended.is_none()
+                        && sampled_type(a.pixel_format) == Some(SampledType::Float)
+                    {
+                        if let Ok(base) = vk_format(a.pixel_format, &usages, p) {
+                            let format_components = base
+                                .format
+                                .block()
+                                .map_or(vk::ColorComponentFlags::known_bits(), |b| {
+                                    b.color_components
+                                });
+                            if (base.emulation == FormatEmulation::AlphaInRed) == alpha_red
+                                && (write_mask & format_components).is_empty()
+                                && !p
+                                    .supports_format(base.format, FormatUsage::ColorAttachmentBlend)
+                            {
+                                write_mask &= format_components;
+                                blended = false;
+                            }
+                        }
+                    }
+                    if blended {
+                        usages.insert(FormatUsage::ColorAttachmentBlend);
+                    }
                     let mapping = vk_format(a.pixel_format, &usages, p)?;
                     // The format holds Metal's alpha in red for these usages exactly where the
                     // function wrote it there (`alpha_in_red`, of the attachment usage alone).
@@ -567,7 +625,12 @@ pub fn graphics_state(
     // subset withholds is dropped, not refused: after the descriptor checks, which read the blend
     // Metal was given.
     for s in color_attachments.iter_mut().flatten() {
-        if s.write_mask.is_empty() && s.blend.is_some_and(|b| constant_alpha_withheld(&b, p)) {
+        if s.write_mask.is_empty()
+            && s.blend.is_some_and(|b| {
+                constant_alpha_withheld(&b, p)
+                    || !p.supports_format(s.format, FormatUsage::ColorAttachmentBlend)
+            })
+        {
             s.blend = None;
         }
     }
@@ -605,7 +668,9 @@ pub fn graphics_state(
     // for one sample (see the module docs): a stage compiled for the other kind declares an image
     // of the wrong sample count.
     if let Some(fs) = fs {
-        if textured && fs.io.multisampled != (r.raster_sample_count > 1) {
+        if (textured || !fs.in_place_colors.is_empty())
+            && fs.io.multisampled != (r.raster_sample_count > 1)
+        {
             return Err(Error::NeedsInput(RuntimeInput::Multisampled));
         }
     }
@@ -1082,11 +1147,7 @@ fn extended_write_mask(
     }
     // Blue, green, red and alpha in the fields from the lowest: red and blue trade places.
     if let ExtendedRange::Bgra10 { .. } = form {
-        let swapped = [(C::R, C::B), (C::G, C::G), (C::B, C::R), (C::A, C::A)];
-        return Ok(swapped
-            .into_iter()
-            .filter(|&(channel, _)| kept.contains(channel))
-            .fold(C::empty(), |m, (_, field)| m | field));
+        return Ok(swap_red_blue(kept));
     }
     if kept != channels {
         return Err(Unsupported::not_implemented(Feature::Format).into());
@@ -1096,6 +1157,15 @@ fn extended_write_mask(
         2 => C::R | C::G,
         _ => channels,
     })
+}
+
+/// Metal's blue field occupies Vulkan's red lane, and vice versa.
+fn swap_red_blue(mask: vk::ColorComponentFlags) -> vk::ColorComponentFlags {
+    use vk::ColorComponentFlags as C;
+    [(C::R, C::B), (C::G, C::G), (C::B, C::R), (C::A, C::A)]
+        .into_iter()
+        .filter(|&(channel, _)| mask.contains(channel))
+        .fold(C::empty(), |m, (_, field)| m | field)
 }
 
 /// Appends to `states`, the color attachments' states of the `used` attachments of `r`, the
@@ -1237,8 +1307,8 @@ fn check_outputs(
             return Err(over(u64::from(a) + 1).at_attachment(Attachment::Color(a)));
         }
     }
-    // VUID-RuntimeSpirv-Fragment-06427: with dual-source blending, the attachments written stay
-    // within the dual-source limit.
+    // VUID-vkCmdDraw-maxFragmentDualSrcAttachments-09239 (and its twin of every draw command): with
+    // dual-source blending, the attachments written stay within the dual-source limit.
     if written.len() as u64 > u64::from(max) {
         return Err(over(written.len() as u64));
     }

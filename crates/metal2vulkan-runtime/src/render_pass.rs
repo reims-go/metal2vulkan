@@ -6,7 +6,7 @@
 //! attachments' formats and samples ([`RenderPasses::compat`]), in one of two forms:
 //!
 //! - Own inputs: the subpass takes each colour attachment below
-//!   [`IN_PLACE_COLORS`], but a second plane, as the
+//!   [`IN_PLACE_COLORS`], including any second plane, as the
 //!   input attachment of the same index too, in the general layout, the one Vulkan leaves a colour
 //!   and input attachment of one subpass (`VUID-VkSubpassDescription2-layout-02528`), and depends
 //!   on itself, from colour attachment writes to input attachment reads, by region, so a barrier
@@ -67,7 +67,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 /// The most render pass objects, and the most framebuffers, the device keeps for its recent
 /// passes.
-pub(crate) const KEPT: usize = 64;
+pub(crate) const KEPT: usize = 256;
 
 #[cfg(test)]
 thread_local! {
@@ -82,8 +82,6 @@ pub(crate) struct Form {
     /// Each colour attachment's format by index, `UNDEFINED` for none, and past them the second
     /// planes of the colours Metal holds in two planes.
     pub(crate) colors: Vec<vk::Format>,
-    /// How many of `colors`' last entries are second planes, which are no input attachments.
-    pub(crate) planes: usize,
     /// The depth and the stencil attachment's formats, `UNDEFINED` for none: one attachment of
     /// the format, where both are set.
     pub(crate) depth: vk::Format,
@@ -162,8 +160,7 @@ impl Shape {
                 })
             })
             .collect();
-        let metal = form.colors.len() - form.planes;
-        let inputs = inputs.then(|| colors[..metal.min(IN_PLACE_COLORS as usize)].to_vec());
+        let inputs = inputs.then(|| colors[..colors.len().min(IN_PLACE_COLORS as usize)].to_vec());
         let format = match form.depth {
             vk::Format::UNDEFINED => form.stencil,
             depth => depth,
@@ -379,23 +376,37 @@ impl<K, V: Clone> Kept<K, V> {
         Some(value.clone())
     }
 
-    /// Forgets every value whose key `keep` does not take.
-    fn retain(&mut self, keep: impl Fn(&K) -> bool) {
-        self.entries.retain(|(k, _, _)| keep(k));
+    /// Forgets every value whose key `keep` does not take, and answers them: the caller drops
+    /// them, so a value whose drop does work (a framebuffer's, given to the reaper) does it
+    /// outside any lock the caller holds over the values.
+    pub(crate) fn retain(&mut self, keep: impl Fn(&K) -> bool) -> Vec<V> {
+        let mut gone = Vec::new();
+        let mut at = 0;
+        while at < self.entries.len() {
+            if keep(&self.entries[at].0) {
+                at += 1;
+            } else {
+                gone.push(self.entries.swap_remove(at).1);
+            }
+        }
+        gone
     }
 
-    /// Keeps `value` under `key`, in place of the least recently used past [`KEPT`].
-    pub(crate) fn keep(&mut self, key: K, value: V) {
+    /// Keeps `value` under `key`, in place of the least recently used past [`KEPT`], whose value
+    /// it answers, for the caller to drop as [`Kept::retain`]'s.
+    pub(crate) fn keep(&mut self, key: K, value: V) -> Option<V> {
+        let mut evicted = None;
         if self.entries.len() >= KEPT {
             let least = (self.entries.iter().enumerate())
                 .min_by_key(|(_, (_, _, used))| *used)
                 .map(|(at, _)| at);
             if let Some(at) = least {
-                self.entries.swap_remove(at);
+                evicted = Some(self.entries.swap_remove(at).1);
             }
         }
         self.uses += 1;
         self.entries.push((key, value, self.uses));
+        evicted
     }
 
     #[cfg(test)]
@@ -464,7 +475,8 @@ impl Keeps {
             return Ok(kept);
         }
         let made = shape.make(core)?;
-        self.passes.keep(shape.clone(), Arc::clone(&made));
+        // A render pass object's drop frees nothing at once; it goes here.
+        drop(self.passes.keep(shape.clone(), Arc::clone(&made)));
         Ok(made)
     }
 
@@ -472,7 +484,10 @@ impl Keeps {
     /// ([`Framed::matches`]), else a new one, which it keeps in place of every one it keeps whose
     /// object or a view is gone. Where a view is held by no texture's list, a new one of the
     /// pass's alone: such a view may be freed while the framebuffer lives, and its handle given
-    /// to another view.
+    /// to another view. The framebuffers it stops keeping go into `gone`, for the caller to
+    /// drop once it no longer holds the device's lock over them: each drop gives the reaper a
+    /// job, and a lane that did that under the lock held every other lane's pass begins behind
+    /// the reaper's lock and its wake.
     ///
     /// Err: [`Error::Vulkan`] where it cannot be made.
     fn framebuffer(
@@ -481,6 +496,7 @@ impl Keeps {
         pass: &Arc<Object>,
         p: &Pass,
         laid: &[Laid],
+        gone: &mut Vec<Arc<Framebuffer>>,
     ) -> Result<Arc<Framebuffer>, Error> {
         if laid.iter().any(|l| l.held.is_none()) {
             return framebuffer(core, pass, laid, p);
@@ -489,7 +505,7 @@ impl Keeps {
             return Ok(kept);
         }
         let made = framebuffer(core, pass, laid, p)?;
-        self.framebuffers.retain(Framed::lives);
+        gone.extend(self.framebuffers.retain(Framed::lives));
         let framed = Framed {
             pass: Arc::downgrade(pass),
             reach: p.reach,
@@ -498,7 +514,7 @@ impl Keeps {
                 .filter_map(|l| l.held.map(Arc::downgrade))
                 .collect(),
         };
-        self.framebuffers.keep(framed, Arc::clone(&made));
+        gone.extend(self.framebuffers.keep(framed, Arc::clone(&made)));
         Ok(made)
     }
 }
@@ -620,12 +636,10 @@ pub(crate) fn own_input(t: &Target) -> bool {
         && t.attachment.input()
 }
 
-/// Whether `pass` renders through the own inputs form: each colour attachment it attaches below
-/// [`IN_PLACE_COLORS`] is its own input ([`own_input`]).
+/// Whether `pass` renders through the own inputs form: each colour attachment (including any
+/// second plane) below [`IN_PLACE_COLORS`] is its own input ([`own_input`]).
 pub(crate) fn own_inputs(pass: &Pass) -> bool {
-    (pass.colors.iter().take(IN_PLACE_COLORS as usize))
-        .flatten()
-        .all(own_input)
+    pass.input_colors().flatten().all(own_input)
 }
 
 /// What a pass's begins name: its render pass object, and the twin that loads every attachment,
@@ -867,10 +881,12 @@ pub(crate) fn begun(core: &Arc<Core>, pass: &Pass) -> Result<Begun, Error> {
             stencil_resolve.map_or(vk::ResolveModeFlags::NONE, |r| r.mode),
         )
     });
-    // Of the own inputs form, each colour attachment below the bound is its own input.
+    // Of the own inputs form, each colour attachment (and second plane) below the bound is its own input.
     let inputs = own_inputs(pass);
-    let bound = metal.min(IN_PLACE_COLORS as usize);
+    let bound = colors.len().min(IN_PLACE_COLORS as usize);
     let input_refs = inputs.then(|| colors[..bound].to_vec());
+    // Declared before the lock, so they drop after it, on every way out.
+    let mut gone = Vec::new();
     let mut kept = lock(&passes.kept);
     let shape = Shape {
         attachments: laid.iter().map(|l| l.described).collect(),
@@ -881,8 +897,9 @@ pub(crate) fn begun(core: &Arc<Core>, pass: &Pass) -> Result<Begun, Error> {
         depth_stencil_resolve,
     };
     let begin = kept.pass(core, &shape)?;
-    let framebuffer = kept.framebuffer(core, &begin, pass, &laid)?;
+    let framebuffer = kept.framebuffer(core, &begin, pass, &laid, &mut gone)?;
     drop(kept);
+    drop(gone);
     Ok(Begun {
         held: Arc::new(BegunHeld {
             begin,

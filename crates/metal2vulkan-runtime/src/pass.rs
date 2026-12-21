@@ -1054,6 +1054,16 @@ thread_local! {
 }
 
 impl Pass {
+    /// Colour attachments in Vulkan order, retaining holes in the Metal attachments and
+    /// placing each second plane past the last of them.
+    pub(crate) fn input_colors(&self) -> impl Iterator<Item = Option<&Target>> {
+        self.colors
+            .iter()
+            .map(Option::as_ref)
+            .chain(self.planes.iter().map(Some))
+            .take(metal2vulkan::pipeline::IN_PLACE_COLORS as usize)
+    }
+
     /// Every attachment's image once, colors first: the stencil attachment's only where there is
     /// no depth attachment, whose image it otherwise is.
     pub(crate) fn targets(&self) -> impl Iterator<Item = &Target> {
@@ -1144,13 +1154,34 @@ impl Pass {
             unsafe { objects.begin(device, command, self, resumed) };
             return;
         }
-        let colors: Vec<vk::RenderingAttachmentInfo> = (self.colors.iter())
-            .map(|c| {
-                c.as_ref()
-                    .map_or_else(Default::default, |t| t.info(resumed))
-            })
-            .chain(self.planes.iter().map(|t| t.info(resumed)))
-            .collect();
+        let color_count = self.colors.len() + self.planes.len();
+        let mut stack = [vk::RenderingAttachmentInfo::default(); MAX_COLOR_ATTACHMENTS];
+        let mut spilled;
+        let colors: &[vk::RenderingAttachmentInfo] = if color_count <= MAX_COLOR_ATTACHMENTS {
+            let mut n = 0;
+            for c in &self.colors {
+                stack[n] = c
+                    .as_ref()
+                    .map_or_else(Default::default, |t| t.info(resumed));
+                n += 1;
+            }
+            for t in &self.planes {
+                stack[n] = t.info(resumed);
+                n += 1;
+            }
+            &stack[..n]
+        } else {
+            spilled = Vec::with_capacity(color_count);
+            spilled.extend(
+                (self.colors.iter())
+                    .map(|c| {
+                        c.as_ref()
+                            .map_or_else(Default::default, |t| t.info(resumed))
+                    })
+                    .chain(self.planes.iter().map(|t| t.info(resumed))),
+            );
+            &spilled
+        };
         let depth = self.depth.as_ref().map(|t| t.info(resumed));
         let stencil = self.stencil.as_ref().map(|t| t.info(resumed));
         let [width, height] = self.reach;
@@ -1160,7 +1191,7 @@ impl Pass {
                 extent: vk::Extent2D { width, height },
             })
             .layer_count(self.layers)
-            .color_attachments(&colors);
+            .color_attachments(colors);
         if let Some(depth) = &depth {
             info = info.depth_attachment(depth);
         }
@@ -1223,6 +1254,37 @@ impl Pass {
             t.attachment = floats.attachment(level, layer, None, layers)?;
             t.layout = rendered_in(t.attachment.home);
             y.floats = Some(floats);
+        }
+        // A transient `Memoryless` colour target at or past `IN_PLACE_COLORS`, or in a pass
+        // without `own_inputs`, swaps in its lazy non-transient fallback before `pass.objects` is
+        // built.
+        let bound = metal2vulkan::pipeline::IN_PLACE_COLORS as usize;
+        let past: [_; 4] = std::array::from_fn(|j| {
+            self.colors
+                .get(bound + j)?
+                .as_ref()
+                .map(|t| t.texture.hazard_id())
+        });
+        loop {
+            let no_inputs = !device.core().feedback_loop && !crate::render_pass::own_inputs(self);
+            let mut swapped = false;
+            for (i, slot) in self.colors.iter_mut().enumerate() {
+                let Some(t) = slot else { continue };
+                if t.texture.needs_transient_fetch()
+                    && (no_inputs || i >= bound || past.contains(&Some(t.texture.hazard_id())))
+                {
+                    let fallback = t.texture.transient_fetch_fallback(device)?;
+                    let (lv, ly, lys) =
+                        (t.attachment.level, t.attachment.layer, t.attachment.layers);
+                    t.attachment = fallback.attachment(lv, ly, None, lys)?;
+                    t.layout = rendered_in(t.attachment.home);
+                    t.texture = fallback;
+                    swapped = true;
+                }
+            }
+            if !swapped {
+                break;
+            }
         }
         self.formats = Formats::of(&self.colors, &self.planes);
         self.input_layouts(device.core().feedback_loop);
@@ -1366,15 +1428,17 @@ impl Pass {
                     if !matches!(formats::sampled_type(pf), Some(SampledType::Float)) {
                         return Err(Error::Refused(Refusal::ResolveFormat { pixel_format: pf }));
                     }
-                    // `BGR10_XR`'s and `BGRA10_XR`'s codes average as their values do (the map
-                    // is affine), the device rounding the average.
-                    if !matches!(
-                        texture.emulation(),
-                        FormatEmulation::Direct
-                            | FormatEmulation::RotatedView
-                            | FormatEmulation::AlphaInRed
-                            | FormatEmulation::ExtendedRangeUnorm
-                    ) {
+                    // Only the linear XR codes average as their values do. Resolving
+                    // BGR10_XR_sRGB in UNORM space would average nonlinear codes.
+                    if pf == PixelFormat::BGR10XRSRGB
+                        || !matches!(
+                            texture.emulation(),
+                            FormatEmulation::Direct
+                                | FormatEmulation::RotatedView
+                                | FormatEmulation::AlphaInRed
+                                | FormatEmulation::ExtendedRangeUnorm
+                        )
+                    {
                         return Err(gap(RenderPassKind::Resolve));
                     }
                     let into = ResolveInto {
@@ -1678,7 +1742,12 @@ impl Pass {
             return;
         }
         let bound = metal2vulkan::pipeline::IN_PLACE_COLORS as usize;
-        for t in self.colors.iter_mut().take(bound).flatten() {
+        let colors = self.colors.iter_mut().map(Option::as_mut);
+        for t in colors
+            .chain(self.planes.iter_mut().map(Some))
+            .take(bound)
+            .flatten()
+        {
             if crate::render_pass::own_input(t) {
                 t.layout = vk::ImageLayout::GENERAL;
             }
@@ -2006,6 +2075,7 @@ pub(crate) fn srgb_code(x: f32) -> u32 {
 /// `R8_UNORM`, rotated (`to_rotated_image`), so its alpha lands in red; `BGR10_XR`'s and
 /// `BGRA10_XR`'s and `RGB10A8_2P_XR10`'s color plane's as the UNORM codes Metal's clear stores
 /// (`metal::format::extended_unorm_clear`; the alpha plane's is [`planes`]').
+/// Linear padded planes clear to unsigned lanes with six low zero bits per channel.
 /// `None` where only a shader clears the format: another extended-range, bfloat or YCbCr format.
 pub(crate) fn clear_color(
     pf: PixelFormat,
@@ -2013,6 +2083,11 @@ pub(crate) fn clear_color(
     color: ClearColor,
 ) -> Option<vk::ClearColorValue> {
     let rgba = [color.red, color.green, color.blue, color.alpha];
+    if emulation == FormatEmulation::ExtendedRange {
+        return formats::ExtendedRange::of(pf)?
+            .padded_plane_clear(rgba)
+            .map(|uint32| vk::ClearColorValue { uint32 });
+    }
     if emulation == FormatEmulation::ExtendedRangeUnorm {
         return formats::extended_unorm_clear(pf, rgba)
             .map(|float32| vk::ClearColorValue { float32 });

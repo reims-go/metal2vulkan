@@ -391,10 +391,11 @@ pub(crate) struct Draws {
     /// `RGB10A8_2P_XR10` attachment whose plane the pass renders in the feedback layout
     /// (`crate::render_encoder`).
     pub(crate) planes_fetched: Vec<u32>,
-    /// The colours of `fetched` the fragment function reads through its input attachment where
-    /// the word a draw pushes for it says so (`StageInterface::in_place_colors`), sorted: on a
-    /// device without the attachment feedback loop, a draw reads such a colour in place where the
-    /// pass renders it as its own input (`crate::render_pass::own_input`).
+    /// The colours the fragment function reads through its input attachment where the word a draw
+    /// pushes for it says so (`StageInterface::in_place_colors`), sorted: both framebuffer-fetched
+    /// colours (`fetched`) on a device without the attachment feedback loop and 32-bit float
+    /// shader-blended colours (which may appear here without `fetched`), where the pass renders
+    /// each colour as its own input (`crate::render_pass::own_input`).
     pub(crate) in_place_colors: Vec<u32>,
     /// The slots of `own_pixel` whose texel reads read the input attachment of the colour their
     /// resource ID's word names where it says so (`StageInterface::in_place_textures`), sorted: on
@@ -581,7 +582,9 @@ pub(crate) struct RenderCompiled {
     words: Option<Box<RenderWords>>,
     table: Option<DrawTable>,
     /// On a device without the attachment feedback loop, the content's `VkPipeline`s of the no
-    /// inputs form ([`Bare`]); `None` on a device with the loop.
+    /// inputs form ([`Bare`]). Absent on a device with the loop, for a fragment function that
+    /// requires an ordered input attachment, and for one that needs a second plane's input
+    /// attachment.
     bare: Option<Box<Bare>>,
     /// Whether a draw of points rasterizes them: the vertex function writes `[[point_size]]`, or
     /// the descriptor names the point class, under which Metal draws a point of a function that
@@ -1549,8 +1552,16 @@ impl crate::Device {
                                 return Ok(bare);
                             }
                             let inputs = (false, false);
+                            let mut bare_descriptor;
+                            let bare_base = if bare_vertex_untouched(words, aliases, chroma) {
+                                bare_descriptor = descriptor.clone();
+                                bare_descriptor.vertex = lowered.vertex.clone();
+                                &bare_descriptor
+                            } else {
+                                descriptor
+                            };
                             let (bare, made) =
-                                lowered_content(core, descriptor, &made_for, inputs, &budget)?;
+                                lowered_content(core, bare_base, &made_for, inputs, &budget)?;
                             (lowerings.bare, bared) = (made.fragment, true);
                             Ok(bare)
                         })?;
@@ -2164,7 +2175,6 @@ impl Fixed {
     fn form(&self) -> crate::render_pass::Form {
         crate::render_pass::Form {
             colors: self.colors.clone(),
-            planes: self.planes,
             depth: self.depth,
             stencil: self.stencil,
             samples: self.samples,
@@ -2441,13 +2451,24 @@ struct Content {
     mesh: Option<MeshThreads>,
 }
 
+/// A blend implemented by the fragment function needs the value the previous fragment
+/// stored at this pixel. Neither a shadow sampled between draws nor a bare pass suffices.
+fn requires_ordered_input(pipeline: &RenderPipeline) -> bool {
+    pipeline
+        .requirements
+        .features
+        .contains(&metal2vulkan::device::VkFeature::RasterizationOrderColorAttachmentAccess)
+}
+
 impl RenderCompiled {
     /// The translation of `lowered`, a descriptor whose `Function` stages are lowered
     /// ([`lower_stages`], [`recorded`]) for `content` ([`content`](Self::content)), its fragment
     /// function fetching the colours of its first through elements holding 2D array views
     /// ([`Draws::arrays`]), with its shader modules and no `VkPipeline` made. On a device without
     /// the feedback loop, where its fragment function reads an input attachment, with the
-    /// translation of the descriptor `bare` lowers for the no inputs form too ([`Bare`]).
+    /// translation of the descriptor `bare` lowers for the no inputs form too ([`Bare`]),
+    /// unless it requires an ordered input attachment or reads an alpha plane that needs its own
+    /// input.
     fn of(
         core: &Arc<Core>,
         lowered: &RenderPipelineDescriptor,
@@ -2461,7 +2482,20 @@ impl RenderCompiled {
             translator.compile_render_pipeline(lowered, budget)
         })
         .map_err(Error::translation)?;
-        let bare = match !core.feedback_loop && reads_input_attachments(&pipeline.layout.sets) {
+        let colors = (lowered.color_attachments).map(|color| color.map(|c| c.pixel_format));
+        let inputs = !core.feedback_loop && reads_input_attachments(&pipeline.layout.sets);
+        // A two-plane colour fetch reads its alpha at the plane's own input binding.
+        // It has no sampled form without the loop. Keep the own-inputs form alone.
+        let plane_input = inputs
+            && metal2vulkan::metal::format::second_plane_attachments(&colors)
+                .iter()
+                .any(|&(_, plane)| {
+                    pipeline.layout.sets.iter().any(|set| {
+                        set.set == metal2vulkan::pipeline::INPUT_ATTACHMENT_SET
+                            && set.bindings.iter().any(|binding| binding.binding == plane)
+                    })
+                });
+        let bare = match inputs && !plane_input && !requires_ordered_input(&pipeline) {
             true => {
                 let bare = bare()?;
                 let compiled = translating(core, of, || {
@@ -2484,7 +2518,7 @@ impl RenderCompiled {
         }
         let content = Content {
             samples: lowered.raster_sample_count,
-            colors: (lowered.color_attachments).map(|color| color.map(|c| c.pixel_format)),
+            colors,
             class,
             indirect: lowered.support_indirect_command_buffers,
             made_for: content,
@@ -2496,7 +2530,7 @@ impl RenderCompiled {
             },
             mesh: None,
         };
-        Self::compiled(core, &pipeline, bare.as_ref(), content)
+        Self::compiled(core, &pipeline, bare.as_ref(), plane_input, content)
     }
 
     /// The translation of mesh descriptor `d`, whose stages are lowered here, with its shader
@@ -2527,7 +2561,7 @@ impl RenderCompiled {
             },
             mesh: Some(mesh),
         };
-        Self::compiled(core, &pipeline, None, content)
+        Self::compiled(core, &pipeline, None, false, content)
     }
 
     /// The content of translated `pipeline`, of what its descriptor states beside it (`content`):
@@ -2537,11 +2571,15 @@ impl RenderCompiled {
     ///
     /// Err: as [`of`](Self::of); [`DrawInputCause::DescriptorSet`] where the fragment function
     /// reads an input attachment and no second translation that reads none, of the same slots and
-    /// push fields, is given.
+    /// push fields, is given. An ordered blend has only the own inputs form and requires
+    /// its ordering at the draw.
+    /// A read of an alpha plane through its own input (`plane_input`) has only the first
+    /// translation and requires that form at the draw.
     fn compiled(
         core: &Arc<Core>,
         pipeline: &RenderPipeline,
         bare: Option<&RenderPipeline>,
+        plane_input: bool,
         content: Content,
     ) -> Result<RenderCompiled, Error> {
         let translator = &core.translator;
@@ -2669,6 +2707,15 @@ impl RenderCompiled {
             }
             let passes = &core.render_passes;
             let pass = passes.compat(core, &fixed.form(), true)?;
+            if requires_ordered_input(pipeline) {
+                if !pass.ordered || !draws.inputs {
+                    return Err(draw_input(DrawInputCause::DescriptorSet));
+                }
+                return Ok((Some(pass), None));
+            }
+            if plane_input {
+                return Ok((Some(pass), None));
+            }
             let bare_pass = passes.compat(core, &fixed.form(), false)?;
             let twin = words.is_some();
             let modules = match (draws.inputs, bare) {
@@ -2805,7 +2852,16 @@ impl RenderCompiled {
                 |inputs| lowered_content(core, descriptor, &self.content, (true, inputs), &budget);
             let (lowered, _) = lower(true)?;
             RenderCompiled::of(core, &lowered, self.content.clone(), &budget, || {
-                Ok(lower(false)?.0)
+                let mut bare_descriptor;
+                let bare_base =
+                    if bare_vertex_untouched(self.content.1, &self.content.2, self.content.3) {
+                        bare_descriptor = descriptor.clone();
+                        bare_descriptor.vertex = lowered.vertex.clone();
+                        &bare_descriptor
+                    } else {
+                        descriptor
+                    };
+                Ok(lowered_content(core, bare_base, &self.content, (true, false), &budget)?.0)
             })
         })();
         let nanos = host_time().saturating_sub(began);
@@ -2957,11 +3013,13 @@ impl RenderCompiled {
     /// pipeline's before its `finish_pipeline` made it, as the line or point class's at the
     /// default raster state, and as a raster state's otherwise. A draw making one waits for no
     /// make of another. On a device without the feedback loop, of the own inputs form where
-    /// `inputs`, else of the no inputs form (`crate::render_pass`); each make makes both
-    /// ([`make_formed`](Self::make_formed)).
+    /// `inputs`, else of the no inputs form (`crate::render_pass`). Each make makes both
+    /// ([`make_formed`](Self::make_formed)) where the content has both.
     ///
     /// Err: [`Gap::Draw`] of [`DrawKind::SamplePositions`](crate::DrawKind::SamplePositions)
-    /// where `raster` sets sample positions and the fragment module interpolates at a sample;
+    /// where `raster` sets sample positions and the fragment module interpolates at a sample,
+    /// or [`DrawKind::FetchedAttachment`](crate::DrawKind::FetchedAttachment) where an ordered
+    /// blend or an alpha plane needs an input attachment and the pass provides none.
     /// [`Error::Vulkan`] where the pipeline cannot be made.
     pub(crate) fn pipeline(
         &self,
@@ -2976,6 +3034,13 @@ impl RenderCompiled {
             }));
         }
         let (class, raster) = self.pipeline_key(topology, raster);
+        // A pass with no input attachments cannot run a shader reading the alpha plane
+        // through one. Both direct and indirect draws select their pipeline here.
+        if !inputs && self.pass.is_some() && self.bare.is_none() {
+            return Err(Error::Unsupported(Gap::Draw {
+                kind: crate::DrawKind::FetchedAttachment,
+            }));
+        }
         let inputs = inputs || self.bare.is_none();
         let (cells, word_cells) = self.cells_of(inputs);
         let plain = self.found(cells, (class, raster), || {
@@ -3228,7 +3293,7 @@ impl RenderCompiled {
     /// content for the pass fetches through elements holding 2D array views
     /// ([`RenderPipelineState::for_pass`]). 0 for a content that fetches none.
     pub(crate) fn arrayed_fetches(&self, pass: &Pass) -> u8 {
-        (self.draws.fetched.iter())
+        (self.draws.fetched.iter().chain(&self.draws.in_place_colors))
             .filter(|&&color| {
                 (pass.colors.get(color as usize))
                     .and_then(Option::as_ref)
@@ -4143,6 +4208,62 @@ impl RenderPipelineState {
         self.inner.compiled.indirect
     }
 
+    /// No Metal counterpart: bitmasks `(vertex, fragment)` of buffer slots (`0..31`) that draws
+    /// with this pipeline may read or write (including fixed-function and pulled vertex inputs).
+    /// Returns `(u32::MAX, u32::MAX)` if any shader reads or writes through an unbound address
+    /// (`reads_unbound || writes_unbound`).
+    pub fn used_buffer_masks(&self) -> (u32, u32) {
+        let draws = &self.inner.compiled.draws;
+        if draws.reads_unbound || draws.writes_unbound {
+            return (u32::MAX, u32::MAX);
+        }
+        let mut masks = [0u32; TABLES];
+        for &(table, slot, _) in &draws.buffers {
+            if slot < BUFFER_SLOTS {
+                masks[table] |= 1 << slot;
+            }
+        }
+        for binding in &draws.bindings {
+            if binding.index < BUFFER_SLOTS {
+                masks[VERTEX] |= 1 << binding.index;
+            }
+        }
+        for &(_, table, value) in &draws.fields {
+            match value {
+                FieldValue::BufferAddress { slot, .. } | FieldValue::BufferBounds(slot)
+                    if slot < BUFFER_SLOTS =>
+                {
+                    masks[table] |= 1 << slot;
+                }
+                _ => {}
+            }
+        }
+        (masks[VERTEX], masks[FRAGMENT])
+    }
+
+    /// No Metal counterpart: bitmasks `(vertex, fragment)` of buffer slots (`0..31`) that draws
+    /// with this pipeline may write. Returns `(u32::MAX, u32::MAX)` if any shader writes through
+    /// an unbound address (`writes_unbound`).
+    pub fn writable_buffer_masks(&self) -> (u32, u32) {
+        let draws = &self.inner.compiled.draws;
+        if draws.writes_unbound {
+            return (u32::MAX, u32::MAX);
+        }
+        let masks = draws.offsets.as_ref().map_or_else(
+            || {
+                let mut masks = [0u32; TABLES];
+                for &(table, slot, access) in &draws.buffers {
+                    if access.writes() && slot < BUFFER_SLOTS {
+                        masks[table] |= 1 << slot;
+                    }
+                }
+                masks
+            },
+            |layout| layout.writable,
+        );
+        (masks[VERTEX], masks[FRAGMENT])
+    }
+
     /// `maxTotalThreadsPerObjectThreadgroup`: a mesh state's object stage's maximum by Metal's
     /// rule (the threads of the descriptor's required size, else its maximum, else the object
     /// function's `[[max_total_threads_per_threadgroup(n)]]`, else 1024, as an M3 recorded them;
@@ -4298,4 +4419,16 @@ impl crate::kept::Handle for RenderPipelineState {
     fn address_of(object: &RenderPipelineState) -> usize {
         Arc::as_ptr(&object.inner) as *const () as usize
     }
+}
+
+/// Returns whether the vertex stage uses none of the pass's encode-time slot overrides (`words`,
+/// storage `aliases`, or `chroma` 4:2:2 / two-plane lowering), allowing a `bare` fallback to
+/// reuse the already-lowered vertex module.
+pub(crate) fn bare_vertex_untouched(words: u64, aliases: &Aliases, chroma: Chroma) -> bool {
+    (words as u32) == 0
+        && aliases.slots[0].is_empty()
+        && chroma.slots[0] == 0
+        && !chroma.handles
+        && chroma.planes[0] == 0
+        && !chroma.plane_handles
 }

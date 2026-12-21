@@ -945,7 +945,7 @@ pub enum OverCause {
     ViewStorage,
     /// The linear image's rows at another pitch ([`Metrics::over_copies_pitch`]).
     Pitch,
-    /// A render target's subresource past its reach ([`Metrics::over_copies_render_reach`]).
+    /// A render target's subresource or backing past its reach ([`Metrics::over_copies_render_reach`]).
     RenderReach,
     /// A place off the image's alignment ([`Metrics::over_copies_alignment`]).
     Alignment,
@@ -3621,9 +3621,10 @@ pub struct Metrics {
     /// attachments back to their home layouts. A pass that moves none home owes its barrier: the
     /// next command's own barrier pays it, counted in that command's cause, or the segment's end.
     pub pass_home_barriers: u64,
-    /// Of [`barriers`](Self::barriers), those of blit commands: the two around each copy, fill,
-    /// synchronize copy and indirect command buffer reset, one between two slabs of a copy
-    /// between textures, and a mipmap chain's, one a level.
+    /// Of [`barriers`](Self::barriers), those of blit commands: the two around each copy,
+    /// synchronize copy and indirect command buffer reset, the two around a run of fills of one
+    /// buffer that no alias or texture copy interrupts (further fills of the run record none), one
+    /// between two slabs of a copy between textures, and a mipmap chain's, one a level.
     pub blit_barriers: u64,
     /// Of [`barriers`](Self::barriers), those a dispatch records before it: at a hazard with an
     /// earlier dispatch of its encoder, or paying one an earlier command owed (an encoder that
@@ -3681,7 +3682,9 @@ pub struct Metrics {
     /// read's shadow copies or the clear of its shadow, an execution count's, heap textures'
     /// moves), the two around each side of the copies between a texture over a buffer and its
     /// image of its own in a command buffer, heap textures' moves before a command or ahead of a
-    /// segment, each release of a block or a surface to another API, the move of a pass's
+    /// segment, a drawable's move home recorded by
+    /// [`CommandBuffer::acquire_drawable`](crate::CommandBuffer::acquire_drawable), each release
+    /// of a block or a surface to another API, the move of a pass's
     /// plane stand-ins to the attachment layout after their copies in
     /// ([`plane_copies_in`](Self::plane_copies_in)), the in-pass barriers of in-place reads and
     /// of reads through the feedback loop at the fragments' own pixels
@@ -4594,9 +4597,9 @@ pub struct Metrics {
     pub over_copies_pitch: u64,
     /// The bytes of those copies, which count in [`over_copy_bytes`](Self::over_copy_bytes) too.
     pub over_copy_bytes_pitch: u64,
-    /// Of [`over_copies`](Self::over_copies), those of a render target over a buffer whose linear image's subresource, as the device
-    /// advertises it, ends past the texture's own rows (its height times its pitch) or past the
-    /// buffer's end: a store, a clear or a resolve may write back any byte of it.
+    /// Of [`over_copies`](Self::over_copies), those of a render target over a buffer whose linear
+    /// image's subresource or required backing ends past the texture's own rows (its height
+    /// times its pitch) or past the buffer's end.
     pub over_copies_render_reach: u64,
     /// The bytes of those copies, which count in [`over_copy_bytes`](Self::over_copy_bytes) too.
     pub over_copy_bytes_render_reach: u64,

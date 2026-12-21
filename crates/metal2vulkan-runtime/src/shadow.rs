@@ -8,7 +8,8 @@
 //! (`crate::arrays`); one that reaches neither reads the image itself, at home. A draw copies into
 //! the shadow what it reads that the shadow does not hold, with no look-ahead: everything it reads
 //! at the pass's first draw that reads the image, and later only what is new, as one area of each
-//! read where what is new is one. What the shadow holds counts from the pass's first copy into it.
+//! read where what is new is one. Consecutive passes reading a whole pyramid can keep levels
+//! neither renders across their first draws ([`Held::pyramid`]).
 //!
 //! The pass's draws render the attachment only inside the scissors they record, on its level and
 //! layer, so what the shadow holds goes out of date only there: for each shadow, the encoder keeps
@@ -34,9 +35,9 @@
 //! Where the pass cleared the attachment and the draw is the pass's first, the rendered level and
 //! layer holds only the clear colour inside Metal's render area: where every read of that level
 //! and layer lies in it alone and inside that area, the shadow's is cleared to the same colour
-//! (the pass's clear value, the shadow of the attachment's format) in place of the copy, and the
-//! rest of what the draw reads is copied. A draw of the pass recorded before, of any pipeline,
-//! leaves the copy.
+//! (the pass's clear value, where the shadow matches its format or is an equivalent
+//! 8-bit sRGB/UNORM twin endpoint clear) in place of the copy, and the rest of what the draw
+//! reads is copied. A draw of the pass recorded before, of any pipeline, leaves the copy.
 //!
 //! A slot the fragment function reads only at its own pixel (`StageModule::own_pixel_textures`)
 //! reads the rectangle of the draw's scissor, a pixel wider each way for its helper invocations,
@@ -175,16 +176,24 @@ pub(crate) fn own_pixel(level: u32, layer: u32, size: [u32; 2], scissor: [[u32; 
     }
 }
 
+/// The width and height of mip `level` for a root image of extent `base`.
+pub(crate) fn mip_extent(base: [u32; 2], level: u32) -> [u32; 2] {
+    [(base[0] >> level).max(1), (base[1] >> level).max(1)]
+}
+
 /// What a draw reads through any other slot: every level and layer of a texture whose first
 /// level and layer are `level` and `layer` of its image, of `levels` levels and `layers` layers,
 /// the image's first level `size` texels. One area a level.
 pub(crate) fn whole(level: u32, levels: u32, layer: u32, layers: u32, size: [u32; 2]) -> Vec<Area> {
     (level..level + levels)
-        .map(|level| Area {
-            level,
-            layers: [layer, layer + layers],
-            x: [0, (size[0] >> level).max(1)],
-            y: [0, (size[1] >> level).max(1)],
+        .map(|level| {
+            let [w, h] = mip_extent(size, level);
+            Area {
+                level,
+                layers: [layer, layer + layers],
+                x: [0, w],
+                y: [0, h],
+            }
         })
         .collect()
 }
@@ -201,16 +210,15 @@ pub(crate) fn clears(areas: &[Area], rendered: (u32, u32), area: [u32; 2]) -> bo
             .all(|a| a.layers == [layer, layer + 1] && a.x[1] <= area[0] && a.y[1] <= area[1])
 }
 
-/// The subresources `areas` reach, each a level and a range of its layers, the ranges of one level
-/// joined where they meet or overlap: what a copy's barriers move, each subresource once.
-pub(crate) fn ranges(areas: &[Area]) -> Vec<(u32, [u32; 2])> {
-    let mut ranges: Vec<(u32, [u32; 2])> = (areas.iter())
-        .filter(|area| !area.is_empty())
-        .map(|area| (area.level, area.layers))
-        .collect();
+/// Joins sorted or unsorted `(level, [first, end])` subresource ranges where they meet or
+/// overlap on the same mip level.
+fn join_ranges(mut ranges: Vec<(u32, [u32; 2])>) -> Vec<(u32, [u32; 2])> {
     ranges.sort_unstable();
     let mut joined: Vec<(u32, [u32; 2])> = Vec::new();
     for (level, layers) in ranges {
+        if layers[0] >= layers[1] {
+            continue;
+        }
         match joined.last_mut() {
             Some((last, span)) if *last == level && layers[0] <= span[1] => {
                 span[1] = span[1].max(layers[1]);
@@ -219,6 +227,74 @@ pub(crate) fn ranges(areas: &[Area]) -> Vec<(u32, [u32; 2])> {
         }
     }
     joined
+}
+
+/// The subresources `areas` reach, each a level and a range of its layers, the ranges of one level
+/// joined where they meet or overlap: what a copy's barriers move, each subresource once.
+pub(crate) fn ranges(areas: &[Area]) -> Vec<(u32, [u32; 2])> {
+    join_ranges(
+        (areas.iter())
+            .filter(|area| !area.is_empty())
+            .map(|area| (area.level, area.layers))
+            .collect(),
+    )
+}
+
+/// Subresource ranges from `copied` that overwrite their entire mip level (`[0, mip_w) × [0, mip_h)`)
+/// and any cleared color subresource `cleared`, safe to transition from `VK_IMAGE_LAYOUT_UNDEFINED`
+/// before the clear/copy writes them.
+pub(crate) fn full_overwrite_ranges(
+    copied: &[Area],
+    base: [u32; 2],
+    cleared: Option<(u32, u32)>,
+) -> Vec<(u32, [u32; 2])> {
+    let mut full: Vec<(u32, [u32; 2])> = copied
+        .iter()
+        .filter(|area| {
+            !area.is_empty() && {
+                let [w, h] = mip_extent(base, area.level);
+                area.x == [0, w] && area.y == [0, h]
+            }
+        })
+        .map(|area| (area.level, area.layers))
+        .collect();
+    if let Some((level, layer)) = cleared {
+        full.push((level, [layer, layer + 1]));
+    }
+    join_ranges(full)
+}
+
+/// Splits each subresource range in `ranges` into contiguous `(discard_from_undefined, range)`
+/// runs according to whether each layer is completely overwritten in `full`.
+pub(crate) fn away_ranges(
+    ranges: &[(u32, [u32; 2])],
+    full: &[(u32, [u32; 2])],
+) -> Vec<(bool, (u32, [u32; 2]))> {
+    let mut out = Vec::with_capacity(ranges.len());
+    for &(level, [first, end]) in ranges {
+        if first >= end {
+            continue;
+        }
+        let mut cursor = first;
+        for &(f_level, [f_first, f_end]) in full {
+            if f_level != level || f_end <= cursor || f_first >= end {
+                continue;
+            }
+            if f_first > cursor {
+                out.push((false, (level, [cursor, f_first])));
+            }
+            let hi = f_end.min(end);
+            out.push((true, (level, [cursor.max(f_first), hi])));
+            cursor = hi;
+            if cursor >= end {
+                break;
+            }
+        }
+        if cursor < end {
+            out.push((false, (level, [cursor, end])));
+        }
+    }
+    out
 }
 
 /// `ranges` parted at the rendered `level` and `layer`: whether one of them holds it, and the
@@ -325,6 +401,9 @@ pub(crate) struct Held {
     fresh: Vec<Area>,
     /// A draw since the last barrier may have written the image other than as its attachment.
     written: bool,
+    /// The first draw brought the whole pyramid up to date and nothing could have
+    /// changed it since except rendering its attachment level. A barrier cannot restore it.
+    pub(crate) pyramid: bool,
     /// A barrier left it holding nothing, and it has held nothing since.
     dropped: bool,
 }
@@ -345,21 +424,28 @@ impl Held {
                 .map(|held| read.past(held))
                 .min_by_key(Area::texels)
                 .unwrap_or(read);
-            let stale = (self.stale.iter())
-                .map(|area| read.meet(area))
-                .filter(|piece| !self.fresh.iter().any(|fresh| fresh.contains(piece)))
-                .map(|piece| (piece, Moment::AfterBarrier));
-            let pieces: Vec<(Area, Moment)> = std::iter::once((past, new))
-                .chain(stale)
-                .filter(|(area, _)| !area.is_empty())
-                .collect();
-            for (area, moment) in pieces {
-                let copy = Planned {
-                    area,
-                    own_pixel,
-                    moment,
-                };
-                join(&mut copies, copy);
+            if !past.is_empty() {
+                join(
+                    &mut copies,
+                    Planned {
+                        area: past,
+                        own_pixel,
+                        moment: new,
+                    },
+                );
+            }
+            for stale_area in &self.stale {
+                let piece = read.meet(stale_area);
+                if !piece.is_empty() && !self.fresh.iter().any(|fresh| fresh.contains(&piece)) {
+                    join(
+                        &mut copies,
+                        Planned {
+                            area: piece,
+                            own_pixel,
+                            moment: Moment::AfterBarrier,
+                        },
+                    );
+                }
             }
             if !past.is_empty() {
                 keep(&mut self.areas, read);
@@ -393,6 +479,7 @@ impl Held {
     /// wrote it outside its draws: the next barrier leaves the shadow holding nothing.
     pub(crate) fn written(&mut self) {
         self.written = true;
+        self.pyramid = false;
     }
 
     /// A memory barrier after draws, or a draw that reads a colour attachment at its own pixel

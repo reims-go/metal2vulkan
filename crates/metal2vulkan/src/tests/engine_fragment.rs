@@ -461,12 +461,13 @@ fn fetch_inputs(colors: &[Option<ColorAttachmentDescriptor>], p: &DeviceProfile)
     inputs.color_writes = crate::pipeline::color_writes::color_writes(
         0..colors.len() as u32,
         colors,
-        (false, Default::default()),
+        (false, false, Default::default()),
         p,
     );
     inputs.extended_range_colors =
         crate::pipeline::color_writes::extended_range_colors(colors, Default::default());
-    inputs.extended_unorm_colors = crate::pipeline::color_writes::extended_unorm_colors(colors);
+    inputs.extended_unorm_colors =
+        crate::pipeline::color_writes::extended_unorm_colors(colors, false);
     inputs
 }
 
@@ -490,7 +491,7 @@ fn library_function(bc: &[u8], name: &str) -> FunctionDescriptor {
     )
 }
 
-/// A fragment function reads a `BGR10_XR` or `BGRA10_XR` color 0 (`exf_fetch_blend`'s `float4`,
+/// A fragment function reads either `BGR10_XR` format or `BGRA10_XR` at color 0 (`exf_fetch_blend`'s `float4`,
 /// every lane of it, color 0 written back) and an `RGB10A8_2P_XR10` color 0's red, green and blue
 /// (`xrf_fetch`'s `float4` and `half4` reads, an `RGBA32Float` color 1 written alone) on every
 /// committed profile: each read
@@ -505,6 +506,7 @@ fn a_fetched_extended_unorm_attachment_is_decoded() {
     let note = PrecisionNote::ExtendedRangeFetch;
     let reads = [
         (PixelFormat::BGR10XR, &blend, "exf_fetch_blend"),
+        (PixelFormat::BGR10XRSRGB, &blend, "exf_fetch_blend"),
         (PixelFormat::BGRA10XR, &blend, "exf_fetch_blend"),
         (PixelFormat::RGB10A82PXR10, &rgb, "xrf_fetch_read_rgb"),
         (PixelFormat::RGB10A82PXR10, &rgb, "xrf_fetch_read_rgb_half"),
@@ -517,6 +519,12 @@ fn a_fetched_extended_unorm_attachment_is_decoded() {
             let a = compile_with(bc, entry, &p, &fetch_inputs(&colors, &p))
                 .unwrap_or_else(|e| panic!("{what}: {e}"));
             assert!(a.precision.contains(&note), "{what}: {:?}", a.precision);
+            if pf == PixelFormat::BGR10XRSRGB {
+                assert!(
+                    a.precision.contains(&PrecisionNote::DevicePackConversion),
+                    "{what}"
+                );
+            }
             assert!(
                 a.interface.io.extended_unorm_colors.contains_key(&0),
                 "{what}: {:?}",
@@ -551,12 +559,67 @@ fn a_fetched_extended_unorm_attachment_is_decoded() {
     }
 }
 
+/// An explicit color input and the destination of a blend on that color share
+/// the same word and sample. Validate both branches of the in-place read and the
+/// element alone, including the coherent tile-image form.
+#[test]
+fn xr_srgb_blend_and_color_input_share_the_fetch_plan() {
+    use crate::metal::BlendFactor;
+    use crate::pipeline::sym::PushField;
+    let Some(bc) = fixture("exf_fetch_blend") else {
+        return;
+    };
+    let dev = tile_image_device();
+    let p = dev.profile();
+    let mut colors = read_colors(PixelFormat::BGR10XRSRGB, true);
+    let c = colors[0].as_mut().unwrap();
+    c.blending_enabled = true;
+    c.destination_rgb_blend_factor = BlendFactor::One;
+    for multisampled in [false, true] {
+        for (input, tile) in [(false, false), (true, false), (true, true)] {
+            let mut inputs = fetch_inputs(&colors, p);
+            inputs.multisampled = multisampled;
+            if input {
+                inputs.input_attachments =
+                    crate::pipeline::color_writes::input_attachments(&colors, false, p);
+            }
+            inputs.tile_image_attachments = tile;
+            let a = compile_with(&bc, "exf_fetch_blend", p, &inputs).expect("fetch and blend");
+            let io = &a.interface;
+            assert_eq!(
+                io.push
+                    .fields
+                    .iter()
+                    .filter(|f| matches!(f.field, PushField::FetchedColor { color: 0, .. }))
+                    .count(),
+                1
+            );
+            assert_eq!(io.in_place_colors.contains(&0), input);
+            assert!(io.io.decoded_fetches.contains(&0));
+            assert!(a.precision.contains(&PrecisionNote::ExtendedRangeFetch));
+            assert!(a.precision.contains(&PrecisionNote::ExtendedRangeBlend));
+            assert_eq!(
+                a.precision
+                    .contains(&PrecisionNote::UnorderedFetchWithinDraw),
+                !tile
+            );
+            assert_eq!(
+                a.precision
+                    .contains(&PrecisionNote::UndefinedFetchInHelpers),
+                tile
+            );
+            let (_, words) = link_and_validate(&a, p).expect("XR fetch and blend spirv-val");
+            assert_eq!(subpass_images(&words), usize::from(input && !tile));
+        }
+    }
+}
+
 /// A read of an `RGB10A8_2P_XR10` color 0 whose function may use its alpha lane
 /// (`exf_fetch_blend`'s `float4`, read whole into its blend) is refused at color 0 on every
 /// committed profile without the attachment feedback loop, as needing it
 /// (`VkFeature::AttachmentFeedbackLoopLayout`): its alpha plane is read only in that loop
-/// ([`a_fetched_two_plane_attachment_reads_its_alpha_plane`]). A read of a format held raw, each
-/// `_sRGB` twin of Apple's extended-range
+/// ([`a_fetched_two_plane_attachment_reads_its_alpha_plane`]). A read of a format held raw, the remaining
+/// `_sRGB` twins of Apple's extended-range
 /// formats (`exf_fetch_blend`'s, and `exf_fetch_three`'s `float4` and `half4` of the
 /// `RGB10A8_2P_XR10_sRGB` twin among two such attachments), is refused `NotImplemented(Format)`
 /// naming `FormatCause::ExtendedRangeRead`. The guest's whole pipeline of the alpha read is
@@ -594,7 +657,6 @@ fn a_fetched_extended_range_attachment_is_refused() {
         other => panic!("{what}: {:?}", other.as_ref().map(|a| &a.facts)),
     };
     let xr = [
-        (PixelFormat::BGR10XRSRGB, FormatCause::ExtendedRangeRead),
         (PixelFormat::BGRA10XRSRGB, FormatCause::ExtendedRangeRead),
         (
             PixelFormat::RGB10A82PXR10SRGB,
@@ -649,6 +711,101 @@ fn a_fetched_extended_range_attachment_is_refused() {
         }
         other => panic!("{stem}: the guest's pipeline: {:?}", other.map(|_| ())),
     }
+}
+
+/// On a profile without `AttachmentFeedbackLoopLayout` (`moltenvk-m3`), an `RGB10A8_2P_XR10`
+/// alpha-plane framebuffer fetch (`exf_fetch_blend`) still refuses without input attachments, but
+/// succeeds when `LoweringInputs::input_attachments` includes both color 0 and its second plane
+/// (below `IN_PLACE_COLORS`): the fragment declares two `SubpassData` images (color 0 and its
+/// alpha plane at slot 3), pushes no `FetchedPlane`, and validates under `spirv-val`.
+#[test]
+fn a_fetched_two_plane_attachment_reads_its_alpha_plane_through_input_attachments() {
+    use crate::pipeline::sym::PushField;
+    let Some(blend) = fixture("exf_fetch_blend") else {
+        return;
+    };
+    let stem = "moltenvk-m3";
+    let p = profile(stem).expect("profile");
+    assert!(!(p.fields().enabled.features).contains(&VkFeature::AttachmentFeedbackLoopLayout));
+    // [RGB10A8_2P_XR10, RGBA16Float, R32Float] -> alpha plane sits at Vulkan attachment 3 < 4.
+    let attachments = vec![
+        Some(ColorAttachmentDescriptor::new(PixelFormat::RGB10A82PXR10)),
+        Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA16Float)),
+        Some(ColorAttachmentDescriptor::new(PixelFormat::R32Float)),
+    ];
+    let mut inputs = fetch_inputs(&attachments, &p);
+    inputs.input_attachments =
+        crate::pipeline::color_writes::input_attachments(&attachments, false, &p);
+    crate::pipeline::color_writes::add_plane_inputs(&mut inputs);
+    assert!(
+        inputs.input_attachments.contains_key(&0) && inputs.input_attachments.contains_key(&3),
+        "{stem}: expected input attachments 0 and 3, got {:?}",
+        inputs.input_attachments
+    );
+    let needs_loop = |input: &LoweringInputs| {
+        let got = compile_with(&blend, "exf_fetch_blend", &p, input);
+        assert!(
+            matches!(&got, Err(Error::Unsupported(u)) if u.feature == Feature::FramebufferFetch
+                && u.needs == Needs::AnyOf(vec![vec![Capability::Feature(VkFeature::AttachmentFeedbackLoopLayout)]])),
+            "{stem}: incomplete inputs: {:?}",
+            got.map(|_| ())
+        );
+    };
+    for missing in [0, 3] {
+        let mut partial = inputs.clone();
+        partial.input_attachments.remove(&missing);
+        needs_loop(&partial);
+    }
+    let mut tile = inputs.clone();
+    tile.tile_image_attachments = true;
+    needs_loop(&tile);
+    for slot in [0, 3] {
+        let mut integer = inputs.clone();
+        integer
+            .input_attachments
+            .insert(slot, crate::pipeline::sym::SampledType::Uint);
+        needs_loop(&integer);
+    }
+    // The fourth Metal attachment puts the alpha plane past the input set.
+    let mut four = attachments.clone();
+    four.push(attachments[2]);
+    let mut past = fetch_inputs(&four, &p);
+    past.input_attachments = crate::pipeline::color_writes::input_attachments(&four, false, &p);
+    crate::pipeline::color_writes::add_plane_inputs(&mut past);
+    assert!(!past.input_attachments.contains_key(&0));
+    assert!(!past.input_attachments.contains_key(&4));
+    needs_loop(&past);
+    let a = compile_with(&blend, "exf_fetch_blend", &p, &inputs)
+        .unwrap_or_else(|e| panic!("{stem}: {e}"));
+    assert_eq!(a.interface.in_place_colors, [0u32], "{stem}");
+    assert!(
+        a.precision.contains(&PrecisionNote::ExtendedRangeFetch),
+        "{stem}: missing ExtendedRangeFetch note"
+    );
+    let fields: Vec<PushField> = (a.interface.push.fields.iter()).map(|f| f.field).collect();
+    assert!(
+        !fields
+            .iter()
+            .any(|f| matches!(f, PushField::FetchedPlane { .. })),
+        "{stem}: own-inputs two-plane fetch should not push FetchedPlane: {fields:?}"
+    );
+    let (_, words) = link_and_validate(&a, &p).unwrap_or_else(|e| panic!("{stem}: {e}"));
+    assert_eq!(
+        subpass_images(&words),
+        1,
+        "{stem}: shared SubpassData float image type"
+    );
+    let has_input = |slot| {
+        a.interface
+            .descriptors
+            .iter()
+            .any(|d| d.slot.kind == crate::pipeline::sym::ResourceKind::InputAttachment(slot))
+    };
+    assert!(
+        has_input(0) && has_input(3),
+        "{stem}: expected InputAttachment(0) and InputAttachment(3) in {:?}",
+        a.interface.descriptors
+    );
 }
 
 /// A read of an `RGB10A8_2P_XR10` color 0 whose function may use its alpha lane
@@ -1775,4 +1932,81 @@ fn a_multisampled_tile_image_fetch_reads_its_own_sample() {
             && w.get(3) == Some(&(BuiltIn::SampleId as u32))
     });
     assert!(sample_id, "the read's sample is the invocation's SampleId");
+}
+
+/// A later zero inserted in a second output must leave the first store's source intact.
+/// The position's x component and the constant go straight to their respective stores.
+#[test]
+fn scalar_color_stores_use_the_inserted_values() {
+    use crate::pipeline::sym::VaryingKey;
+    use crate::spirv::ir::{ConstKind, Constant, GlobalKind, ValueOrigin};
+
+    let source = r#"target datalayout = "e-p:64:64-i1:8:8-i8:8-i16:16-i32:32-i64:64-v128:128:128"
+target triple = "air64_v28-apple-macosx26.0.0"
+define <{ float, float }> @colors(<4 x float> %pos) memory(none) {
+  %x = extractelement <4 x float> %pos, i64 0
+  %a = insertvalue <{ float, float }> poison, float %x, 0
+  %b = insertvalue <{ float, float }> %a, float 0.0, 1
+  ret <{ float, float }> %b
+}
+!air.fragment = !{!0}
+!air.version = !{!5}
+!air.language_version = !{!6}
+!0 = !{ptr @colors, !1, !2}
+!1 = !{!3, !4}
+!2 = !{!7}
+!7 = !{i32 0, !"air.position", !"air.center", !"air.no_perspective", !"air.arg_type_name", !"float4", !"air.arg_name", !"pos"}
+!3 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float"}
+!4 = !{!"air.render_target", i32 1, i32 0, !"air.arg_type_name", !"float"}
+!5 = !{i32 2, i32 8, i32 0}
+!6 = !{!"Metal", i32 4, i32 0, i32 0}"#;
+    let bc = match crate::pipeline::testing::llvm_assemble_text(source) {
+        Ok(bc) => bc,
+        Err(AssembleError::Missing(why)) => {
+            eprintln!("SKIPPED: {why}");
+            return;
+        }
+        Err(AssembleError::Rejected(why)) => panic!("{why}"),
+    };
+    for (stem, p) in committed_profiles().expect("profiles") {
+        let (_, module) = typed_module(&bc, "colors", &p).expect("colors");
+        let nodes = module.blocks().iter().flat_map(|b| &b.insts);
+        let stored = |color| {
+            let key = VaryingKey::color(color, 0);
+            let output = module
+                .globals()
+                .iter()
+                .find(|g| matches!(&g.kind, GlobalKind::Io { key: k, .. } if k == &key))
+                .expect("colour output");
+            nodes
+                .clone()
+                .find_map(|n| match n.inst {
+                    Inst::Store { ptr, value, .. } if ptr == output.value => Some(value),
+                    _ => None,
+                })
+                .expect("colour store")
+        };
+        let mut extracts = nodes
+            .clone()
+            .filter(|n| matches!(n.inst, Inst::CompositeExtract { .. }));
+        let x = extracts.next().expect("position lane").result.expect("x");
+        assert_eq!(stored(0), x, "{stem}: first colour");
+        assert!(
+            extracts.next().is_none(),
+            "{stem}: only the position lane remains"
+        );
+        let ValueOrigin::Const(zero) = module.value(stored(1)).expect("second colour").origin
+        else {
+            panic!("{stem}: second colour is not constant");
+        };
+        assert!(
+            matches!(
+                module.consts().get(zero).map(|d| &d.kind),
+                Ok(ConstKind::Plain(Constant::Scalar { bits, .. })) if bits.0 == 0
+            ),
+            "{stem}: second colour"
+        );
+        let a = compile(&bc, "colors", &p).expect("compile");
+        link_and_validate(&a, &p).unwrap_or_else(|e| panic!("{stem}: L3: {e}"));
+    }
 }

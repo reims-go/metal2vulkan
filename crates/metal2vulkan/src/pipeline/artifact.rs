@@ -568,8 +568,8 @@ pub enum PrecisionNote {
     MultisamplePosition,
     /// A filter the module emulates by fetches sums its taps in the device's arithmetic, where
     /// Metal's sampler has its own datapath: Metal's bicubic filter (every format), an
-    /// extended-range texture's linear, 3D and linear-mip-filter samples (`BGR10_XR_sRGB`,
-    /// `BGRA10_XR_sRGB`, `RGB10A8_2P_XR10` and its `_sRGB` twin, the padded forms; read through
+    /// extended-range texture's linear, 3D and linear-mip-filter samples (`BGRA10_XR_sRGB`,
+    /// `RGB10A8_2P_XR10` and its `_sRGB` twin, the padded forms; read through
     /// the slot's `extended_range` variant), and a 4:2:2 texture's linear sample of its decoded
     /// texels (`GBGR422`, `BGRG422`, in a function lowered for it,
     /// `LoweringInputs::chroma_pairs`), whose bicubic sample is the bicubic filter's. The footprint, the
@@ -1636,7 +1636,7 @@ pub enum PrecisionNote {
     /// stage changes. Validation derives no tolerance from it.
     UnmeasuredGroupSpeculation,
     /// An extended-range texture's fragment sample at an implicit level and its sample with
-    /// explicit gradients (`BGR10_XR_sRGB` and `BGRA10_XR_sRGB`), which read texels in the
+    /// explicit gradients (`BGRA10_XR_sRGB`), which read texels in the
     /// shader on every device: they take Vulkan's level of detail computed in the shader and then
     /// Metal's level rule (`lower::sampler::level`). Vulkan's level of detail, whose scale factor
     /// may be approximated, is not Metal's, which is not measured from derivatives. Recorded through
@@ -2102,9 +2102,13 @@ pub enum PrecisionNote {
     /// Validation derives no tolerance from it, and builds none, though one could bound the
     /// difference: a difference is noted, which the note explains.
     RoundedSampleDepthCopy,
-    /// A fragment function writes a `BGR10_XR`, `BGRA10_XR` or `RGB10A8_2P_XR10` color attachment
-    /// the pipeline blends by more than storing its source as it is
-    /// (`LoweringInputs::extended_unorm_colors`): the device blends the image's UNORM codes, with a
+    /// A fragment function blends an XR attachment by more than storing the source
+    /// (`LoweringInputs::extended_unorm_colors`). For `BGR10_XR_sRGB` it blends linear
+    /// values in `float`, decoding the destination when needed (`ExtendedRangeFetch`).
+    /// Each draw encodes the result, so later draws see quantized codes where Metal's
+    /// tile keeps `half` values. A fetch also carries its own ordering note.
+    ///
+    /// For `BGR10_XR`, `BGRA10_XR` and `RGB10A8_2P_XR10` the device blends the image's UNORM codes, with a
     /// source term the function corrects so the blend is Metal's blend of the values
     /// (`pipeline::extended_blend`), in its own precision, and rounds the result to the field at
     /// every draw, where Metal blends `half` values and its tile keeps them through the pass;
@@ -2126,13 +2130,15 @@ pub enum PrecisionNote {
     /// source term can leave `[0, 1]` for a source in Metal's range, or whose destination factor
     /// Vulkan reads from a second output Metal's value of which can leave `[0, 1]`
     /// (`pipeline::extended_blend::window_holds`, from the blend's factors and operations): Vulkan
-    /// clamps both to `[0, 1]`, so a source outside the window stores a code up to 386 from
-    /// Metal's. An addition of one and one with a negative source, and premultiplied source-over
-    /// with a source below `-0.7529` times its alpha, are outside it: on the conformance suite's
-    /// random sources, 12,450 of 32,768 `BGRA10_XR` channels and 8,421 of 24,576 `BGR10_XR` ones
-    /// under the addition, and 4,724 of 32,768 and 4,233 of 24,576 under premultiplied
-    /// source-over, lie more than 32 codes from Metal's (a model of the blend whose count of
-    /// differing elements is lavapipe's replay's to within 11 of 32,768).
+    /// clamps both to `[0, 1]`, so a source outside the window stores a code up to 770 from
+    /// Metal's, under `OneMinusSourceAlpha` and `SourceColor`, subtracted, into `BGR10_XR`, the
+    /// worst blend the note covers (a model of both blends' stores over a grid of sources and
+    /// destination codes). An addition of one and one with a negative source, and premultiplied
+    /// source-over with a source below `-0.7529` times its alpha, are outside it: on the
+    /// conformance suite's random sources, 12,450 of 32,768 `BGRA10_XR` channels and 8,421 of
+    /// 24,576 `BGR10_XR` ones under the addition, and 4,724 of 32,768 and 4,233 of 24,576 under
+    /// premultiplied source-over, lie more than 32 codes from Metal's, up to 386 (a model of the
+    /// blend whose count of differing elements is lavapipe's replay's to within 11 of 32,768).
     /// Premultiplied source-over of a premultiplied extended-range source stays inside it.
     /// An `RGB10A8_2P_XR10` multiply (`DestinationColor` and `Zero`, added) is outside it for a
     /// mask outside `[0, 1]`: the color output carries the mask's complement, which Vulkan clamps
@@ -2171,14 +2177,15 @@ pub enum PrecisionNote {
     /// Validation derives no tolerance from it, and builds none, though one could bound the
     /// difference: a difference is noted, which the note explains.
     PlaneSampleConversion,
-    /// A fragment function reads a `BGR10_XR`, `BGRA10_XR` or `RGB10A8_2P_XR10` color attachment
-    /// (`[[color(n)]]`, `lower::fragment::color`): the read decodes the code the attachment's
+    /// A fragment function reads either `BGR10_XR` format, `BGRA10_XR` or `RGB10A8_2P_XR10`
+    /// as a color input or the destination of a shader blend. The sRGB form also applies
+    /// the signed transfer (`DevicePackConversion`). The read decodes the code the attachment's
     /// image holds and rounds its value to `half`, and an `RGB10A8_2P_XR10` read's alpha is its
     /// alpha plane's byte over 255, rounded to `half`, where Metal's tile holds, through the
     /// render pass, the `half` each draw or clear wrote, its color clamped to the halves of codes
     /// 0 and 1022 and its alpha to `[0, 1]`, and rounds it to a code (and a byte) only at the
     /// store. So a function that reads and rewrites the attachment many times in one pass rounds
-    /// to a code at each draw, where Metal rounds once at the store. Measured on an Apple M3 Max
+    /// to a code at each draw, where Metal rounds once at the store. Measured for linear XR on an Apple M3 Max
     /// (macOS 27.0.1, the conformance suite's `xr-fetch-*`): after a load the read is Metal's for
     /// every code; after a draw or a clear of the same pass a channel reads within half a code
     /// (`1 / 1020`) of Metal's, and an `RGB10A8_2P_XR10` alpha within `1 / 510 + 2^-11` (half a
@@ -2223,6 +2230,19 @@ pub enum PrecisionNote {
     /// Validation derives no tolerance from it: a difference is noted, the GPU's own answer,
     /// which the note explains.
     GpuDefinedTiledLevels,
+    /// A `BGR10_XR` color attachment's blend (`ExtendedRangeBlend`) whose destination factor is
+    /// the source's alpha or one minus it, added or subtracted (premultiplied and straight
+    /// source-over among them), on every device: Vulkan reads that alpha from the first output's
+    /// alpha lane, and the blend's alpha factors of zero write the format's two top bits as zeros
+    /// (`pipeline::extended_blend::lane_alpha`), the padding's value Apple's documentation of
+    /// `MTLPixelFormat.bgr10_xr` gives ("Bits 30 and 31 are padding, and their value is `0`").
+    /// Metal's store on an Apple M3 Max under macOS 27.0.1 writes them as ones, as every other
+    /// store of the format here does. No read of the format sees them; the texture's bytes
+    /// (`getBytes:`, a copy into a buffer) hold 0 where that device's hold 3.
+    ///
+    /// Validation derives no tolerance from it: a difference stays a mismatch, which the note
+    /// explains.
+    ExtendedRangeDocumentedPadding,
 }
 
 impl PrecisionNote {
@@ -2368,6 +2388,9 @@ impl PrecisionNote {
                 "metal2vulkan-degrade-undefined-fetch-in-helpers"
             }
             PrecisionNote::GpuDefinedTiledLevels => "metal2vulkan-degrade-gpu-defined-tiled-levels",
+            PrecisionNote::ExtendedRangeDocumentedPadding => {
+                "metal2vulkan-degrade-extended-range-documented-padding"
+            }
         }
     }
 }

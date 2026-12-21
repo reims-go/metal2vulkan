@@ -275,9 +275,12 @@ pub(super) fn half_bytes() -> Vec<u8> {
 /// it where its corrected source term can leave the code range. This restates the translator's
 /// classification from the blend's factors (`PrecisionNote::ExtendedRangeBlendWindow`) for the
 /// blends this family draws: one and zero, added, stores its source; straight alpha-over holds the
-/// window; an addition of one and one and premultiplied source-over do not. A blend the family does
-/// not draw is a panic here, so a new one is classified before it is recorded. Every texel still
-/// compares exactly: a difference is the gap the notes describe.
+/// window; an addition of one and one and premultiplied source-over do not. A `BGR10_XR` blend
+/// whose destination factor is one minus the source's alpha (straight and premultiplied
+/// source-over) reads that alpha from the first output and writes the two top bits as zeros,
+/// `extended-range-documented-padding` ([`padding_apart`]). A blend the family does not draw is a
+/// panic here, so a new one is classified before it is recorded. Every texel still compares
+/// exactly: a difference is the gap the notes describe.
 pub(super) fn blend_notices(format: PixelFormat, blend: Option<&Blend>) -> Vec<Allowance> {
     use metal2vulkan::metal::BlendFactor as F;
     let codes = matches!(
@@ -300,10 +303,62 @@ pub(super) fn blend_notices(format: PixelFormat, blend: Option<&Blend>) -> Vec<A
     if window {
         notes.push(Degradation::ExtendedRangeBlendWindow);
     }
+    if padding_apart(format, Some(blend)) {
+        notes.push(Degradation::ExtendedRangeDocumentedPadding);
+    }
     notes
         .into_iter()
         .map(|kind| crate::replay::notice_allowance(kind.code()))
         .collect()
+}
+
+/// Whether a target of `format` drawn under `blend` records its words' two top bits apart from
+/// their codes: a `BGR10_XR` target under a blend whose destination factor is one minus the
+/// source's alpha, under any write mask. Its pipeline may announce
+/// `extended-range-documented-padding` ([`blend_notices`]): the runtime writes those bits as zeros
+/// where Metal's store writes ones under every color mask, so the codes compare at `texels` and the
+/// padding at `padding` ([`codes_and_padding`]), each with rows of its own.
+pub(super) fn padding_apart(format: PixelFormat, blend: Option<&Blend>) -> bool {
+    use metal2vulkan::metal::BlendFactor as F;
+    format == PixelFormat::BGR10XR
+        && blend.is_some_and(|blend| blend.destination_rgb == F::OneMinusSourceAlpha)
+}
+
+/// A `BGR10_XR` target's words read apart: their three codes, the two top bits cleared, and those
+/// two bits, a byte a texel ([`padding_layout`]).
+pub(super) fn codes_and_padding(stored: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let words: Vec<u32> = (stored.as_chunks::<4>().0.iter())
+        .map(|word| u32::from_le_bytes(*word))
+        .collect();
+    let codes = (words.iter())
+        .flat_map(|word| (word & 0x3fff_ffff).to_le_bytes())
+        .collect();
+    let tops = words.iter().map(|word| (word >> 30) as u8).collect();
+    (codes, tops)
+}
+
+/// The layout of a `BGR10_XR` target's padding read apart from its codes ([`codes_and_padding`]):
+/// one byte a texel of a target of `size`, a row of the layout per row of texels.
+pub(super) fn padding_layout(size: [u32; 2]) -> ByteLayout {
+    let [width, height] = size;
+    ByteLayout {
+        region: Region::Texture {
+            level: 0,
+            slice: 0,
+            aspect: Aspect::Color,
+            sample: 0,
+            origin: [0, 0, 0],
+            size: [width, height, 1],
+        },
+        element: Element::U8,
+        row_offset: 0,
+        row_elements: width,
+        row_pitch: width,
+        rows: height,
+        image_pitch: width * height,
+        images: 1,
+        gaps: Gaps::Ignored,
+    }
 }
 
 /// The buffer the fills read their extent from: the row's width and the samples of a pixel, as the
@@ -1297,5 +1352,200 @@ mod tests {
             .map(|route| (route.side, route.shader_write, route.draws))
             .collect();
         assert_eq!(shapes.len(), ROUTES.len());
+    }
+}
+
+/// The cases whose pipeline may announce `extended-range-documented-padding` against what they
+/// record, with no device: a side that answers every call they make, with handles and zeroed
+/// read-backs, walks each one to its last site.
+#[cfg(test)]
+mod documented_padding {
+    use crate::allowance::Justification;
+    use crate::case::{
+        Answer, Bindings, Case, Handle, PassOutcome, ShaderSource, Side, StageInRegion, StageInput,
+        Venue,
+    };
+    use crate::degradation::Degradation;
+    use crate::render::{RenderPipelineSpec, RenderWork, TargetSpec};
+    use crate::transcript::{Sites, Value};
+    use metal2vulkan::metal::PixelFormat;
+
+    /// A side that makes every object it is asked for and reads back zeros.
+    #[derive(Default)]
+    struct Answering {
+        made: u32,
+    }
+
+    impl Answering {
+        fn handle(&mut self) -> Answer<Handle> {
+            self.made += 1;
+            Ok(Handle(self.made))
+        }
+    }
+
+    impl Side for Answering {
+        fn venue(&self) -> Venue {
+            Venue {
+                device: "answering".to_owned(),
+                driver: "answering".to_owned(),
+                api: "answering".to_owned(),
+                lossless_compression: false,
+                host: None,
+            }
+        }
+
+        fn library(&mut self, _source: &ShaderSource<'_>) -> Answer<Handle> {
+            self.handle()
+        }
+
+        fn compute_pipeline(&mut self, _library: Handle, _entry: &str) -> Answer<Handle> {
+            self.handle()
+        }
+
+        fn compute_pipeline_with_stage_input(
+            &mut self,
+            _library: Handle,
+            _entry: &str,
+            _stage_input: &StageInput,
+        ) -> Answer<Handle> {
+            self.handle()
+        }
+
+        fn buffer(&mut self, _bytes: &[u8]) -> Answer<Handle> {
+            self.handle()
+        }
+
+        fn zeroed_buffer(&mut self, _length: usize) -> Answer<Handle> {
+            self.handle()
+        }
+
+        fn texture_2d(
+            &mut self,
+            _format: PixelFormat,
+            _size: [u32; 2],
+            _row_pitch: u32,
+            _bytes: &[u8],
+        ) -> Answer<Handle> {
+            self.handle()
+        }
+
+        fn read_texture(
+            &mut self,
+            _texture: Handle,
+            size: [u32; 2],
+            row_pitch: u32,
+        ) -> Answer<Vec<u8>> {
+            Ok(vec![0; (size[1] * row_pitch) as usize])
+        }
+
+        fn dispatch(
+            &mut self,
+            _pipeline: Handle,
+            _bindings: &Bindings<'_>,
+            _threadgroups: [u32; 3],
+            _threads: [u32; 3],
+        ) -> Answer<Handle> {
+            self.handle()
+        }
+
+        fn dispatch_threads(
+            &mut self,
+            _pipeline: Handle,
+            _bindings: &Bindings<'_>,
+            _stage_in: &[StageInRegion],
+            _grid: [u32; 3],
+            _threads: [u32; 3],
+        ) -> Answer<Handle> {
+            self.handle()
+        }
+
+        fn wait(&mut self, _command_buffer: Handle) -> Answer<Value> {
+            Ok(Value::Absent)
+        }
+
+        fn read_buffer(&mut self, _buffer: Handle, _offset: u64, length: usize) -> Answer<Vec<u8>> {
+            Ok(vec![0; length])
+        }
+
+        fn announced(&mut self) -> Vec<String> {
+            Vec::new()
+        }
+
+        fn target(&mut self, _spec: &TargetSpec) -> Answer<Handle> {
+            self.handle()
+        }
+
+        fn render_pipeline(
+            &mut self,
+            _library: Handle,
+            _spec: &RenderPipelineSpec<'_>,
+        ) -> Answer<Handle> {
+            self.handle()
+        }
+
+        fn replace_region(
+            &mut self,
+            _texture: Handle,
+            _size: [u32; 2],
+            _row_pitch: u32,
+            _bytes: &[u8],
+        ) -> Answer<()> {
+            Ok(())
+        }
+
+        fn render(&mut self, work: &[RenderWork]) -> Answer<PassOutcome> {
+            Ok(PassOutcome {
+                refused: vec![None; work.len()],
+                status: Value::Absent,
+                error: None,
+            })
+        }
+    }
+
+    /// Whether `case` may announce `extended-range-documented-padding`.
+    fn declares(case: &dyn Case) -> bool {
+        let code = Degradation::ExtendedRangeDocumentedPadding.code();
+        case.allowances().iter().any(|allowance| {
+            matches!(&allowance.justified_by, Justification::Degradation(held) if held == code)
+        })
+    }
+
+    /// Whether `case`, walked by [`Answering`], records `texels` and `padding` apart.
+    fn records_apart(case: &dyn Case) -> bool {
+        let mut sites = Sites::new();
+        if let Err(abort) = case.run(&mut Answering::default(), &mut sites) {
+            panic!("{}: the walk stopped at {}", case.name(), abort.at);
+        }
+        let root = sites.finish().root;
+        let recorded = |name: &str| root.children.iter().any(|node| node.name == name);
+        recorded("texels") && recorded("padding")
+    }
+
+    /// Every case whose pipeline may announce `extended-range-documented-padding` records its
+    /// `BGR10_XR` words' three codes (`texels`) and their two top bits (`padding`) apart. The
+    /// runtime writes those bits as zeros where Metal's store writes ones under every color mask,
+    /// so a case that compared whole words would put that difference in every word's row and hide
+    /// a code's difference behind it.
+    #[test]
+    fn every_case_that_may_announce_the_documented_padding_records_it_apart() {
+        let (mut walked, mut whole) = (Vec::new(), Vec::new());
+        for case in crate::cases::all() {
+            if !declares(case.as_ref()) {
+                continue;
+            }
+            if !records_apart(case.as_ref()) {
+                whole.push(case.name());
+            }
+            walked.push(case.name());
+        }
+        // The walk read a case that records the padding apart, so a green run means the cases were
+        // walked and not that the filter found none. No case is named here: a case's name is a
+        // literal of its own module alone (`scripts/conformance-coverage`).
+        assert!(walked.len() > whole.len(), "{walked:?}");
+        assert!(
+            whole.is_empty(),
+            "these cases may announce extended-range-documented-padding but record whole words: \
+             {whole:?}"
+        );
     }
 }

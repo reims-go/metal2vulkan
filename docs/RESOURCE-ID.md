@@ -64,7 +64,9 @@ texel-buffer arrays of 65,536 elements each, every one partially bound, updated 
 while unused elements are pending, and seen by every stage. Shaders declare the arrays unsized, so
 a consumer's layout may hold more elements than these; the runtime's sampler arrays hold 8,000,
 the last 4,000 for sampler states bound with LOD clamps of their own, which no ID a program
-writes reaches, its sampled-image array 131,072, the last 65,536 the second elements, and its
+writes reaches, its sampled-image array 131,072, the last 65,536 the second elements (plus an
+optional 4,096-element fetch tail past `2 * 65,536` for unswizzled `[[color(n)]]` fetches of
+swizzled attachments when the device's update-after-bind limits hold it), and its
 storage-image array 131,072, the last 65,536 the level elements: 4,096
 runs of 16, each the single-level storage views of one texture's levels in order from its first,
 which a slot written or read at a level other than the constant 0 indexes. The slot pushes the
@@ -288,6 +290,13 @@ only from the push:
 - A colour read (`[[color(n)]]`, `StageInterface::in_place_colors`): its pushed word
   (`PushField::FetchedColor`) is `IN_PLACE` alone, and the read takes colour `n`'s input; with bit
   31 clear the word is the element it reads, as without it.
+- A 32-bit float shader blend (`ChannelWrite::FloatBlend`) always reads the destination directly
+  through its input attachment or coherent tile image with no `PushField::FetchedColor` word. The
+  consumer orders the read as for an in-place colour fetch (`StageInterface::in_place_colors`) and
+  cannot substitute a sampled element.
+  For an `RGB10A8_2P_XR10` read that needs its alpha input, push `IN_PLACE` for the colour.
+  The second plane uses its own input binding with no `PushField::FetchedPlane` word.
+  Both bindings must be below `IN_PLACE_COLORS`. A texture slot cannot select either plane.
 
 `metal2vulkan::pipeline::in_place_word` computes the slot's word, and the test vectors below hold
 it for the least, a middle and the greatest index and each colour.

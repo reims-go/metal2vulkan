@@ -1153,7 +1153,7 @@ codec_struct! {
     StageInInput { index, ty, fetch }
     StageInFetch { format, buffer_index, offset, stride, step_function, step_rate, index }
     IoVariable { key, role, ty }
-    IoType { numeric, components, source_bits }
+    IoType { numeric, components, source_bits, bfloat }
 }
 
 codec_enum! {
@@ -1178,7 +1178,7 @@ codec_enum! {
     ChannelWrite {
         Unorm { bits }, Snorm { bits, blended }, Srgb, FloatTowardZero { mantissa, signed }, Device,
         FloatNearestEven { mantissa, signed }, BlendedNearestEven { mantissa, signed },
-        HalfUnorm { bits },
+        HalfUnorm { bits }, FloatBlend { source, destination, operation, has_alpha },
     }
     ExtendedRange {
         Bgr10 { srgb }, Bgra10 { srgb }, Planes { srgb }, R10X6, Rg10X12, R10X6Srgb, Rg10X12Srgb,
@@ -1430,6 +1430,7 @@ codec_enum! {
         ExtendedRangeFetch,
         UndefinedFetchInHelpers,
         GpuDefinedTiledLevels,
+        ExtendedRangeDocumentedPadding,
     }
     BindingSource {
         Buffer(f0), Synthetic { stage, binding }, IdentityArray,

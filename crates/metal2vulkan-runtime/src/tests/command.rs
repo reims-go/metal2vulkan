@@ -1017,6 +1017,10 @@ pub(crate) mod on_device {
             held.encode_signal_event(e.as_event(), 1).expect("a signal");
             held.encode_wait_for_event(f.as_event(), 1).expect("a wait");
             fill(&held, &b, 2);
+            let submitted = Log::default();
+            let log = submitted.clone();
+            held.add_submitted_handler(move |_| log.push("submitted"))
+                .expect("a submitted handler");
             held.commit().expect("a commit");
             let behind = queue.command_buffer().expect("a command buffer");
             fill(&behind, &d, 4);
@@ -1037,9 +1041,18 @@ pub(crate) mod on_device {
             assert_eq!(held.status(), CommandBufferStatus::Committed, "{name}");
             assert_eq!(behind.status(), CommandBufferStatus::Committed, "{name}");
             assert_eq!((word(&b), word(&d)), (0, 0), "{name}: held");
+            assert!(
+                submitted.lines().is_empty(),
+                "{name}: only the first segment went"
+            );
 
             f.set_signaled_value(1);
             finished(name, &held);
+            assert_eq!(
+                submitted.lines(),
+                ["submitted"],
+                "{name}: both segments went"
+            );
             finished(name, &behind);
             assert_eq!(
                 (held.status(), behind.status()),
@@ -2462,6 +2475,79 @@ pub(crate) mod on_device {
                 reader_queue,
                 device,
             ));
+        });
+    }
+
+    /// An ordinary command buffer is already scheduled while held for room. Wait for its
+    /// submitted handler to commit a read on another queue, whose copy must see the fill.
+    #[test]
+    fn every_device_runs_a_submitted_handler_once_the_command_buffer_is_submitted() {
+        each_device(Label::CommandSubmittedHandler, |name, _, device| {
+            let mut arena = Arena::new(&device);
+            let (written, read) = (arena.buffer(), arena.buffer());
+            let (writer, reader) = (queue(&device), queue(&device));
+            let noted = |cb: &CommandBuffer| {
+                let log = Log::default();
+                log.handlers("cb", cb);
+                for label in ["first", "second"] {
+                    let log = log.clone();
+                    cb.add_submitted_handler(move |cb| {
+                        let refused = matches!(
+                            cb.wait_until_completed(),
+                            Err(Error::Refused(Refusal::InScheduledHandler))
+                        );
+                        log.push(format!("{label} {:?} {refused}", cb.status()));
+                    })
+                    .unwrap();
+                }
+                log
+            };
+            let expected = [
+                "cb scheduled Scheduled",
+                "first Scheduled true",
+                "second Scheduled true",
+                "cb completed Completed None",
+            ];
+            behind_busy(name, &device, &writer, |busy, _, _| {
+                let held = writer.command_buffer().unwrap();
+                fill(&held, &written, 0x5a5a_5a5a);
+                let log = noted(&held);
+                held.commit().unwrap();
+                held.wait_until_scheduled().unwrap();
+                assert_eq!(
+                    device.core().work.in_flight(held.queue()),
+                    (IN_FLIGHT, true),
+                    "{name}"
+                );
+                assert_eq!(log.lines(), [expected[0]], "{name}: held");
+                assert!(matches!(
+                    held.add_submitted_handler(|_| {}),
+                    Err(Error::Refused(Refusal::Committed))
+                ));
+
+                let copy = reader.command_buffer().unwrap();
+                let mut blit = copy.blit_command_encoder().unwrap();
+                blit.copy_from_buffer_to_buffer(&written, 0, &read, 0, 256)
+                    .unwrap();
+                blit.end_encoding();
+                busy.open();
+                within(name, || log.lines().len() >= 2);
+                copy.commit().unwrap();
+                finished(name, &copy);
+                finished(name, &held);
+                assert_eq!(log.lines(), expected, "{name}: submitted");
+                assert_eq!(word(&read), 0x5a5a_5a5a, "{name}: the reader sees the fill");
+            });
+            for empty in [false, true] {
+                let cb = reader.command_buffer().unwrap();
+                if !empty {
+                    fill(&cb, &written, 0x1212_1212);
+                }
+                let log = noted(&cb);
+                cb.commit().unwrap();
+                finished(name, &cb);
+                assert_eq!(log.lines(), expected, "{name}: empty {empty}");
+            }
         });
     }
 
@@ -3974,7 +4060,8 @@ pub(crate) mod on_device {
     }
 
     /// Abandon ends the queue's held and unsubmitted command buffers with NotRun and runs their
-    /// handlers; the part already submitted ran, the rest never does, and the queue goes on.
+    /// scheduled and completed handlers. It drops the submitted handlers uncalled. The part
+    /// already submitted ran, the rest never does, and the queue goes on.
     #[test]
     fn every_device_abandons_a_queues_held_and_unsubmitted_command_buffers() {
         each_device(Label::CommandAbandon, |name, _, device| {
@@ -3994,6 +4081,18 @@ pub(crate) mod on_device {
             held.encode_wait_for_event(f.as_event(), 1).expect("a wait");
             fill(&held, &b, 2);
             log.handlers("held", &held);
+            // Its first segment runs, but the one after the wait never goes to the queue.
+            // The submitted handler must not run at either the first segment or abandonment.
+            let (tx, rx) = std::sync::mpsc::channel();
+            held.add_submitted_handler(move |_| tx.send(()).expect("the receiver lives"))
+                .expect("a submitted handler");
+            let ran = log.clone();
+            held.add_completed_handler(move |_| {
+                if rx.try_recv() != Err(std::sync::mpsc::TryRecvError::Disconnected) {
+                    ran.push("held submitted or still waiting for submission");
+                }
+            })
+            .expect("a completed handler");
             held.commit().expect("a commit");
             let behind = queue.command_buffer().expect("a command buffer");
             fill(&behind, &c, 3);
@@ -4244,6 +4343,46 @@ pub(crate) mod on_device {
                 "{name}: the block's allocation"
             );
         }
+    }
+
+    /// Jobs given while the reaper is awake wake it no more: it takes its whole queue before it
+    /// waits again. The reaper is held at a job, awake, and given 64 releases of images already
+    /// gone; none of the gives wakes it, and once it goes on it does all 64 without being woken.
+    #[test]
+    fn every_device_wakes_the_reaper_only_while_it_sleeps() {
+        each_device(Label::ReaperWakes, |name, _, device| {
+            let counters = device.counters();
+            let reaper = &device.core().reaper;
+            // The reaper holds at this job until `resume` drops, at the end or in a panic.
+            let (resume, parked) = mpsc::channel::<()>();
+            let (entered, holding) = mpsc::channel::<()>();
+            reaper.give(crate::reaper::Job::Teardown(Box::new(
+                move |_: &Arc<crate::device::Core>| {
+                    let _ = entered.send(());
+                    let _ = parked.recv();
+                },
+            )));
+            holding
+                .recv_timeout(PATIENCE)
+                .unwrap_or_else(|_| panic!("{name}: the reaper at the held job"));
+            let woken = reaper.wakes.load(Ordering::Relaxed);
+            for _ in 0..64 {
+                reaper.give(crate::reaper::Job::Released(std::sync::Weak::new(), 0));
+            }
+            let given = reaper.wakes.load(Ordering::Relaxed) - woken;
+            assert!(
+                counters.gauges().releases_waiting >= 64,
+                "{name}: the releases wait for the held reaper"
+            );
+            drop(resume);
+            within("the reaper's releases", || {
+                counters.gauges().releases_waiting == 0
+            });
+            let after = reaper.wakes.load(Ordering::Relaxed) - woken;
+            println!("{name}: 64 releases given to the awake reaper woke it {given} times, {after} in all");
+            assert_eq!(given, 0, "{name}: wakes of the awake reaper");
+            assert_eq!(after, 0, "{name}: wakes once it went on");
+        });
     }
 
     /// The last handle dropped in a scheduled handler, on the submit thread: the reaper runs the

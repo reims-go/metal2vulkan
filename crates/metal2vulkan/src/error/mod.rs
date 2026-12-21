@@ -842,7 +842,11 @@ pub enum Feature {
     /// Too many interface components or locations.
     InterfaceComponents,
     /// A fragment input without a vertex or mesh output of its key and type: a Metal link error
-    /// (`NotRepresentable`, whose [`Error::basis`] is `MetalMeasured`). One that differs from its output in component count alone, behind a
+    /// (`NotRepresentable`, whose [`Error::basis`] is `MetalMeasured`, for the shapes measured in
+    /// conformance case `unmatched-varyings`), or `NotImplemented` (basis `Ours`) for unmeasured
+    /// `bfloat` mismatches.
+    /// Behind a vertex function, an IEEE `half` output widens to a `float` input of equal
+    /// component count. A fragment input that differs from its output in component count alone, behind a
     /// vertex or mesh function whose module states `agx.allow_mismatched_component_counts` as 1
     /// (`StageIo::mismatched_component_counts`), Metal links (measured for a vertex function).
     /// Link places a narrower one behind a vertex function at its output, where the description
@@ -852,20 +856,14 @@ pub enum Feature {
     /// description without `maintenance4` are not implemented (`NotImplemented`). The refusal
     /// names how the input differs ([`VaryingCause`]).
     UnmatchedVarying,
-    /// A vertex buffer layout stepped per instance at a rate above 1, on a profile that fetches
-    /// every attribute in fixed function (the identity domains, where the pulled fetch is not
-    /// taken): fixed-function input divides the instance index only with
-    /// `vertexAttributeInstanceRateDivisor`, a rate within `maxVertexAttribDivisor`, and
-    /// `supportsNonZeroFirstInstance`, as a Metal draw may carry a base instance. The refusal
-    /// names the feature, else the limit, the profile lacks.
+    /// A vertex buffer layout stepped per instance at a rate above 1 on a device without
+    /// `vertexAttributeInstanceRateDivisor`, or at a rate past `maxVertexAttribDivisor`.
+    /// The refusal names the missing feature or the limit.
     VertexStepRate,
-    /// A vertex attribute whose layout fixed-function input cannot fetch, on a profile that fetches
-    /// every attribute in fixed function (the identity domains, where the pulled fetch is not
-    /// taken): an offset or static stride that is not a multiple of the format's component size
-    /// (Metal takes any byte multiple), an offset or stride past `maxVertexInputAttributeOffset` or
-    /// `maxVertexInputBindingStride`, more attributes or layouts than `maxVertexInputAttributes` or
-    /// `maxVertexInputBindings`, or an attribute that ends past its layout's static stride where
-    /// the strides are dynamic state.
+    /// More fixed-function vertex attributes or bindings than `maxVertexInputAttributes` or
+    /// `maxVertexInputBindings`, or an attribute that ends past its layout's nonzero static
+    /// stride where strides are dynamic state. The shader pulls an attribute whose offset or
+    /// static stride exceeds the device's limit or breaks its alignment or portability rules.
     VertexInputLayout,
 
     // ---- the refused families, not implemented yet ----
@@ -1680,9 +1678,10 @@ pub enum StageIoCause {
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum VaryingCause {
-    /// An output of the input's key and numeric class at another element width
-    /// (`IoType::source_bits`): a `half` input of a `float` output, a `short` input of an `int`
-    /// one, a `bool` input of a `uint` one. [`Needs::NotRepresentable`], as a Metal link error.
+    /// An output of the input's key and numeric class at another element width or 16-bit float
+    /// format (`IoType::source_bits`, `IoType::bfloat`), except an IEEE `half` vertex output
+    /// widening to a `float` fragment input of equal component count. [`Needs::NotImplemented`]
+    /// for unmeasured `bfloat` mismatches; [`Needs::NotRepresentable`] otherwise.
     BitWidth,
     /// An output of the input's key, numeric class and width at another component count.
     /// [`Needs::NotRepresentable`], as a Metal link error, behind a producer without
@@ -1704,6 +1703,8 @@ pub enum VaryingCause {
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum RuntimeInput {
+    /// A shader-blended 32-bit float output requires its ordered in-place color input.
+    OrderedColorInput,
     /// The format of a storage texture on a profile that cannot access it without one: the
     /// slot's `StorageImageChoice`.
     StorageTextureFormat { slot: SlotRef },

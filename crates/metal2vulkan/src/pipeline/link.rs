@@ -20,8 +20,8 @@
 //!   heap set serves every command buffer.
 //! - **Input attachments.** Set 3 exists exactly when the fragment stage reads an input attachment
 //!   (`ResourceKind::InputAttachment`, `VariantKey::input_attachments`): binding `c` colour `c`'s,
-//!   of input attachment index `c` ([`INPUT_ATTACHMENT_SET`]). Set 2 is then the second-plane
-//!   array, or empty where no stage reads one.
+//!   of input attachment index `c` ([`INPUT_ATTACHMENT_SET`]). Sets 1 and 2 are then held empty
+//!   where no stage reads a heap array or a second plane.
 //! - **Specialization ids** are numbered densely in [`SpecKey`] order over the pipeline; a key two
 //!   stages declare gets one id.
 //! - **Locations** ([`varyings`]) from each stage's stage-IO contract: attributes densely by index,
@@ -516,12 +516,7 @@ fn render_state(
     let mut gs = graphics::graphics_state(r, (geometry, fs), vi, ts, p)?;
     // The color writes the fragment rounds against this pipeline's attachments, once the
     // descriptor's checks of its outputs passed.
-    crate::pipeline::color_writes::check(
-        fragment,
-        &r.color_attachments,
-        (r.alpha_to_coverage, r.texture_write_rounding_mode),
-        p,
-    )?;
+    crate::pipeline::color_writes::check(fragment, r, p)?;
     gs.color_outputs = color_outputs(fs)?;
     gs.interpolates_at_sample =
         fragment.is_some_and(|f| graphics::interpolates_at_sample(&f.module.words));
@@ -537,12 +532,12 @@ fn conversion_notes(
     fragment: Option<&FunctionArtifact>,
     p: &DeviceProfile,
 ) -> Vec<PrecisionNote> {
-    crate::pipeline::color_writes::conversion_notes(
-        fragment,
-        &r.color_attachments,
-        (r.alpha_to_coverage, r.texture_write_rounding_mode),
-        p,
-    )
+    let modes = (
+        r.alpha_to_coverage,
+        r.alpha_to_one,
+        r.texture_write_rounding_mode,
+    );
+    crate::pipeline::color_writes::conversion_notes(fragment, &r.color_attachments, modes, p)
 }
 
 /// The color attachments fragment stage `fs` writes (`GraphicsState::color_outputs`), bit `n`
@@ -873,16 +868,10 @@ fn layout(
         )));
     }
     let input_set = input_attachment_set(&inputs, table);
-    if input_set.is_some() && heap_set.is_none() {
-        return Err(Error::Internal(InternalError::new(
-            InternalKind::Invariant,
-            "input attachments without set 1's arrays".to_owned(),
-        )));
-    }
     let limits = &p.fields().limits;
     // One set, two with the heap, three with the second planes, four with the input attachments
-    // (set 2 then held empty where no stage reads a second plane): `maxBoundDescriptorSets` is at
-    // least 4 on every Vulkan device; checked anyway.
+    // (sets 1 and 2 then held empty where no stage reads a heap array or a second plane):
+    // `maxBoundDescriptorSets` is at least 4 on every Vulkan device; checked anyway.
     let sets = match input_set.is_some() {
         true => INPUT_ATTACHMENT_SET + 1,
         false => 1 + u32::from(heap_set.is_some()) + u32::from(planes_set.is_some()),
@@ -920,15 +909,17 @@ fn layout(
         flags: vk::DescriptorSetLayoutCreateFlags::empty(),
     }];
     sets.extend(heap_set);
-    let planes_set = match (planes_set, input_set.is_some()) {
-        (None, true) => Some(DescriptorSetLayout {
-            set: SECOND_PLANE_SET,
-            bindings: Vec::new(),
-            flags: vk::DescriptorSetLayoutCreateFlags::empty(),
-        }),
-        (planes, _) => planes,
-    };
     sets.extend(planes_set);
+    // An ordered blend can read set 3 without a sampled texture in set 1.
+    if input_set.is_some() {
+        while sets.len() < INPUT_ATTACHMENT_SET as usize {
+            sets.push(DescriptorSetLayout {
+                set: sets.len() as u32,
+                bindings: Vec::new(),
+                flags: vk::DescriptorSetLayoutCreateFlags::empty(),
+            });
+        }
+    }
     sets.extend(input_set);
     Ok(PipelineLayout {
         sets,
@@ -969,8 +960,8 @@ pub const SECOND_PLANE_SET: u32 = 2;
 /// a render pass object that takes its colour attachments as input attachments too
 /// (`VariantKey::input_attachments`): binding `c` colour `c`'s input attachment, of input
 /// attachment index `c`, below [`IN_PLACE_COLORS`]. Only a layout whose fragment function reads
-/// one has it, after set 2, which such a layout holds empty where its stages read no second
-/// plane.
+/// one has it, after sets 1 and 2, which such a layout holds empty where its stages read no heap
+/// array or second plane.
 pub const INPUT_ATTACHMENT_SET: u32 = 3;
 
 /// The colour attachments a render pass object takes as input attachments of their own index

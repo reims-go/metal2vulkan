@@ -3,8 +3,8 @@
 //!
 //! - A pipeline's object takes each colour attachment, by index, and second planes past them; an
 //!   absent colour is none.
-//! - Of the own inputs form, its subpass takes each colour below `IN_PLACE_COLORS` but a second
-//!   plane as the input attachment of its index, that colour attachment itself; of the no inputs
+//! - Of the own inputs form, its subpass takes each colour below `IN_PLACE_COLORS`, including
+//!   second planes, as the input attachment of its index. Of the no inputs
 //!   form, none.
 //! - One depth and stencil attachment, of the depth format where it is set, else the stencil's.
 //! - The begin again loads every attachment but a resolve's.
@@ -33,10 +33,9 @@ const D: vk::Format = vk::Format::D32_SFLOAT_S8_UINT;
 const NONE: vk::Format = vk::Format::UNDEFINED;
 const FOUR: vk::SampleCountFlags = vk::SampleCountFlags::TYPE_4;
 
-fn form(colors: &[vk::Format], planes: usize, depth: vk::Format, stencil: vk::Format) -> Form {
+fn form(colors: &[vk::Format], depth: vk::Format, stencil: vk::Format) -> Form {
     Form {
         colors: colors.to_vec(),
-        planes,
         depth,
         stencil,
         samples: FOUR,
@@ -47,7 +46,7 @@ fn form(colors: &[vk::Format], planes: usize, depth: vk::Format, stencil: vk::Fo
 fn colours_by_index_and_one_depth_and_stencil_attachment() {
     for inputs in [false, true] {
         let ([colors, resolves, depth_stencil], _) =
-            Shape::of(&form(&[A, NONE, B], 0, D, D), inputs).references();
+            Shape::of(&form(&[A, NONE, B], D, D), inputs).references();
         let each = |f: vk::Format| Some((f, FOUR));
         assert!(colors == [each(A), None, each(B)]);
         assert!(resolves.is_empty());
@@ -60,29 +59,29 @@ fn the_own_inputs_form_takes_each_colour_below_four_as_its_own_input() {
     let each = |f: vk::Format| Some((f, FOUR));
     // Five colours and a second plane: the inputs are the first four colours, absent ones none.
     let colors = [A, NONE, B, A, B, vk::Format::R8_UNORM];
-    let own = Shape::of(&form(&colors, 1, D, D), true);
+    let own = Shape::of(&form(&colors, D, D), true);
     let (_, inputs) = own.references();
     assert!(inputs == Some(vec![each(A), None, each(B), each(A)]));
     assert!(own.inputs_are_colors());
-    // Two colours and a plane: the plane is no input.
+    // Two colours and a plane: the plane below `IN_PLACE_COLORS` is its own input too.
     let (_, inputs) =
-        Shape::of(&form(&[A, B, vk::Format::R8_UNORM], 1, NONE, NONE), true).references();
-    assert!(inputs == Some(vec![each(A), each(B)]));
+        Shape::of(&form(&[A, B, vk::Format::R8_UNORM], NONE, NONE), true).references();
+    assert!(inputs == Some(vec![each(A), each(B), each(vk::Format::R8_UNORM)]));
     // No colour: no input, the form still its own.
-    let (_, inputs) = Shape::of(&form(&[], 0, D, NONE), true).references();
+    let (_, inputs) = Shape::of(&form(&[], D, NONE), true).references();
     assert!(inputs == Some(Vec::new()));
 }
 
 #[test]
 fn the_no_inputs_form_takes_no_input() {
-    let (_, inputs) = Shape::of(&form(&[A, B], 0, D, D), false).references();
+    let (_, inputs) = Shape::of(&form(&[A, B], D, D), false).references();
     assert!(inputs.is_none());
 }
 
 #[test]
 fn second_planes_are_colours_past_metal_s() {
     let ([colors, _, depth_stencil], _) =
-        Shape::of(&form(&[A, vk::Format::R8_UNORM], 1, NONE, NONE), false).references();
+        Shape::of(&form(&[A, vk::Format::R8_UNORM], NONE, NONE), false).references();
     assert!(colors == [Some((A, FOUR)), Some((vk::Format::R8_UNORM, FOUR))]);
     assert!(depth_stencil == [None]);
 }
@@ -90,16 +89,16 @@ fn second_planes_are_colours_past_metal_s() {
 #[test]
 fn one_depth_and_stencil_attachment() {
     let stencil = vk::Format::S8_UINT;
-    let ([_, _, only], _) = Shape::of(&form(&[], 0, NONE, stencil), false).references();
+    let ([_, _, only], _) = Shape::of(&form(&[], NONE, stencil), false).references();
     assert!(only == [Some((stencil, FOUR))]);
-    let ([_, _, depth], _) = Shape::of(&form(&[], 0, D, NONE), false).references();
+    let ([_, _, depth], _) = Shape::of(&form(&[], D, NONE), false).references();
     assert!(depth == [Some((D, FOUR))]);
 }
 
 #[test]
 fn the_begin_again_loads_everything() {
     for inputs in [false, true] {
-        let shape = Shape::of(&form(&[A, B], 0, D, D), inputs);
+        let shape = Shape::of(&form(&[A, B], D, D), inputs);
         let load = vk::AttachmentLoadOp::LOAD;
         assert!(shape
             .resumed()
@@ -111,7 +110,7 @@ fn the_begin_again_loads_everything() {
 }
 
 #[test]
-fn the_device_keeps_the_last_sixty_four() {
+fn the_device_keeps_the_last_kept() {
     let mut kept: Kept<u32, u32> = Kept::new();
     for key in 0..KEPT as u32 {
         kept.keep(key, key);
@@ -120,7 +119,7 @@ fn the_device_keeps_the_last_sixty_four() {
     // Key 0 used again: key 1 is the least recently used.
     assert_eq!(kept.find(&0), Some(0));
     kept.keep(1000, 1000);
-    assert_eq!(kept.len(), KEPT, "the 65th puts one out");
+    assert_eq!(kept.len(), KEPT, "one past KEPT puts one out");
     assert_eq!(kept.find(&1), None);
     assert_eq!(kept.find(&0), Some(0));
     assert_eq!(kept.find(&1000), Some(1000));
@@ -128,6 +127,38 @@ fn the_device_keeps_the_last_sixty_four() {
         kept.keep(key, key);
     }
     assert_eq!(kept.len(), KEPT);
+}
+
+/// What the device stops keeping it hands back, for the caller to drop once it has let go of the
+/// lock over what it keeps: a framebuffer's drop gives the reaper a job. The 65th value kept hands
+/// back the least recently used, and a retain the values it forgets; none is dropped inside.
+#[test]
+fn the_device_hands_back_what_it_stops_keeping() {
+    let values: Vec<std::sync::Arc<u32>> = (0..=KEPT as u32).map(std::sync::Arc::new).collect();
+    let mut kept: Kept<u32, std::sync::Arc<u32>> = Kept::new();
+    for key in 0..KEPT as u32 {
+        assert!(
+            kept.keep(key, std::sync::Arc::clone(&values[key as usize]))
+                .is_none(),
+            "nothing goes out below {KEPT}"
+        );
+    }
+    let out = kept.keep(KEPT as u32, std::sync::Arc::clone(&values[KEPT]));
+    let out = out.expect("the 65th hands one back");
+    assert_eq!(*out, 0, "the least recently used");
+    assert_eq!(
+        std::sync::Arc::strong_count(&values[0]),
+        2,
+        "not dropped inside"
+    );
+    drop(out);
+    let gone = kept.retain(|key| key % 2 == 0);
+    assert_eq!(gone.len(), KEPT / 2, "the odd keys");
+    assert!(gone.iter().all(|value| **value % 2 == 1));
+    assert!(gone
+        .iter()
+        .all(|value| std::sync::Arc::strong_count(value) == 2));
+    assert_eq!(kept.len(), KEPT / 2, "the even keys, 2 to 64");
 }
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]

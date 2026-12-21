@@ -1,10 +1,8 @@
 //! Metal's values of an extended-range texture held as the UNORM codes of its bits
-//! (`metal::format::FormatEmulation::ExtendedRangeUnorm`): `BGR10_XR` in
-//! `A2R10G10B10_UNORM_PACK32` and `BGRA10_XR` in `R16G16B16A16_UNORM`, each channel's field read
-//! by the device as its normalized value `u`, the field over its maximum. `RGB10A8_2P_XR10`'s
-//! color plane is `BGR10_XR`'s image, its red, green and blue decoded as `BGR10_XR`'s; its alpha
-//! is its second plane's byte, which `lower::texture::planes` reads into the alpha lane where the
-//! function reads that plane, so the decode leaves that lane as it is.
+//! (`metal::format::FormatEmulation::ExtendedRangeUnorm`). Both `BGR10_XR` formats use
+//! `A2B10G10R10_UNORM_PACK32` and `BGRA10_XR` uses `R16G16B16A16_UNORM`. The device reads each
+//! field as its normalized value `u`. `RGB10A8_2P_XR10`'s color plane uses the linear codes.
+//! Its alpha comes from a second plane, so the decode leaves that lane alone.
 //!
 //! Under the identity domains a function learns its texture's format only at run time, from the
 //! texture's word (`TextureWord`): a slot's from its resource ID, a heap element's from the bits
@@ -15,7 +13,9 @@
 //! lane holds a channel's code ([`decoded`]). The site adds no block: its arithmetic runs on every
 //! texture, and the word's test, the lanes' flags and each lane's constants (the binding's
 //! decode) are made once per texture slot in the function's first block, a heap element's at its
-//! site:
+//! site. No word names `BGR10_XR_sRGB` (555): the runtime makes no texture or view of it, so a
+//! site holds no sRGB transfer and its word test does not reach 555. Its sRGB attachment reads
+//! and blends, which the pipeline knows when it is made, are below.
 //!
 //! - **The code space.** `w = u · m`, where `m` is the field's maximum over the code's step:
 //!   `1023` for `BGR10_XR`'s 10-bit field, `65535 / 64` for `BGRA10_XR`'s 16-bit field, whose
@@ -62,6 +62,7 @@
 //! lane the swizzle makes 0 or 1, and `BGR10_XR`'s alpha, which the view reads as 1, are neither
 //! and stay. A gather maps its four texels by the gathered component's lane.
 
+use crate::lower::arith::extended_range::signed_srgb_decode;
 use crate::lower::arith::legal::{FloatFmt, Form, Held};
 use crate::lower::arith::narrow;
 use crate::lower::emit::EmitCx;
@@ -91,7 +92,9 @@ const FIRST: u32 = 550;
 /// The raw values from [`FIRST`] a word's format may be past it and be held so, one range test.
 /// The values between, `RGB10A8_2P_XR10_sRGB` (551) and `BGRA10_XR_sRGB` (553), are never held
 /// so, and no word names them: each is held raw (`FormatEmulation::ExtendedRange`), and the
-/// runtime makes no texture or view of a format held raw so.
+/// runtime makes no texture or view of a format held raw so. `BGR10_XR_sRGB` (555), past the
+/// range, is held as `BGR10_XR`'s codes, but no word names it either: the runtime makes no
+/// texture or view of it.
 const SPAN: u32 = 4;
 
 const _: () = {
@@ -100,6 +103,7 @@ const _: () = {
         FIRST == PixelFormat::RGB10A82PXR10.as_raw()
             && FIRST + 2 == PixelFormat::BGRA10XR.as_raw()
             && FIRST + SPAN == PixelFormat::BGR10XR.as_raw()
+            && FIRST + SPAN + 1 == PixelFormat::BGR10XRSRGB.as_raw()
     );
 };
 
@@ -596,6 +600,8 @@ pub(crate) enum Fields {
     /// `BGR10_XR`'s, and `RGB10A8_2P_XR10`'s color plane's, 10-bit fields, whose alpha the image's
     /// view reads as 1.
     Ten,
+    /// `BGR10_XR_sRGB`'s 10-bit fields with an sRGB color transfer.
+    TenSrgb,
     /// `BGRA10_XR`'s 16-bit fields, each code in its top 10 bits.
     Sixteen,
 }
@@ -609,20 +615,21 @@ impl Fields {
         }
         Some(match pf {
             PixelFormat::BGRA10XR => Fields::Sixteen,
+            PixelFormat::BGR10XRSRGB => Fields::TenSrgb,
             _ => Fields::Ten,
         })
     }
 
     /// Whether the fields are 10 bits wide.
     fn ten(self) -> bool {
-        self == Fields::Ten
+        matches!(self, Fields::Ten | Fields::TenSrgb)
     }
 
     /// The bounds on alpha's `n`: the codes of `[0, 1]`, or, for a 10-bit field whose view reads
     /// alpha as 1, the code of 1 alone, which keeps it.
     fn alpha(self) -> (f32, f32) {
         match self {
-            Fields::Ten => (510.0, 510.0),
+            Fields::Ten | Fields::TenSrgb => (510.0, 510.0),
             Fields::Sixteen => (0.0, 510.0),
         }
     }
@@ -633,8 +640,8 @@ impl Fields {
 /// channel order after the view's components), its fields `fields` (module docs, **A color
 /// attachment's read**): each lane's code taken whole, less 384 (`n`), clamped to the codes 0 and
 /// 1022 (alpha to `[0, 510]`, and kept at 1 where the view reads it so), times [`FETCH_STEP`],
-/// rounded to `half` by the device's narrowing (`narrow::round`). Six instructions on the texel,
-/// seven where the narrowing is a conversion and its widening; the constants are the module's.
+/// decoded through the signed sRGB transfer for `BGR10_XR_sRGB`'s RGB lanes, then rounded to
+/// `half` by the device's narrowing (`narrow::round`).
 pub(crate) fn fetched(fb: &mut FunctionBuilder<'_>, fields: Fields, x: SValue) -> BResult<SValue> {
     let f = f32_ty(fb)?;
     let scale = match fields.ten() {
@@ -656,6 +663,16 @@ pub(crate) fn fetched(fb: &mut FunctionBuilder<'_>, fields: Fields, x: SValue) -
     let n = fb.glsl(GlslOp::FClamp, &[n, low, high])?;
     let step = splat_f32(fb, 4, FETCH_STEP)?;
     let v = fb.binary(BinOp::FMul, n, step)?;
+    let v = if fields == Fields::TenSrgb {
+        let form = Form {
+            held: Held::Float(FloatFmt::F32),
+            lanes: 4,
+        };
+        let rgb = signed_srgb_decode(fb, form, v)?;
+        fb.vector_shuffle(rgb, v, &[0, 1, 2, 7])?
+    } else {
+        v
+    };
     let half = Form {
         held: Held::Float(FloatFmt::Half),
         lanes: 4,
@@ -699,11 +716,11 @@ mod tests {
             ];
             for (fields, values) in fields {
                 let scale = match fields {
-                    Fields::Ten => 1023.0f32,
+                    Fields::Ten | Fields::TenSrgb => 1023.0f32,
                     Fields::Sixteen => 65535.0 / 64.0,
                 };
                 for u in values {
-                    let n = (u * scale + (texel_nudge(fields == Fields::Ten) - 384.0)).floor();
+                    let n = (u * scale + (texel_nudge(fields.ten()) - 384.0)).floor();
                     for (alpha, (lo, hi)) in [(false, FETCH_COLOR), (true, (0.0, 510.0))] {
                         let n = n.clamp(lo, hi);
                         let want = metal(alpha);
