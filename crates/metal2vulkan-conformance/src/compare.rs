@@ -552,14 +552,28 @@ impl Walk<'_> {
                 return false;
             }
         }
-        if metal.is_absent() {
-            // A recording taken digest-first holds the digest alone: the digests matched above,
-            // and there is no recorded value to compare against. A branch's own value is absent
-            // too, and its children are compared by the caller.
-            return false;
-        }
-        if ours.is_absent() && metal.digest.is_some() {
-            return false;
+        if metal.is_absent() || ours.is_absent() {
+            match (&metal.digest, &ours.digest) {
+                // A side that holds the digest alone is compared by it: the digests matched above.
+                (Some(_), Some(_)) => return false,
+                // Nothing of the site's own on either side: a branch, whose children the caller
+                // compares, or an answer of nil that both sides gave. Where one side alone holds a
+                // value, the values below differ.
+                (None, None) => {}
+                (recorded, taken) => {
+                    let hex = |digest: &Option<crate::transcript::Digest>| {
+                        (digest.as_ref()).map_or("none".to_owned(), |digest| digest.hex.clone())
+                    };
+                    self.found.divergences.push(Divergence::new(
+                        path,
+                        DivergenceKind::Digest {
+                            metal: hex(recorded),
+                            ours: hex(taken),
+                        },
+                    ));
+                    return false;
+                }
+            }
         }
         match (&metal.shape, &ours.shape) {
             (Shape::Bytes(layout), _) | (_, Shape::Bytes(layout)) => {
@@ -599,7 +613,7 @@ impl Walk<'_> {
         // past it, so stopping early would have reported a bound that is not one.
         let mut count = 0usize;
         let mut largest: Option<f64> = None;
-        let mut first: Option<ElementAt> = None;
+        let mut ends: Option<(ElementAt, ElementAt)> = None;
         for image in 0..layout.images {
             for row in 0..layout.rows {
                 for index in 0..layout.row_elements {
@@ -629,18 +643,22 @@ impl Walk<'_> {
                         (Some(held), Some(found)) => Some(held.max(found)),
                         (held, found) => held.or(found),
                     };
-                    first = first.or(Some(ElementAt {
+                    let here = ElementAt {
                         image,
                         row,
                         index,
                         at,
                         metal: expected,
                         ours: actual,
-                    }));
+                    };
+                    ends = Some(match ends {
+                        None => (here.clone(), here),
+                        Some((first, _)) => (first, here),
+                    });
                 }
             }
         }
-        if let Some(first) = first {
+        if let Some((first, last)) = ends {
             self.found.divergences.push(Divergence::new(
                 path,
                 DivergenceKind::Element {
@@ -648,6 +666,7 @@ impl Walk<'_> {
                     count,
                     largest,
                     first,
+                    last,
                 },
             ));
             return;
@@ -858,17 +877,13 @@ impl Walk<'_> {
                 }
             }
             _ if metal.kind() != ours.kind() => self.mismatched_kind(path, metal, ours),
-            _ => {
-                if !self.allowed(path, metal, ours) {
-                    self.found.divergences.push(Divergence::new(
-                        path,
-                        DivergenceKind::Value {
-                            metal: metal.clone(),
-                            ours: ours.clone(),
-                        },
-                    ));
-                }
-            }
+            _ => self.found.divergences.push(Divergence::new(
+                path,
+                DivergenceKind::Value {
+                    metal: metal.clone(),
+                    ours: ours.clone(),
+                },
+            )),
         }
     }
 

@@ -43,7 +43,7 @@
 //! the offset recovers, and a loop-invariant one stays loop-invariant, so its clamp or check
 //! hoists out of the loop.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::fragment;
 use crate::air::ir::{Const, ConstId as AirConstId, Type, TypeId as AirTypeId, TypeLayouts, Value};
@@ -55,7 +55,7 @@ use crate::lower::arith::{self, LoweredConst};
 use crate::spirv::builder::ModuleBuilder;
 use crate::spirv::error::{BResult, BuildError, Dangling};
 use crate::spirv::ids::{ConstId, DemoteTy, ScalarTy, TypeId};
-use crate::spirv::ir::{ConstBits, Constant, Type as SType};
+use crate::spirv::ir::{Constant, Type as SType};
 
 /// The access family's refusal of the structure `cause` names.
 fn not_lowered(cause: AccessCause) -> Error {
@@ -65,13 +65,88 @@ fn not_lowered(cause: AccessCause) -> Error {
 /// The deepest type nesting a typed object may have.
 pub(super) const MAX_DEPTH: u32 = 64;
 
-/// The most unshared type size the typed objects of one function may declare: the sum, over the
-/// nodes of each object's [`TypedTy`], of the node's size as a tree whose arrays are counted once
-/// ([`TypedTy::unshared`]). SPIR-V declares each type once, but a consumer may walk a declared
-/// type's members without remembering what it has walked: `spirv-val`'s type pass does (SPIRV-Tools
-/// 2026.3), taking 1.2 s on a 20-level struct DAG and four times longer per two levels. An object
-/// past this size is held untyped (the private arena, or the constant blob).
+/// The most unshared type size the types of one function's typed objects may have: the sum, over
+/// the nodes of each distinct type's [`TypedTy`], of the node's size as a tree whose arrays are
+/// counted once ([`TypedTy::unshared`]). SPIR-V declares each type once, however many objects are
+/// of it, but a consumer may walk a declared type's members without remembering what it has walked:
+/// `spirv-val`'s type pass does (SPIRV-Tools 2026.3), taking 1.2 s on a 20-level struct DAG and four
+/// times longer per two levels. An object whose type is past this size is held untyped (the private
+/// arena, or the constant blob).
 pub const MAX_UNSHARED: u64 = 1 << 16;
+
+/// The most type size the typed objects of one function may be walked for: the sum, over the
+/// objects, of each one's own type as a tree whose arrays are counted once ([`TypedTy::walked`]).
+/// A consumer walks a variable's type at the variable: `spirv-val` does (SPIRV-Tools 2026.4), in 57
+/// ns a node on an M3 Max, 60 ms at this size. An object past it is held untyped.
+pub const MAX_WALKED: u64 = 1 << 20;
+
+/// What the typed objects of one function may still take of [`MAX_UNSHARED`] and [`MAX_WALKED`].
+#[derive(Clone, Debug)]
+pub struct Room {
+    unshared: u64,
+    walked: u64,
+    /// The types declared so far: the AIR type, and whether its matrices are held as fragments.
+    declared: BTreeSet<(AirTypeId, bool)>,
+}
+
+impl Room {
+    /// The room of a function with no typed object.
+    pub fn new() -> Self {
+        Room {
+            unshared: MAX_UNSHARED,
+            walked: MAX_WALKED,
+            declared: BTreeSet::new(),
+        }
+    }
+
+    /// Take an object of type `ty`, whose shape is of `size`, from the room; says whether it fits.
+    /// A type taken before is declared already, and only the object's own walk is taken. The
+    /// ledger bytes a new type's record holds are `m`'s until [`Room::release`].
+    pub fn take(&mut self, ty: AirTypeId, size: TypedSize, m: &mut Meter) -> Result<bool, Error> {
+        let key = (ty, size.fragments);
+        let new = !self.declared.contains(&key);
+        let unshared = if new { size.unshared } else { 0 };
+        let (Some(unshared), Some(walked)) = (
+            self.unshared.checked_sub(unshared),
+            self.walked.checked_sub(size.walked),
+        ) else {
+            return Ok(false);
+        };
+        if new {
+            m.charge(declared_entry_bytes())?;
+            self.declared.insert(key);
+        }
+        (self.unshared, self.walked) = (unshared, walked);
+        Ok(true)
+    }
+
+    /// A copy of the room, its record charged to `m` as the room's own is.
+    pub fn copy(&self, m: &mut Meter) -> Result<Self, Error> {
+        m.charge(self.declared.len().saturating_mul(declared_entry_bytes()))?;
+        Ok(self.clone())
+    }
+
+    /// Return the ledger bytes the record holds, dropping the room.
+    pub fn release(self, m: &mut Meter) {
+        m.release(self.declared.len().saturating_mul(declared_entry_bytes()));
+    }
+}
+
+/// The ledger bytes one type of a [`Room`]'s record holds.
+fn declared_entry_bytes() -> usize {
+    tree_bytes(1, std::mem::size_of::<(AirTypeId, bool)>())
+}
+
+/// What an object of a [`TypedTy`] takes of a [`Room`].
+#[derive(Clone, Copy, Debug)]
+pub struct TypedSize {
+    /// [`TypedTy::unshared`].
+    unshared: u64,
+    /// [`TypedTy::walked`].
+    walked: u64,
+    /// [`TypedTy::has_fragments`].
+    pub fragments: bool,
+}
 
 /// One distinct AIR type of a [`TypedTy`] in SPIR-V shape. Its members are nodes of the same
 /// `TypedTy`, by index, each before it.
@@ -94,13 +169,15 @@ pub enum TypedNode {
 /// nested `d` deep has `2^d` paths through `d + 1` types. The shape keeps one [`TypedNode`] per
 /// distinct AIR type the type reaches, each after the members it refers to, and the type itself
 /// last. Building it ([`typed_ty`]), declaring its SPIR-V types ([`spirv_types`]), and reading and
-/// declaring an initializer ([`init_of`], [`declare_init`]) cost its types and member edges, never
+/// declaring an initializer ([`init_of`], [`declare_parts`]) cost its types and member edges, never
 /// its paths. Arrays stay arrays, so a dynamic index is an access-chain index.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct TypedTy {
     nodes: Vec<TypedNode>,
     /// The sum of the nodes' unshared sizes ([`TypedTy::unshared`]).
     unshared: u64,
+    /// The type's own size ([`TypedTy::walked`]).
+    walked: u64,
     /// The ledger bytes the nodes hold.
     bytes: usize,
 }
@@ -120,6 +197,21 @@ impl TypedTy {
         self.unshared
     }
 
+    /// The type's own size as a tree whose arrays are counted once (saturating): what walking it
+    /// at each of its variables costs ([`MAX_WALKED`]).
+    pub fn walked(&self) -> u64 {
+        self.walked
+    }
+
+    /// What an object of the shape takes of a function's [`Room`].
+    pub fn size(&self) -> TypedSize {
+        TypedSize {
+            unshared: self.unshared(),
+            walked: self.walked(),
+            fragments: self.has_fragments(),
+        }
+    }
+
     /// Return the ledger bytes the shape holds, dropping it.
     pub fn release(self, m: &mut Meter) {
         m.release(self.bytes);
@@ -135,6 +227,37 @@ impl TypedTy {
     /// The index of the type itself.
     fn root(&self) -> Option<u32> {
         u32::try_from(self.nodes.len().checked_sub(1)?).ok()
+    }
+
+    /// The elements of node `elem` that take a whole number of 16-byte rows: of a scalar or a
+    /// vector, the fewest; of an array or a struct, 16 of its smallest scalar's size.
+    fn row(&self, elem: u32) -> u32 {
+        /// A scalar's bytes, and those of `d` in whole, a power of two of them.
+        fn bytes(d: &DemoteTy) -> (u32, u32) {
+            let scalar = |s: &ScalarTy| match s {
+                ScalarTy::Bool => 1,
+                ScalarTy::Int { bits } | ScalarTy::Float { bits } => u32::from(bits.div_ceil(8)),
+            };
+            match d {
+                DemoteTy::Scalar(s) => (scalar(s), scalar(s)),
+                DemoteTy::Vector { elem, len } => {
+                    let one = scalar(elem);
+                    (one, one.saturating_mul(u32::from(*len).next_power_of_two()))
+                }
+                _ => (1, 1),
+            }
+        }
+        let whole = match self.nodes.get(elem as usize) {
+            Some(TypedNode::Leaf(d) | TypedNode::Fragment(d)) => bytes(d).1,
+            _ => (self.nodes.iter())
+                .filter_map(|n| match n {
+                    TypedNode::Leaf(d) | TypedNode::Fragment(d) => Some(bytes(d).0),
+                    _ => None,
+                })
+                .min()
+                .unwrap_or(1),
+        };
+        16 / whole.clamp(1, 16)
     }
 
     /// An upper bound on the bytes one object of this shape takes, its leaves in their held forms
@@ -260,9 +383,10 @@ pub fn typed_ty(
     let built = s.at(ty, 0, m);
     m.release(s.built.len().saturating_mul(built_entry_bytes()));
     match built {
-        Ok(Ok(_)) => Ok(Ok(TypedTy {
+        Ok(Ok(b)) => Ok(Ok(TypedTy {
             nodes: s.nodes,
             unshared: s.unshared,
+            walked: b.size,
             bytes: s.bytes,
         })),
         Ok(Err(refusal)) => {
@@ -382,17 +506,6 @@ fn missing() -> BuildError {
     BuildError::Dangling(Dangling::Value(crate::spirv::ids::Value::new(u32::MAX)))
 }
 
-fn u32_const(mb: &mut ModuleBuilder, v: u32) -> BResult<ConstId> {
-    let ty = mb.ty(SType::Int {
-        width: 32,
-        signed: false,
-    })?;
-    mb.constant(Constant::Scalar {
-        ty,
-        bits: ConstBits(u64::from(v)),
-    })
-}
-
 /// The SPIR-V type of `t`, and of each of its nodes in their order (no explicit layout: the
 /// variables are `Private`). Each node is declared once, after its members.
 pub fn spirv_types(mb: &mut ModuleBuilder, t: &TypedTy) -> BResult<(TypeId, Vec<TypeId>)> {
@@ -404,7 +517,7 @@ pub fn spirv_types(mb: &mut ModuleBuilder, t: &TypedTy) -> BResult<(TypeId, Vec<
             }
             TypedNode::Array { elem, len } => {
                 let elem = *ids.get(*elem as usize).ok_or_else(missing)?;
-                let len = u32_const(mb, *len)?;
+                let len = mb.u32_const(*len)?;
                 mb.ty(SType::Array {
                     elem,
                     len,
@@ -581,32 +694,77 @@ impl InitReader<'_> {
     }
 }
 
-/// The SPIR-V constant of initializer `i` of shape `t`, whose nodes' types are `types` (from
-/// [`spirv_types`]). Each part is declared once, after its member parts.
-pub fn declare_init(
+/// The type and the SPIR-V constant of a constant table: initializer `i` of shape `t`, whose nodes'
+/// types are `types` (from [`spirv_types`]), and where the table is an array, its last element again
+/// up to a whole number of 16-byte rows ([`TypedTy::row`]). No access reaches those: a table's
+/// length is its shape's. A zero there would widen the table's range of values, by which Mesa packs a
+/// small table into a word (`nir_opt_large_constants`).
+///
+/// NVIDIA's compiler (615.71.09, an RTX 5080 Laptop GPU) lays a module's constant tables end to end
+/// and fetches four words side by side as one row, from 16-byte boundaries alone: a table that
+/// starts between two boundaries, behind one of 165 words, reads one word low.
+pub fn declare_table(
     mb: &mut ModuleBuilder,
     t: &TypedTy,
     types: &[TypeId],
     i: &Init,
-) -> BResult<ConstId> {
+) -> BResult<(TypeId, ConstId)> {
+    let ids = declare_parts(mb, t, types, i)?;
+    let whole = (
+        *types.last().ok_or_else(missing)?,
+        *ids.last().ok_or_else(missing)?,
+    );
+    let Some(TypedNode::Array { elem, len }) = t.nodes.last() else {
+        return Ok(whole);
+    };
+    let Some(padded) = len.checked_next_multiple_of(t.row(*elem)) else {
+        return Ok(whole);
+    };
+    if padded == *len {
+        return Ok(whole);
+    }
+    let elem = *types.get(*elem as usize).ok_or_else(missing)?;
+    let count = mb.u32_const(padded)?;
+    let ty = mb.ty(SType::Array {
+        elem,
+        len: count,
+        stride: None,
+    })?;
+    let init = match i.nodes.last() {
+        Some((_, InitNode::Parts(parts))) => {
+            let last = parts.last().ok_or_else(missing)?;
+            let parts = (parts.iter())
+                .chain((*len..padded).map(|_| last))
+                .map(|p| ids.get(*p as usize).copied().ok_or_else(missing))
+                .collect::<BResult<Box<[ConstId]>>>()?;
+            mb.constant(Constant::Composite { ty, parts })?
+        }
+        _ => mb.constant(Constant::Null { ty })?,
+    };
+    Ok((ty, init))
+}
+
+/// The SPIR-V constant of each part of initializer `i` of shape `t`, whose nodes' types are `types`
+/// (from [`spirv_types`]), in the parts' order: each is declared once, after its member parts.
+pub fn declare_parts(
+    mb: &mut ModuleBuilder,
+    t: &TypedTy,
+    types: &[TypeId],
+    i: &Init,
+) -> BResult<Vec<ConstId>> {
     let mut ids: Vec<ConstId> = Vec::with_capacity(i.nodes.len());
     for (node, part) in &i.nodes {
         let ty = *types.get(*node as usize).ok_or_else(missing)?;
         let id = match (part, t.nodes.get(*node as usize)) {
             (InitNode::Zero, _) => mb.constant(Constant::Null { ty })?,
-            (InitNode::Leaf(LoweredConst::Scalar { bits, .. }), Some(TypedNode::Leaf(_))) => mb
-                .constant(Constant::Scalar {
-                    ty,
-                    bits: ConstBits(*bits),
-                })?,
+            (InitNode::Leaf(LoweredConst::Scalar { bits, .. }), Some(TypedNode::Leaf(_))) => {
+                mb.scalar_const(ty, *bits)?
+            }
             (InitNode::Leaf(LoweredConst::Vector { elem, lanes }), Some(TypedNode::Leaf(_))) => {
                 let et = arith::spirv_type(mb, &DemoteTy::Scalar(*elem))?.ok_or_else(missing)?;
                 let mut parts = Vec::with_capacity(lanes.len());
                 for b in lanes.iter() {
-                    parts.push(mb.constant(Constant::Scalar {
-                        ty: et,
-                        bits: ConstBits(*b),
-                    })?);
+                    parts.push(mb.scalar_const(et, *b)?);
                 }
                 mb.constant(Constant::Composite {
                     ty,
@@ -624,7 +782,7 @@ pub fn declare_init(
         };
         ids.push(id);
     }
-    ids.last().copied().ok_or_else(missing)
+    Ok(ids)
 }
 
 /// The most dynamic indices an offset shape keeps: one per nested array level a typed access
@@ -640,6 +798,15 @@ impl Strides {
     /// The strides of one dynamic term.
     pub fn one(stride: u64) -> Option<Strides> {
         Strides([0; MAX_DYNAMIC]).with(stride)
+    }
+
+    /// The strides of `terms`, `Some(None)` where there is no term, or `None` for a zero stride or
+    /// more than [`MAX_DYNAMIC`].
+    pub fn of(terms: impl IntoIterator<Item = u64>) -> Option<Option<Strides>> {
+        (terms.into_iter()).try_fold(None, |acc: Option<Strides>, s| match acc {
+            None => Strides::one(s).map(Some),
+            Some(acc) => acc.with(s).map(Some),
+        })
     }
 
     /// These strides and `stride`, or `None` for a zero stride or more than [`MAX_DYNAMIC`].

@@ -44,7 +44,8 @@ pub enum Axis {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum SlotClass {
-    /// `[[buffer(n)]]`, n < 31.
+    /// `[[buffer(n)]]`, n < 31; a kernel of OpenCL mode
+    /// (`ComputePipelineDescriptor::open_cl_mode_enabled`) takes n < 1027.
     Buffer,
     /// `[[texture(n)]]`, n < 128.
     Texture,
@@ -52,7 +53,7 @@ pub enum SlotClass {
     Sampler,
 }
 
-/// A Metal argument slot of one stage: the unit the binder binds and runtime facts name.
+/// A Metal argument slot of one stage: the unit the consumer binds and runtime facts name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct SlotRef {
@@ -142,8 +143,8 @@ pub enum HandleClass {
         compare: bool,
         integer: bool,
     },
-    /// The visible-function tables an argument buffer can name: a read-only storage buffer of
-    /// one table's words (`pipeline::table`) per element.
+    /// The visible-function tables an argument buffer names, whose resource IDs are their words'
+    /// device addresses: the class of a pointer to one, which no array holds.
     FunctionTable,
 }
 
@@ -169,30 +170,6 @@ impl HandleClass {
     }
 }
 
-/// A binding the translator adds that has no Metal slot.
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub enum SyntheticBinding {
-    /// The render pass's imageblock storage: a coherent `R32Uint` 2D-array storage image whose
-    /// layer `w` holds word `w` of every pixel's imageblock cell, which a tile dispatch whose
-    /// function's explicit imageblock stands alone stages its tile's cells from and back.
-    Imageblock,
-    /// The function-table directory: the handle table's layout over the visible-function tables
-    /// the pipeline state made, whose resource ids live apart from textures' and samplers'.
-    FunctionTableDirectory,
-    /// The render pass's tile threadgroup memory: a storage buffer of words holding each tile's
-    /// `SpecKey::TileThreadgroupLength` bytes, tile `(x, y)` at tile index
-    /// `x + y · SpecKey::TileGridWidth`, which the pass keeps across its draws and tile
-    /// dispatches and starts at zero (`RuntimeFact::TileThreadgroupMemory`).
-    TileMemory,
-    /// The function-table snapshot: a read-only storage buffer of words the consumer writes per
-    /// command, holding a null table's record at word 0 and then each listed table's record, its
-    /// word count and its words. The stage's function-table directory gives each id the word
-    /// offset of its table's record.
-    FunctionTableSnapshot,
-}
-
 /// What kind of resource a [`ResourceSlot`] names.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -200,20 +177,16 @@ pub enum SyntheticBinding {
 pub enum ResourceKind {
     Buffer,
     Heap(HandleClass),
-    Synthetic(SyntheticBinding),
     /// The acceleration structure bound at the stage's `[[buffer(n)]]` slot
     /// `ResourceSlot::index`, which holds structures of this level.
     AccelerationStructure(AccelerationStructureLevel),
-    /// A tile function's color attachment of this color index, as a storage image the
-    /// function's tile staging loads and stores.
-    TileAttachment(u32),
     /// A fragment function's input attachment of this colour index, the colour attachment its
     /// render pass object takes as the input attachment of the same index
     /// (`LoweringInputs::input_attachments`): binding `c` of `pipeline::INPUT_ATTACHMENT_SET`.
     InputAttachment(u32),
 }
 
-/// What a bound acceleration structure holds: the binder binds a top-level structure, so a
+/// What a bound acceleration structure holds: the consumer binds a top-level structure, so a
 /// primitive structure is bound through a one-instance top-level structure over it.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -223,7 +196,7 @@ pub enum AccelerationStructureLevel {
     Primitive,
     /// `instance_acceleration_structure`: instances of acceleration structures, primitive ones
     /// or, under a multi-level intersector, instance ones. A Vulkan top-level structure holds one
-    /// level of instances, so the binder builds instances of primitive structures only.
+    /// level of instances, so the consumer builds instances of primitive structures only.
     Instance,
 }
 
@@ -237,19 +210,6 @@ pub enum SamplerRef {
     /// A constexpr sampler, by its canonical AIR state words (`air::abi::SamplerState`, bit 63 of
     /// the first word clear): link bakes it into the layout as an immutable sampler.
     Constexpr([u64; 2]),
-}
-
-impl SamplerRef {
-    /// A constexpr sampler's address modes on its `s`, `t` and `r` coordinates, as Metal names
-    /// them (`MTLSamplerAddressMode`; `address::clamp_to_zero` is `ClampToZero`, a border color's
-    /// `ClampToBorderColor`). `None` for a runtime sampler's slot, whose modes its bound state
-    /// holds, and for words that state no sampler.
-    pub fn constexpr_address_modes(self) -> Option<[crate::metal::SamplerAddressMode; 3]> {
-        match self {
-            SamplerRef::Constexpr(words) => crate::lower::sampler::address_modes(words),
-            SamplerRef::Slot(_) => None,
-        }
-    }
 }
 
 /// How a combined image sampler samples: its sampler, and the use facts that change or check the
@@ -342,27 +302,10 @@ pub enum SpecKey {
     /// 1): Metal's `[[amplification_count]]`. A Vulkan pipeline is created per view mask, so the
     /// count is fixed with it.
     AmplificationCount,
-    /// The compute encoder's imageblock width (`setImageblockWidth:height:`, default 0); in a
-    /// fragment function that reaches its tile's threadgroup memory, the render pass's tile
-    /// width.
+    /// The compute encoder's imageblock width (`setImageblockWidth:height:`, default 0).
     ImageblockWidth,
-    /// The compute encoder's imageblock height (`setImageblockWidth:height:`, default 0); in a
-    /// fragment function that reaches its tile's threadgroup memory, the render pass's tile
-    /// height.
+    /// The compute encoder's imageblock height (`setImageblockWidth:height:`, default 0).
     ImageblockHeight,
-    /// The width of the render area a tile dispatch covers (`renderTargetWidth`, default 0).
-    RenderAreaWidth,
-    /// The height of the render area a tile dispatch covers (`renderTargetHeight`, default 0).
-    RenderAreaHeight,
-    /// The byte offset of a tile or fragment function's threadgroup argument `i` in its tile's
-    /// threadgroup memory (`setThreadgroupMemoryLength:offset:atIndex:`, default 0).
-    TgOffset(u32),
-    /// The bytes of each tile's threadgroup memory: the render pass's `threadgroupMemoryLength`
-    /// rounded up to 16 (default 0).
-    TileThreadgroupLength,
-    /// The tiles across the render pass's render area, `ceil(width / tile width)` (default 0):
-    /// the stride of a tile row in `SyntheticBinding::TileMemory`.
-    TileGridWidth,
     /// An object function's threads per threadgroup on one axis (`threadsPerObjectThreadgroup`):
     /// its `LocalSize`, a key of its own so that a mesh render pipeline's object and mesh
     /// threadgroups take separate sizes.
@@ -371,12 +314,6 @@ pub enum SpecKey {
     ObjectFlatLocalSize,
     /// An object function's `MultiRegion`.
     ObjectMultiRegion,
-    /// The level, in sixty-fourths of a level, that Metal's `calculate_clamped_lod` answers
-    /// outside a fragment function through the runtime sampler bound to the slot, before the
-    /// texture's last level bounds it (`u32`, default 0): `metal::sampler::query_min_level` of
-    /// its descriptor (0 without a mip filter, else its `lodMinClamp` on Metal's grid). A slot
-    /// bound to no sampler takes 0.
-    SamplerMinLevel(SlotRef),
     /// Boolean: the kernel's threadgroup runs as one row (default false). Its workgroup is then
     /// `(sx·sy·sz, 1, 1)` (its [`WorkgroupSize`](SpecKey::WorkgroupSize) constants), and its
     /// position in the threadgroup is its `LocalInvocationIndex`
@@ -404,23 +341,36 @@ pub enum SpecKey {
     /// is dead code at pipeline creation; where it is true each access tests its texture's word
     /// and takes the words' routine where the device holds the format as words. `handles`: the
     /// stage reaches a texture buffer through a handle (an argument buffer's texture), which no
-    /// texture slot of it names. A binder sets it true for a draw or dispatch that binds a texture
-    /// buffer held as words at a texture buffer slot the stage declares, or, where `handles`, while
-    /// a texture buffer held as words may be reached through a handle.
+    /// texture slot of it names. A consumer sets it true for a draw or dispatch that binds a
+    /// texture buffer held as words at a texture buffer slot the stage declares, or, where
+    /// `handles`, while a texture buffer held as words may be reached through a handle.
     TexelBufferWords { stage: Stage, handles: bool },
     /// Boolean: the stage reads and writes the 2D textures that are rows of their buffers (default
     /// false). Declared only by a stage compiled under `LoweringInputs::texture_rows` that reads,
-    /// writes or queries the size of a rows-capable slot (`TextureSlot::rows`), or reads or writes
-    /// a 2D texture through a handle where its function writes no texture through a handle in a
-    /// way only the texture's image serves (`StageInterface::handle_image_writes`). Where it is
+    /// writes or queries the size of a rows-capable slot (`TextureSlot::rows`). Where it is
     /// false every such access is the texture's image's, as without the input, and every rows arm
     /// (`lower::texture::rows`) is dead code at pipeline creation; where it is true each such
-    /// access of a slot tests the slot's [`PushField::TextureRows`] and of a handle its entry in
-    /// the rows table ([`PushField::RowsTable`]), and reaches the texture as rows of its buffer
-    /// where the pitch there is not 0: the element of set 1's uniform texel-buffer array (a read
-    /// of a `sample` or `read` slot) or storage one (a `write` or `read_write` slot, or a storage
-    /// handle) at the texture's index, at texel `y * pitch + x`.
+    /// access tests the slot's [`PushField::TextureRows`] and reaches the texture as rows of its
+    /// buffer where the pitch there is not 0: the element of set 1's uniform texel-buffer array (a
+    /// read of a `sample` or `read` slot) or storage one (a `write` or `read_write` slot) at the
+    /// texture's index, at texel `y * pitch + x`.
     TextureRows { stage: Stage },
+    /// Boolean: the pipeline draws points (default false). Declared by a vertex function that
+    /// writes both `[[position]]` and a `[[point_size]]` it does not state as a constant above 0.
+    /// Where it is true a vertex whose size is not greater than 0 takes a position outside every
+    /// viewport, so its point draws nothing, as Metal draws a point of size 0; where it is false
+    /// the position is the function's own, which a line or a triangle of the same function needs
+    /// whatever the size. A runtime sets it true for a pipeline of `VK_PRIMITIVE_TOPOLOGY_POINT_LIST`
+    /// alone.
+    PointClass,
+    /// Boolean: the pipeline draws triangles (default false). Declared by a vertex function that
+    /// writes a `[[point_size]]` it does not state as the constant 1. Where it is true the function
+    /// stores a `PointSize` of 1, the size Metal draws a triangle's vertices at as points
+    /// (`VK_POLYGON_MODE_POINT`) whatever the function writes; under any other polygon mode a
+    /// triangle or a line reads no size. A runtime sets it true for a pipeline of a triangle
+    /// topology that may take that polygon mode, and false for one of
+    /// `VK_PRIMITIVE_TOPOLOGY_POINT_LIST`.
+    PolygonPoints,
 }
 
 impl SpecKey {
@@ -468,20 +418,12 @@ pub enum PushField {
     /// memory the consumer writes for the call (16-byte aligned, `argument_table_size` bytes).
     /// It sorts first, so the window always holds it.
     ArgumentTableAddress,
-    /// Device address (`u64`) of the first index a de-indexed draw reads
-    /// (`LoweringInputs::primitive_id_indices`): the index buffer's address plus the draw's index
-    /// buffer offset, a multiple of the index size; or of a private list form draw's list
-    /// (`LoweringInputs::private_list`). A vertex function compiled in either form reads its
-    /// stream position's raw index there: a hole the consumer fills
-    /// (`PushHole::CaptureIndexAddress`), placed with the other addresses so the vertex window
-    /// always holds it.
-    CaptureIndexAddress,
     /// Device address (`u64`) of the execution range (Metal's
     /// `MTLIndirectCommandBufferExecutionRange`, a `u32` location then a `u32` length) a vertex
     /// function compiled under `LoweringInputs::indirect_range` reads in its first block: an
     /// invocation of a command outside it ([`PushField::IndirectSequence`]) returns before the
     /// body, its `[[position]]` outside every clip volume, so the command draws nothing. The
-    /// binder points it at the range an execution reads from a buffer, and at a range of every
+    /// consumer points it at the range an execution reads from a buffer, and at a range of every
     /// command (location 0, length `u32::MAX`) for a direct draw or an execution over a range
     /// the CPU gives. Placed with the other addresses.
     IndirectRange,
@@ -494,23 +436,24 @@ pub enum PushField {
     IndirectSequence,
     /// The first command (`u32`) of the part of an indirect command buffer's execution that the
     /// draw is: a consumer may run an execution's commands as several parts, each counting its
-    /// sequences ([`PushField::IndirectSequence`]) from 0, and pushes each part's first here. 0
+    /// sequences ([`PushField::IndirectSequence`], or a multi-draw's draws under
+    /// `LoweringInputs::indirect_records`) from 0, and pushes each part's first here. 0
     /// for a direct draw. Placed beside the addresses, so the vertex window always holds it.
     IndirectBase,
-    // The three amplification words come right after the addresses in the order, so every stage
-    // window holds them (at most 32 bytes before them, 12 of them): a draw of one amplification
-    // writes them alone, between its draws, never through an `ArgumentTable`.
-    /// The amplification (`u32`) a draw of one amplification draws, which a function compiled
-    /// under `LoweringInputs::amplification_draws` reads as its `[[amplification_id]]`.
-    AmplificationId,
-    /// That amplification's `renderTargetArrayIndexOffset` (`u32`, its view mapping's; 0 for
-    /// `nil` mappings): under `LoweringInputs::amplification_draws` a vertex function adds it to
-    /// the render target slice index it writes (0 where it writes none), and a fragment
-    /// function whose vertex function writes none reads it as its `[[render_target_array_index]]`.
-    AmplificationLayerOffset,
-    /// That amplification's `viewportArrayIndexOffset` (`u32`), added to the viewport index and
-    /// read as `AmplificationLayerOffset` is.
-    AmplificationViewportOffset,
+    /// Device address (`u64`) of command 0's record of the indirect command buffer whose execution
+    /// the draw is of, which a function compiled under `LoweringInputs::indirect_records` reads
+    /// its command's record past: a consumer runs each part of the execution as one multi-draw
+    /// over the records, each draw a command, the first [`PushField::IndirectBase`]. For a direct
+    /// draw, the address of 64 bytes of zeros (`IndirectDrawLayout::new(0, 0)`'s record), or for a
+    /// direct draw of patches such a record that holds its factors' and indices' addresses. A
+    /// multiple of 8. Placed beside the addresses, so the vertex window always holds it. For a
+    /// kernel, whose every dispatch of an execution is one command, the address of that command's
+    /// own record (`IndirectDispatchLayout`).
+    IndirectRecords,
+    /// How the records at [`PushField::IndirectRecords`] lie and which of their fields the draw
+    /// takes (`u32`, `IndirectDrawLayout::push_word`, a kernel's
+    /// `IndirectDispatchLayout::push_word`), 0 for a direct draw. Placed beside them.
+    IndirectLayout,
     /// Region base and grid of a multi-region dispatch (`lower::dispatch`'s module docs). Under
     /// the identity domains every dispatch the host knows is a region: its first threadgroup in
     /// Metal's grid (0 unless the consumer splits the dispatch), Metal's threadgroup size, and
@@ -522,23 +465,12 @@ pub enum PushField {
     /// object function's grid in threadgroups (`lower::dispatch`'s folded groups), which it reads
     /// there, its threadgroup size, its threads per grid where the draw states them, and its
     /// partial flag in its [`PushField::DispatchRegion`]. An indirect buffer holds counts in this
-    /// layout. Placed after the region, so the push window always holds it.
+    /// layout. Placed after the region, so the push window always holds it. A kernel with a private
+    /// arena past the floor (`RuntimeFact::PrivateArena`) takes one too: 0 for a dispatch the
+    /// consumer counts, whose workgroups are its threadgroups, and for an indirect one the
+    /// address of its counts, whose threadgroups the kernel's workgroups run in rounds
+    /// (`RuntimeFact::PrivateArena` states the dispatch).
     GroupCountsAddress,
-    /// Device address (`u64`) of the 32-byte region record a flat or folded kernel
-    /// (`LoweringInputs::flat_grid`, `LoweringInputs::folded_groups`) reads its `DispatchRegion`
-    /// value from, which a preprocess writes beside its dispatch's group counts. Such a kernel
-    /// declares it in place of `DispatchRegion`, and in its place in the order: a per-region field
-    /// the push window always holds.
-    ReplayRegionAddress,
-    /// Base vertex and base instance without `shaderDrawParameters`.
-    BaseVertexInstance,
-    /// The draw's vertices per primitive `n`, a `u32`: 3 for a triangle list, 2 for a line list,
-    /// 1 for a strip or points. A vertex function compiled under
-    /// `LoweringInputs::primitive_id_varying` writes `(VertexIndex - first) / n` to the primitive
-    /// ID's varying (`IoRole::PrimitiveId`), `first` the draw's base vertex (Vulkan's `BaseVertex`
-    /// with `shaderDrawParameters`, lane 0 of `BaseVertexInstance` without). The binder writes it
-    /// for each draw without indices, direct or indirect.
-    VerticesPerPrimitive,
     /// Residual bind offset of a descriptor-form slot: the bind offset minus the descriptor base,
     /// modulo 2^32. A kernel's uniform view of a constant-space argument has none: its descriptor
     /// starts at the bind address (`LoweringInputs::uniform_constant_buffers`).
@@ -548,19 +480,20 @@ pub enum PushField {
     /// `u32`, `k`. Below 8 the function discards a fragment whose output's bit `k` is 0; at 8 or
     /// more it keeps every fragment. Ordered before the slot addresses, as `FetchedColor` is.
     StencilBit,
-    /// Under the identity domains, the element of the set-1 sampled-texture array
-    /// through which a fragment function reads color attachment `color` (`[[color(n)]]`): one
-    /// `u32`, the index of an element holding a 2D view of the attachment's level and slice
-    /// (multisampled in a multisampled pipeline; a 2D array view whose first layer is that slice
-    /// for a colour of `LoweringInputs::arrayed_fetches`, fetched at layer 0), which the function
+    /// Under the identity domains, the element of the set-1 sampled-texture array through which a
+    /// fragment function reads color attachment `color` (`[[color(n)]]`): one `u32`, the index of
+    /// an element holding a 2D view of the attachment's level and slice (multisampled in a
+    /// multisampled pipeline; a 2D array view whose first layer is that slice for a colour of
+    /// `LoweringInputs::arrayed_fetches`, fetched at the fragment's layer; a 3D view of its level
+    /// for one of `LoweringInputs::volume_fetches`, whose first plane is in the word too), which the
+    /// function
     /// fetches as `texels` at the integer part of its `FragCoord` (and its `SampleId`). No
-    /// descriptor holds the attachment.
-    /// The function states `RuntimeFact::FramebufferFetch` for the color, and its fetches are
-    /// ordered after earlier draws only by the consumer's barriers, not after an overlapping
-    /// earlier fragment of the same draw (`PrecisionNote::UnorderedFetchWithinDraw`). Ordered
-    /// before the slot addresses, so on the floor a fragment function that
-    /// pushes no parameter block's address places it in the four bytes a vertex function's push
-    /// end may leave below the fragment function's first eight-byte field.
+    /// descriptor holds the attachment. Its fetches are ordered after earlier draws only by the
+    /// consumer's barriers, not after an overlapping earlier fragment of the same draw
+    /// (`PrecisionNote::UnorderedFetchWithinDraw`). Ordered before the slot addresses, so on the
+    /// floor a fragment function that pushes no parameter block's address places it in the four
+    /// bytes a vertex function's push end may leave below the fragment function's first eight-byte
+    /// field.
     FetchedColor { color: u32, texels: SampledType },
     /// Under the identity domains, the element of set 2, the second-plane array, through which a
     /// fragment function reads the alpha plane of `RGB10A8_2P_XR10` color attachment `color`
@@ -578,16 +511,26 @@ pub enum PushField {
     SlotGuestBase(SlotRef),
     /// Stride of a pulled vertex buffer layout.
     VertexBufferStride(u32),
-    /// The compute encoder's stage-in region (`setStageInRegion:`): its origin `xyz` and its size
-    /// `xyz`, one `uvec4` each (`w` 0).
-    StageInRegion,
-    /// The tessellation factor buffer's residual bind offset (`u32`), as `SlotBindOffset`'s: a
-    /// field of a tessellation pipeline's synthesized control stage.
-    TessellationFactorOffset,
-    /// The tessellation factor buffer's `instanceStride` (`u32`), a control-stage field.
+    /// The address (`u64`, a multiple of 4) of the compute encoder's stage-in region, six `u32`s
+    /// in the layout of Metal's `MTLStageInRegionIndirectArguments`: its origin `xyz`, then its size
+    /// `xyz`. The consumer's copy of the region `setStageInRegion:` gave, or the bytes of the buffer
+    /// `setStageInRegionWithIndirectBuffer:indirectBufferOffset:` named. A `[[stage_in]]` attribute
+    /// stepping by thread position clamps its element to the region and adds the region's origin,
+    /// and `[[grid_origin]]` and `[[grid_size]]` read it.
+    StageInRegionAddress,
+    /// The tessellation factor buffer's `instanceStride` (`u32`), a field of a tessellation
+    /// pipeline's synthesized control stage.
     TessellationFactorInstanceStride,
-    /// The encoder's tessellation factor scale rounded to `half` (`float`), a control-stage field.
+    /// The tessellation factor scale as the control stage multiplies by it (`float`,
+    /// `bind::tessellation_factor_scale`), a control-stage field: the encoder's under
+    /// `tessellationFactorScaleEnabled`, and in a pipeline made for indirect command buffers the
+    /// command's ([`IndirectDrawLayout::factor_scale`](crate::pipeline::IndirectDrawLayout::factor_scale)),
+    /// 1 for a direct draw.
     TessellationFactorScale,
+    /// The draw's `numberOfPatchControlPoints` (`u32`), at least 1 and at most 32: a control-stage
+    /// field of a function that states no count of control points (`[[patch(quad)]]`), whose patches
+    /// are the draw's.
+    PatchControlPoints,
     /// The mipmap level count (`u32`) of the storage texture bound to the slot, 0 where the slot's
     /// resource ID is nil.
     TextureLevels(SlotRef),
@@ -603,49 +546,32 @@ pub enum PushField {
     /// 0 where none is bound (`RuntimeFact::AccelerationStructureInstanceCount`).
     InstanceCount(SlotRef),
     /// The render encoder's viewport count (`u32`, `setViewports:count:`) for a vertex function
-    /// that writes `[[viewport_array_index]]` (`RuntimeFact::ViewportCount`): it stores
-    /// `ViewportIndex` as 0 for an index at or past it. 0 where the encoder never set its
-    /// viewports, which keeps every index 0, as Metal's one default viewport does.
+    /// that writes `[[viewport_array_index]]`: it stores `ViewportIndex` as 0 for an index at or
+    /// past it. 0 where the encoder never set its viewports, which keeps every index 0, as Metal's
+    /// one default viewport does.
     ViewportCount,
     /// The render pass's `renderTargetArrayLength` (`u32`) for a vertex function that writes
-    /// `[[render_target_array_index]]` and writes `Layer` (`RuntimeFact::RenderTargetArrayLength`
-    /// without `layer_dropped`): it stores `Layer` as 0
-    /// for an index at or past it, as Metal renders the pass's first layer there.
+    /// `[[render_target_array_index]]` and writes `Layer`: it stores `Layer` as 0 for an index at
+    /// or past it, as Metal renders the pass's first layer there.
     RenderTargetArrayLength,
-    /// The patch index buffer's residual bind offset (`u32`), as `SlotBindOffset`'s: a field of
-    /// a tessellation pipeline's synthesized control stage.
-    PatchIndexOffset,
-    /// Whether the patch draw binds a patch index buffer (`u32`, 1 or 0), a control-stage field.
-    PatchIndexBound,
-    /// The draw's band of a pipeline variant that draws its lines as bands
-    /// (`VariantKey::line_band`, `link::band`): one `vec4` of the synthesized evaluation stage's
-    /// own push range, `[sx, sy, h, 0]`, the half extent of the draw's Vulkan viewport 0 (its
-    /// height negative, as the runtime's viewports are) and half the band's width in pixels.
-    LineBand,
     /// The stride (`u32`) the compute encoder binds the kernel buffer at this Metal index with
     /// (`setBuffer:offset:attributeStride:atIndex:` and its forms, its low 32 bits,
     /// `MTLAttributeStrideStatic`'s `2^32 - 1` included), 0 where it binds none, which a
-    /// `[[stage_in]]` layout of `MTLBufferLayoutStrideDynamic` fetches at
-    /// (`RuntimeFact::StageInStride`).
+    /// `[[stage_in]]` layout of `MTLBufferLayoutStrideDynamic` fetches at. A layout of a fixed
+    /// stride reads its own, compiled in, whatever the bind's.
     StageInStride(u32),
-    /// The draw's depth clamp range for a fragment function compiled under
-    /// `LoweringInputs::depth_clamp_range` (`RuntimeFact::DepthClampRange`): one `uvec2` holding
-    /// the bits of two `f32`s, `[low, high]`, which the function clamps the depth it writes to
-    /// after Metal's `[0, 1]`.
-    DepthClampRange,
     /// The draw's depth range fold for a vertex function compiled under
-    /// `LoweringInputs::depth_range_fold` (`RuntimeFact::DepthRangeFold`): one `uvec2` holding
-    /// the bits of two `f32`s, `[znear, zfar - znear]` of the draw's viewport 0, the position's z
-    /// the function stores being `znear * w + (zfar - znear) * z`.
+    /// `LoweringInputs::depth_range_fold`: one `uvec2` holding the bits of two `f32`s, `[znear,
+    /// zfar - znear]` of the draw's viewport 0, the position's z the function stores being `znear *
+    /// w + (zfar - znear) * z`.
     DepthRangeFold,
-    /// The draw's layout for a vertex function compiled in the primitive ID's de-indexed form
-    /// (`LoweringInputs::primitive_id_indices`), a `uvec4`, of a draw run from vertex 0: 0, the
-    /// index count, the first instance, and the base vertex. Stream position `p = VertexIndex`
-    /// reads its raw index at `PushField::CaptureIndexAddress`, and its vertex is that index plus
-    /// the base vertex.
-    CaptureLayout,
+    /// The map of the draw's viewport for a vertex function compiled under
+    /// `LoweringInputs::viewport_fold`: one `uvec4` holding the bits of four `f32`s, `[sx, tx, sy,
+    /// ty]`, the position's x and y the function stores being `sx * x + tx * w` and `sy * y + ty *
+    /// w`.
+    ViewportFold,
     /// The channel widths of the storage texture bound to the slot (`u32`;
-    /// `metal::format::integer_channels_word`, 0 where the binder binds a neutral): byte `c`
+    /// `metal::format::integer_channels_word`, 0 where the consumer binds a neutral): byte `c`
     /// holds `32 - bits` of channel `c` (red to alpha) of an integer format narrower than 32 bits,
     /// else 0, and an integer texel's write saturates each lane to that range in the image's
     /// signedness, as Metal stores it (a slot whose storage choice declares no format).
@@ -665,17 +591,16 @@ pub enum PushField {
     /// access with `x` or `y` past the width or height is out of bounds (a read Metal's
     /// out-of-bounds texel, a write dropped).
     TextureRows(SlotRef),
-    /// Under `SpecKey::TextureRows`, the device address (`u64`, a multiple of 8) of the rows table:
-    /// one `uvec2` for each index of the texture class (`docs/RESOURCE-ID.md`), 65,536 of them,
-    /// in [`PushField::TextureRows`]' layout, the pitch 0 where the texture at the index is not
-    /// rows of its buffer. A read or write of a 2D texture through a handle reads its handle's
-    /// element's entry.
-    RowsTable,
     /// The render encoder's alpha test reference (`setAlphaTestReferenceValue:`) for a fragment
     /// function compiled under `LoweringInputs::alpha_test`: one `u32`, the reference's 8-bit
     /// unorm code as Metal's alpha test compares it (`bind::alpha_test_code` of the reference),
     /// which the function compares its color 0's alpha's code with.
     AlphaTestReference,
+    /// Where the render pass's samples lie in a pixel, for a fragment function that calls
+    /// `get_sample_position()`: a `uvec4` of 16 bits a sample, sample 0 in the low half of the
+    /// first word, each `x` in its low byte and `y` in its high one, in sixteenths of a pixel from
+    /// its top left corner (0 to 16). A sample the pass has none of may hold any value.
+    SamplePositions,
     /// Under the identity domains, the sampler a sample takes through a constexpr sampler
     /// (`SamplerRef::Constexpr`), used as the field's [`CombinedSampler`] states: one `u32`, the
     /// index (1 to 3,999, `docs/RESOURCE-ID.md`) of the element of the set-1 sampler array of the
@@ -712,12 +637,43 @@ pub enum PushField {
     /// dispatch that may run beside it reaches those slots. Nothing is zeroed: the arena's bytes
     /// are undefined until the thread writes them, as Metal's private memory is.
     PrivateArenaAddress,
+    /// The device address (`u64`, a multiple of 16) of the stage's constant data
+    /// (`StageModule::constant_data`), which the consumer keeps, unwritten, in memory of the
+    /// pipeline's own for as long as the pipeline runs.
+    ConstantDataAddress,
+    /// The size of the first level of the texture bound to the slot (`u32`): its width in bits
+    /// 0-15 and its height in bits 16-31, 0 where the slot's resource ID is nil. A view's is its own
+    /// first level's, a cube's a face's, a 1D texture's height 1. Sixteen bits hold any width or
+    /// height Metal gives a texture that is no texture buffer ([`PushField::TextureRows`]). A
+    /// function reads a slot's width or height here, and what it scales pixel coordinates by, in
+    /// place of a query of the image, but for a 3D texture's and a texture buffer's, and where the
+    /// words would be what makes its fields spill into a parameter block
+    /// (`lower::texture::push_sizes`). Late in the order, so of a function that spills anyway they
+    /// are among the first in the block.
+    TextureSize(SlotRef),
+    /// Device address (`u64`) of the indirect command buffer whose commands an execution draws
+    /// (its `gpuResourceID`, its records' header), whose vertex buffers' attribute strides a vertex
+    /// function compiled with `LoweringInputs::command_strides` reads in its command's record
+    /// (`IndirectDrawLayout::vertex_stride`) in place of `PushField::VertexBufferStride`, for each
+    /// slot the header counts. For a direct draw, and for commands that inherit the encoder's
+    /// buffers, the address of a header of zeros, which counts none.
+    CommandStrides,
+    /// Device address (`u64`) of the header of the indirect command buffer whose commands an
+    /// execution draws (its `gpuResourceID`), past which its commands lie. A vertex function
+    /// compiled under `LoweringInputs::indirect_range` without `LoweringInputs::indirect_records`
+    /// has it only where words of its buffer slots spill into its parameter block, which an
+    /// execution's commands share: it reads the word of each spilled slot the header counts in its
+    /// command's record (`IndirectDrawLayout::vertex_slot`) in place of the slot's own
+    /// [`PushField::SlotGuestBase`]. For a direct draw, and for commands that inherit the encoder's
+    /// buffers, the address of a header of zeros, which counts none.
+    CommandHeader,
     // The check's fields come last in the order: what every access reads is placed ahead of what
     // only a checked access reads, so where a function's fields spill into its parameter block
     // they are the first to go.
-    /// Under the identity domains, the device address (`u64`) of 16 bytes of zeros, at a multiple
+    /// Under the identity domains, the device address (`u64`) of 64 bytes of zeros, at a multiple
     /// of 16, that nothing writes: a load of a buffer slot checked against its `SlotBounds`
-    /// reads each of its units there where the check fails, so it reads zero (`docs/API.md`,
+    /// reads each of its units there where the check fails, and what several loads through one null
+    /// pointer read together (at most 64 bytes) is read there, so each reads zero (`docs/API.md`,
     /// section 5). [`SEQ_CST_FENCE_WORD`] bytes past it lies the device's fence word, one `u32`
     /// per device that a `seq_cst` fence adds 1 to (`lower::sync::barrier`'s total order) and
     /// nothing reads: the memory there is the consumer's, one block for the device's life, and its
@@ -750,7 +706,7 @@ pub enum PushField {
 /// those fences are totally ordered (Metal's `memory_order_seq_cst` on `atomic_thread_fence`, which
 /// Vulkan's memory model has no order for). The consumer's memory at the zero range's address
 /// holds at least this many bytes and 4 more, one block for the device's life, of which no reader
-/// of the zero range reads past its first 16 bytes and nothing reads the word; its value may start
+/// of the zero range reads past its first 64 bytes and nothing reads the word; its value may start
 /// as any and nothing depends on it. 256 bytes past the zeros, it lies on another cache line than
 /// they do.
 pub const SEQ_CST_FENCE_WORD: u64 = 256;
@@ -789,18 +745,13 @@ mod tests {
     fn push_fields_order_by_d13_kind_order() {
         let ordered = [
             PushField::ArgumentTableAddress,
-            PushField::CaptureIndexAddress,
             PushField::DispatchRegion,
             PushField::GroupCountsAddress,
-            PushField::ReplayRegionAddress,
-            PushField::BaseVertexInstance,
-            PushField::VerticesPerPrimitive,
             PushField::SlotBindOffset(slot(SlotClass::Buffer, 0)),
             PushField::SlotBindOffset(slot(SlotClass::Buffer, 7)),
             PushField::SlotGuestBase(slot(SlotClass::Buffer, 0)),
             PushField::VertexBufferStride(0),
             PushField::VertexBufferStride(3),
-            PushField::CaptureLayout,
         ];
         let mut shuffled = ordered;
         shuffled.reverse();

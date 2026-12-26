@@ -35,7 +35,7 @@ fn compiled_for(
 ) -> FunctionArtifact {
     let mut out = fragment.clone();
     if let (LinkInputs::Render(r), Stage::Fragment) = (inputs, fragment.interface.stage) {
-        out.interface.io.color_writes = crate::pipeline::color_writes::wanted(
+        out.interface.io.held_colors = crate::pipeline::color_writes::wanted(
             fragment,
             &r.color_attachments,
             (
@@ -68,7 +68,7 @@ fn a_rounded_one_zero_blend_takes_no_vulkan_blend() {
     replace.blending_enabled = true;
     let mut over = replace;
     over.destination_rgb_blend_factor = BlendFactor::OneMinusSourceAlpha;
-    let p = profile("lavapipe");
+    let p = profile("lavapipe").expect("profile");
     let blend_of = |fragment: &FunctionArtifact, a: ColorAttachmentDescriptor| {
         let mut r = RenderLinkInputs::new();
         r.color_attachments[0] = Some(a);
@@ -121,7 +121,7 @@ fn a_safe_one_zero_blend_of_a_sixteen_bit_float_attachment_blends() {
     safe_float.interface.io.float_blend_colors = vec![0];
     let mut safe_half = rounding.clone();
     safe_half.interface.io.half_blend_colors = vec![0];
-    let p = profile("lavapipe");
+    let p = profile("lavapipe").expect("profile");
     let linked = |fragment: &FunctionArtifact, pf: PixelFormat, factor: BlendFactor| {
         let mut a = ColorAttachmentDescriptor::new(pf);
         a.blending_enabled = true;
@@ -160,19 +160,19 @@ fn a_safe_one_zero_blend_of_a_sixteen_bit_float_attachment_blends() {
 /// A fragment function links only under the color writes its pipeline gives the attachments it
 /// writes. On lavapipe, RADV and MoltenVK a `float4` output to an `RGBA8Unorm` attachment takes the unorm
 /// rule, blended with (one, zero) too (`color_writes::takes_metal_rule`); under another blend, and
-/// for alpha-to-coverage's alpha, the channel is the device's. The map names the unorm rule the
-/// device's all the same, since the lowering writes the two alike, so the four pipelines give one
-/// map and a fragment compiled for one links into the others. So does an `RGBA16Float` attachment
-/// at Metal's default rounding, whose half-float rule the lowering writes alike too, and an
-/// `RGBA16Unorm` one; an `RGBA32Float` one takes no entry. A fragment compiled for one map links
-/// into a pipeline of that map alone: compiled for another, or without the map, it is
-/// `NeedsInput(ColorWrites)`.
+/// for alpha-to-coverage's alpha, the channel is the device's. The map names neither, since the
+/// lowering writes the two alike, so the four pipelines give one map, an empty one, and a fragment
+/// compiled for one links into the others, as one compiled for no pipeline does. So does an
+/// `RGBA16Float` attachment at Metal's default rounding, an `RGBA16Unorm` one and an `RGBA32Float`
+/// one. A fragment compiled for one map links into a pipeline of that map alone: under
+/// `TextureWriteRoundingMode::NearestEven`, whose half-float channels the function rounds, the one
+/// is `NeedsInput(ColorWrites)` in the other's pipeline.
 #[test]
 fn color_writes_are_the_pipelines() {
     use crate::error::RuntimeInput;
     use crate::metal::BlendFactor;
+    use crate::pipeline::color_writes::HALF_NEAREST;
     use crate::pipeline::descriptor::ColorAttachmentDescriptor;
-    use crate::pipeline::lower_inputs::ChannelWrite as C;
     let f4 = io_ty(IoNumeric::Float, 4);
     let va = artifact(iface(Stage::Vertex, vec![], vec![]), None);
     let fa = io_stage(Stage::Fragment, stage_io(vec![], vec![color(0, 0, f4)]));
@@ -202,8 +202,12 @@ fn color_writes_are_the_pipelines() {
         ColorAttachmentDescriptor::new(PixelFormat::RGBA16Float),
         false,
     );
+    let mut nearest = RenderLinkInputs::new();
+    nearest.color_attachments[0] = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA16Float));
+    nearest.texture_write_rounding_mode = crate::metal::TextureWriteRoundingMode::NearestEven;
+    let nearest = LinkInputs::Render(Box::new(nearest));
     for stem in ["lavapipe", "amd-780m-radv", "moltenvk-m3"] {
-        let p = profile(stem);
+        let p = profile(stem).expect("profile");
         let writes = |inputs: &LinkInputs| match inputs {
             LinkInputs::Render(r) => {
                 let colors = &r.color_attachments;
@@ -216,7 +220,6 @@ fn color_writes_are_the_pipelines() {
             }
             _ => unreachable!(),
         };
-        let device = Some(C::Device);
         let coverage = render(
             ColorAttachmentDescriptor::new(PixelFormat::RGBA8Unorm),
             true,
@@ -236,41 +239,40 @@ fn color_writes_are_the_pipelines() {
             ),
             _ => unreachable!(),
         };
-        for (inputs, want, metal) in [
-            (&plain, Some([device; 4]), true),
-            (&replaced, Some([device; 4]), true),
-            (&blended, Some([device; 4]), false),
-            (&coverage, Some([device; 4]), true),
-            (&half_float, Some([device; 4]), true),
-            (&float, None, false),
+        for (inputs, metal) in [
+            (&plain, true),
+            (&replaced, true),
+            (&blended, false),
+            (&coverage, true),
+            (&half_float, true),
+            (&wide, true),
+            (&float, false),
         ] {
-            assert_eq!(writes(inputs).get(&0).copied(), want, "{stem}");
+            assert!(writes(inputs).is_empty(), "{stem}");
             assert_eq!(takes(inputs), metal, "{stem}");
             link(&[&va, &fa], inputs, &p).unwrap_or_else(|e| panic!("{stem}: {e}"));
         }
         let needs = Err(Error::NeedsInput(RuntimeInput::ColorWrites));
-        // Compiled for one attachment's map, linked into the pipelines of that map and of
-        // another's.
-        let for_plain = compiled_for(&fa, &plain, &p);
-        for inputs in [&plain, &replaced, &blended, &coverage, &half_float] {
-            crate::pipeline::link::link(&[&va, &for_plain], inputs, &p)
-                .unwrap_or_else(|e| panic!("{stem}: {e}"));
+        // Compiled for no pipeline, and for one of the map every one of them gives.
+        for made in [&fa, &compiled_for(&fa, &plain, &p)] {
+            for inputs in [&plain, &replaced, &blended, &coverage, &half_float, &float] {
+                crate::pipeline::link::link(&[&va, made], inputs, &p)
+                    .unwrap_or_else(|e| panic!("{stem}: {e}"));
+            }
         }
-        // Compiled without the map, and for another format.
+        let for_nearest = compiled_for(&fa, &nearest, &p);
         assert_eq!(
-            crate::pipeline::link::link(&[&va, &fa], &plain, &p).map(|_| ()),
-            needs,
+            writes(&nearest).get(&0).map(|c| c.rules),
+            Some([Some(HALF_NEAREST); 4]),
             "{stem}"
         );
-        assert_eq!(writes(&wide).get(&0).copied(), Some([device; 4]), "{stem}");
-        let for_wide = compiled_for(&fa, &wide, &p);
-        crate::pipeline::link::link(&[&va, &for_wide], &plain, &p)
-            .unwrap_or_else(|e| panic!("{stem}: {e}"));
-        assert_eq!(
-            crate::pipeline::link::link(&[&va, &for_wide], &float, &p).map(|_| ()),
-            needs,
-            "{stem}"
-        );
+        for (made, inputs) in [(&fa, &nearest), (&for_nearest, &half_float)] {
+            assert_eq!(
+                crate::pipeline::link::link(&[&va, made], inputs, &p).map(|_| ()),
+                needs,
+                "{stem}"
+            );
+        }
     }
 }
 
@@ -308,7 +310,7 @@ fn formats_of_the_same_words_share_a_fragment_and_keep_their_notes() {
         "nvidia-rtx5080-laptop",
         "moltenvk-m3",
     ] {
-        let p = profile(stem);
+        let p = profile(stem).expect("profile");
         // The notes of each output in the two pipelines.
         for (half, nan_free, in_unorm, in_half_float) in [
             (false, false, vec![DeviceColorConversion], {
@@ -334,8 +336,8 @@ fn formats_of_the_same_words_share_a_fragment_and_keep_their_notes() {
             fa.interface.io.float_colors.insert(0, output);
             let shared = compiled_for(&fa, &unorm, &p);
             assert_eq!(
-                compiled_for(&fa, &half_float, &p).interface.io.color_writes,
-                shared.interface.io.color_writes,
+                compiled_for(&fa, &half_float, &p).interface.io.held_colors,
+                shared.interface.io.held_colors,
                 "{what}: one map"
             );
             let notes = |inputs: &LinkInputs| {
@@ -358,10 +360,9 @@ fn formats_of_the_same_words_share_a_fragment_and_keep_their_notes() {
 /// nearest even in the function on every profile, MoltenVK's included, where they store the output
 /// as written (no blend, or factors one and zero), alpha-to-coverage's alpha included where the
 /// attachment stores it, which a function rounding it announces as `CoverageReadsRoundedAlpha` in
-/// a pipeline covering by alpha (an alpha the write mask does not store keeps the default mode's
-/// rule, read by the coverage as computed); after another blend, one and one included, the device
-/// rounds the blend's result (`HALF_BLENDED`), which writes the device's words: the map names it
-/// the device's, and link announces `BlendedWriteRounding` for the pipeline. Another format's
+/// a pipeline covering by alpha (an alpha the write mask does not store has no rule, and the
+/// coverage reads it as computed); after another blend, one and one included, the device rounds the
+/// blend's result (`HALF_BLENDED`) and the map has no rule, and link announces `BlendedWriteRounding` for the pipeline. Another format's
 /// writes are the default mode's. A fragment compiled under the default mode does not
 /// link into such a pipeline (`NeedsInput(ColorWrites)`), and one compiled under the pipeline's
 /// mode does.
@@ -371,7 +372,6 @@ fn half_colors_round_to_nearest_even_under_mode_two() {
     use crate::metal::{BlendFactor, TextureWriteRoundingMode as Mode};
     use crate::pipeline::color_writes::{pipeline_writes, HALF_NEAREST};
     use crate::pipeline::descriptor::ColorAttachmentDescriptor;
-    use crate::pipeline::lower_inputs::ChannelWrite;
     use crate::pipeline::stage_io::FloatColor;
     use crate::pipeline::PrecisionNote;
     let f4 = io_ty(IoNumeric::Float, 4);
@@ -407,9 +407,8 @@ fn half_colors_round_to_nearest_even_under_mode_two() {
         .union(crate::metal::ColorWriteMask::GREEN)
         .union(crate::metal::ColorWriteMask::BLUE);
     let nearest = Some(HALF_NEAREST);
-    let device = Some(ChannelWrite::Device);
     for stem in ["moltenvk-m3", "lavapipe", "amd-780m-radv"] {
-        let p = profile(stem);
+        let p = profile(stem).expect("profile");
         let writes = |inputs: &LinkInputs| match inputs {
             LinkInputs::Render(r) => crate::pipeline::color_writes::wanted(
                 &fa,
@@ -422,31 +421,23 @@ fn half_colors_round_to_nearest_even_under_mode_two() {
                 &p,
             )
             .get(&0)
-            .copied(),
+            .map_or([None; 4], |held| held.rules),
             _ => unreachable!(),
         };
-        // The default mode's own rule of the alpha the coverage reads: the output as written.
-        let unstored = crate::pipeline::color_writes::color_writes(
-            [0],
-            &[Some(rgb)],
-            (true, false, Mode::TowardZero),
-            &p,
-        )[&0][3];
-        assert_ne!(unstored, nearest, "{stem}");
         // Whether the device's blend rounds what Metal's blend rounds to nearest even.
         for (c, coverage, want, blend_rounds) in [
             (half, false, [nearest; 4], false),
             (replace, false, [nearest; 4], false),
-            (blend, false, [device; 4], true),
-            (add, false, [device; 4], true),
-            (blend, true, [device; 4], true),
+            (blend, false, [None; 4], true),
+            (add, false, [None; 4], true),
+            (blend, true, [None; 4], true),
             (half, true, [nearest; 4], false),
             (replace, true, [nearest; 4], false),
             (rgb, false, [nearest; 4], false),
-            (rgb, true, [nearest, nearest, nearest, unstored], false),
+            (rgb, true, [nearest, nearest, nearest, None], false),
         ] {
             let inputs = render(c, coverage, Mode::NearestEven);
-            assert_eq!(writes(&inputs), Some(want), "{stem} {c:?} {coverage}");
+            assert_eq!(writes(&inputs), want, "{stem} {c:?} {coverage}");
             let fragment = compiled_for(&rounding, &inputs, &p);
             let l = crate::pipeline::link::link(&[&va, &fragment], &inputs, &p)
                 .unwrap_or_else(|e| panic!("{stem}: {e}"));
@@ -654,7 +645,7 @@ fn vertex_input_follows_the_projection_on_every_committed_profile() {
 /// its layout; a stage compiled under another projection is refused.
 #[test]
 fn limits_refuse_attributes_and_a_foreign_projection_is_refused() {
-    let p = profile("moltenvk-m3");
+    let p = profile("moltenvk-m3").expect("profile");
     let used = floats(&[0, 1, 4]);
     let d = descriptor();
     let fixed = |p: &DeviceProfile| {
@@ -668,11 +659,11 @@ fn limits_refuse_attributes_and_a_foreign_projection_is_refused() {
         let got = vertex::vertex_fetch_projection(Some(&d), &used, p);
         layout_refused(&got) && format!("{got:?}").contains(limit)
     };
-    let mut ip = profile("moltenvk-m3");
+    let mut ip = profile("moltenvk-m3").expect("profile");
     assert_eq!(fixed(&ip), Ok(true));
     ip.edit(|x| x.limits.max_vertex_input_attributes = 2);
     assert!(refused(&ip, "MaxVertexInputAttributes"));
-    let mut ip = profile("moltenvk-m3");
+    let mut ip = profile("moltenvk-m3").expect("profile");
     ip.edit(|x| x.limits.max_vertex_input_bindings = 1);
     assert!(refused(&ip, "MaxVertexInputBindings"));
     // Linking the pulled attributes lists them as pulled with their layouts.
@@ -686,7 +677,7 @@ fn limits_refuse_attributes_and_a_foreign_projection_is_refused() {
     assert!(l.vertex_input.bindings.is_empty());
     // A stage pulling attribute 4 against a pipeline where it is fixed function: refused.
     let va = artifact(vertex_stage_for(&p, &d, &[4], true), None);
-    let full = profile("moltenvk-m3");
+    let full = profile("moltenvk-m3").expect("profile");
     assert_eq!(
         link(&[&va], &render_with(d.clone()), &full).unwrap_err(),
         Error::InvalidDescriptor(DescriptorError::VertexAttribute { attribute: 4 })
@@ -751,19 +742,18 @@ fn a_constant_step_links_to_a_vertex_binding_of_zero_stride() {
 /// the class the shader declares (`float` for float, normalized, and packed formats, `uint` for
 /// unsigned-integer ones), and so is an unnormalized 8- or 16-bit integer format read into a
 /// `float` attribute, in its scaled form; a signed-integer format into `uint` is fetched in fixed
-/// function into an `int` variable. A 32-bit integer format into `float` is an invalid descriptor,
-/// as on Metal, and a float-class format into `uint` is refused by the projection.
+/// function into an `int` variable. A 32-bit integer format into `float`, which no Vulkan format
+/// converts, is pulled, and a float-class format into `uint` is an invalid descriptor, as on Metal.
 #[test]
 fn the_format_class_must_match_the_declared_type() {
-    use crate::error::{Feature, LowerFamily, Needs};
     #[derive(Debug)]
     enum Want {
         Fixed,
         Signed,
-        Refused,
+        Pulled,
         Invalid,
     }
-    let p = profile("moltenvk-m3");
+    let p = profile("moltenvk-m3").expect("profile");
     let mut d = VertexDescriptor::new();
     d.layouts
         .insert(0, VertexBufferLayoutDescriptor::new(Some(64)));
@@ -782,13 +772,13 @@ fn the_format_class_must_match_the_declared_type() {
         (VertexFormat::Short4, IoNumeric::Float, Want::Fixed),
         (VertexFormat::Char4, IoNumeric::Uint, Want::Signed),
         (VertexFormat::Int, IoNumeric::Uint, Want::Signed),
-        (VertexFormat::UInt, IoNumeric::Float, Want::Invalid),
-        (VertexFormat::Int3, IoNumeric::Float, Want::Invalid),
-        (VertexFormat::Float2, IoNumeric::Uint, Want::Refused),
+        (VertexFormat::UInt, IoNumeric::Float, Want::Pulled),
+        (VertexFormat::Int3, IoNumeric::Float, Want::Pulled),
+        (VertexFormat::Float2, IoNumeric::Uint, Want::Invalid),
         (
             VertexFormat::Short2Normalized,
             IoNumeric::Uint,
-            Want::Refused,
+            Want::Invalid,
         ),
     ];
     for (i, (format, numeric, want)) in cases.into_iter().enumerate() {
@@ -810,17 +800,11 @@ fn the_format_class_must_match_the_declared_type() {
                 VertexFetch::SignedFixedFunction,
                 "{format:?} as {numeric:?}"
             ),
-            (Want::Refused, Err(Error::Unsupported(u))) => {
-                assert_eq!(u.feature, Feature::Lowering(LowerFamily::StageIo));
-                assert_eq!(u.needs, Needs::NotImplemented);
-                assert_eq!(
-                    u.cause,
-                    Some(crate::error::Cause::StageIo(
-                        crate::error::StageIoCause::AttributeClass
-                    )),
-                    "{format:?}"
-                );
-            }
+            (Want::Pulled, Ok(proj)) => assert_eq!(
+                proj.attributes[&i],
+                VertexFetch::pulled(&d.attributes[&i], &d.layouts[&0]),
+                "{format:?}"
+            ),
             (
                 Want::Invalid,
                 Err(Error::InvalidDescriptor(DescriptorError::VertexAttribute { attribute })),
@@ -833,10 +817,10 @@ fn the_format_class_must_match_the_declared_type() {
 /// Metal allows any byte offset and stride on Apple5 and later; Vulkan's fixed-function
 /// attribute address must be a multiple of the component size (the whole size of a packed
 /// format). The shader pulls an attribute whose offset or static stride breaks that rule.
-/// A per-bind stride is the binder's runtime fact and does not decide the projection.
+/// A per-bind stride is the consumer's runtime fact and does not decide the projection.
 #[test]
 fn unaligned_attributes_are_pulled() {
-    let p = profile("moltenvk-m3");
+    let p = profile("moltenvk-m3").expect("profile");
     let cases = [
         // (format, offset, stride, aligned)
         (VertexFormat::Float3, 0, Some(12), true),
@@ -869,7 +853,12 @@ fn unaligned_attributes_are_pulled() {
         // Aligned, the format's own fetch decides (some formats are not vertex-buffer formats
         // on the profile); the plain float formats are.
         let base = matches!(
-            crate::metal::vertex::attribute_fetch(format, VertexStepFunction::PerVertex, 1, &p),
+            crate::metal::vertex::tests::attribute_fetch(
+                format,
+                VertexStepFunction::PerVertex,
+                1,
+                &p
+            ),
             Ok(crate::metal::vertex::AttributeFetch::FixedFunction { .. })
         );
         if matches!(
@@ -904,7 +893,7 @@ fn unaligned_attributes_are_pulled() {
 /// offset or stride needs a shader fetch.
 #[test]
 fn attributes_past_the_offset_or_stride_limits_are_pulled() {
-    let p = profile("lavapipe");
+    let p = profile("lavapipe").expect("profile");
     let l = &p.fields().limits;
     let (max_off, max_stride) = (
         l.max_vertex_input_attribute_offset,
@@ -957,7 +946,7 @@ fn portability_stride_alignment_pulls_static_strides() {
     };
     let fixed = Ok(VertexFetch::FixedFunction);
     let pulled = |r: &Result<VertexFetch, Error>| matches!(r, Ok(VertexFetch::Pulled { .. }));
-    let mvk = profile("moltenvk-m3");
+    let mvk = profile("moltenvk-m3").expect("profile");
     assert_eq!(
         mvk.fields()
             .limits
@@ -972,9 +961,84 @@ fn portability_stride_alignment_pulls_static_strides() {
     assert_eq!(fetch(&four, 8), fixed);
     assert!(pulled(&fetch(&four, 6)));
     assert!(pulled(&fetch(&four, 2)));
-    let lavapipe = profile("lavapipe");
+    let lavapipe = profile("lavapipe").expect("profile");
     assert_eq!(fetch(&lavapipe, 0), fixed);
     assert_eq!(fetch(&lavapipe, 6), fixed);
+}
+
+/// The device's attribute limit counts fixed-function attributes alone: Metal's 31, past the 29
+/// Intel's driver takes, are refused where fixed-function input fetches them, and a form that pulls
+/// every attribute (a pipeline made for indirect command buffers) projects and links them.
+#[test]
+fn pulled_attributes_are_not_held_to_the_attribute_limit() {
+    let p = profile("intel-irisxe-anv").expect("profile");
+    assert_eq!(p.fields().limits.max_vertex_input_attributes, 29);
+    let mut d = VertexDescriptor::new();
+    d.layouts
+        .insert(0, VertexBufferLayoutDescriptor::new(Some(4 * 31)));
+    for a in 0..31 {
+        let attribute = VertexAttributeDescriptor::new(VertexFormat::Float, 4 * a, 0);
+        d.attributes.insert(a, attribute);
+    }
+    let read: Vec<u32> = (0..31).collect();
+    let fixed = vertex::vertex_fetch_projection(Some(&d), &floats(&read), &p);
+    assert!(layout_refused(&fixed), "{fixed:?}");
+    assert!(
+        format!("{fixed:?}").contains("MaxVertexInputAttributes"),
+        "{fixed:?}"
+    );
+    let va = artifact(vertex_stage_for(&p, &d, &read, true), None);
+    let l = link(&[&va], &render_pulled(d), &p).expect("link");
+    let pulled: Vec<u32> = (l.vertex_input.pulled.iter())
+        .map(|a| a.attribute)
+        .collect();
+    assert_eq!(pulled, read);
+    assert!(l.vertex_input.bindings.is_empty());
+}
+
+/// A form that pulls every attribute is refused neither for the device's vertex formats nor for
+/// its divisor, which its fetch does not use: a per-instance rate past `maxVertexAttribDivisor` is
+/// pulled there. `FloatRGB9E5` is pulled under both forms, at any rate. A rate of 0 is an invalid
+/// descriptor and a per-patch step refused, under both forms.
+#[test]
+fn pulled_attributes_are_not_held_to_vertex_formats_or_the_divisor() {
+    let p = profile("intel-irisxe-anv").expect("profile");
+    let past = p.fields().limits.max_vertex_attrib_divisor.checked_add(1);
+    let of = |format, step, rate, pull_every| {
+        let mut layout = VertexBufferLayoutDescriptor::new(Some(16));
+        (layout.step_function, layout.step_rate) = (step, rate);
+        let mut d = VertexDescriptor::new();
+        d.layouts.insert(0, layout);
+        d.attributes
+            .insert(0, VertexAttributeDescriptor::new(format, 0, 0));
+        vertex::vertex_fetch_projection_for(Some(&d), &floats(&[0]), &p, pull_every)
+            .map(|proj| proj.attributes[&0])
+    };
+    use VertexStepFunction as S;
+    let float = VertexFormat::Float4;
+    let rate = past.expect("a divisor limit below the largest rate");
+    let fixed = of(float, S::PerInstance, rate, false);
+    assert!(
+        matches!(&fixed, Err(Error::Unsupported(u)) if u.feature == Feature::VertexStepRate),
+        "{fixed:?}"
+    );
+    let shared = VertexFormat::FloatRGB9E5;
+    for (format, pull_every) in [(float, true), (shared, false), (shared, true)] {
+        let pulled = of(format, S::PerInstance, rate, pull_every);
+        assert!(
+            matches!(pulled, Ok(VertexFetch::Pulled { .. })),
+            "{format:?} at rate {rate}: {pulled:?}"
+        );
+    }
+    for pull_every in [false, true] {
+        let zero = of(float, S::PerInstance, 0, pull_every);
+        assert!(matches!(zero, Err(Error::InvalidDescriptor(_))), "{zero:?}");
+        let patch = of(float, S::PerPatch, 1, pull_every);
+        assert!(
+            matches!(&patch, Err(Error::Unsupported(u)) if u.feature == Feature::Tessellation),
+            "{patch:?}"
+        );
+    }
 }
 
 /// On a portability-subset device without `vertexAttributeAccessBeyondStride` an attribute must
@@ -997,7 +1061,7 @@ fn the_portability_subset_pulls_attributes_past_their_stride() {
     };
     let fixed = Ok(VertexFetch::FixedFunction);
     let beyond = VkFeature::VertexAttributeAccessBeyondStride;
-    let mvk = profile("moltenvk-m3");
+    let mvk = profile("moltenvk-m3").expect("profile");
     assert!(mvk.fields().enabled.features.contains(&beyond));
     assert_eq!(fetch(&mvk, 16), fixed);
     let mut withheld = mvk.clone();
@@ -1009,7 +1073,7 @@ fn the_portability_subset_pulls_attributes_past_their_stride() {
         Ok(VertexFetch::Pulled { .. })
     ));
     assert_eq!(fetch(&withheld, 24), fixed);
-    assert_eq!(fetch(&profile("lavapipe"), 16), fixed);
+    assert_eq!(fetch(&profile("lavapipe").expect("profile"), 16), fixed);
 }
 
 /// A constant-alpha RGB blend factor (Metal's `BlendAlpha`, `OneMinusBlendAlpha`) is refused at
@@ -1036,14 +1100,14 @@ fn the_portability_subset_can_withhold_constant_alpha_color_factors() {
         LinkInputs::Render(Box::new(r))
     };
     let constant_alpha = VkFeature::ConstantAlphaColorBlendFactors;
-    let mvk = profile("moltenvk-m3");
+    let mvk = profile("moltenvk-m3").expect("profile");
     assert!(mvk.fields().enabled.features.contains(&constant_alpha));
     let mut withheld = mvk.clone();
     withheld.edit(|x| {
         x.enabled.features.remove(&constant_alpha);
     });
     for factor in [BlendFactor::BlendAlpha, BlendFactor::OneMinusBlendAlpha] {
-        for p in [&mvk, &profile("lavapipe")] {
+        for p in [&mvk, &profile("lavapipe").expect("profile")] {
             assert!(
                 link(&[&va, &fa], &inputs(true, factor), p).is_ok(),
                 "{factor:?}"
@@ -1113,7 +1177,7 @@ fn the_constant_alpha_drop_follows_the_descriptor_checks() {
         LinkInputs::Render(Box::new(r))
     };
     let constant_alpha = VkFeature::ConstantAlphaColorBlendFactors;
-    let mvk = profile("moltenvk-m3");
+    let mvk = profile("moltenvk-m3").expect("profile");
     assert!(mvk.fields().fragment.dual_src_blend);
     let mut withheld = mvk.clone();
     withheld.edit(|x| {
@@ -1169,7 +1233,7 @@ fn static_strides_under_dynamic_strides_cover_their_attributes() {
             .map(|(a, _)| *a)
             .collect::<Vec<u32>>()
     };
-    let lavapipe = profile("lavapipe");
+    let lavapipe = profile("lavapipe").expect("profile");
     assert!(lavapipe.fields().dynamic_vertex_stride);
     assert_eq!(fixed(&lavapipe, 12), [0, 1, 2]);
     assert_eq!(fixed(&lavapipe, 0), [0, 1, 2]);
@@ -1189,7 +1253,7 @@ fn graphics_state_maps_the_descriptor() {
     use crate::pipeline::descriptor::ColorAttachmentDescriptor;
     // Profiles whose format tables list the attachment formats (the floor profiles carry none).
     for stem in ["moltenvk-m3", "lavapipe", "amd-780m-radv"] {
-        let p = profile(stem);
+        let p = profile(stem).expect("profile");
         let mut r = RenderLinkInputs::new();
         r.color_attachments[0] = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA8Unorm));
         // Blended, adding the destination (one and zero, added, would store the source as no
@@ -1282,7 +1346,7 @@ fn alpha_to_one_is_refused_only_without_the_feature() {
     let fa = artifact(iface(Stage::Fragment, vec![], vec![]), None);
     let inputs = LinkInputs::Render(Box::new(r));
     // `runtime-floor`, whose floor does not require `alphaToOne`.
-    let p = profile("runtime-floor");
+    let p = profile("runtime-floor").expect("profile");
     assert!(!p.fields().enabled.features.contains(&VkFeature::AlphaToOne));
     assert_eq!(
         link(&[&va, &fa], &inputs, &p).unwrap_err(),
@@ -1292,7 +1356,7 @@ fn alpha_to_one_is_refused_only_without_the_feature() {
         ))
     );
     // The same inputs on a device with the feature link, and carry it.
-    let p = profile("moltenvk-m3");
+    let p = profile("moltenvk-m3").expect("profile");
     let g = link(&[&va, &fa], &inputs, &p)
         .expect("moltenvk-m3 links")
         .graphics
@@ -1303,7 +1367,7 @@ fn alpha_to_one_is_refused_only_without_the_feature() {
 /// The graphics state states whether the vertex function writes memory.
 #[test]
 fn the_graphics_state_states_a_vertex_function_that_writes_memory() {
-    let p = profile("lavapipe");
+    let p = profile("lavapipe").expect("profile");
     let r = RenderLinkInputs::new();
     let state = |writes: bool| {
         let mut vs = iface(Stage::Vertex, vec![], vec![]);
@@ -1323,7 +1387,7 @@ fn the_graphics_state_states_a_vertex_function_that_writes_memory() {
 /// and only those.
 #[test]
 fn the_interface_lists_the_stages_that_write_textures() {
-    let p = profile("lavapipe");
+    let p = profile("lavapipe").expect("profile");
     let r = RenderLinkInputs::new();
     let stages = |vertex: bool, fragment: bool| {
         let mut vs = iface(Stage::Vertex, vec![], vec![]);
@@ -1342,12 +1406,37 @@ fn the_interface_lists_the_stages_that_write_textures() {
     assert_eq!(stages(true, true), vec![Stage::Vertex, Stage::Fragment]);
 }
 
+/// The pipeline's interface lists each stage whose function may read a resource beyond its bound
+/// slots, in stage order, and only those.
+#[test]
+fn the_interface_lists_the_stages_that_read_beyond_their_slots() {
+    let p = profile("lavapipe").expect("profile");
+    let r = RenderLinkInputs::new();
+    for (vertex, fragment, stages) in [
+        (false, false, &[][..]),
+        (false, true, &[Stage::Fragment][..]),
+        (true, false, &[Stage::Vertex][..]),
+        (true, true, &[Stage::Vertex, Stage::Fragment][..]),
+    ] {
+        let mut vs = iface(Stage::Vertex, vec![], vec![]);
+        vs.reads_unbound_resources = vertex;
+        let mut fs = iface(Stage::Fragment, vec![], vec![]);
+        fs.reads_unbound_resources = fragment;
+        let (va, fa) = (artifact(vs, None), artifact(fs, None));
+        let linked = link(&[&va, &fa], &LinkInputs::Render(Box::new(r.clone())), &p)
+            .expect("link")
+            .interface;
+        assert_eq!(linked.unbound_reading_stages, stages);
+        assert_eq!(linked.reads_unbound_resources, vertex || fragment);
+    }
+}
+
 /// The graphics state states whether the vertex function selects its viewport and whether a stage
 /// declares `Layer`.
 #[test]
 fn the_graphics_state_states_a_viewport_selecting_or_layered_vertex_function() {
     use crate::pipeline::stage_io::StageBuiltin as B;
-    let p = profile("lavapipe");
+    let p = profile("lavapipe").expect("profile");
     let r = RenderLinkInputs::new();
     let state = |builtins: Vec<B>| {
         let mut vs = iface(Stage::Vertex, vec![], vec![]);
@@ -1385,7 +1474,7 @@ fn a_color_attachment_the_fragment_does_not_write_keeps_its_contents() {
     let partial = ColorWriteMask::RED | ColorWriteMask::ALPHA;
     let none = vk::ColorComponentFlags::empty();
     for stem in ["moltenvk-m3", "lavapipe", "amd-780m-radv"] {
-        let p = profile(stem);
+        let p = profile(stem).expect("profile");
         let mut r = RenderLinkInputs::new();
         let mut masked = ColorAttachmentDescriptor::new(PixelFormat::RGBA8Unorm);
         masked.write_mask = partial;
@@ -1430,7 +1519,7 @@ fn a_color_attachment_the_fragment_does_not_write_keeps_its_contents() {
 }
 
 /// Without `independentBlend` every element of `pAttachments` must be identical
-/// (`VUID-VkPipelineColorBlendStateCreateInfo-pAttachments-00605`). On `vk12-floor`, which lacks
+/// (`VUID-VkPipelineColorBlendStateCreateInfo-pAttachments-00605`). On `runtime-floor`, which lacks
 /// the feature, link gives every attachment one state where that is exact and refuses
 /// `Unsupported{IndependentBlending, Feature(IndependentBlend)}` otherwise; on `lavapipe`, which
 /// has it, the states stay the descriptor's (unwritten attachments masked) and the color blend
@@ -1464,7 +1553,7 @@ fn attachment_states_are_identical_or_need_independent_blend() {
     let floor =
         crate::pipeline::testing::profile_without("runtime-floor", &[VkFeature::IndependentBlend])
             .expect("profile");
-    let lavapipe = profile("lavapipe");
+    let lavapipe = profile("lavapipe").expect("profile");
     assert!(!floor.fields().fragment.independent_blend);
     assert!(lavapipe.fields().fragment.independent_blend);
     // Refused at the attachment whose state differs from the others'.
@@ -1671,7 +1760,7 @@ fn a_dual_source_blend_needs_dual_src_blend() {
         r.color_attachments[0] = Some(a);
         LinkInputs::Render(Box::new(r))
     };
-    let lavapipe = profile("lavapipe");
+    let lavapipe = profile("lavapipe").expect("profile");
     assert!(lavapipe.fields().fragment.dual_src_blend);
     for (factor, dual) in [
         (BlendFactor::OneMinusSource1Color, true),
@@ -1691,10 +1780,8 @@ fn a_dual_source_blend_needs_dual_src_blend() {
             "{factor:?}"
         );
     }
-    // `runtime-floor` without `dualSrcBlend`, which the runtime's floor requires.
-    let floor =
-        crate::pipeline::testing::profile_without("runtime-floor", &[VkFeature::DualSrcBlend])
-            .expect("profile");
+    // `runtime-floor`, whose floor does not require `dualSrcBlend`.
+    let floor = profile("runtime-floor").expect("profile");
     assert!(!floor.fields().fragment.dual_src_blend);
     assert_eq!(
         link(
@@ -1717,7 +1804,7 @@ fn a_dual_source_blend_needs_dual_src_blend() {
 #[test]
 fn color_attachments_beyond_the_limit_are_refused() {
     use crate::pipeline::descriptor::ColorAttachmentDescriptor;
-    let mut p = profile("moltenvk-m3");
+    let mut p = profile("moltenvk-m3").expect("profile");
     p.edit(|x| x.limits.max_color_attachments = 4);
     let mut r = RenderLinkInputs::new();
     r.color_attachments[5] = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA8Unorm));
@@ -1769,12 +1856,12 @@ fn color_outputs_follow_metals_measured_rules() {
             metal: MetalAnswer::NilWithError,
         })
     };
-    let lavapipe = profile("lavapipe");
+    let lavapipe = profile("lavapipe").expect("profile");
     // `runtime-floor` without `independentBlend`, which the runtime's floor requires.
     let floor =
         crate::pipeline::testing::profile_without("runtime-floor", &[VkFeature::IndependentBlend])
             .expect("profile");
-    for p in [&lavapipe, &profile("moltenvk-m3")] {
+    for p in [&lavapipe, &profile("moltenvk-m3").expect("profile")] {
         // Components against channels.
         for (format, components, ok) in [
             (PixelFormat::RGBA8Unorm, 2, false),
@@ -1874,7 +1961,7 @@ fn color_outputs_follow_metals_measured_rules() {
 #[test]
 fn alpha_to_coverage_reads_a_four_component_float_output_at_attachment_0() {
     use crate::pipeline::descriptor::ColorAttachmentDescriptor;
-    let p = profile("lavapipe");
+    let p = profile("lavapipe").expect("profile");
     let va = artifact(iface(Stage::Vertex, vec![], vec![]), None);
     let fragment = |outputs| io_stage(Stage::Fragment, stage_io(vec![], outputs));
     let coverage = |attachments: &[(usize, PixelFormat)],
@@ -1963,7 +2050,7 @@ fn the_raster_sample_count_needs_the_framebuffer_sample_counts() {
     use crate::device::requirements::VkProperty as P;
     use crate::pipeline::descriptor::ColorAttachmentDescriptor;
     use crate::pipeline::graphics::GraphicsState;
-    let base = profile("moltenvk-m3");
+    let base = profile("moltenvk-m3").expect("profile");
     for count in [1, 2, 4] {
         for property in [
             P::FramebufferColorSampleCount,
@@ -2361,7 +2448,7 @@ fn multisampled_fragment_invocations_follow_metals_measured_rules() {
     ));
     let recompile = Error::NeedsInput(RuntimeInput::Multisampled);
     for stem in ["moltenvk-m3", "lavapipe"] {
-        let p = profile(stem);
+        let p = profile(stem).expect("profile");
         for (i, (fa, expect)) in cases.iter().enumerate() {
             let one =
                 link(&[&va, fa], &at(1), &p).unwrap_or_else(|e| panic!("{stem} case {i}: {e}"));
@@ -2422,7 +2509,7 @@ fn multisampled_fragment_invocations_follow_metals_measured_rules() {
 #[test]
 fn the_graphics_state_states_whether_the_fragment_function_reads_barycentric_coordinates() {
     use crate::pipeline::stage_io::StageBuiltin;
-    let p = profile("lavapipe");
+    let p = profile("lavapipe").expect("profile");
     let inputs = LinkInputs::Render(Box::default());
     let f4 = io_ty(IoNumeric::Float, 4);
     let stage = |stage: Stage, io: StageIo| {
@@ -2464,12 +2551,66 @@ fn the_graphics_state_states_whether_the_fragment_function_reads_barycentric_coo
     assert!(!reads(&va, None), "no fragment function");
 }
 
+/// The graphics state states whether the fragment function reads a flat input the provoking vertex
+/// chooses, from the fragment stage's inputs: a flat varying does; a smooth one, one read flat
+/// because the vertex function writes it alike at every vertex, and no input do not, nor a
+/// pipeline without a fragment function.
+#[test]
+fn the_graphics_state_states_whether_the_fragment_function_reads_a_flat_input() {
+    let p = profile("lavapipe").expect("profile");
+    let inputs = LinkInputs::Render(Box::default());
+    let f4 = io_ty(IoNumeric::Float, 4);
+    let stage = |stage: Stage, io: StageIo| {
+        let mut i = iface(stage, vec![], vec![]);
+        i.io = positioned(stage, io);
+        artifact(i, None)
+    };
+    let flat = |va: &FunctionArtifact, fa: Option<&FunctionArtifact>| {
+        let stages: Vec<&FunctionArtifact> = std::iter::once(va).chain(fa).collect();
+        link(&stages, &inputs, &p)
+            .unwrap()
+            .graphics
+            .expect("graphics")
+            .reads_flat_input
+    };
+    let vertex = |uniform: bool| {
+        let mut io = stage_io(vec![], vec![varying("v", f4, None)]);
+        if uniform {
+            io.uniform_outputs = vec![io.outputs[0].key.clone()];
+        }
+        stage(Stage::Vertex, io)
+    };
+    let va = vertex(false);
+    let smooth = |perspective| {
+        Some(Interpolation::Smooth {
+            sampling: Sampling::Center,
+            perspective,
+        })
+    };
+    let reads = |interpolation| stage_io(vec![varying("v", f4, interpolation)], vec![]);
+    for (name, interpolation, want) in [
+        ("flat", Some(Interpolation::Flat), true),
+        ("perspective", smooth(true), false),
+        ("no perspective", smooth(false), false),
+    ] {
+        let fa = stage(Stage::Fragment, reads(interpolation));
+        assert_eq!(flat(&va, Some(&fa)), want, "{name}");
+    }
+    let mut alike = reads(Some(Interpolation::Flat));
+    alike.uniform_inputs = vec![alike.inputs[0].key.clone()];
+    let fa = stage(Stage::Fragment, alike);
+    assert!(!flat(&vertex(true), Some(&fa)), "alike at every vertex");
+    let none = stage(Stage::Fragment, StageIo::default());
+    assert!(!flat(&va, Some(&none)), "no inputs");
+    assert!(!flat(&va, None), "no fragment function");
+}
+
 /// The graphics state states whether the fragment function writes memory, from the fragment stage's
 /// interface: a function that writes does, one that does not, or a pipeline without a fragment
 /// function, does not; the vertex function's writes are its own fact.
 #[test]
 fn the_graphics_state_states_whether_the_fragment_function_writes_memory() {
-    let p = profile("lavapipe");
+    let p = profile("lavapipe").expect("profile");
     let inputs = LinkInputs::Render(Box::default());
     let writes = |vertex: bool, fragment: Option<bool>| {
         let mut vs = iface(Stage::Vertex, vec![], vec![]);
@@ -2511,7 +2652,7 @@ fn the_graphics_state_states_whether_the_fragment_function_writes_memory() {
 #[test]
 fn the_graphics_state_masks_the_colors_the_fragment_function_writes() {
     use crate::pipeline::descriptor::ColorAttachmentDescriptor;
-    let p = profile("lavapipe");
+    let p = profile("lavapipe").expect("profile");
     let f4 = io_ty(IoNumeric::Float, 4);
     let mut r = RenderLinkInputs::new();
     for slot in r.color_attachments.iter_mut().take(4) {
@@ -2541,8 +2682,148 @@ fn the_graphics_state_masks_the_colors_the_fragment_function_writes() {
     assert_eq!(outputs(None), 0, "no fragment function");
 }
 
+/// An Apple M4 Pro makes pipelines for the packed 10-bit code streams. It checks the
+/// numeric class and number of channels as it does for R16Float and RG16Float, with
+/// blending on and off. No texture of either packed format is needed or drawn into.
+#[test]
+fn packed_ten_bit_attachments_link_render_pipelines() {
+    use crate::pipeline::descriptor::ColorAttachmentDescriptor;
+    let p = profile("lavapipe").expect("profile");
+    let va = artifact(iface(Stage::Vertex, vec![], vec![]), None);
+    let mut fetch = iface(Stage::Fragment, vec![], vec![]);
+    let field = PushField::FetchedColor {
+        color: 0,
+        texels: SampledType::Float,
+    };
+    fetch.push = crate::lower::push::place(Stage::Fragment, 0, MOST, &BTreeSet::from([field]));
+    let read = artifact(fetch, None);
+    for (pf, channels, format) in [
+        (PixelFormat::R10UnormPACKED, 1, vk::Format::R16_SFLOAT),
+        (PixelFormat::RG10UnormPACKED, 2, vk::Format::R16G16_SFLOAT),
+    ] {
+        for blend in [false, true] {
+            let mut a = ColorAttachmentDescriptor::new(pf);
+            a.blending_enabled = blend;
+            let mut r = RenderLinkInputs::new();
+            r.color_attachments[0] = Some(a);
+            assert!(crate::pipeline::color_writes::input_attachments(
+                &r.color_attachments,
+                false,
+                &p
+            )
+            .is_empty());
+            let inputs = LinkInputs::Render(Box::new(r));
+            // A framebuffer fetch would need a view of the actual packed texture.
+            assert_eq!(
+                link(&[&va, &read], &inputs, &p).map(|_| ()),
+                Err(tied(
+                    Unsupported::format_use(crate::error::FormatCause::VideoRead),
+                    Attachment::Color(0)
+                ))
+            );
+            for (class, count) in [
+                (IoNumeric::Float, 4),
+                (IoNumeric::Float, 1),
+                (IoNumeric::Float, 2),
+                (IoNumeric::Uint, 4),
+            ] {
+                let ty = io_ty(class, count);
+                let fa = io_stage(Stage::Fragment, stage_io(vec![], vec![color(0, 0, ty)]));
+                let result = link(&[&va, &fa], &inputs, &p).map(|l| {
+                    let a = l.graphics.expect("graphics").color_attachments[0].expect("colour");
+                    (a.format, a.blend.is_some())
+                });
+                let want = if class == IoNumeric::Float && count >= channels {
+                    Ok((format, blend))
+                } else {
+                    Err(Error::InvalidDescriptor(DescriptorError::ColorAttachment {
+                        index: 0,
+                        metal: MetalAnswer::NilWithError,
+                    }))
+                };
+                assert_eq!(result, want, "{pf:?} {class:?} {count} blending {blend}");
+            }
+            // An Apple M3 Max checks the output the same under a write mask of none, and makes the
+            // pipeline of a function with no colour output (`probes/packed10_pipelines.m`).
+            let mut a = ColorAttachmentDescriptor::new(pf);
+            a.blending_enabled = blend;
+            a.write_mask = crate::metal::ColorWriteMask::NONE;
+            let mut r = RenderLinkInputs::new();
+            r.color_attachments[0] = Some(a);
+            let masked = LinkInputs::Render(Box::new(r));
+            for (outputs, inputs, made) in [
+                (vec![color(0, 0, io_ty(IoNumeric::Float, 4))], &masked, true),
+                (vec![color(0, 0, io_ty(IoNumeric::Uint, 4))], &masked, false),
+                (vec![], &masked, true),
+                (vec![], &inputs, true),
+            ] {
+                let fa = io_stage(Stage::Fragment, stage_io(vec![], outputs));
+                let got = link(&[&va, &fa], inputs, &p);
+                assert_eq!(
+                    got.is_ok(),
+                    made,
+                    "{pf:?} blending {blend}: {:?}",
+                    got.err()
+                );
+            }
+        }
+    }
+}
+
 /// Refusal `u` tied to render pipeline attachment `attachment`, as link refuses that
 /// attachment's state.
 fn tied(u: Unsupported, attachment: Attachment) -> Error {
     Error::Unsupported(u.at(Location::render_pipeline().with_attachment(attachment)))
+}
+
+/// The blend constants are one state of all of a draw's attachments: an `ARGB8Unorm` attachment
+/// that blends by the blend color's own channels has them rotated, and is refused beside one whose
+/// blend reads them in Metal's order, but not beside one the draw writes nothing of.
+#[test]
+fn one_pipeline_reads_the_blend_color_in_one_order() {
+    use super::super::graphics::rotated_blend_color;
+    use crate::error::FormatCause;
+    use crate::metal::state::blend_factors;
+    use crate::metal::BlendFactor as F;
+    use crate::pipeline::descriptor::ColorAttachmentDescriptor;
+    use crate::pipeline::graphics::ColorAttachmentState;
+
+    let p = profile("moltenvk-m3").expect("profile");
+    let blended = |format, factor| {
+        let mut a = ColorAttachmentDescriptor::new(format);
+        a.blending_enabled = true;
+        (a.source_rgb_blend_factor, a.source_alpha_blend_factor) = (factor, factor);
+        a
+    };
+    let state = |a: &ColorAttachmentDescriptor, write_mask| ColorAttachmentState {
+        format: vk::Format::R8G8B8A8_UNORM,
+        write_mask,
+        blend: blend_factors(a, &p).expect("a blend"),
+    };
+    let all = vk::ColorComponentFlags::known_bits();
+    let none = vk::ColorComponentFlags::empty();
+    let turned = blended(PixelFormat::ARGB8Unorm, F::BlendColor);
+    let kept = blended(PixelFormat::ARGB8Unorm, F::BlendAlpha);
+    let plain = blended(PixelFormat::RGBA8Unorm, F::BlendColor);
+    let of = |beside: &ColorAttachmentDescriptor, mask| {
+        let mut r = RenderLinkInputs::new();
+        r.color_attachments[0] = Some(*beside);
+        r.color_attachments[2] = Some(turned);
+        let states = [Some(state(beside, mask)), None, Some(state(&turned, all))];
+        rotated_blend_color(&r, &states, &p)
+    };
+    assert_eq!(of(&turned, all), Ok(true));
+    for beside in [&kept, &plain] {
+        assert_eq!(of(beside, none), Ok(true));
+        let Err(Error::Unsupported(u)) = of(beside, all) else {
+            panic!("{beside:?}");
+        };
+        assert_eq!(u.cause, Some(Cause::Format(FormatCause::RotatedBlend)));
+        let at = u.location.as_ref().and_then(Location::attachment);
+        assert_eq!(at, Some(Attachment::Color(2)));
+    }
+    let mut r = RenderLinkInputs::new();
+    r.color_attachments[0] = Some(plain);
+    let states = [Some(state(&plain, all))];
+    assert_eq!(rotated_blend_color(&r, &states, &p), Ok(false));
 }

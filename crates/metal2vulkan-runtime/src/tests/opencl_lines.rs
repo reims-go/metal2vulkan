@@ -11,19 +11,18 @@
 //! Macs answer it differently (the M3 Max reads texel 0 at every coordinate, the 5300M the 1D
 //! texture's texels, a UHD Graphics 630 layer 0 of an array).
 //!
-//! The module is LLVM text written here; `llvm-as` assembles it, and without it the test skips
-//! visibly.
+//! The module is LLVM text written here; `llvm-as` assembles it.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
-mod on_device {
-    use crate::tests::command::on_device::{each_device, finished};
-    use crate::tests::labels::Label;
+pub(crate) mod on_device {
+    use crate::tests::command::on_device::{dispatched, each_device};
+    use crate::tests::draw::on_device::{put, texels_of};
     use crate::tests::opencl_mode::{
         floats, floats_buffer, kernel_list, library, state, words_buffer,
     };
     use crate::{
-        ComputePipelineState, Device, DispatchType, Error, Gap, IndexClass, PixelFormat, Region,
-        StorageMode, Texture, TextureDescriptor, TextureType, TextureUsage,
+        ComputePipelineState, Device, Error, Gap, IndexClass, PixelFormat, StorageMode, Texture,
+        TextureDescriptor, TextureType, TextureUsage,
     };
 
     /// The images' width, and the threads: thread `x` takes texel `x`.
@@ -31,7 +30,7 @@ mod on_device {
 
     /// The node of argument `n`, a texture at `index` of the MSL type `ty`, its access `access`
     /// (`sample` or `write`).
-    fn image(n: u32, index: u32, access: &str, ty: &str, name: &str) -> String {
+    pub(crate) fn image(n: u32, index: u32, access: &str, ty: &str, name: &str) -> String {
         format!(
             "!{{i32 {n}, !\"air.texture\", !\"air.location_index\", i32 {index}, i32 1, !\"air.{access}\", !\"air.arg_type_name\", !\"{ty}\", !\"air.arg_name\", !\"{name}\"}}"
         )
@@ -106,25 +105,9 @@ declare void @air.write_texture_1d.v4f32(ptr addrspace(1), i32, <4 x float>, i32
                 false => (0..W).flat_map(|x| texel(layer, x)).collect(),
             };
             let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
-            (texture.replace_region(
-                row(),
-                0,
-                layer,
-                crate::HostBytes::from(&bytes[..]),
-                u64::from(W * 16),
-                u64::from(W * 16),
-            ))
-            .unwrap_or_else(|error| panic!("{name}: {texture_type:?}: {error}"));
+            put(&texture, 0, layer, &bytes);
         }
         texture
-    }
-
-    /// Row 0 of an image `W` wide.
-    fn row() -> Region {
-        Region {
-            origin: [0; 3],
-            size: [W, 1, 1],
-        }
     }
 
     /// `state` dispatched on `device` over `W` threads, its hidden buffers bound as Apple's OpenCL
@@ -146,31 +129,19 @@ declare void @air.write_texture_1d.v4f32(ptr addrspace(1), i32, <4 x float>, i32
             words_buffer(device, &[0; 16]),
             words_buffer(device, &[0; 64]),
         ];
-        let queue = device.new_command_queue(1).expect("a queue");
-        let command_buffer = queue.command_buffer().expect("a command buffer");
-        let mut encoder =
-            (command_buffer.compute_command_encoder(DispatchType::Serial)).expect("an encoder");
-        encoder
-            .set_compute_pipeline_state(state)
-            .expect("the state");
-        encoder
-            .set_bytes(&first, 0)
-            .expect("the first hidden buffer");
-        for (index, b) in (1u32..).zip(&hidden) {
-            (encoder.set_buffer(Some(b), 0, index)).expect("a hidden buffer");
-        }
-        encoder
-            .set_buffer(Some(out), 0, 3)
-            .expect("the kernel's buffer");
-        for (index, t) in (0u32..).zip(textures) {
-            (encoder.set_texture(Some(t), index))
-                .unwrap_or_else(|error| panic!("{name}: texture {index}: {error}"));
-        }
-        let answer = encoder.dispatch_threads([W, 1, 1], [W, 1, 1]);
-        encoder.end_encoding();
-        command_buffer.commit().expect("a commit");
-        finished(name, &command_buffer);
-        assert_eq!(command_buffer.error(), None, "{name}");
+        let mut answer = Ok(());
+        dispatched(name, device, state, |encoder| {
+            encoder.set_bytes(&first, 0)?;
+            for (index, b) in (1u32..).zip(&hidden) {
+                encoder.set_buffer(Some(b), 0, index)?;
+            }
+            encoder.set_buffer(Some(out), 0, 3)?;
+            for (index, t) in (0u32..).zip(textures) {
+                encoder.set_texture(Some(t), index)?;
+            }
+            answer = encoder.dispatch_threads([W, 1, 1], [W, 1, 1]);
+            Ok(())
+        });
         answer
     }
 
@@ -179,10 +150,8 @@ declare void @air.write_texture_1d.v4f32(ptr addrspace(1), i32, <4 x float>, i32
     /// naming that slot, and nothing is written.
     #[test]
     fn every_device_reads_an_opencl_1d_image_as_its_2d_texture() {
-        let Some(library) = library(&lines()) else {
-            return;
-        };
-        each_device(Label::OpenclLines, |name, _, device| {
+        let library = library(&lines());
+        each_device(|name, _, device| {
             let _textures = (device.grant_indices(IndexClass::Texture, 1, 6))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             let state = state(&device, &library, "__entry_ol");
@@ -194,16 +163,7 @@ declare void @air.write_texture_1d.v4f32(ptr addrspace(1), i32, <4 x float>, i32
                 .unwrap_or_else(|error| panic!("{name}: the dispatch: {error}"));
             let want: Vec<f32> = (0..W).flat_map(|x| texel(1, x)).collect();
             assert_eq!(floats(&out), want, "{name}: o, b's layer 1");
-            let mut bytes = vec![0u8; (W * 16) as usize];
-            (w.get_bytes(
-                &mut bytes,
-                u64::from(W * 16),
-                u64::from(W * 16),
-                row(),
-                0,
-                0,
-            ))
-            .unwrap_or_else(|error| panic!("{name}: w: {error}"));
+            let bytes = texels_of(&w, 0, 0, (W * 16) as usize);
             let written: Vec<f32> = (bytes.as_chunks::<4>().0.iter())
                 .map(|c| f32::from_le_bytes(*c))
                 .collect();

@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 
-use super::md::{abi_error, Site};
+use super::md::{abi_error, EntryHead, Site};
 use super::{
     Access, AirAbi, CoreImageKernel, CoreImageParam, CoreImageRole, EntryPoint, ParamBinding,
     ParamRole, PatchInput, Predicate, Stage, StructRef, VisibleFunction,
@@ -11,9 +11,9 @@ use super::{
 use crate::bitcode::PointeeTable;
 use crate::budget::Meter;
 use crate::container::{FunctionStage, LibraryFunction};
-use crate::error::{AbiError, InputError, InputErrorKind, Location};
-use crate::error::{Error, Feature};
-use crate::ir::{AddrSpace, Const, FuncId, Module, Section, Type, TypeId, TypeLayouts};
+use crate::error::{AbiError, Location};
+use crate::error::{Error, Feature, Unsupported};
+use crate::ir::{AddrSpace, Const, FuncId, Global, Module, Section, Type, TypeId, TypeLayouts};
 use crate::metal::DataType;
 
 /// Check `abi` against `m` (and, for typed-pointer bitcode, the pointees). `layouts` are the
@@ -50,6 +50,18 @@ pub(super) fn module(
             return Err(site.err(AbiError::BadValue, Some("air.visible")));
         }
         visible_function(m, v, &site, meter)?;
+    }
+    let mut intersection = BTreeSet::new();
+    for f in &abi.intersection_functions {
+        meter.tick(1)?;
+        meter.charge(FUNC_ENTRY)?;
+        if !intersection.insert(f.func) {
+            let site = Site {
+                entry: Some(f.name.clone()),
+                arg: None,
+            };
+            return Err(site.err(AbiError::BadValue, Some(super::intersection::LIST)));
+        }
     }
     let mut core_image = BTreeSet::new();
     for k in &abi.core_image_kernels {
@@ -98,6 +110,7 @@ pub(super) fn module(
     }
     meter.release(FUNC_ENTRY.saturating_mul(funcs.len()));
     meter.release(FUNC_ENTRY.saturating_mul(visible.len()));
+    meter.release(FUNC_ENTRY.saturating_mul(intersection.len()));
     meter.release(FUNC_ENTRY.saturating_mul(core_image.len()));
     meter.release(INDEX_ENTRY.saturating_mul(indices.len()));
     Ok(())
@@ -111,6 +124,35 @@ const DONE_ENTRY: usize = 2 * std::mem::size_of::<(StructRef, u64)>();
 
 /// Ledger charge for one entry of the [`fits`] walk's stack (released when it is popped).
 const STACK_ENTRY: usize = std::mem::size_of::<(StructRef, u64, usize)>();
+
+/// The return type and parameter types of function `func`, which `mismatch` refuses unless it is
+/// defined here and `bound`, the parameters its bindings name, are each of its parameters once.
+fn signature<'m>(
+    m: &'m Module,
+    func: FuncId,
+    bound: impl ExactSizeIterator<Item = u32>,
+    mismatch: impl Fn(Option<u32>) -> Error,
+    meter: &mut Meter,
+) -> Result<(TypeId, &'m [TypeId]), Error> {
+    let f = m.func(func).ok_or_else(|| mismatch(None))?;
+    let (Some(_), Some(Type::Function { ret, params, .. })) = (&f.body, m.types().get(f.ty)) else {
+        return Err(mismatch(None));
+    };
+    if bound.len() != params.len() {
+        return Err(mismatch(None));
+    }
+    meter.charge(params.len())?;
+    let mut seen = vec![false; params.len()];
+    for p in bound {
+        meter.tick(1)?;
+        match seen.get_mut(p as usize) {
+            Some(slot) if !*slot => *slot = true,
+            _ => return Err(mismatch(Some(p))),
+        }
+    }
+    meter.release(params.len());
+    Ok((*ret, params))
+}
 
 fn entry(
     m: &Module,
@@ -127,28 +169,10 @@ fn entry(
             Location::metadata(site.entry.clone(), arg, None),
         )
     };
-    let f = m.func(e.func).ok_or_else(|| mismatch(None))?;
-    if f.body.is_none() {
-        return Err(mismatch(None));
-    }
-    let Some(Type::Function { ret, params, .. }) = m.types().get(f.ty) else {
-        return Err(mismatch(None));
-    };
-    // One binding per parameter.
-    if e.params.len() != params.len() {
-        return Err(mismatch(None));
-    }
-    meter.charge(params.len())?;
-    let mut seen = vec![false; params.len()];
+    let bound = e.params.iter().map(|p| p.param);
+    let (ret, params) = signature(m, e.func, bound, mismatch, meter)?;
     for p in &e.params {
         meter.tick(1)?;
-        let slot = seen
-            .get_mut(p.param as usize)
-            .ok_or_else(|| mismatch(Some(p.param)))?;
-        if *slot {
-            return Err(mismatch(Some(p.param)));
-        }
-        *slot = true;
         let ty = params
             .get(p.param as usize)
             .copied()
@@ -158,17 +182,17 @@ fn entry(
             arg: Some(p.param),
         };
         role_type(m, p, ty, &arg_site)?;
-        predicate(m, p.predicate.as_ref(), &arg_site)?;
+        predicate(m, abi, p.predicate.as_ref(), &arg_site)?;
         if let ParamRole::PatchInput(PatchInput::ControlPoints { fields, .. }) = &p.role {
             for field in fields {
                 meter.tick(1)?;
-                predicate(m, field.predicate.as_ref(), &arg_site)?;
+                predicate(m, abi, field.predicate.as_ref(), &arg_site)?;
             }
         }
         if let ParamRole::Mesh(mesh) = &p.role {
             for field in mesh.vertex.iter().chain(&mesh.primitive) {
                 meter.tick(1)?;
-                predicate(m, field.predicate.as_ref(), &arg_site)?;
+                predicate(m, abi, field.predicate.as_ref(), &arg_site)?;
             }
         }
         if let (Some(layouts), Some(pointee)) = (layouts, pointees.param(e.func, p.param as usize))
@@ -176,10 +200,10 @@ fn entry(
             pointee_check(abi, layouts, p, pointee, &arg_site, meter)?;
         }
     }
-    outputs(m, e, *ret, site)?;
+    outputs(m, e, ret, site)?;
     for o in &e.outputs {
         meter.tick(1)?;
-        predicate(m, o.predicate.as_ref(), site)?;
+        predicate(m, abi, o.predicate.as_ref(), site)?;
     }
     if let Stage::Vertex { patch: Some(_) } = e.stage {
         // A post-tessellation vertex function reads its control points through a function.
@@ -190,7 +214,6 @@ fn entry(
             }
         }
     }
-    meter.release(params.len());
     Ok(())
 }
 
@@ -208,31 +231,40 @@ fn visible_function(
             Location::metadata(site.entry.clone(), arg, Some("air.visible")),
         )
     };
-    let f = m.func(v.func).ok_or_else(|| mismatch(None))?;
-    if f.body.is_none() {
-        return Err(mismatch(None));
-    }
-    let Some(Type::Function { ret, params, .. }) = m.types().get(f.ty) else {
-        return Err(mismatch(None));
-    };
-    if v.params.len() != params.len() {
-        return Err(mismatch(None));
-    }
-    meter.charge(params.len())?;
-    let mut seen = vec![false; params.len()];
-    for p in &v.params {
-        meter.tick(1)?;
-        let slot = seen
-            .get_mut(p.param as usize)
-            .ok_or_else(|| mismatch(Some(p.param)))?;
-        if *slot {
-            return Err(mismatch(Some(p.param)));
-        }
-        *slot = true;
-    }
-    meter.release(params.len());
-    let returns = m.types().get(*ret) != Some(&Type::Void);
+    let bound = v.params.iter().map(|p| p.param);
+    let (ret, _) = signature(m, v.func, bound, mismatch, meter)?;
+    let returns = m.types().get(ret) != Some(&Type::Void);
     if v.outputs.len() != usize::from(returns) {
+        return Err(mismatch(None));
+    }
+    Ok(())
+}
+
+/// An intersection function against its IR signature: it is defined here, every LLVM parameter has
+/// exactly one binding (`bound`), and it has one output for each value it returns, the fields of
+/// a struct or a scalar.
+pub(super) fn intersection_function(
+    m: &Module,
+    head: &EntryHead<'_>,
+    bound: &[u32],
+    meter: &mut Meter,
+) -> Result<(), Error> {
+    let mismatch = |arg: Option<u32>| {
+        abi_error(
+            AbiError::SignatureMismatch,
+            Location::metadata(
+                head.site.entry.clone(),
+                arg,
+                Some(super::intersection::LIST),
+            ),
+        )
+    };
+    let (ret, _) = signature(m, head.func, bound.iter().copied(), mismatch, meter)?;
+    let returned = match m.types().get(ret) {
+        Some(Type::Struct { fields, .. }) => fields.len(),
+        ty => usize::from(ty != Some(&Type::Void)),
+    };
+    if head.outputs.len() != returned || returned == 0 {
         return Err(mismatch(None));
     }
     Ok(())
@@ -256,27 +288,10 @@ fn core_image_kernel(
         abi_error(kind, Location::metadata(site.entry.clone(), arg, key))
     };
     let mismatch = |arg: Option<u32>| at(AbiError::SignatureMismatch, arg);
-    let f = m.func(k.func).ok_or_else(|| mismatch(None))?;
-    if f.body.is_none() {
-        return Err(mismatch(None));
-    }
-    let Some(Type::Function { ret, params, .. }) = m.types().get(f.ty) else {
-        return Err(mismatch(None));
-    };
-    if k.params.len() != params.len() {
-        return Err(mismatch(None));
-    }
-    meter.charge(params.len())?;
-    let mut seen = vec![false; params.len()];
+    let bound = k.params.iter().map(|p| p.param);
+    let (ret, params) = signature(m, k.func, bound, mismatch, meter)?;
     for p in &k.params {
         meter.tick(1)?;
-        let slot = seen
-            .get_mut(p.param as usize)
-            .ok_or_else(|| mismatch(Some(p.param)))?;
-        if *slot {
-            return Err(mismatch(Some(p.param)));
-        }
-        *slot = true;
         let ty = params
             .get(p.param as usize)
             .copied()
@@ -293,11 +308,10 @@ fn core_image_kernel(
             core_image_pointee_check(layouts, p, pointee, &arg_site)?;
         }
     }
-    meter.release(params.len());
-    match (&k.output, m.types().get(*ret)) {
+    match (&k.output, m.types().get(ret)) {
         (None, Some(Type::Void)) => Ok(()),
         (None, _) | (Some(_), Some(Type::Void)) => Err(mismatch(None)),
-        (Some(_), _) if number_or_vector(m, *ret) => Ok(()),
+        (Some(_), _) if number_or_vector(m, ret) => Ok(()),
         (Some(_), _) => Err(at(AbiError::RoleTypeMismatch, None)),
     }
 }
@@ -367,17 +381,26 @@ fn number_or_vector(m: &Module, ty: TypeId) -> bool {
 /// into: a defined, writable, non-externally-initialized constant-space global of integer type
 /// (the frontend stores `bool` predicates as `i8`, and a few as `i16` or `i32`), or of `half` or
 /// `float` type for a constant of that type (the two float types
-/// `air.normalize_function_constant_predicate` takes).
-fn predicate(m: &Module, p: Option<&Predicate>, site: &Site) -> Result<(), Error> {
+/// `air.normalize_function_constant_predicate` takes). A compile for Metal 1.2, which writes
+/// no static initializer, names the function constant's own global, one of
+/// `!air.function_constants`, which the request gives its value.
+fn predicate(m: &Module, abi: &AirAbi, p: Option<&Predicate>, site: &Site) -> Result<(), Error> {
     let Some(p) = p else {
         return Ok(());
     };
-    let ok = m.global(p.global).is_some_and(|g| {
+    let stored = |g: &Global| {
         g.space == AddrSpace::Constant
             && !g.constant
             && !g.externally_initialized
             && g.section.is_none()
             && g.init.is_some()
+    };
+    let ok = m.global(p.global).is_some_and(|g| {
+        (stored(g)
+            || abi
+                .function_constants
+                .iter()
+                .any(|fc| fc.global == p.global))
             && matches!(
                 m.types().get(g.value_ty),
                 Some(Type::Int(_) | Type::Half | Type::Float)
@@ -616,11 +639,9 @@ fn control_point_function(m: &Module, f: FuncId, fields: usize, site: &Site) -> 
 
 /// `Unsupported(Stage)` for a container `TYPE` tag outside the modeled stages.
 fn unsupported_stage(tag: u8) -> Error {
-    InputError::new(
-        InputErrorKind::Unsupported(Feature::Stage(tag)),
-        Location::module(),
-    )
-    .into()
+    Unsupported::not_implemented(Feature::Stage(tag))
+        .at(Location::module())
+        .into()
 }
 
 /// Cross-check against a metallib function's container metadata (see
@@ -661,7 +682,7 @@ pub(super) fn container(
     // The declarations sorted by index (decode refused duplicate indices), so each `CNST`
     // entry is one binary search: (index, position, value type, `MTLDataType` so far).
     let mut by_index: Vec<(u32, usize, TypeId, Option<DataType>)> = Vec::new();
-    meter.reserve(&mut by_index, abi.function_constants.len())?;
+    meter.reserve_exact(&mut by_index, abi.function_constants.len())?;
     for (i, d) in abi.function_constants.iter().enumerate() {
         meter.tick(1)?;
         by_index.push((d.index, i, d.ty, d.data_type));

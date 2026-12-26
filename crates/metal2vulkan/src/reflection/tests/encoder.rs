@@ -9,7 +9,7 @@ use crate::bind::{ArgumentBufferLayout, ArgumentType};
 use crate::budget::Budget;
 use crate::error::{DiagName, Error, Feature};
 use crate::library::{FunctionConstantValues, Library};
-use crate::pipeline::testing::{fixtures_dir, AssembleError};
+use crate::pipeline::testing::fixtures_dir;
 use crate::pipeline::{ComputePipelineDescriptor, FunctionDescriptor, StageSource};
 use crate::reflection::Binding;
 
@@ -35,19 +35,17 @@ fn encoder_answers() -> BTreeMap<String, Vec<String>> {
     out
 }
 
-/// The function's encoder of its buffer `index`; `None` without `llvm-as`.
-fn function_encoder(index: u32) -> Option<ArgumentBufferLayout> {
-    let lib = Library::from_air(&fixture("argument_buffers")?).expect("library");
-    let function = lib
-        .function(FUNCTION)
+/// The function's encoder of its buffer `index`.
+fn function_encoder(index: u32) -> ArgumentBufferLayout {
+    let lib = Library::from_air(&fixture("argument_buffers")).expect("library");
+    lib.function(FUNCTION)
         .expect("function")
         .argument_buffer_layout(
             index,
             &FunctionConstantValues::defaults(),
             &Budget::standard(),
         )
-        .expect("the function's layout");
-    Some(function)
+        .expect("the function's layout")
 }
 
 /// The lines of `lines` under the probe's `function` encoder: its line and the indented ones
@@ -104,9 +102,7 @@ fn the_function_s_encoders_match_metal() {
         ("args", 0, "args", &[7, 8, 20, 21][..], &[2, 12, 15][..]),
         ("imp", 1, "imp", &[3][..], &[0][..]),
     ] {
-        let Some(l) = function_encoder(index) else {
-            return;
-        };
+        let l = function_encoder(index);
         let got = encoder_lines("function", &l, constants, nested);
         let want = function_lines(&answers[case]);
         mismatches.extend(diff(&format!("encoder_{case} {name}"), &got, &want));
@@ -157,9 +153,7 @@ fn placements(l: &ArgumentBufferLayout) -> BTreeMap<u32, BTreeSet<u64>> {
 #[test]
 fn the_function_s_encoder_places_arguments_as_metal() {
     let answers = encoder_answers();
-    let Some(function) = function_encoder(0) else {
-        return;
-    };
+    let function = function_encoder(0);
     let encoders = [("function", function)];
     let mut recorded: BTreeMap<&str, (String, BTreeMap<u32, BTreeSet<u64>>)> = BTreeMap::new();
     let mut label = "";
@@ -216,14 +210,7 @@ fn an_argument_buffer_member_without_an_index_is_refused() {
     let from = r#"i32 8, i32 4, i32 0, !"float", !"f", !"air.indirect_argument", !68}"#;
     assert_eq!(text.matches(from).count(), 1);
     let text = text.replace(from, r#"i32 8, i32 4, i32 0, !"float", !"f"}"#);
-    let bc = match metal2vulkan_devtools::llvm_assemble_text(&text) {
-        Ok(b) => b,
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            return;
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as: {why}"),
-    };
+    let bc = metal2vulkan_devtools::llvm_assemble_text(&text);
     let lib = Library::from_air(&bc).expect("library");
     let f = lib.function("encoders_args").expect("function");
     match f.reflection(&Budget::standard()) {
@@ -235,12 +222,11 @@ fn an_argument_buffer_member_without_an_index_is_refused() {
     }
 }
 
-/// A pipeline's stride of an argument buffer's array of structs whose members are no constant
-/// but hold a struct is unmeasured (encoder_arrays' `a7` holds a constant beside its struct): its
-/// pipeline's reflection is refused, naming the struct, while its library's states the element
-/// size.
+/// An argument buffer's array of structs that hold a struct of resources and no constant
+/// (encoder_arrays' `a7` without the constant beside its struct) has the element size as its stride
+/// in its library's answer and 0 in its pipeline's, as Metal answers `nested_members`' `resources`.
 #[test]
-fn a_pipeline_array_of_structs_of_structs_is_refused() {
+fn an_array_of_structs_of_resource_structs_has_a_stride_in_the_library_alone() {
     let path = fixtures_dir().join("reflection/encoder_arrays.ll");
     let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path:?}: {e}"));
     let from = r#"!"ArrTex", !"in", !"air.indirect_argument", i32 0, i32 8, i32 4, i32 0, !"float", !"c", !"air.indirect_argument", !42}"#;
@@ -249,34 +235,24 @@ fn a_pipeline_array_of_structs_of_structs_is_refused() {
         from,
         r#"!"ArrTex", !"in", !"air.indirect_argument", i32 0}"#,
     );
-    let bc = match metal2vulkan_devtools::llvm_assemble_text(&text) {
-        Ok(b) => b,
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            return;
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as: {why}"),
-    };
+    let bc = metal2vulkan_devtools::llvm_assemble_text(&text);
     let lib = Library::from_air(&bc).expect("library");
     let f = lib.function("encoder_arrays").expect("function");
     let budget = Budget::standard();
     let library = f.reflection(&budget).expect("reflection").expect("present");
-    let a7 = library
-        .bindings()
-        .iter()
-        .find(|b| b.name() == "a7")
-        .and_then(Binding::buffer)
-        .and_then(|b| b.buffer_struct_type())
-        .expect("a7's struct");
-    let array = a7.members()[0].array_type().expect("an array");
-    assert_eq!((array.array_length(), array.stride()), (2, 16));
-    match ComputePipelineDescriptor::new(StageSource::Function(FunctionDescriptor::new(f)))
-        .reflection(&budget)
-    {
-        Err(Error::Unsupported(u)) => {
-            assert_eq!(u.feature, Feature::Reflection);
-            assert_eq!(u.symbol, Some(DiagName::new("ArrNestTex")));
-        }
-        other => panic!("{other:?}"),
+    let pipeline =
+        ComputePipelineDescriptor::new(StageSource::Function(FunctionDescriptor::new(f)))
+            .reflection(&budget)
+            .expect("the pipeline's reflection");
+    for (bindings, stride) in [(library.bindings(), 16), (pipeline.bindings(), 0)] {
+        let a7 = bindings
+            .iter()
+            .find(|b| b.name() == "a7")
+            .and_then(Binding::buffer)
+            .and_then(|b| b.buffer_struct_type())
+            .expect("a7's struct");
+        let array = (a7.members().next()).and_then(|m| m.array_type());
+        let array = array.expect("an array");
+        assert_eq!((array.array_length(), array.stride()), (2, stride));
     }
 }

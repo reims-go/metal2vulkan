@@ -70,7 +70,7 @@ pub fn run_with_stdin<S: AsRef<OsStr>>(
     args: &[S],
     stdin: Stdio,
 ) -> Result<(Vec<u8>, Vec<u8>), ToolError> {
-    let executable = tool_bin(cmd);
+    let executable = resolve(cmd);
     let output = Command::new(&executable)
         .args(args)
         .stdin(stdin)
@@ -92,7 +92,7 @@ pub fn run_with_stdin<S: AsRef<OsStr>>(
 
 /// The path override of external tool `cmd` (`llvm-as`, `spirv-val`, ...): `METAL2VULKAN_<CMD>`,
 /// uppercased with `-` as `_`. That is the `METAL2VULKAN_<TOOL>` family the product's `env_vars`
-/// registers and reads the same way (its `tool_path_override`); this crate builds from its own
+/// documents and reads the same way (its `tool_path_override`); this crate builds from its own
 /// directory, so it spells the name here, and the product's tests hold the two spellings together.
 pub fn tool_path_override(cmd: &str) -> Option<std::ffi::OsString> {
     std::env::var_os(format!(
@@ -101,7 +101,9 @@ pub fn tool_path_override(cmd: &str) -> Option<std::ffi::OsString> {
     ))
 }
 
-fn tool_bin(cmd: &str) -> PathBuf {
+/// The program [`run`] starts for tool `cmd`: its [`tool_path_override`], else the first of the
+/// usual install directories that holds it, else its bare name, which `PATH` resolves.
+pub fn resolve(cmd: &str) -> PathBuf {
     if let Some(path) = tool_path_override(cmd) {
         return PathBuf::from(path);
     }

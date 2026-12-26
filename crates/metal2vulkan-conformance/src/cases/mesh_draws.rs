@@ -28,13 +28,12 @@
 //! than probe lines, and one of their rows is a grid Metal's GPU discards, which no case may run.
 
 use crate::case::{
-    Abort, Case, Failure, Handle, Input, MeshFunctions, MeshStep, MetalSource, Side, TARGET_TEXEL,
+    Abort, Case, Failure, Handle, Input, MeshFunctions, MeshStep, MetalSource, PassOutcome, Side,
+    TARGET_TEXEL,
 };
-use crate::fixture::{Fixture, Loaded, METAL_TEXT, RUNTIME_TEXT};
+use crate::fixture::{Fixture, Loaded};
 use crate::recording::ShaderRef;
-use crate::transcript::{
-    Aspect, ByteLayout, Digest, Element, Gaps, Node, Observed, Region, Sites, Value,
-};
+use crate::transcript::{Aspect, ByteLayout, Element, Gaps, Node, Observed, Sites, Value};
 
 /// The owned fixture every case of the family runs.
 const FIXTURE: &str = "mesh_draws";
@@ -343,6 +342,22 @@ const PAST_LIMITS: &str = "mesh-object-draws-past-limits";
 /// The fragment function every case's pipeline writes its attachments through.
 const FRAGMENT: &str = "mesh_draws_fragment";
 
+/// What every call of a mesh pass answered, at `site`: each by its place and the selector it
+/// makes, so a refusal of ours compares against Metal's answer at the call's own site.
+pub(super) fn answers(site: &str, steps: &[MeshStep], outcome: &PassOutcome) -> Node {
+    let mut calls = Node::branch(site, Vec::new());
+    for (at, (step, refused)) in steps.iter().zip(&outcome.refused).enumerate() {
+        calls = calls.with(Node::leaf(
+            format!("{at}-{}", step.call()),
+            Observed::value(match refused {
+                Some(failure) => failure.recorded(),
+                None => Value::ok(Value::Absent),
+            }),
+        ));
+    }
+    calls
+}
+
 impl MeshDraws {
     /// The fixture both sides read.
     fn fixture(&self) -> Fixture {
@@ -356,6 +371,8 @@ impl MeshDraws {
             mesh: self.mesh,
             fragment: FRAGMENT,
             attachments: ATTACHMENTS,
+            depth: false,
+            constants: None,
         }
     }
 
@@ -437,22 +454,9 @@ impl MeshDraws {
         });
 
         let outcome = side
-            .mesh_pass(&targets, &steps)
+            .mesh_pass(&targets, None, &steps)
             .map_err(|failure| stop(&format!("{at}/pass"), failure))?;
-        // Every call of the pass, by the selector it makes, so a refusal of ours compares against
-        // Metal's answer at the call's own site.
-        let mut calls = Node::branch("calls", Vec::new());
-        for (at, (step, refused)) in steps.iter().zip(&outcome.refused).enumerate() {
-            let name = format!("{at}-{}", step.call());
-            calls = calls.with(Node::leaf(
-                name,
-                Observed::value(match refused {
-                    Some(failure) => failure.recorded(),
-                    None => Value::ok(Value::Absent),
-                }),
-            ));
-        }
-        node = node.with(calls);
+        node = node.with(answers("calls", &steps, &outcome));
         if let Some((at, failure)) =
             steps
                 .iter()
@@ -516,24 +520,14 @@ impl MeshDraws {
 /// no bytes outside the texels, so comparing the gaps costs nothing and says so.
 fn attachment_layout() -> ByteLayout {
     let words_per_row = SIDE * TARGET_TEXEL / 4;
-    ByteLayout {
-        region: Region::Texture {
-            level: 0,
-            slice: 0,
-            aspect: Aspect::Color,
-            sample: 0,
-            origin: [0, 0, 0],
-            size: [SIDE, SIDE, 1],
-        },
-        element: Element::U32,
-        row_offset: 0,
-        row_elements: words_per_row,
-        row_pitch: SIDE * TARGET_TEXEL,
-        rows: SIDE,
-        image_pitch: SIDE * SIDE * TARGET_TEXEL,
-        images: 1,
-        gaps: Gaps::Compared,
-    }
+    ByteLayout::image(
+        Aspect::Color,
+        [SIDE, SIDE],
+        Element::U32,
+        words_per_row,
+        SIDE * TARGET_TEXEL,
+        Gaps::Compared,
+    )
 }
 
 /// The texels any attachment wrote a non-zero word into: the probe's `drawn=`, which is what a
@@ -563,16 +557,7 @@ impl Case for MeshDraws {
 
     fn shaders(&self) -> Result<Vec<ShaderRef>, String> {
         let fixture = self.fixture();
-        [RUNTIME_TEXT, METAL_TEXT]
-            .into_iter()
-            .map(|extension| {
-                Ok(ShaderRef {
-                    fixture: format!("{FIXTURE}{extension}"),
-                    entry: self.mesh.to_owned(),
-                    source_sha256: crate::sha256_hex(fixture.text(extension)?.as_bytes()),
-                })
-            })
-            .collect()
+        fixture.shaders(&[self.mesh])
     }
 
     fn inputs(&self) -> Result<Vec<Input>, String> {
@@ -597,22 +582,16 @@ impl Case for MeshDraws {
         functions.extend(self.mesh.as_bytes());
         functions.push(b',');
         functions.extend(FRAGMENT.as_bytes());
-        Ok(vec![
-            Input {
-                name: "air".to_owned(),
-                digest: Digest::sha256(fixture.text(RUNTIME_TEXT)?.as_bytes()),
-            },
-            Input {
-                name: "air-typed".to_owned(),
-                digest: Digest::sha256(fixture.text(METAL_TEXT)?.as_bytes()),
-            },
+        let mut inputs = fixture.inputs()?;
+        inputs.extend([
             Input::bytes("functions", &functions),
             Input::bytes(
                 "render-targets",
                 format!("{ATTACHMENTS}x RGBA32Uint {SIDE}x{SIDE} cleared to zero").as_bytes(),
             ),
             Input::bytes("rows", &rows),
-        ])
+        ]);
+        Ok(inputs)
     }
 
     fn run(&self, side: &mut dyn Side, sites: &mut Sites) -> Result<(), Abort> {

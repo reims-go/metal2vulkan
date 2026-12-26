@@ -15,8 +15,6 @@
 //!   (`LoweringInputs::word_bound_buffers`) keeps its device address, held to 4: a view's `uvec4`
 //!   units take the bind offset to be a multiple of the argument's alignment.
 //! - lavapipe, whose `maxStorageBufferRange` is below 2 GiB, answers the query otherwise.
-//!
-//! `llvm-as` assembles the fixture; without it the tests skip visibly.
 
 use std::collections::BTreeSet;
 
@@ -24,30 +22,15 @@ use super::engine_word_phases::{bound_identity_profiles, device_alignments};
 use crate::device::requirements::VkFeature;
 use crate::lower::select::LowerInputs;
 use crate::pipeline::facts::RuntimeFact;
-use crate::pipeline::sym::{PushField, ResourceKind, SlotClass, SlotRef, Stage};
+use crate::pipeline::sym::{PushField, ResourceKind};
 use crate::pipeline::testing::{
-    compile_with, engine_dir, link_and_validate, llvm_assemble, AssembleError,
+    buffer_ref, compile_with, engine_dir, link_and_validate, llvm_assemble,
 };
 use crate::vk;
 use metal2vulkan_devtools::vector_word_phases::{FIXTURE, VEC16, WORDS};
 
-fn bitcode() -> Option<Vec<u8>> {
-    match llvm_assemble(&engine_dir().join(format!("{FIXTURE}.ll"))) {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(e) => panic!("{FIXTURE}: {e:?}"),
-    }
-}
-
-fn slot(index: u32) -> SlotRef {
-    SlotRef {
-        stage: Stage::Kernel,
-        class: SlotClass::Buffer,
-        index,
-    }
+fn bitcode() -> Vec<u8> {
+    llvm_assemble(&engine_dir().join(format!("{FIXTURE}.ll")))
 }
 
 /// The committed identity profiles that bind a kernel's buffers, by stem; lavapipe's is not one.
@@ -72,9 +55,7 @@ fn bound_profiles() -> Vec<(String, crate::device::profile::DeviceProfile)> {
 
 #[test]
 fn a_kernel_reaches_its_buffers_through_set_0_views_at_their_bind_offsets() {
-    let Some(bc) = bitcode() else {
-        return;
-    };
+    let bc = bitcode();
     for (stem, p) in &bound_profiles() {
         for (name, align) in [(WORDS, 4), (VEC16, 16)] {
             let what = format!("{name} on {stem}");
@@ -98,7 +79,7 @@ fn a_kernel_reaches_its_buffers_through_set_0_views_at_their_bind_offsets() {
                 (a.interface.push.fields.iter()).map(|f| f.field).collect();
             for index in [0, 1] {
                 assert!(
-                    fields.contains(&PushField::SlotBindOffset(slot(index))),
+                    fields.contains(&PushField::SlotBindOffset(buffer_ref(index))),
                     "{what}: {fields:?}"
                 );
             }
@@ -132,11 +113,9 @@ fn a_kernel_reaches_its_buffers_through_set_0_views_at_their_bind_offsets() {
 
 #[test]
 fn a_word_bound_slot_keeps_its_device_address() {
-    let Some(bc) = bitcode() else {
-        return;
-    };
+    let bc = bitcode();
     let mut inputs = LowerInputs::new();
-    inputs.word_bound_buffers = [slot(0), slot(1)].into();
+    inputs.word_bound_buffers = [buffer_ref(0), buffer_ref(1)].into();
     for (stem, p) in &bound_profiles() {
         let what = format!("{VEC16} word-bound on {stem}");
         let a = compile_with(&bc, VEC16, p, &inputs).unwrap_or_else(|e| panic!("{what}: {e}"));

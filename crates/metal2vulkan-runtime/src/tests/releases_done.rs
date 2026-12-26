@@ -1,35 +1,30 @@
 //! [`Gauges::releases_waiting`](crate::Gauges::releases_waiting) counts a release until it is
 //! done, under a device cfg on every device of the cfg's kind: an object the reaper thread is
 //! given counts until the reaper has freed it, and a host import given back counts until the
-//! block-maker thread has freed it and run its release. Each thread is held while the test reads:
-//! the reaper in its look at the pipeline cache, the block-maker parked before its first work. So
+//! block-maker thread has freed it and run its release; and a texture's image that an upload holds
+//! past the texture's release counts until the upload retired and the image is freed. Each thread is
+//! held while the test reads: the reaper at a job of the test's, the block-maker parked
+//! before its first work, the completion side with its rounds held. So
 //! a read of no release waiting with no command buffer live, which the harness's churn rows and
 //! the replay player's settled reads take for every release done, comes after the frees.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
+    use crate::device::Core;
     use crate::memory::MakerTest;
+    use crate::reaper::Job;
     use crate::tests::command::on_device::{within, Release as Unpark};
     use crate::tests::devices_of_the_cfgs_kind;
     use crate::tests::import::on_device::{free, host_memory, releasing};
+    use crate::tests::skips::skipped;
     use crate::{
         Device, DeviceOptions, IndexClass, PixelFormat, StorageMode, TextureDescriptor, TextureType,
     };
     use std::sync::atomic::Ordering;
-    use std::sync::{Arc, Barrier};
-
-    /// The reaper held in its look at the pipeline cache until this drops, so a failed assertion
-    /// lets it go on and the device's teardown does not wait for it.
-    struct LookHeld<'a>(&'a crate::cache::Hold);
-
-    impl Drop for LookHeld<'_> {
-        fn drop(&mut self) {
-            self.0.release();
-        }
-    }
+    use std::sync::{mpsc, Arc, Barrier};
 
     /// A texture view dropped with nothing in flight and no release waiting goes to the reaper
-    /// thread at once. Held in its look at the pipeline cache, the reaper has not freed it: the
+    /// thread at once. Held at a job of the test's, the reaper has not freed it: the
     /// textures gauge still counts the view, and its release counts as waiting. Let go, the
     /// reaper frees it, and the view and its release leave the gauges together.
     #[test]
@@ -67,12 +62,11 @@ mod on_device {
                 let gauges = counters.gauges();
                 gauges.command_buffers == 0 && gauges.releases_waiting == 0
             });
-            let caches = &device.core().caches;
-            caches.look_hold.hold();
-            let held = LookHeld(&caches.look_hold);
-            // A creation's end has the reaper look at the cache once creation is quiet.
-            drop(crate::cache::creation(device.core()));
-            within("the reaper's look", || caches.look_hold.waiting());
+            // The reaper holds at this job until `held` drops, at the test's word or in its panic.
+            let (held, parked) = mpsc::channel::<()>();
+            (device.core().reaper).give(Job::Teardown(Box::new(move |_: &Arc<Core>| {
+                let _ = parked.recv();
+            })));
             let before = counters.gauges();
             drop(view);
             let after = counters.gauges();
@@ -91,6 +85,57 @@ mod on_device {
                 "releases_done: {name}: a view queued for the reaper counted as waiting until freed"
             );
             drop((texture, queue, device));
+        }
+    }
+
+    /// A texture released while the upload of its move home, complete on the GPU, still holds its
+    /// image: no round runs (`Done::hold_rounds`), so none has retired the upload, so the image
+    /// lives and the textures gauge counts it, and with no command buffer live and the reaper
+    /// through every job given it, its release counts as waiting. Let go, a round retires the
+    /// upload, and the image and its release leave the gauges together.
+    #[test]
+    fn every_device_counts_an_image_its_upload_still_holds_as_a_release_waiting() {
+        let instance = crate::tests::validation::instance(&[]);
+        let devices = devices_of_the_cfgs_kind(&instance);
+        assert!(!devices.is_empty(), "no device of this cfg's kind");
+        for (name, physical) in &devices {
+            let device = (Device::new(physical, DeviceOptions::default()))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let (core, counters) = (device.core(), device.counters());
+            let _grant = (device.grant_indices(IndexClass::Texture, 1, 1))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let rounds = core.done.hold_rounds();
+            let mut d =
+                TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA8Unorm, 64, 64);
+            d.storage_mode = StorageMode::Private;
+            let texture =
+                (device.new_texture(&d, Some(1))).unwrap_or_else(|error| panic!("{name}: {error}"));
+            // The upload completes on the GPU; only the completion thread retires it.
+            let value = core.work.flush();
+            (core.done.wait(core, value)).expect("the upload");
+            within("the reaper", || core.reaper.idle());
+            let before = counters.gauges();
+            drop(texture);
+            within("the reaper", || core.reaper.idle());
+            let after = counters.gauges();
+            assert_eq!(
+                (after.command_buffers, after.textures),
+                (0, before.textures),
+                "{name}: the upload holds the image (command buffers, textures)"
+            );
+            assert_eq!(
+                after.releases_waiting,
+                before.releases_waiting + 1,
+                "{name}: the release of an image its upload holds"
+            );
+            drop(rounds);
+            within("the image's free", || {
+                let gauges = counters.gauges();
+                gauges.textures + 1 == before.textures
+                    && gauges.releases_waiting == before.releases_waiting
+            });
+            println!("releases_done: {name}: an image its upload held counted as waiting");
+            drop(device);
         }
     }
 
@@ -118,7 +163,7 @@ mod on_device {
             let mut unpark = Unpark::of(&park);
             let Some(&(_, alignment)) = device.core().imports.host.as_ref() else {
                 unpark.now();
-                println!("releases_done: {name}: imports no host memory");
+                skipped(name, "imports no host memory");
                 continue;
             };
             let len = (64u64 << 10).next_multiple_of(alignment);

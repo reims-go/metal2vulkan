@@ -55,11 +55,11 @@ use crate::render::{
     ColorState, PassColor, Plane, ReadAt, RenderPass, RenderPipelineSpec, RenderStep, RenderWork,
     TargetSpec,
 };
-use crate::transcript::{Aspect, ByteLayout, Element, Gaps, Node, Observed, Region, Sites, Value};
+use crate::transcript::{Aspect, ByteLayout, Element, Gaps, Node, Observed, Sites, Value};
 use metal2vulkan::metal::{ColorWriteMask, PixelFormat};
 
 use super::extended_range_targets::{
-    fixture, fixture_inputs, float_bytes, not_read, program, shape, Format, FORMATS, HEIGHT, WIDTH,
+    fixture, fixture_inputs, float_bytes, program, shape, Format, FORMATS, HEIGHT, WIDTH,
 };
 use super::padded_blends::PADDED;
 
@@ -298,25 +298,15 @@ fn codes(format: &Format) -> Vec<u8> {
 /// The layout of color 1's texels as the case reads them back: `RGBA32Float`, packed rows.
 fn read_layout() -> ByteLayout {
     let pitch = WIDTH * READ_BYTES;
-    ByteLayout {
-        region: Region::Texture {
-            level: 0,
-            slice: 0,
-            aspect: Aspect::Color,
-            sample: 0,
-            origin: [0, 0, 0],
-            size: [WIDTH, HEIGHT, 1],
-        },
-        element: Element::F32,
-        row_offset: 0,
-        row_elements: WIDTH * 4,
-        row_pitch: pitch,
-        rows: HEIGHT,
-        image_pitch: pitch * HEIGHT,
-        images: 1,
-        // The rows are packed, so the sites cover every byte and there is no gap.
-        gaps: Gaps::Ignored,
-    }
+    // The rows are packed, so the sites cover every byte and there is no gap.
+    ByteLayout::image(
+        Aspect::Color,
+        [WIDTH, HEIGHT],
+        Element::F32,
+        WIDTH * 4,
+        pitch,
+        Gaps::Ignored,
+    )
 }
 
 impl ExtendedRangeFetch {
@@ -411,16 +401,16 @@ impl Case for ExtendedRangeFetch {
         // itself nowhere), and decodes the code the image holds where Metal's tile holds the
         // `half` a clear or a draw left (`extended-range-fetch`). The values a clear or a draw
         // leaves differ, which the ledger records per venue; a loaded code reads exactly.
-        if !self.decoded() {
-            return Vec::new();
+        // A linear padded plane's texture states its filter's note.
+        let mut named = Vec::from_iter(crate::replay::padded_plane_notice(self.format.format));
+        if self.decoded() {
+            let kinds = [
+                Degradation::UnorderedFetchWithinDraw,
+                Degradation::ExtendedRangeFetch,
+            ];
+            named.extend(kinds.map(|kind| crate::replay::notice_allowance(kind.code())));
         }
-        [
-            Degradation::UnorderedFetchWithinDraw,
-            Degradation::ExtendedRangeFetch,
-        ]
-        .into_iter()
-        .map(|kind| crate::replay::notice_allowance(kind.code()))
-        .collect()
+        named
     }
 
     fn shaders(&self) -> Result<Vec<ShaderRef>, String> {
@@ -467,10 +457,7 @@ impl Case for ExtendedRangeFetch {
 
     fn run(&self, side: &mut dyn Side, sites: &mut Sites) -> Result<(), Abort> {
         let (name, vertex, fill) = self.fixture();
-        let loaded = fixture(name, vertex)
-            .loaded()
-            .map_err(|why| not_read("library", why))?;
-        let library = made(sites, "library", side.library(&loaded.source()))?;
+        let library = fixture(name, vertex).library(side, sites, "library")?;
         let read_colors = self.read_colors();
         let reader = made(
             sites,

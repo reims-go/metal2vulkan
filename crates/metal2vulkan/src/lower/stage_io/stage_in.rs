@@ -1,8 +1,8 @@
 //! Kernel `[[stage_in]]`: each attribute a kernel reads is fetched once at entry, as a pulled
 //! vertex attribute is (`super::fetch`), from the buffer its compute pipeline's stage-input
 //! descriptor (`LoweringInputs::stage_input`) names in the kernel's buffer argument table, and the
-//! stage-in region's `[[grid_origin]]` and `[[grid_size]]` are read from the region the binder
-//! writes (`PushField::StageInRegion`).
+//! stage-in region's `[[grid_origin]]` and `[[grid_size]]` are read from the region at the
+//! address the consumer pushes (`PushField::StageInRegionAddress`).
 //!
 //! **The element** of a layout's step, from Metal's definitions and what an M4 and an M3 Max read
 //! past them:
@@ -33,7 +33,7 @@
 //! the buffer with: Metal reads a bound stride only for a layout of
 //! `MTLBufferLayoutStrideDynamic` (an M4 read a fixed 16 under a bound 8).
 //! Such a layout (`StageInputLayoutDescriptor::stride` `None`) reads the bound one from
-//! `PushField::StageInStride`, which the binder writes, as 0 for a buffer bound without one; an
+//! `PushField::StageInStride`, which the consumer writes, as 0 for a buffer bound without one; an
 //! element whose bytes lie past the first `2^32` bytes from the bind offset reads zero
 //! (`fetch::within_reach`), which is what `MTLAttributeStrideStatic`'s `2^32 - 1` gives every
 //! element past the first.
@@ -50,27 +50,49 @@
 
 use crate::air::abi::{AbiInt, ParamBinding, Slot};
 use crate::error::{DescriptorError, Error, RuntimeInput, StageIoCause};
-use crate::lower::arith::Form;
+use crate::lower::arith::{ops, Form};
 use crate::lower::dispatch::Projection;
 use crate::lower::emit::EmitCx;
 use crate::lower::select::SelectCx;
 use crate::metal::{AttributeFormat, IndexType, StepFunction, VertexFormat};
-use crate::pipeline::facts::RuntimeFact;
 use crate::pipeline::stage_io::{StageInFetch, StageInInput};
 use crate::pipeline::sym::{PushField, Stage};
 use crate::spirv::builder::FunctionBuilder;
 use crate::spirv::error::BResult;
 use crate::spirv::ids::Value as SValue;
+use crate::spirv::ir::{BinOp, MemAccess, Type};
 
 use super::fetch::{self, IndexRead, PulledRead, Step, Stride};
 use super::plan::{io_form, io_type, param_ty};
 use super::{refuse, PlannedParam, Source};
 
-/// Record that the kernel reads the stage-in region, which the binder writes into
-/// `PushField::StageInRegion`.
+/// Record that the kernel reads the stage-in region, whose address the consumer pushes
+/// (`PushField::StageInRegionAddress`).
 fn read_region(cx: &mut SelectCx<'_>) {
-    cx.push.insert(PushField::StageInRegion);
-    cx.families.stage_io.region = true;
+    cx.push.insert(PushField::StageInRegionAddress);
+}
+
+/// Word `at` of the stage-in region: 0 to 2 its origin `xyz`, 3 to 5 its size `xyz`.
+pub(super) fn region_word(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    at: u32,
+) -> BResult<SValue> {
+    let address = cx.push_field(fb, PushField::StageInRegionAddress)?;
+    let address = match at {
+        0 => address,
+        at => {
+            let offset = fb.u64_value(4 * u64::from(at))?;
+            fb.binary(BinOp::IAdd, address, offset)?
+        }
+    };
+    let word = fb.uint_ty(32)?;
+    let place = fb.device_place(address, word)?;
+    let access = MemAccess {
+        aligned: Some(4),
+        ..MemAccess::default()
+    };
+    fb.load(place, access)
 }
 
 /// Plan the used kernel `[[stage_in]]` parameter `b` of attribute location `location`.
@@ -123,10 +145,11 @@ fn select(
     // The class crossing a stage-input attribute takes is a pulled vertex attribute's
     // (`fetch::class_match`): an unnormalized 8- or 16-bit integer format into a float attribute,
     // which `fetch::decode` converts, and which Metal's stage-in fetch answers the same bits for as
-    // its fixed-function vertex fetch. The crossings that function refuses are a *vertex*
-    // descriptor's refusals, which a compute layout's are not measured to be, so they stay
-    // `NotImplemented` here rather than becoming an invalid descriptor.
-    if fetch::class_match(encoding, form.is_float(), attribute).is_err() {
+    // its fixed-function vertex fetch. A vertex descriptor's other rules are not a compute
+    // layout's: the cast of a 32-bit integer format to a float is `MTLVertexAttributeDescriptor`'s
+    // alone, and a float-class format in an integer attribute stays `NotImplemented` here.
+    let wide = matches!(encoding, fetch::Encoding::Int { bits: 32, .. }) && form.is_float();
+    if wide || fetch::class_match(encoding, form.is_float(), attribute).is_err() {
         return Err(refuse(StageIoCause::AttributeClass));
     }
     fetch::decode_notes(cx, encoding, form);
@@ -207,16 +230,13 @@ fn select(
         true,
     );
     // A fixed stride is the descriptor's, whatever the bind's; a dynamic layout's is the one the
-    // encoder binds the buffer with, which the binder pushes. A constant step's is `Some(0)`
+    // encoder binds the buffer with, which the consumer pushes. A constant step's is `Some(0)`
     // (`StageInFetch::of`): it reads none.
     let stride = match f.stride {
         Some(s) => Stride::Static(s),
         None => {
             let field = PushField::StageInStride(f.buffer_index);
             cx.push.insert(field);
-            cx.facts.insert(RuntimeFact::StageInStride {
-                layout: f.buffer_index,
-            });
             Stride::Push(field)
         }
     };
@@ -258,24 +278,33 @@ pub(super) fn region_param(
     read_region(cx);
     cx.families.stage_io.params.push(PlannedParam {
         param: b.param,
-        source: Source::StageInRegion { size, projection },
+        source: Source::StageInRegion {
+            size,
+            projection,
+            form: io_form(cx, ty)?,
+        },
     });
     Ok(())
 }
 
-/// The stage-in region's origin (`size` false) or size (`size` true) projected by `projection`,
-/// read at the use.
+/// The stage-in region's origin (`size` false) or size (`size` true) projected by `projection`, a
+/// parameter of `form` narrower than its 32-bit words their low bits, read at the use.
 pub(super) fn region_value(
     cx: &mut EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,
     size: bool,
-    projection: Projection,
+    (projection, form): (Projection, Form),
 ) -> BResult<SValue> {
-    let region = cx.push_field(fb, PushField::StageInRegion)?;
-    let v = fb.composite_extract(region, &[u32::from(size)])?;
-    let xyz = fb.vector_shuffle(v, v, &[0, 1, 2])?;
+    let first = 3 * u32::from(size);
+    let mut words = Vec::with_capacity(3);
+    for axis in 0..3 {
+        words.push(region_word(cx, fb, first + axis)?);
+    }
+    let elem = fb.uint_ty(32)?;
+    let uvec3 = fb.module().ty(Type::Vector { elem, len: 3 })?;
+    let xyz = fb.composite_construct(uvec3, &words)?;
     match crate::lower::dispatch::project(fb, xyz, projection)? {
-        Some(x) => Ok(x),
+        Some(x) => ops::mask(fb, form, x),
         None => Err(cx.fail("a stage-in region value without its projection")),
     }
 }

@@ -21,10 +21,9 @@
 //! texture is filtered bilinearly over taps `i` and `i + 1` whatever its format, with the same
 //! fraction.
 //!
-//! **Small levels and mirrored axes** (Apple M3 Max, macOS 26.7, the primary Metal reference; the
-//! probes probes, every lane of each run with and without Metal's validation layer,
-//! `r8Unorm`, `rgba8Unorm`, and `rgba16Float` on random texels at dyadic coordinates from 2.5
-//! periods below to 3.5 above):
+//! **Small levels and mirrored axes** (Apple M3 Max, macOS 26.7, the primary Metal reference; every
+//! lane of each run with and without Metal's validation layer, `r8Unorm`, `rgba8Unorm`, and
+//! `rgba16Float` on random texels at dyadic coordinates from 2.5 periods below to 3.5 above):
 //! - A 2D level below four texels on either axis (1x1 to 13x4, 15 sizes) is filtered by Metal's
 //!   linear filter under the sampler's address modes: its sample equals a linear sampler's with
 //!   the same modes on all 4,096 lanes of each run, under `clamp_to_edge`, `repeat`,
@@ -45,9 +44,15 @@
 //!   no texel 1: a power-of-two extent clamps as `clamp_to_edge` would, and any other wraps the
 //!   footprint's first tap into `[0, 2n)` and clamps the rest at the far edge. The translation
 //!   follows the primary.
-//! - A 1D texture, pixel coordinates (which Metal's front end admits only with clamping modes), a
-//!   constant offset on a mirrored axis, and a gather through a mirrored bicubic sampler are not
-//!   measured, and are refused (below).
+//! - A constant offset on a mirrored axis moves the linear filter's taps, reflected about the
+//!   mirrored position as without one, and nothing of the bicubic filter, whose axis reads texel 1
+//!   all the same; a 1D texture's sample is the linear filter's with mirrored taps in every format;
+//!   and a gather through a mirrored bicubic sampler is the linear sampler's (macOS 27.0.1,
+//!   `RGBA16Float` and `RGBA32Float`: every point of the conformance case
+//!   `bicubic-samples-mirrored-and-held` is this rule's). A 1D sample's own offset on a mirrored
+//!   axis is taken by the same rule, which no reading covers.
+//! - Pixel coordinates, which Metal's front end admits only with clamping modes, are refused
+//!   (below).
 //!
 //! **The arithmetic after the fetches** is the device's, in module routines every sample calls
 //! ([`routines`]): the Catmull-Rom weights computed in `f32` from the fraction, the sixteen taps
@@ -56,25 +61,28 @@
 //! clamps, and a `half` result the device's narrowing of the `f32` sum (`arith::narrow::round`).
 //! Metal's own datapath (its fixed-point weight table, exact integer sums rounded half up onto the
 //! format's grid, its float accumulators and its `half` rounding of a half format's sum) is not
-//! reproduced: the sample records `PrecisionNote::BicubicFilterArithmetic`. An 8-bit sRGB
-//! texture's taps are the device's decode of its codes through the slot's sRGB view
-//! (`metal::texel_format`'s sRGB rule, `PrecisionNote::SrgbTexelDecode`), which the filter sums.
+//! reproduced: the sample records `PrecisionNote::BicubicFilterArithmetic`. A tap of an 8-bit sRGB
+//! texture is the device's decoded texel, and one of an extended-range texture the value of its
+//! code ([`Texels::Coded`]), whose sum is clamped into the values the format's codes have.
 //!
 //! Everything else above is Metal's reading, except inferences:
 //! - The signed clamp's lower bound comes from the format's range (no reading went below `-1`).
 //! - The small-level and mirrored-axis rules of the formats our probes did not read
 //!   (all but `R8Unorm`, `RGBA8Unorm`, `RGBA16Float`, and `R32Float`) are their families'.
-//! - `RG8UnormSRGB`, never probed, takes its family's treatment. So do `RG8Unorm`, `RG8Snorm`,
-//!   `RG16Unorm`, `BGRA8Unorm`, and `A8Unorm`, which take the exact rule no case reads on them.
-//! - `Depth32Float` is filtered as the 32-bit float formats are, by family: no case reads a
-//!   bicubic sum of it.
+//! - `RG8Unorm`, `RG8Snorm`, `RG16Unorm`, `BGRA8Unorm`, and `A8Unorm` take their families'
+//!   treatment, which no case reads on them.
+//!
+//! A depth texture's sample is the first component of its format's filter: `Depth16Unorm` takes the
+//! 16-bit unorm sum clamped into `[0, 1]`, and `Depth32Float`, with a stencil or without, the
+//! bilinear one of the 32-bit float formats (macOS 27.0.1, the conformance case
+//! `bicubic-samples-of-depths`).
 //!
 //! **Refused** (`NotImplemented(SamplerBicubicFilter)`): `min_lod_clamp` (Apple's device compiler
 //! fails to build a pipeline that samples a bicubic sampler with it, so Metal gives no reference);
-//! `mirrored_repeat` on a 1D texture, with pixel coordinates, beside a constant offset on the
-//! mirrored axis, or in a gather (not measured); a dynamic texel offset, a depth comparison, an LOD query, a 3D or
-//! cube texture, a depth or integer texture, a heap texture (no slot specializes its format for a
-//! sample, and no reading covers a gather through a bicubic sampler on one), anisotropy above 1, and one sampler clamping to zero on one axis and to a
+//! `mirrored_repeat` with pixel coordinates (Metal's front end takes none); a dynamic texel offset, a depth comparison, an LOD query, a 3D or
+//! cube texture, an integer texture, a heap texture (a sample's treatment is its slot's push
+//! field, computed from the bound format, and no reading covers a gather through a bicubic sampler
+//! on one), anisotropy above 1, and one sampler clamping to zero on one axis and to a
 //! non-transparent-black border on another: none is measured. A gather through a bicubic sampler
 //! on a texture slot is an ordinary gather (measured), through the immutable sampler
 //! [`constexpr_desc`] makes.
@@ -85,20 +93,22 @@ use crate::air::abi::{AddressMode, BorderColor, Filter, SamplerState};
 use crate::air::intrinsics::ImageDim;
 use crate::error::{Error, Feature, Unsupported};
 use crate::lower::emit::EmitCx;
+use crate::lower::texture::extended_unorm::{self, decoded, Lanes, Source, Word};
+use crate::lower::texture::planes::{self, Flag};
 use crate::lower::texture::TexelConv;
 use crate::metal::bicubic::BicubicTexels;
 use crate::metal::sampler::SamplerWord;
 use crate::metal::{SamplerAddressMode, SamplerBorderColor};
-use crate::pipeline::sym::{PushField, SamplerRef};
+use crate::pipeline::sym::PushField;
 use crate::spirv::builder::ops::arith::RemainderSign;
 use crate::spirv::builder::FunctionBuilder;
 use crate::spirv::error::{BResult, BuildError, OperandRule};
 use crate::spirv::ids::{ConstId, TypeId, Value as SValue};
 use crate::spirv::ir::{
-    BinOp, ConstBits, Constant, ConvOp, GlslOp, ImageOperands, ImageQuery, Type as SType, UnOp,
+    BinOp, Constant, ConvOp, GlslOp, ImageOperands, ImageQuery, Type as SType, UnOp,
 };
 
-use super::{CombinedImage, Sampling};
+use super::{CombinedImage, SampleOp, Sampling};
 
 pub mod routines;
 
@@ -136,6 +146,9 @@ pub struct Bicubic {
     pub pixel: bool,
     /// The constant texel offset Metal applies, per plane axis.
     pub offset: Option<Vec<i32>>,
+    /// The slot may hold a texture as its planes (`LoweringInputs::two_plane_slots`), whose taps
+    /// are read of both (`super::planes::filtered`).
+    pub planes: bool,
 }
 
 impl Bicubic {
@@ -174,7 +187,17 @@ impl Bicubic {
             * super::position::OFFSET_RULE_WORDS;
         base + position + mirrored * PINNED_WORDS + offset
     }
+
+    /// The census words each tap's decode of an extended-range texture's codes and the sum's clamp
+    /// add, in a function whose slot may hold one ([`Texels::Coded`]).
+    pub(super) fn coded_words(&self) -> u32 {
+        let taps = self.span().len().pow(self.address.len() as u32) as u32;
+        taps * extended_unorm::ARM_WORDS + CLAMP_WORDS
+    }
 }
+
+/// The census words of an extended-range texture's clamp of the sum ([`extended_clamped`]).
+const CLAMP_WORDS: u32 = 192;
 
 /// The census words of a 2D sample's small-level path ([`Bicubic::words`]): the level's test, the
 /// four inner taps' fetches, the merged fractions, the linear routines' calls, and the selects.
@@ -184,24 +207,18 @@ const SMALL_WORDS: u32 = 256;
 /// the level's tests and the selects of the fraction and the four taps.
 const PINNED_WORDS: u32 = 96;
 
-/// The decoded state of sampler `r` when it is a constexpr sampler with Metal's bicubic filter.
-pub(super) fn state(r: SamplerRef) -> Result<Option<SamplerState>, Error> {
-    let SamplerRef::Constexpr(words) = r else {
-        return Ok(None);
-    };
-    let s = super::state_of(words)?;
-    Ok((s.min_filter == Filter::Bicubic || s.mag_filter == Filter::Bicubic).then_some(s))
+/// Whether a constexpr sampler's state has Metal's bicubic filter.
+pub(super) fn filters(s: &SamplerState) -> bool {
+    s.min_filter == Filter::Bicubic || s.mag_filter == Filter::Bicubic
 }
 
 /// The checks every operation through bicubic sampler `s` passes, on a texture of dimension
-/// `dim` (`depth`, `integer`: its kind; `heap`: an argument-buffer texture), the operation a
-/// filtered sample where `sample` (not a gather or an LOD query): what the module docs refuse of
-/// the sampler, the texture, and the operation.
+/// `dim` (`depth`, `integer`: its kind; `heap`: an argument-buffer texture): what the module docs
+/// refuse of the sampler and the texture.
 pub(super) fn check(
     s: &SamplerState,
     dim: ImageDim,
     (depth, integer, heap): (bool, bool, bool),
-    sample: bool,
 ) -> Result<(), Error> {
     let axes = match dim {
         ImageDim::D1 => 1,
@@ -217,25 +234,9 @@ pub(super) fn check(
         return Err(refuse());
     }
     let modes = plane_modes(s, axes);
-    // A mirrored axis is measured for a 2D texture's sample at normalized coordinates (module
-    // docs).
+    // A mirrored axis is measured at normalized coordinates alone (module docs).
     let pixel = s.coordinates == crate::air::abi::Coordinates::Pixel;
-    if modes.contains(&AddressMode::MirroredRepeat) && (axes == 1 || pixel || !sample) {
-        return Err(refuse());
-    }
-    Ok(())
-}
-
-/// The check a bicubic sample with constant texel offset `offset` passes beyond [`check`]'s:
-/// no offset on a mirrored axis, whose footprint with an offset Metal was not measured on.
-fn check_offset(s: &SamplerState, offset: Option<&[i32]>) -> Result<(), Error> {
-    let modes = [s.address_s, s.address_t];
-    let shifted = offset
-        .unwrap_or(&[])
-        .iter()
-        .zip(modes)
-        .any(|(o, m)| *o != 0 && m == AddressMode::MirroredRepeat);
-    if shifted {
+    if pixel && modes.contains(&AddressMode::MirroredRepeat) {
         return Err(refuse());
     }
     Ok(())
@@ -265,13 +266,13 @@ pub(super) fn plan(
             AddressMode::MirroredRepeat => Ok(TapAddress::Mirror),
         })
         .collect::<Result<Vec<_>, Error>>()?;
-    check_offset(s, offset.as_deref())?;
     Ok(Bicubic {
         texture,
         address,
         border: s.border_color,
         pixel: s.coordinates == crate::air::abi::Coordinates::Pixel,
         offset,
+        planes: false,
     })
 }
 
@@ -286,15 +287,12 @@ pub(super) struct Tys {
 impl Tys {
     pub(super) fn new(fb: &mut FunctionBuilder<'_>) -> BResult<Tys> {
         let m = fb.module();
-        let f32_ = m.ty(SType::Float { width: 32 })?;
+        let f32_ = m.f32_ty()?;
         let i32_ = m.ty(SType::Int {
             width: 32,
             signed: true,
         })?;
-        let u32_ = m.ty(SType::Int {
-            width: 32,
-            signed: false,
-        })?;
+        let u32_ = m.uint_ty(32)?;
         // Declared here, so the module keeps the order of its type declarations.
         m.ty(SType::Bool)?;
         let vec4 = m.ty(SType::Vector { elem: f32_, len: 4 })?;
@@ -307,25 +305,12 @@ impl Tys {
     }
 }
 
-pub(super) fn scalar(fb: &mut FunctionBuilder<'_>, ty: TypeId, bits: u64) -> BResult<ConstId> {
-    fb.module().constant(Constant::Scalar {
-        ty,
-        bits: ConstBits(bits),
-    })
-}
-
 pub(super) fn value(fb: &mut FunctionBuilder<'_>, c: ConstId) -> BResult<SValue> {
     fb.module().const_value(c)
 }
 
-fn f32_value(fb: &mut FunctionBuilder<'_>, t: &Tys, x: f32) -> BResult<SValue> {
-    let c = scalar(fb, t.f32_, u64::from(x.to_bits()))?;
-    value(fb, c)
-}
-
 pub(super) fn i32_value(fb: &mut FunctionBuilder<'_>, t: &Tys, x: i32) -> BResult<SValue> {
-    let c = scalar(fb, t.i32_, u64::from(x as u32))?;
-    value(fb, c)
+    fb.scalar_value(t.i32_, u64::from(x as u32))
 }
 
 /// A texture slot's format bits as an emulation reads them: the slot's pushed field
@@ -342,10 +327,8 @@ impl Bits {
 
     /// Whether any bit of `bit` is set: `0 < (bits & bit)`, tested in the function.
     pub(super) fn test(self, fb: &mut FunctionBuilder<'_>, t: &Tys, bit: u32) -> BResult<SValue> {
-        let mask = scalar(fb, t.u32_, u64::from(bit))?;
-        let mask = value(fb, mask)?;
-        let zero = scalar(fb, t.u32_, 0)?;
-        let zero = value(fb, zero)?;
+        let mask = fb.scalar_value(t.u32_, u64::from(bit))?;
+        let zero = fb.scalar_value(t.u32_, 0)?;
         let and = fb.binary(BinOp::BitwiseAnd, self.0, mask)?;
         fb.binary(BinOp::ULessThan, zero, and)
     }
@@ -412,7 +395,7 @@ fn axis(
     let (base, k) = match from {
         TapBase::Quantized => quantize(fb, t, x, offset)?,
         TapBase::Floor => {
-            let zero = scalar(fb, t.u32_, 0)?;
+            let zero = fb.module().scalar_const(t.u32_, 0)?;
             (floor_index(fb, t, x, offset)?, value(fb, zero)?)
         }
     };
@@ -442,25 +425,41 @@ fn placed_offset(
             ..
         } => None,
         AxisAddress::Mode { .. } => return Ok(v),
-        AxisAddress::Word { mode, .. } => {
-            let repeat = scalar(fb, t.u32_, u64::from(SamplerAddressMode::Repeat.as_raw()))?;
-            let repeat = value(fb, repeat)?;
-            let mirror = scalar(fb, t.u32_, MIRROR_REPEAT)?;
-            let mirror = value(fb, mirror)?;
-            let mirror_clamp = scalar(fb, t.u32_, MIRROR_CLAMP_TO_EDGE)?;
-            let mirror_clamp = value(fb, mirror_clamp)?;
-            let repeats = fb.binary(BinOp::IEqual, mode, repeat)?;
-            let mirrors = fb.binary(BinOp::IEqual, mode, mirror)?;
-            let clamps_once = fb.binary(BinOp::IEqual, mode, mirror_clamp)?;
-            let wraps = fb.binary(BinOp::LogicalOr, repeats, mirrors)?;
-            Some(fb.binary(BinOp::LogicalOr, wraps, clamps_once)?)
-        }
+        AxisAddress::Word { mode, .. } => Some(word_wraps(fb, t, mode)?),
     };
     let dropped = super::position::offset_dropped(fb, n, base)?;
     let dropped = match wraps {
         Some(w) => fb.binary(BinOp::LogicalAnd, w, dropped)?,
         None => dropped,
     };
+    let zero = i32_value(fb, t, 0)?;
+    fb.select(dropped, zero, v)
+}
+
+/// Whether an axis of address mode `mode` (a `u32`, `MTLSamplerAddressMode`'s value) repeats or
+/// mirrors, once or again, so its sizes may drop an offset (a `bool`).
+fn word_wraps(fb: &mut FunctionBuilder<'_>, t: &Tys, mode: SValue) -> BResult<SValue> {
+    let repeat = fb.scalar_value(t.u32_, u64::from(SamplerAddressMode::Repeat.as_raw()))?;
+    let mirror = fb.scalar_value(t.u32_, MIRROR_REPEAT)?;
+    let mirror_clamp = fb.scalar_value(t.u32_, MIRROR_CLAMP_TO_EDGE)?;
+    let repeats = fb.binary(BinOp::IEqual, mode, repeat)?;
+    let mirrors = fb.binary(BinOp::IEqual, mode, mirror)?;
+    let clamps_once = fb.binary(BinOp::IEqual, mode, mirror_clamp)?;
+    let wraps = fb.binary(BinOp::LogicalOr, repeats, mirrors)?;
+    fb.binary(BinOp::LogicalOr, wraps, clamps_once)
+}
+
+/// The texel offset `v` (an `int`) as Metal places it ([`placed_offset`]) on an axis of address
+/// mode `mode`, level size `n` and base-level size `base` (`u32`s).
+pub(super) fn word_placed_offset(
+    fb: &mut FunctionBuilder<'_>,
+    t: &Tys,
+    v: SValue,
+    (mode, n, base): (SValue, SValue, SValue),
+) -> BResult<SValue> {
+    let wraps = word_wraps(fb, t, mode)?;
+    let dropped = super::position::offset_dropped(fb, n, Some(base))?;
+    let dropped = fb.binary(BinOp::LogicalAnd, wraps, dropped)?;
     let zero = i32_value(fb, t, 0)?;
     fb.select(dropped, zero, v)
 }
@@ -475,8 +474,8 @@ pub(super) fn floor_index(
     offset: Option<SValue>,
 ) -> BResult<SValue> {
     let fl = fb.glsl(GlslOp::Floor, &[x])?;
-    let lo = f32_value(fb, t, -2_147_483_520.0)?;
-    let hi = f32_value(fb, t, 2_147_483_520.0)?;
+    let lo = fb.f32_value(-2_147_483_520.0)?;
+    let hi = fb.f32_value(2_147_483_520.0)?;
     let fl = fb.glsl(GlslOp::NClamp, &[fl, lo, hi])?;
     let mut i = fb.convert(ConvOp::ConvertFToS, fl, t.i32_)?;
     if let Some(o) = offset {
@@ -494,15 +493,15 @@ pub(super) fn quantize(
     x: SValue,
     offset: Option<SValue>,
 ) -> BResult<(SValue, SValue)> {
-    let k256 = f32_value(fb, t, 256.0)?;
+    let k256 = fb.f32_value(256.0)?;
     let y = fb.binary_no_contraction(BinOp::FMul, x, k256)?;
     let fl = fb.glsl(GlslOp::Floor, &[y])?;
     let r = fb.binary_no_contraction(BinOp::FSub, y, fl)?;
-    let half = f32_value(fb, t, 0.5)?;
+    let half = fb.f32_value(0.5)?;
     let up = fb.binary(BinOp::FOrdGreaterThanEqual, r, half)?;
     // `2^31 - 128`, the largest `f32` below `2^31`.
-    let lo = f32_value(fb, t, -2_147_483_520.0)?;
-    let hi = f32_value(fb, t, 2_147_483_520.0)?;
+    let lo = fb.f32_value(-2_147_483_520.0)?;
+    let hi = fb.f32_value(2_147_483_520.0)?;
     let over = fb.binary(BinOp::FOrdGreaterThan, fl, hi)?;
     let fl = fb.glsl(GlslOp::NClamp, &[fl, lo, hi])?;
     let fl = fb.convert(ConvOp::ConvertFToS, fl, t.i32_)?;
@@ -588,14 +587,10 @@ fn tap(
             let m = reflected_once(fb, t, i)?;
             let reflected = mirrored(fb, t, m, axis.extent)?;
             let once = fb.glsl(GlslOp::SMin, &[m, last])?;
-            let repeat = scalar(fb, t.u32_, u64::from(SamplerAddressMode::Repeat.as_raw()))?;
-            let repeat = value(fb, repeat)?;
-            let mirror = scalar(fb, t.u32_, MIRROR_REPEAT)?;
-            let mirror = value(fb, mirror)?;
-            let mirror_clamp = scalar(fb, t.u32_, MIRROR_CLAMP_TO_EDGE)?;
-            let mirror_clamp = value(fb, mirror_clamp)?;
-            let border = scalar(fb, t.u32_, CLAMP_TO_ZERO)?;
-            let border = value(fb, border)?;
+            let repeat = fb.scalar_value(t.u32_, u64::from(SamplerAddressMode::Repeat.as_raw()))?;
+            let mirror = fb.scalar_value(t.u32_, MIRROR_REPEAT)?;
+            let mirror_clamp = fb.scalar_value(t.u32_, MIRROR_CLAMP_TO_EDGE)?;
+            let border = fb.scalar_value(t.u32_, CLAMP_TO_ZERO)?;
             let repeats = fb.binary(BinOp::IEqual, mode, repeat)?;
             let mirrors = fb.binary(BinOp::IEqual, mode, mirror)?;
             let clamps_once = fb.binary(BinOp::IEqual, mode, mirror_clamp)?;
@@ -608,6 +603,26 @@ fn tap(
         }
     };
     Ok((fb.convert(ConvOp::Bitcast, at, t.u32_)?, inside))
+}
+
+/// The tap at texel `i` (a whole `f32`) of an axis of `n` texels (a `u32`) under address mode `mode`
+/// (a `u32`, `MTLSamplerAddressMode`'s value).
+pub(super) fn word_tap(
+    fb: &mut FunctionBuilder<'_>,
+    t: &Tys,
+    i: SValue,
+    (mode, n): (SValue, SValue),
+) -> BResult<Tap> {
+    let zero = fb.module().scalar_const(t.u32_, 0)?;
+    let axis = Axis {
+        base: floor_index(fb, t, i, None)?,
+        k: value(fb, zero)?,
+        extent: fb.convert(ConvOp::Bitcast, n, t.i32_)?,
+    };
+    let bool_ = fb.module().ty(SType::Bool)?;
+    let no = fb.module().scalar_const(bool_, 0)?;
+    let pixel = value(fb, no)?;
+    tap(fb, t, &axis, 0, AxisAddress::Word { mode, pixel })
 }
 
 /// `MTLSamplerAddressModeMirrorRepeat`'s value.
@@ -643,7 +658,7 @@ fn mirrored(fb: &mut FunctionBuilder<'_>, t: &Tys, m: SValue, extent: SValue) ->
 
 /// Metal's texel at the border for color `b` of the bound texture, whose treatment is `bits`:
 /// channel `c` is 1 where its [`BicubicTexels::BORDER`] bit for `b` is set, else 0 (the format's
-/// channels and the texture's swizzle, which the binder states).
+/// channels and the texture's swizzle, which the consumer states).
 fn border_texel(
     fb: &mut FunctionBuilder<'_>,
     t: &Tys,
@@ -651,8 +666,8 @@ fn border_texel(
     b: BorderColor,
 ) -> BResult<SValue> {
     let column = border_column(b);
-    let one = f32_value(fb, t, 1.0)?;
-    let zero = f32_value(fb, t, 0.0)?;
+    let one = fb.f32_value(1.0)?;
+    let zero = fb.f32_value(0.0)?;
     let mut parts = Vec::with_capacity(4);
     for c in 0..4 {
         let set = bits.test(fb, t, 1 << (BicubicTexels::BORDER + 3 * c + column))?;
@@ -675,7 +690,7 @@ fn border_column(b: BorderColor) -> u32 {
 /// The border texel a runtime sampler's taps read outside a border axis, as [`border_texel`] reads
 /// a constant color's: that of the color word `word` states, whose value is the color's column,
 /// under `ClampToZero` as under `ClampToBorderColor`.
-fn word_border_texel(
+pub(super) fn word_border_texel(
     fb: &mut FunctionBuilder<'_>,
     t: &Tys,
     bits: Bits,
@@ -689,14 +704,12 @@ fn word_border_texel(
         SamplerWord::BORDER >> SamplerWord::BORDER_SHIFT,
     )?;
     let all = bits.value();
-    let low = scalar(fb, t.u32_, 1)?;
-    let low = value(fb, low)?;
-    let one = f32_value(fb, t, 1.0)?;
-    let nil = f32_value(fb, t, 0.0)?;
+    let low = fb.scalar_value(t.u32_, 1)?;
+    let one = fb.f32_value(1.0)?;
+    let nil = fb.f32_value(0.0)?;
     let mut parts = Vec::with_capacity(4);
     for c in 0..4 {
-        let first = scalar(fb, t.u32_, u64::from(BicubicTexels::BORDER + 3 * c))?;
-        let first = value(fb, first)?;
+        let first = fb.scalar_value(t.u32_, u64::from(BicubicTexels::BORDER + 3 * c))?;
         let shift = fb.binary(BinOp::IAdd, first, column)?;
         let bit = fb.binary(BinOp::ShiftRightLogical, all, shift)?;
         let bit = fb.binary(BinOp::BitwiseAnd, bit, low)?;
@@ -778,6 +791,9 @@ pub(super) struct Footprint {
     lod: ImageOperands,
     /// Per plane axis, the fraction's 1/256 steps and the taps of [`Taps::span`].
     pub(super) axes: Vec<(SValue, Vec<Tap>)>,
+    /// Per plane axis, whether its taps clamp to the edge whatever its address mode
+    /// ([`edge_clamped`]); no entry: they do not.
+    clamped: Vec<Flag>,
 }
 
 impl Footprint {
@@ -846,23 +862,28 @@ impl Footprint {
 }
 
 /// Where an emulation reads its taps: the image of its own binding, or, in the shared emulation of
-/// a switch-at-use, each candidate's image in its own arm, or an extended-range
-/// texture's raw texels, each decoded (`super::extended`), or a 4:2:2 texture's bytes, each tap
-/// decoded (`super::chroma`).
+/// a switch-at-use, each candidate's image in its own arm, or a 4:2:2 texture's bytes, each tap
+/// decoded (`super::chroma`). `Planes` is a texture held as its planes, its luma and its chroma
+/// image, each tap Metal's texel of both (`lower::texture::planes`). `Coded` is the own image of
+/// texture slot `.1`, which may hold the codes of an extended-range format, each tap decoded as the
+/// slot's word says (`lower::texture::extended_unorm`).
 #[derive(Clone, Copy)]
 pub(super) enum Texels<'a> {
     Own(SValue),
+    Coded(SValue, u32),
     Candidates(&'a super::Candidates<'a>),
-    Extended(&'a super::extended::Texture),
     Chroma(&'a crate::lower::texture::chroma::Image),
+    Planes(&'a planes::Held, [SValue; 2]),
 }
+
+/// How a tap of a slot's coded texture is read: one texel, whose code is whole.
+const CODED: (Lanes, Source) = (Lanes::Texel, Source::Texel);
 
 impl Texels<'_> {
     /// The texels at `sites` (each a tap of every plane axis, `s` first), each passed through
     /// `post`: from the own image, a fetch per site in turn; from the candidates, one dispatch
     /// whose arms each fetch every site from their image (the null arm zeros), then each site's
-    /// border color and `post` in turn; from an extended-range texture, each site's raw texel
-    /// decoded to its `float` value, or the border texel, in turn.
+    /// border color and `post` in turn.
     pub(super) fn fetch<S: AsRef<[Tap]>>(
         self,
         cx: &mut EmitCx<'_>,
@@ -879,9 +900,21 @@ impl Texels<'_> {
                     out.push(post(cx, fb, v)?);
                 }
             }
-            Texels::Extended(tex) => {
+            Texels::Coded(img, slot) => {
                 for site in sites {
-                    let v = super::extended::texel(fb, fp, tex, site.as_ref(), false)?;
+                    let (at, inside) = fp.site(fb, site.as_ref())?;
+                    let v = fp.read(fb, img, at)?;
+                    let v = decoded(cx, fb, Word::Slot(slot), v, CODED, false, None)?;
+                    let v = fp.border(fb, v, inside)?;
+                    out.push(post(cx, fb, v)?);
+                }
+            }
+            Texels::Planes(held, [luma, chroma]) => {
+                for site in sites {
+                    let (at, inside) = fp.site(fb, site.as_ref())?;
+                    let v = fp.read(fb, luma, at)?;
+                    let v = planes::texel(fb, held, (v, chroma), at)?;
+                    let v = fp.border(fb, v, inside)?;
                     out.push(post(cx, fb, v)?);
                 }
             }
@@ -897,6 +930,9 @@ impl Texels<'_> {
                     at.push(fp.site(fb, site.as_ref())?);
                 }
                 let coords: Vec<SValue> = at.iter().map(|&(a, _)| a).collect();
+                // Where a candidate's texture may hold an extended-range format's codes, its arm yields
+                // its word after its taps, which are decoded once, past the arms.
+                let coded = coded(cx, c);
                 let read = |cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, s: &Sampling| {
                     let img = c.image(cx, fb, s)?;
                     let mut v = Vec::with_capacity(at.len());
@@ -904,15 +940,32 @@ impl Texels<'_> {
                         v.push(fp.read(fb, img, *a)?);
                     }
                     // A 4:2:2 candidate's taps decoded, where the stage decodes one.
-                    super::chroma::candidate_taps(cx, fb, s, img, &coords, v)
+                    let mut v = super::chroma::candidate_taps(cx, fb, s, img, &coords, v)?;
+                    if coded.any {
+                        v.push(match coded_slot(cx, s) {
+                            Some(slot) => crate::lower::texture::identity_word(cx, fb, slot)?,
+                            None => fb.u32_value(0)?,
+                        });
+                    }
+                    Ok(v)
                 };
                 let vec4 = t.vec4;
                 let n = at.len();
                 let null = |_: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>| {
                     let z = fb.module().constant(Constant::Null { ty: vec4 })?;
-                    Ok(vec![value(fb, z)?; n])
+                    let mut v = vec![value(fb, z)?; n];
+                    if coded.any {
+                        v.push(fb.u32_value(0)?);
+                    }
+                    Ok(v)
                 };
-                let texels = c.each(cx, fb, &read, &null)?;
+                let mut texels = c.each(cx, fb, &read, &null)?;
+                if coded.any {
+                    let word = texels
+                        .pop()
+                        .ok_or_else(|| cx.fail("a shared emulation without its word"))?;
+                    texels = extended_unorm::texels_decoded(cx, fb, (word, coded.srgb), texels)?;
+                }
                 if texels.len() != n {
                     return Err(cx.fail("a shared emulation's taps without their texels"));
                 }
@@ -924,6 +977,39 @@ impl Texels<'_> {
         }
         Ok(out)
     }
+}
+
+/// Which candidates of a shared emulation may hold an extended-range format's codes.
+#[derive(Clone, Copy)]
+struct Coded {
+    /// One does.
+    any: bool,
+    /// One is of a slot lowered for the sRGB ones.
+    srgb: bool,
+}
+
+/// What `c`'s candidates may hold.
+fn coded(cx: &EmitCx<'_>, c: &super::Candidates<'_>) -> Coded {
+    let mut coded = Coded {
+        any: false,
+        srgb: false,
+    };
+    for (_, arm) in &c.arms {
+        if let Some(slot) = coded_slot(cx, arm) {
+            coded.any = true;
+            coded.srgb |= (cx.plan.families.texture.slots.get(&slot)).is_some_and(|s| s.xr_srgb);
+        }
+    }
+    coded
+}
+
+/// The texture slot of candidate `s`, where it may hold an extended-range format's codes.
+fn coded_slot(cx: &EmitCx<'_>, s: &Sampling) -> Option<u32> {
+    let SampleOp::Bicubic(b) = &s.op else {
+        return None;
+    };
+    let slot = cx.plan.families.texture.slots.get(&b.texture)?;
+    slot.coded.then_some(b.texture)
 }
 
 /// The plain data a footprint reads of its sample: what a sampling routine's call passes, or the
@@ -987,8 +1073,7 @@ pub(super) fn footprint_of_image(
         layer,
         offset,
     };
-    let zero_u = fb.u32_const(0)?;
-    let zero_u = value(fb, zero_u)?;
+    let zero_u = fb.u32_value(0)?;
     let size = fb.query(ImageQuery::SizeLod(taps.level.unwrap_or(zero_u)), img)?;
     let offset = at.offset.is_some() || taps.offset.is_some_and(|o| o.iter().any(|o| *o != 0));
     let base = match (taps.level, offset) {
@@ -1025,8 +1110,7 @@ fn footprint_at(
     bits: Bits,
     taps: &Taps<'_>,
 ) -> BResult<Footprint> {
-    let zero_u = fb.u32_const(0)?;
-    let zero_u = value(fb, zero_u)?;
+    let zero_u = fb.u32_value(0)?;
     let size_lanes = image.plane + u8::from(image.arrayed);
     let coord = at.coord;
     let axes = taps.addressing.axes();
@@ -1038,8 +1122,7 @@ fn footprint_at(
             for shift in SamplerWord::ADDRESS_SHIFT.into_iter().take(axes) {
                 modes.push(word_field(fb, t, word, shift, 0b111)?);
             }
-            let bit = scalar(fb, t.u32_, u64::from(SamplerWord::PIXEL_COORDINATES))?;
-            let bit = value(fb, bit)?;
+            let bit = fb.scalar_value(t.u32_, u64::from(SamplerWord::PIXEL_COORDINATES))?;
             let p = fb.binary(BinOp::BitwiseAnd, word, bit)?;
             (Some(fb.binary(BinOp::INotEqual, p, zero_u)?), modes)
         }
@@ -1092,8 +1175,7 @@ fn footprint_at(
     let layer = match at.layer {
         Some(l) => {
             let layers = fb.composite_extract(size, &[axes as u32])?;
-            let one = fb.u32_const(1)?;
-            let one = value(fb, one)?;
+            let one = fb.u32_value(1)?;
             let last = fb.binary(BinOp::ISub, layers, one)?;
             Some(fb.glsl(GlslOp::UMin, &[l, last])?)
         }
@@ -1134,6 +1216,7 @@ fn footprint_at(
         border,
         lod,
         axes: out,
+        clamped: Vec::new(),
     })
 }
 
@@ -1145,10 +1228,8 @@ pub(super) fn word_field(
     shift: u32,
     mask: u32,
 ) -> BResult<SValue> {
-    let sh = scalar(fb, t.u32_, u64::from(shift))?;
-    let sh = value(fb, sh)?;
-    let m = scalar(fb, t.u32_, u64::from(mask))?;
-    let m = value(fb, m)?;
+    let sh = fb.scalar_value(t.u32_, u64::from(shift))?;
+    let m = fb.scalar_value(t.u32_, u64::from(mask))?;
     let f = fb.binary(BinOp::ShiftRightLogical, word, sh)?;
     fb.binary(BinOp::BitwiseAnd, f, m)
 }
@@ -1178,18 +1259,133 @@ pub(super) fn emit(
     image: CombinedImage,
     b: &Bicubic,
 ) -> BResult<SValue> {
+    let img = fb.image(si)?;
+    let coded = (cx.plan.families.texture.slots.get(&b.texture)).is_some_and(|slot| slot.coded);
+    let texels = match coded {
+        true => Texels::Coded(img, b.texture),
+        false => Texels::Own(img),
+    };
+    summed(cx, fb, s, (img, image), b, (texels, coded))
+}
+
+/// The bicubic sample `s` over the taps `texels` of an image of `img`'s size (image facts
+/// `image`), clamped as an extended-range format's where `coded`.
+pub(super) fn summed(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    s: &Sampling,
+    (img, image): (SValue, CombinedImage),
+    b: &Bicubic,
+    (texels, coded): (Texels<'_>, bool),
+) -> BResult<SValue> {
     let bits = format_bits(cx, fb, b.texture)?;
     let half = half_result(cx, s)?;
     let t = Tys::new(fb)?;
     let span = b.span();
     let taps = b.taps(span);
-    let img = fb.image(si)?;
-    let zero_u = fb.u32_const(0)?;
-    let zero_u = value(fb, zero_u)?;
+    let zero_u = fb.u32_value(0)?;
     let size = fb.query(ImageQuery::SizeLod(zero_u), img)?;
-    let fp = footprint_on(cx, fb, &t, s, (size, image), bits, &taps)?;
-    let x = filter(cx, fb, (&t, &fp, size), b, bits, Texels::Own(img))?;
+    let mut fp = footprint_on(cx, fb, &t, s, (size, image), bits, &taps)?;
+    if let Texels::Planes(held, _) = texels {
+        let edge = Bicubic {
+            address: vec![TapAddress::Edge; b.address.len()],
+            ..b.clone()
+        };
+        let edge = footprint_on(cx, fb, &t, s, (size, image), bits, &edge.taps(span))?;
+        fp = edge_clamped(fb, held, &b.address, fp, edge)?;
+    }
+    let x = filter(cx, fb, (&t, &fp, size), b, bits, texels)?;
+    let x = match coded {
+        true => extended_clamped(fb, &t, bits, x)?,
+        false => x,
+    };
     narrowed(fb, x, half)
+}
+
+/// Footprint `fp` of a texture held as its planes `held`, under the address modes `address`: on each
+/// axis where Metal clamps that texture's taps to the edge in place of the mode
+/// (`planes::Held::clamps`), the fraction and the taps of `edge`, the same sample's footprint
+/// clamped to the edge on every axis.
+fn edge_clamped(
+    fb: &mut FunctionBuilder<'_>,
+    held: &planes::Held,
+    address: &[TapAddress],
+    mut fp: Footprint,
+    edge: Footprint,
+) -> BResult<Footprint> {
+    let mut clamped = Vec::with_capacity(address.len());
+    for ((address, axis), edge) in address.iter().zip(&mut fp.axes).zip(edge.axes) {
+        let clamps = match address {
+            TapAddress::Edge => Flag::Known(false),
+            TapAddress::Border => held.clamps(fb, true)?,
+            TapAddress::Repeat | TapAddress::Mirror => held.clamps(fb, false)?,
+        };
+        match clamps {
+            Flag::Known(false) => {}
+            Flag::Known(true) => *axis = edge,
+            Flag::Read(clamps) => {
+                axis.0 = fb.select(clamps, edge.0, axis.0)?;
+                for (tap, edge) in axis.1.iter_mut().zip(edge.1) {
+                    let inside = match tap.1 {
+                        Some(inside) => Some(fb.binary(BinOp::LogicalOr, inside, clamps)?),
+                        None => None,
+                    };
+                    *tap = (fb.select(clamps, edge.0, tap.0)?, inside);
+                }
+            }
+        }
+        clamped.push(clamps);
+    }
+    Ok(Footprint { clamped, ..fp })
+}
+
+/// The least and the greatest value a color lane of an extended-range format reads as, codes 0 and
+/// 1023, through the signed sRGB transfer to a step of `1 / 8192` where `srgb`.
+fn extended_bounds(srgb: bool) -> [f32; 2] {
+    [0.0, 1023.0].map(|code: f64| {
+        let linear = (code - 384.0) / 510.0;
+        if !srgb {
+            return linear as f32;
+        }
+        let decoded = ((linear.abs() + 0.055) / 1.055).powf(2.4);
+        ((decoded * 8192.0).round() / 8192.0).copysign(linear) as f32
+    })
+}
+
+/// The filter's sum `x` (a `vec4` of `f32`) under treatment `bits`: of an extended-range format
+/// (`BicubicTexels::EXTENDED`) each lane clamped into what a texel of it can read as, a lane that
+/// holds alpha into `[0, 1]`; else `x`. A lane holds alpha where its border texel is 1 for opaque
+/// black.
+fn extended_clamped(
+    fb: &mut FunctionBuilder<'_>,
+    t: &Tys,
+    bits: Bits,
+    x: SValue,
+) -> BResult<SValue> {
+    let srgb = bits.test(fb, t, BicubicTexels::SRGB)?;
+    let [plain_least, plain_greatest] = extended_bounds(false);
+    let [srgb_least, srgb_greatest] = extended_bounds(true);
+    let bound = |fb: &mut FunctionBuilder<'_>, plain: f32, twin: f32, unit: f32| {
+        let f =
+            |fb: &mut FunctionBuilder<'_>, v: f32| fb.scalar_value(t.f32_, u64::from(v.to_bits()));
+        let (plain, twin, unit) = (f(fb, plain)?, f(fb, twin)?, f(fb, unit)?);
+        let color = fb.select(srgb, twin, plain)?;
+        let mut lanes = Vec::with_capacity(4);
+        for lane in 0..4 {
+            let opaque_black = 1 << (BicubicTexels::BORDER + 3 * lane + 1);
+            let alpha = bits.test(fb, t, opaque_black)?;
+            lanes.push(fb.select(alpha, unit, color)?);
+        }
+        fb.composite_construct(t.vec4, &lanes)
+    };
+    let least = bound(fb, plain_least, srgb_least, 0.0)?;
+    let greatest = bound(fb, plain_greatest, srgb_greatest, 1.0)?;
+    let clamped = fb.glsl(GlslOp::FClamp, &[x, least, greatest])?;
+    let extended = bits.test(fb, t, BicubicTexels::EXTENDED)?;
+    let all = fb.module().ty(SType::Bool)?;
+    let all = fb.module().ty(SType::Vector { elem: all, len: 4 })?;
+    let extended = fb.composite_construct(all, &[extended; 4])?;
+    fb.select(extended, clamped, x)
 }
 
 /// The `vec4` texel of the bicubic sample `s` shared by the arms of a switch-at-use (SEMANTICS
@@ -1211,6 +1407,10 @@ pub(super) fn emit_shared(
     let bits = Bits(bits);
     let fp = footprint_on(cx, fb, &t, s, (size, image), bits, &taps)?;
     let x = filter(cx, fb, (&t, &fp, size), b, bits, Texels::Candidates(c))?;
+    let x = match coded(cx, c).any {
+        true => extended_clamped(fb, &t, bits, x)?,
+        false => x,
+    };
     narrowed(fb, x, half)
 }
 
@@ -1307,8 +1507,7 @@ pub(super) fn filter(
     let w = fb.composite_extract(size, &[0])?;
     let h = fb.composite_extract(size, &[1])?;
     let least = fb.glsl(GlslOp::UMin, &[w, h])?;
-    let four = scalar(fb, t.u32_, 4)?;
-    let four = value(fb, four)?;
+    let four = fb.scalar_value(t.u32_, 4)?;
     let small = fb.binary(BinOp::ULessThan, least, four)?;
     let is_linear = bits.test(fb, t, BicubicTexels::LINEAR)?;
     let bilinear = fb.binary(BinOp::LogicalOr, small, is_linear)?;
@@ -1324,13 +1523,19 @@ pub(super) fn filter(
         let (Some(p), Some(TapAddress::Mirror)) = (pinned, b.address.get(axis)) else {
             return Ok((k, taps));
         };
-        let zero = scalar(fb, t.u32_, 0)?;
-        let zero = value(fb, zero)?;
+        let p = match fp.clamped.get(axis) {
+            None | Some(Flag::Known(false)) => p,
+            Some(Flag::Known(true)) => return Ok((k, taps)),
+            Some(Flag::Read(clamped)) => {
+                let mirrors = fb.unary(UnOp::LogicalNot, *clamped)?;
+                fb.binary(BinOp::LogicalAnd, p, mirrors)?
+            }
+        };
+        let zero = fb.scalar_value(t.u32_, 0)?;
         let k = fb.select(p, zero, k)?;
         let mut out = taps;
         for (index, tap) in (0u64..).zip(out.iter_mut()) {
-            let at = scalar(fb, t.u32_, index)?;
-            let at = value(fb, at)?;
+            let at = fb.scalar_value(t.u32_, index)?;
             tap.0 = fb.select(p, at, tap.0)?;
         }
         BResult::Ok((k, out))
@@ -1383,14 +1588,14 @@ mod tests {
         // Bicubic min and mag, no mip filter, normalized, clamp to zero on every axis.
         let zero = SamplerState::from_words([0x007b_ff00_0008_1400, 0]).expect("decodes");
         assert_eq!(zero.address_s, AddressMode::ClampToZero);
-        assert!(check(&zero, ImageDim::D2, (false, false, false), true).is_ok());
+        assert!(check(&zero, ImageDim::D2, (false, false, false)).is_ok());
         for border in [BorderColor::OpaqueBlack, BorderColor::OpaqueWhite] {
             let colored = SamplerState {
                 address_t: AddressMode::ClampToBorder,
                 border_color: border,
                 ..zero
             };
-            assert!(check(&colored, ImageDim::D2, (false, false, false), true).is_ok());
+            assert!(check(&colored, ImageDim::D2, (false, false, false)).is_ok());
             let planned = plan(&colored, 0, ImageDim::D2, None).expect("planned");
             assert_eq!(planned.border, border);
             assert_eq!(planned.address, vec![TapAddress::Border; 2]);

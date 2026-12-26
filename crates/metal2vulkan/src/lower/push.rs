@@ -9,7 +9,8 @@
 //! vertex function's push end, so only the fields the pair places take space (a four-byte field
 //! the fragment function places before its eight-byte ones takes the four bytes the vertex
 //! function's end may leave). A vertex function starts at 0, and a post-tessellation one at
-//! [`TESSELLATION_BASE`], past the push range link places for the pipeline's control stage at 0,
+//! [`TESSELLATION_BASE`] ([`COMMAND_TESSELLATION_BASE`] where it is made for indirect command
+//! buffers or states no count of control points), past the push range link places for the pipeline's control stage at 0,
 //! so the pair's fields never take its bytes: where they pass the range they spill, as any
 //! function's do, and the pipeline is made on every device.
 //! The vertex function's window there ends at `W - 8`, 8 bytes short of the range's end
@@ -53,7 +54,7 @@ use std::collections::BTreeSet;
 
 use crate::air::abi::Stage as AirStage;
 use crate::lower::select::SelectCx;
-use crate::pipeline::interface::{PlacedField, PushLoc, PushPlacement};
+use crate::pipeline::interface::{PlacedField, PushLoc, PushPlacement, TessellationStage};
 use crate::pipeline::sym::{PushField, Stage};
 
 /// The byte range `[start, end)` of `stage`'s push window on a device of window `bytes`
@@ -89,24 +90,43 @@ pub const LEAST_BYTES: u32 = 128;
 /// the vertex and fragment functions' whatever their fields.
 pub const TESSELLATION_BASE: u32 = crate::pipeline::link::tessellation::control::PUSH_BYTES;
 
+/// [`TESSELLATION_BASE`] of a function made for indirect command buffers that reads no record
+/// (`LoweringInputs::indirect_range` without `LoweringInputs::indirect_records`): its control stage
+/// pushes its command's factor scale too (`control::COMMAND_PUSH_BYTES`), and the fields start at
+/// the next multiple of 8. A function that states no count of control points starts there too: its
+/// control stage pushes the draw's (`control::Control::fields`).
+pub const COMMAND_TESSELLATION_BASE: u32 =
+    crate::pipeline::link::tessellation::control::COMMAND_PUSH_BYTES.next_multiple_of(8);
+
 /// Where the fields of `cx`'s function start in its window ([`window`]): a post-tessellation
-/// vertex function's at [`TESSELLATION_BASE`], any other function's at its
+/// vertex function's at [`TESSELLATION_BASE`] or [`COMMAND_TESSELLATION_BASE`], any other function's at its
 /// `LoweringInputs::push_base`, a fragment function's place behind its vertex function and 0 for
 /// the rest.
 pub fn base(cx: &SelectCx<'_>) -> u32 {
     match cx.entry.ep.stage {
-        AirStage::Vertex { patch: Some(_) } => TESSELLATION_BASE,
+        AirStage::Vertex { patch: Some(patch) } => {
+            match cx.inputs.indirect_range && !cx.inputs.indirect_records
+                || patch.control_points.is_none()
+            {
+                true => COMMAND_TESSELLATION_BASE,
+                false => TESSELLATION_BASE,
+            }
+        }
         _ => cx.inputs.push_base,
     }
 }
 
 /// Where a fragment function's fields start on the floor behind vertex function placement
-/// `vertex`, of a post-tessellation function or not (`tessellated`): the vertex function's push
-/// end, or where it pushes nothing, its window's start ([`base`]).
-pub fn fragment_base(vertex: &PushPlacement, tessellated: bool) -> u32 {
-    let start = match tessellated {
-        true => TESSELLATION_BASE,
-        false => 0,
+/// `vertex`, of a post-tessellation function of `tessellation` or none: the vertex function's push
+/// end, or where it pushes nothing, its window's start ([`base`]; a function made for indirect
+/// command buffers pushes its execution range).
+pub fn fragment_base(vertex: &PushPlacement, tessellation: Option<TessellationStage>) -> u32 {
+    let start = match tessellation {
+        Some(TessellationStage {
+            control_points: 0, ..
+        }) => COMMAND_TESSELLATION_BASE,
+        Some(_) => TESSELLATION_BASE,
+        None => 0,
     };
     (vertex.push_range).map_or(start, |(offset, size)| offset + size)
 }
@@ -169,31 +189,28 @@ impl FieldShape {
 pub const fn shape(f: PushField) -> FieldShape {
     match f {
         PushField::ArgumentTableAddress
-        | PushField::CaptureIndexAddress
-        | PushField::ReplayRegionAddress
         | PushField::GroupCountsAddress
         | PushField::TessellationFactorAddress
         | PushField::PatchIndexAddress
         | PushField::ControlPointIndexAddress
-        | PushField::PrivateArenaAddress => FieldShape::U64,
+        | PushField::PrivateArenaAddress
+        | PushField::ConstantDataAddress
+        | PushField::StageInRegionAddress => FieldShape::U64,
         // A Metal address, low word first: the same eight bytes as a `u64`, readable without
         // `shaderInt64`.
         PushField::SlotGuestBase(_) => FieldShape::UVec2,
-        // Region base `xyz` and grid `xyz`, one 4-vector each (`w` unused); a stage-in region's
-        // origin and size the same way.
-        PushField::DispatchRegion | PushField::StageInRegion => FieldShape::UVec4Array(2),
-        // A draw's depth clamp range, two `f32`s' bits.
-        PushField::DepthClampRange => FieldShape::UVec2,
+        // Region base `xyz` and grid `xyz`, one 4-vector each (`w` unused).
+        PushField::DispatchRegion => FieldShape::UVec4Array(2),
         // A draw's depth range fold, two `f32`s' bits.
         PushField::DepthRangeFold => FieldShape::UVec2,
+        // The map of a draw's viewport, four `f32`s' bits.
+        PushField::ViewportFold => FieldShape::UVec4Array(1),
         // The alpha test reference's code.
         PushField::AlphaTestReference => FieldShape::U32,
-        // Base vertex, base instance.
-        PushField::BaseVertexInstance => FieldShape::UVec2,
-        // The draw's vertices per primitive, and the stencil bit a draw keeps.
-        PushField::VerticesPerPrimitive | PushField::StencilBit => FieldShape::U32,
-        // A zero word, the index count, the first instance, and the base vertex.
-        PushField::CaptureLayout => FieldShape::UVec4Array(1),
+        // Eight samples' positions, two bytes each.
+        PushField::SamplePositions => FieldShape::UVec4Array(1),
+        // The stencil bit a draw keeps.
+        PushField::StencilBit => FieldShape::U32,
         // A constexpr sampler's index in its use's sampler array, the sampled-texture array's
         // element a fetched color attachment is read through, and the second-plane array's
         // element its alpha plane is.
@@ -208,18 +225,27 @@ pub const fn shape(f: PushField) -> FieldShape {
         // The bytes of a slot's buffer before its bind offset, and its length: each at most 2 GiB
         // under the identity domains.
         PushField::SlotBounds(_) => FieldShape::UVec2,
-        // The identity domains' zero range, an indirect command buffer's execution range, and the
-        // rows table.
-        PushField::ZeroAddress | PushField::IndirectRange | PushField::RowsTable => FieldShape::U64,
+        // The identity domains' zero range, an indirect command buffer's execution range, its
+        // commands' records and the header its strides or its spilled slots' words are found by.
+        PushField::ZeroAddress
+        | PushField::IndirectRange
+        | PushField::IndirectRecords
+        | PushField::CommandStrides
+        | PushField::CommandHeader => FieldShape::U64,
         // A rows-capable slot's pitch, width and height.
         PushField::TextureRows(_) => FieldShape::UVec2,
-        // The command of an indirect command buffer's execution, and its part's first.
-        PushField::IndirectSequence | PushField::IndirectBase => FieldShape::U32,
-        // A texture's mipmap level count and its levels' first storage element, an acceleration
+        // The command of an indirect command buffer's execution, its part's first, and its
+        // records' layout.
+        PushField::IndirectSequence | PushField::IndirectBase | PushField::IndirectLayout => {
+            FieldShape::U32
+        }
+        // A texture's mipmap level count, its first level's size and its levels' first storage
+        // element, an acceleration
         // structure's instance count, the render encoder's viewport count, the render pass's array
         // length, a kernel stage-in buffer's bound stride, a storage texture's integer channels'
         // widths, a bicubic slot's format treatment.
         PushField::TextureLevels(_)
+        | PushField::TextureSize(_)
         | PushField::TextureLevelBase(_)
         | PushField::TextureIntegerChannels(_)
         | PushField::BicubicTexels(_)
@@ -227,18 +253,10 @@ pub const fn shape(f: PushField) -> FieldShape {
         | PushField::ViewportCount
         | PushField::RenderTargetArrayLength
         | PushField::StageInStride(_) => FieldShape::U32,
-        // A draw of one amplification's id and offsets.
-        PushField::AmplificationId
-        | PushField::AmplificationLayerOffset
-        | PushField::AmplificationViewportOffset => FieldShape::U32,
         // A synthesized tessellation control stage's words: the scale is a `float`'s bits.
-        PushField::TessellationFactorOffset
-        | PushField::TessellationFactorInstanceStride
+        PushField::TessellationFactorInstanceStride
         | PushField::TessellationFactorScale
-        | PushField::PatchIndexOffset
-        | PushField::PatchIndexBound => FieldShape::U32,
-        // A band's viewport half extent and half width, four `f32`s.
-        PushField::LineBand => FieldShape::UVec4Array(1),
+        | PushField::PatchControlPoints => FieldShape::U32,
         // The floor's tail word, pushed zero.
         PushField::TailWord => FieldShape::U32,
     }
@@ -447,28 +465,22 @@ pub(crate) fn tail_never_pushed(
     value: crate::spirv::ids::Value,
     field: PushField,
 ) -> crate::spirv::error::BResult<Option<crate::spirv::ids::Value>> {
-    use crate::spirv::ir::{BinOp, ConstBits, Constant};
+    use crate::spirv::ir::BinOp;
     let set = match (field, shape(field)) {
         (PushField::TailWord, _) => {
-            let zero = fb.u32_const(0)?;
-            let zero = fb.module().const_value(zero)?;
+            let zero = fb.u32_value(0)?;
             fb.binary(BinOp::INotEqual, value, zero)?
         }
         (_, FieldShape::UVec2) => {
             let low = fb.composite_extract(value, &[0])?;
             let high = fb.composite_extract(value, &[1])?;
             let both = fb.binary(BinOp::BitwiseAnd, low, high)?;
-            let ones = fb.u32_const(u32::MAX)?;
-            let ones = fb.module().const_value(ones)?;
+            let ones = fb.u32_value(u32::MAX)?;
             fb.binary(BinOp::IEqual, both, ones)?
         }
         (_, FieldShape::U64) => {
             let ty = fb.uint_ty(64)?;
-            let ones = fb.module().constant(Constant::Scalar {
-                ty,
-                bits: ConstBits(u64::MAX),
-            })?;
-            let ones = fb.module().const_value(ones)?;
+            let ones = fb.scalar_value(ty, u64::MAX)?;
             fb.binary(BinOp::IEqual, value, ones)?
         }
         (_, FieldShape::U32 | FieldShape::UVec4Array(_)) => return Ok(None),
@@ -479,17 +491,34 @@ pub(crate) fn tail_never_pushed(
 /// `value`, a pushed field's value as its member was read, where the stage's tail does not hold
 /// the value the consumer never pushes there (`never`, [`tail_never_pushed`]), else the null of
 /// its type: the value the consumer's push gives, through a select whose condition is the tail's
-/// test, so the field's every use reads the tail too.
+/// test, so the field's every use reads the tail too. An array's elements are each selected, never
+/// the array: SPIRV-Cross writes a select of the null array and the push block's member as one MSL
+/// conditional over two array types, which Metal refuses.
 pub(crate) fn fold_never_pushed(
     fb: &mut crate::spirv::builder::FunctionBuilder<'_>,
     never: crate::spirv::ids::Value,
     value: crate::spirv::ids::Value,
 ) -> crate::spirv::error::BResult<crate::spirv::ids::Value> {
-    use crate::spirv::ir::Constant;
+    use crate::spirv::ir::{Constant, Type};
     let ty = fb.value_ty(value)?;
-    let null = fb.module().constant(Constant::Null { ty })?;
-    let null = fb.module().const_value(null)?;
-    fb.select(never, null, value)
+    let elements = match *fb.module().types().get(ty)? {
+        Type::Array { len, .. } => {
+            let module = fb.module();
+            (module.consts().array_len(len, module.types())?).unwrap_or(0)
+        }
+        _ => 0,
+    };
+    if elements == 0 {
+        let null = fb.module().constant(Constant::Null { ty })?;
+        let null = fb.module().const_value(null)?;
+        return fb.select(never, null, value);
+    }
+    let mut folded = Vec::with_capacity(elements as usize);
+    for k in 0..elements {
+        let element = fb.composite_extract(value, &[k])?;
+        folded.push(fold_never_pushed(fb, never, element)?);
+    }
+    fb.composite_construct(ty, &folded)
 }
 
 #[cfg(test)]
@@ -773,35 +802,15 @@ mod tests {
         }
     }
 
-    /// The control stage's push range fits below a post-tessellation vertex function's window with
-    /// every factor step, scale and control-point index type its form takes, so
-    /// link places it at 0 beside any pair of functions; a fragment function behind such a vertex
-    /// function that pushes nothing starts past it too, and behind any other at 0.
+    /// The control stage's push range, at most `PUSH_BYTES` whatever it reads, fits below a
+    /// post-tessellation vertex function's window, so link places it at 0 beside any pair of
+    /// functions; a fragment function behind such a vertex function that pushes nothing starts past
+    /// it too, and behind any other at 0. The window of a function made for indirect command buffers
+    /// starts past the bytes its control stage pushes with a command's scale.
     #[test]
     fn the_control_stage_fits_below_a_post_tessellation_window() {
-        use crate::metal::TessellationControlPointIndexType as IndexType;
-        use crate::metal::TessellationFactorStepFunction as Step;
-        use crate::pipeline::link::tessellation::control::{address_fits, Control};
-        let steps = [
-            Step::Constant,
-            Step::PerPatch,
-            Step::PerInstance,
-            Step::PerPatchAndPerInstance,
-        ];
-        let types = [IndexType::None, IndexType::UInt16, IndexType::UInt32];
-        for step in steps {
-            for scale in [false, true] {
-                for index_type in types {
-                    if !address_fits(step, scale, index_type) {
-                        continue;
-                    }
-                    let (bytes, align) = Control::push_bytes(step, scale, index_type);
-                    let case = format!("{step:?} {scale} {index_type:?}");
-                    assert!(bytes <= TESSELLATION_BASE, "{case}");
-                    assert_eq!(TESSELLATION_BASE % align, 0);
-                }
-            }
-        }
+        assert_eq!(TESSELLATION_BASE % 8, 0);
+        assert_eq!(COMMAND_TESSELLATION_BASE, 32);
         let empty = place(
             Stage::Vertex,
             TESSELLATION_BASE,
@@ -809,12 +818,15 @@ mod tests {
             &BTreeSet::new(),
         );
         assert_eq!(empty.push_range, None);
-        assert_eq!(fragment_base(&empty, true), TESSELLATION_BASE);
-        assert_eq!(fragment_base(&empty, false), 0);
+        let quad = crate::pipeline::interface::PatchDomain::Quad;
+        let patch = |points| Some(TessellationStage::new(quad, points));
+        assert_eq!(fragment_base(&empty, patch(4)), TESSELLATION_BASE);
+        assert_eq!(fragment_base(&empty, patch(0)), COMMAND_TESSELLATION_BASE);
+        assert_eq!(fragment_base(&empty, None), 0);
         let one = BTreeSet::from([PushField::ArgumentTableAddress]);
         let pushed = place(Stage::Vertex, TESSELLATION_BASE, LEAST_BYTES, &one);
         assert_eq!(pushed.push_range, Some((TESSELLATION_BASE, 8)));
-        assert_eq!(fragment_base(&pushed, true), TESSELLATION_BASE + 8);
+        assert_eq!(fragment_base(&pushed, patch(4)), TESSELLATION_BASE + 8);
     }
 
     /// On the floor a render pipeline's fields are dense by link: a fragment function placed from
@@ -888,8 +900,9 @@ mod tests {
     /// indirect draw pushes the execution range's address, its sequence word and its part's first
     /// command (16 bytes), then its buffer slots' addresses, below the tail word. Its window ends at
     /// `W - 8`, so it pushes 25 slot addresses at 256 bytes and 9 at 128, and where its fields
-    /// spill (its block's address first) 24 and 8. An execution refuses a command whose slot's
-    /// address is in the block (`IndirectCommandsKind::DrawInput`, in the runtime).
+    /// spill (its block's address first) 24 and 8. It reads the words past those in its command's
+    /// record, found by the header's address, which it places past the slots' words
+    /// (`PushField::CommandHeader`) and which moves none of the pushed fields.
     #[test]
     fn an_indirect_draw_s_vertex_function_pushes_25_or_9_slot_words() {
         let indirect = |n: u32, spilled: bool| -> BTreeSet<PushField> {
@@ -915,6 +928,11 @@ mod tests {
             assert!(spills(Stage::Vertex, 0, bytes, &indirect(most + 1, false)));
             let p = check_in(Stage::Vertex, 0, bytes, &indirect(31, true));
             assert_eq!(slots(&p), spilling, "{bytes}, spilled");
+            let mut fields = indirect(31, true);
+            fields.insert(PushField::CommandHeader);
+            let with = check_in(Stage::Vertex, 0, bytes, &fields);
+            assert_eq!(with.push_range, p.push_range, "{bytes}, with the header");
+            assert_eq!(slots(&with), spilling, "{bytes}, with the header");
         }
     }
 
@@ -924,7 +942,6 @@ mod tests {
         let kinds = |stage: Stage, i: u32| {
             [
                 PushField::DispatchRegion,
-                PushField::BaseVertexInstance,
                 PushField::SlotBindOffset(slot(stage, i)),
                 PushField::SlotGuestBase(slot(stage, i)),
                 PushField::VertexBufferStride(i),
@@ -950,41 +967,5 @@ mod tests {
                 }
             }
         }
-    }
-
-    /// A vertex function's index address is a hole the consumer fills, which must be in the push
-    /// block: the placement order puts it first, so the vertex window holds it whatever else the
-    /// function reads, and its layout follows the window's other fields.
-    #[test]
-    fn the_index_address_is_always_placed_in_the_vertex_window() {
-        let mut later = BTreeSet::from([
-            PushField::AmplificationId,
-            PushField::AmplificationLayerOffset,
-            PushField::AmplificationViewportOffset,
-            PushField::BaseVertexInstance,
-            PushField::CaptureLayout,
-        ]);
-        for i in 0..31 {
-            later.insert(PushField::SlotBindOffset(slot(Stage::Vertex, i)));
-            later.insert(PushField::SlotGuestBase(slot(Stage::Vertex, i)));
-            later.insert(PushField::VertexBufferStride(i));
-        }
-        let (start, end) = window(Stage::Vertex, 0, LEAST_BYTES);
-        let mut fields = later;
-        fields.insert(PushField::CaptureIndexAddress);
-        let placement = check_in(Stage::Vertex, 0, LEAST_BYTES, &fields);
-        let index = placement
-            .fields
-            .iter()
-            .find(|f| f.field == PushField::CaptureIndexAddress)
-            .expect("placed");
-        assert_eq!(index.loc, PushLoc::Push { offset: start });
-        assert!(start + index.size <= end);
-        let layout = placement
-            .fields
-            .iter()
-            .find(|f| f.field == PushField::CaptureLayout)
-            .expect("placed");
-        assert_eq!(layout.size, 16);
     }
 }

@@ -16,10 +16,7 @@
 //! its offsets are constants on every profile. A larger or undecided nest keeps its arms.
 //!
 //! The interpreter does not model sampling, so these are shape tests on the emitted SPIR-V, every
-//! module validated by `spirv-val` under its profile. `llvm-as` assembles the kernels; without it
-//! the tests skip visibly.
-
-use std::sync::atomic::{AtomicU64, Ordering};
+//! module validated by `spirv-val` under its profile.
 
 use crate::device::profile::DeviceProfile;
 use crate::device::requirements::VkFeature;
@@ -30,11 +27,9 @@ use crate::lower::select::LowerInputs;
 use crate::pipeline::artifact::PrecisionNote;
 use crate::pipeline::sym::{SlotClass, SlotRef, Stage};
 use crate::pipeline::testing::{
-    compile, compile_with, description, engine_dir, link_and_validate, llvm_assemble, profile,
-    AssembleError,
+    compile, compile_with, description, engine_dir, link_and_validate, llvm_assemble,
+    llvm_assemble_text, profile, spirv_insts, HEADER,
 };
-
-const HEADER: &str = "target datalayout = \"e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32\"\ntarget triple = \"air64_v28-apple-macosx26.0.0\"\n\n";
 
 /// `a2_dynamic_texel_offset`'s constexpr sampler: nearest, clamp to edge, normalized.
 const NEAREST_WORDS: u64 = 34_901_797_601_017_929;
@@ -50,44 +45,22 @@ const PIXEL_ZERO_LINEAR_WORDS: u64 = PIXEL_ZERO_WORDS | 1 << 9 | 1 << 11;
 
 /// `GLSL.std.450`'s `Floor`.
 const GLSL_FLOOR: u32 = 8;
-const OP_EXT_INST: u16 = 12;
-const OP_DPDX: u16 = 207;
-const OP_DPDY: u16 = 208;
-const OP_IMAGE_SAMPLE_IMPLICIT_LOD: u16 = 87;
-const OP_IMAGE_SAMPLE_EXPLICIT_LOD: u16 = 88;
-const OP_IMAGE_GATHER: u16 = 96;
-const OP_SWITCH: u16 = 251;
-const OP_BIT_FIELD_S_EXTRACT: u16 = 202;
+const OP_EXT_INST: u16 = crate::spv::Op::ExtInst as u16;
+const OP_DPDX: u16 = crate::spv::Op::DPdx as u16;
+const OP_DPDY: u16 = crate::spv::Op::DPdy as u16;
+const OP_IMAGE_SAMPLE_IMPLICIT_LOD: u16 = crate::spv::Op::ImageSampleImplicitLod as u16;
+const OP_IMAGE_SAMPLE_EXPLICIT_LOD: u16 = crate::spv::Op::ImageSampleExplicitLod as u16;
+const OP_IMAGE_GATHER: u16 = crate::spv::Op::ImageGather as u16;
+const OP_SWITCH: u16 = crate::spv::Op::Switch as u16;
+const OP_BIT_FIELD_S_EXTRACT: u16 = crate::spv::Op::BitFieldSExtract as u16;
 
 /// The image-operand mask bits of `ConstOffset` and `Offset`.
 const CONST_OFFSET: u32 = 0x8;
 const OFFSET: u32 = 0x10;
 
-fn skip_missing<T>(r: Result<T, AssembleError>, what: &str) -> Option<T> {
-    match r {
-        Ok(x) => Some(x),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("{what}: {why}"),
-    }
-}
-
-/// Bitcode of the module `body` (after the AIR header), or `None` without `llvm-as`.
-fn assemble(name: &str, body: &str) -> Option<Vec<u8>> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!(
-        "m2v-offset-arms-{}-{}-{name}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&dir).expect("scratch");
-    let ll = dir.join("k.ll");
-    std::fs::write(&ll, format!("{HEADER}{body}")).expect("write");
-    let r = llvm_assemble(&ll);
-    let _ = std::fs::remove_dir_all(&dir);
-    skip_missing(r, name)
+/// Bitcode of the module `body` (after the AIR header).
+fn assemble(body: &str) -> Vec<u8> {
+    llvm_assemble_text(&format!("{HEADER}{body}"))
 }
 
 /// Committed profile `stem` without `maintenance8` and `shaderImageGatherExtended`, as a driver
@@ -117,14 +90,8 @@ fn armed_profiles() -> Vec<(&'static str, DeviceProfile)> {
 /// The instructions of a SPIR-V module: (opcode, words).
 fn insts(words: &[u32]) -> Vec<(u16, &[u32])> {
     let mut out = Vec::new();
-    let mut at = 5;
-    while let Some(w) = words.get(at) {
-        let n = ((w >> 16) as usize).max(1);
-        let Some(inst) = words.get(at..at + n) else {
-            break;
-        };
-        out.push(((w & 0xffff) as u16, inst));
-        at += n;
+    for inst in spirv_insts(words) {
+        out.push(((inst[0] & 0xffff) as u16, inst));
     }
     out
 }
@@ -154,9 +121,7 @@ fn has_offset_operand(words: &[u32]) -> bool {
 #[test]
 fn the_fixture_takes_arms_without_the_offset_operand() {
     let path = engine_dir().join("a2_dynamic_texel_offset.ll");
-    let Some(bc) = skip_missing(llvm_assemble(&path), "a2_dynamic_texel_offset") else {
-        return;
-    };
+    let bc = llvm_assemble(&path);
     for (name, p) in armed_profiles() {
         let a =
             compile(&bc, "a2_dynamic_texel_offset", &p).unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -281,9 +246,7 @@ fn a_constant_lane_is_not_switched_on() {
         (OffsetShape::ShuffledWithTwo, 16),
         (OffsetShape::TwoIntoYPlusConstant, 16),
     ] {
-        let Some(bc) = assemble("one_lane", &samples_kernel(1, shape)) else {
-            return;
-        };
+        let bc = assemble(&samples_kernel(1, shape));
         for (name, p) in armed_profiles() {
             let a = compile(&bc, "k", &p).unwrap_or_else(|e| panic!("{shape:?} {name}: {e}"));
             let (_, words) =
@@ -296,9 +259,7 @@ fn a_constant_lane_is_not_switched_on() {
             );
         }
     }
-    let Some(bc) = assemble("constant", &samples_kernel(1, OffsetShape::Constant)) else {
-        return;
-    };
+    let bc = assemble(&samples_kernel(1, OffsetShape::Constant));
     let with_operand_features = profile("amd-780m-radv").expect("radv");
     let profiles = armed_profiles()
         .into_iter()
@@ -388,9 +349,7 @@ fn a_filter_nest_of_decided_counters_has_constant_offsets() {
             .into_iter()
             .chain([("amd-780m-radv", with_operand_features.clone())])
     };
-    let Some(bc) = assemble("decided", &filter_nest_kernel("2", "2")) else {
-        return;
-    };
+    let bc = assemble(&filter_nest_kernel("2", "2"));
     for (name, p) in profiles() {
         let a = compile(&bc, "k", &p).unwrap_or_else(|e| panic!("{name}: {e}"));
         let (_, words) = link_and_validate(&a, &p).unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -411,9 +370,7 @@ fn a_filter_nest_of_decided_counters_has_constant_offsets() {
         );
     }
     for (what, x_end, y_end) in [("loaded", "%end", "2"), ("27 runs", "2", "8")] {
-        let Some(bc) = assemble("kept", &filter_nest_kernel(x_end, y_end)) else {
-            return;
-        };
+        let bc = assemble(&filter_nest_kernel(x_end, y_end));
         for (name, p) in armed_profiles() {
             let a = compile(&bc, "k", &p).unwrap_or_else(|e| panic!("{what} {name}: {e}"));
             let (_, words) =
@@ -443,9 +400,7 @@ fn a_function_past_the_arms_bound_is_refused() {
         (OffsetShape::Loaded, 2, 2 * 255),
         (OffsetShape::XIntoZero, 32, 32 * 15),
     ] {
-        let Some(bc) = assemble("within", &samples_kernel(within, shape)) else {
-            return;
-        };
+        let bc = assemble(&samples_kernel(within, shape));
         let a = compile(&bc, "k", &p).unwrap_or_else(|e| panic!("{shape:?}: {e}"));
         let (_, words) = link_and_validate(&a, &p).unwrap_or_else(|e| panic!("{shape:?}: {e}"));
         assert_eq!(
@@ -453,9 +408,7 @@ fn a_function_past_the_arms_bound_is_refused() {
             offsets,
             "{shape:?}"
         );
-        let Some(past) = assemble("past", &samples_kernel(within + 1, shape)) else {
-            return;
-        };
+        let past = assemble(&samples_kernel(within + 1, shape));
         match compile(&past, "k", &p) {
             Err(Error::Unsupported(u)) => {
                 assert_eq!(u.feature, Feature::TexelOffset, "{shape:?}: {u:?}")
@@ -483,9 +436,7 @@ fn pixel_kernel(n: u32, words: u64) -> String {
 /// centre: its offset stays the operand, or its arms.
 #[test]
 fn a_nearest_pixel_sampler_s_offset_moves_its_texel_s_centre() {
-    let Some(bc) = assemble("pixel", &pixel_kernel(64, PIXEL_ZERO_WORDS)) else {
-        return;
-    };
+    let bc = assemble(&pixel_kernel(64, PIXEL_ZERO_WORDS));
     let with_operand_features = profile("amd-780m-radv").expect("radv");
     let profiles = armed_profiles()
         .into_iter()
@@ -523,9 +474,7 @@ fn a_nearest_pixel_sampler_s_offset_moves_its_texel_s_centre() {
             .count();
         assert!(floors > 0, "{name}");
     }
-    let Some(bc) = assemble("linear", &pixel_kernel(1, PIXEL_ZERO_LINEAR_WORDS)) else {
-        return;
-    };
+    let bc = assemble(&pixel_kernel(1, PIXEL_ZERO_LINEAR_WORDS));
     let a = compile(&bc, "k", &with_operand_features).expect("linear");
     let (_, words) = link_and_validate(&a, &with_operand_features).expect("linear");
     assert!(has_offset_operand(&words));
@@ -554,9 +503,7 @@ fn a_two_plane_site_counts_its_alpha_plane_s_arms() {
         class: SlotClass::Texture,
         index: 0,
     });
-    let Some(one) = assemble("one", &samples_kernel(1, OffsetShape::Loaded)) else {
-        return;
-    };
+    let one = assemble(&samples_kernel(1, OffsetShape::Loaded));
     let switches = |inputs: &LowerInputs| {
         let a = compile_with(&one, "k", &p, inputs).unwrap_or_else(|e| panic!("one: {e}"));
         let (_, words) = link_and_validate(&a, &p).unwrap_or_else(|e| panic!("one: {e}"));
@@ -568,9 +515,7 @@ fn a_two_plane_site_counts_its_alpha_plane_s_arms() {
     let plain = switches(&LowerInputs::new());
     assert!(plain >= 1);
     assert_eq!(switches(&planes), 2 * plain);
-    let Some(two) = assemble("two", &samples_kernel(2, OffsetShape::Loaded)) else {
-        return;
-    };
+    let two = assemble(&samples_kernel(2, OffsetShape::Loaded));
     compile(&two, "k", &p).unwrap_or_else(|e| panic!("two without the slot: {e}"));
     match compile_with(&two, "k", &p, &planes) {
         Err(Error::Unsupported(u)) => assert_eq!(u.feature, Feature::TexelOffset, "{u:?}"),
@@ -636,9 +581,7 @@ fn a_fragment_takes_its_derivatives_before_the_arms() {
     ];
     let full = profile("amd-780m-radv").expect("profile");
     for (shape, bias, runtime) in shapes {
-        let Some(bc) = assemble(shape, &offset_fragment(bias, runtime)) else {
-            return;
-        };
+        let bc = assemble(&offset_fragment(bias, runtime));
         let a = compile(&bc, "k", &full).unwrap_or_else(|e| panic!("{shape}: {e}"));
         let (_, words) = link_and_validate(&a, &full).unwrap_or_else(|e| panic!("{shape}: {e}"));
         assert!(has_offset_operand(&words), "{shape}: with the features");
@@ -669,6 +612,89 @@ fn a_fragment_takes_its_derivatives_before_the_arms() {
                 "{shape} {name}: {:?}",
                 a.precision
             );
+        }
+    }
+}
+
+/// A kernel sampling an argument buffer's texture `n` times, each through one of three constexpr
+/// samplers chosen by the thread, at a loaded `int2` offset.
+fn chosen_sampler_kernel(n: u32) -> String {
+    let mut body = String::new();
+    for k in 0..n {
+        let next = k + 1;
+        body.push_str(&format!(
+            "  %p{k} = getelementptr inbounds <2 x i32>, ptr addrspace(1) %offs, i64 {k}\n  %l{k} = load <2 x i32>, ptr addrspace(1) %p{k}, align 8\n  %r{k} = call {{ <4 x float>, i8 }} @air.sample_texture_2d.v4f32(ptr addrspace(1) %t, ptr addrspace(2) %s, <2 x float> <float 5.078125e-01, float 5.078125e-01>, i1 true, <2 x i32> %l{k}, i1 true, float 0.000000e+00, float 0.000000e+00, i32 0)\n  %v{k} = extractvalue {{ <4 x float>, i8 }} %r{k}, 0\n  %e{k} = extractelement <4 x float> %v{k}, i64 0\n  %s{next} = fadd float %s{k}, %e{k}\n"
+        ));
+    }
+    let (first, second, third) = (
+        NEAREST_WORDS,
+        NEAREST_WORDS | 1 << 9,
+        NEAREST_WORDS | 1 << 11,
+    );
+    format!(
+        r#"@s0 = internal addrspace(2) constant [2 x i64] [i64 {first}, i64 0], align 8
+@s1 = internal addrspace(2) constant [2 x i64] [i64 {second}, i64 0], align 8
+@s2 = internal addrspace(2) constant [2 x i64] [i64 {third}, i64 0], align 8
+
+%Res = type {{ ptr addrspace(1) }}
+
+define void @k(ptr addrspace(2) %res, ptr addrspace(1) %offs, ptr addrspace(1) %out, i32 %tid) {{
+  %at = getelementptr inbounds %Res, ptr addrspace(2) %res, i64 0, i32 0
+  %t = load ptr addrspace(1), ptr addrspace(2) %at, align 8
+  %one = icmp eq i32 %tid, 1
+  %two = icmp eq i32 %tid, 2
+  %sa = select i1 %one, ptr addrspace(2) @s1, ptr addrspace(2) @s0
+  %s = select i1 %two, ptr addrspace(2) @s2, ptr addrspace(2) %sa
+  %s0 = fadd float 0.000000e+00, 0.000000e+00
+{body}  %i = zext i32 %tid to i64
+  %q = getelementptr inbounds float, ptr addrspace(1) %out, i64 %i
+  store float %s{n}, ptr addrspace(1) %q, align 4
+  ret void
+}}
+
+declare {{ <4 x float>, i8 }} @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x float>, i1, <2 x i32>, i1, float, float, i32)
+
+!air.kernel = !{{!0}}
+!air.sampler_states = !{{!7, !8, !9}}
+!0 = !{{ptr @k, !1, !2}}
+!1 = !{{}}
+!2 = !{{!3, !4, !5, !6}}
+!3 = !{{i32 0, !"air.indirect_buffer", !"air.buffer_size", i32 8, !"air.location_index", i32 2, i32 1, !"air.read", !"air.address_space", i32 2, !"air.struct_type_info", !10, !"air.arg_type_size", i32 8, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"Res", !"air.arg_name", !"res"}}
+!4 = !{{i32 1, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_size", i32 8, !"air.arg_type_align_size", i32 8, !"air.arg_type_name", !"int2", !"air.arg_name", !"offs"}}
+!5 = !{{i32 2, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"float", !"air.arg_name", !"out"}}
+!6 = !{{i32 3, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"tid"}}
+!7 = !{{!"air.sampler_state", ptr addrspace(2) @s0}}
+!8 = !{{!"air.sampler_state", ptr addrspace(2) @s1}}
+!9 = !{{!"air.sampler_state", ptr addrspace(2) @s2}}
+!10 = !{{i32 0, i32 8, i32 0, !"texture2d<float, sample>", !"t", !"air.indirect_argument", !11}}
+!11 = !{{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, sample>", !"air.arg_name", !"t"}}
+"#
+    )
+}
+
+/// An argument buffer's texture sampled through one of three constexpr samplers is one access
+/// through an array of the three, whose offset's arms count once: one and two such samples
+/// translate, with 255 `ConstOffset` samples each, and a third is past the function's bound.
+#[test]
+fn an_access_through_chosen_constexpr_samplers_counts_its_arms_once() {
+    let p = without_offset_operand("amd-780m-radv");
+    for n in 1..=3 {
+        let bc = assemble(&chosen_sampler_kernel(n));
+        match compile(&bc, "k", &p) {
+            Ok(a) => {
+                assert!(n <= 2, "{n} samples compiled past the bound");
+                let (_, words) = link_and_validate(&a, &p).unwrap_or_else(|e| panic!("{n}: {e}"));
+                assert_eq!(
+                    with_operand(&words, OP_IMAGE_SAMPLE_EXPLICIT_LOD, 5, CONST_OFFSET),
+                    255 * n as usize,
+                    "{n} samples"
+                );
+            }
+            Err(Error::Unsupported(u)) => {
+                assert_eq!(u.feature, Feature::TexelOffset, "{n}: {u:?}");
+                assert!(n > 2, "{n} samples refused: {u}");
+            }
+            Err(e) => panic!("{n}: {e}"),
         }
     }
 }

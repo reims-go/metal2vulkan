@@ -11,21 +11,18 @@
 //! 16-bit operations in `float`), a quad word's every `half` is Metal's or the `float` operations'
 //! result rounded once (`quads_once`). The device's kernel subgroup sizes, which decide the tier,
 //! are printed with the pipelines' precision notes.
-//!
-//! `llvm-as` assembles the module; without it the test skips visibly.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
-    use crate::tests::command::on_device::{each_device, finished};
-    use crate::tests::labels::Label;
+    use crate::tests::command::on_device::{dispatched, each_device};
     use crate::{
-        ComputePipelineDescriptor, DispatchType, FunctionDescriptor, Library, MemoryClass,
-        PrecisionNote, StageSource,
+        ComputePipelineDescriptor, FunctionDescriptor, Library, MemoryClass, PrecisionNote,
+        StageSource,
     };
     use metal2vulkan_devtools::half_simd_reductions::{
         self as h, FULL, MASKED, QUADS, QUAD_WORDS, THREADS,
     };
-    use metal2vulkan_devtools::{llvm_assemble_text, AssembleError};
+    use metal2vulkan_devtools::llvm_assemble_text;
 
     /// Metal's word `w` of a kernel's output, where the crate models it.
     type Model = fn(u32) -> Option<u32>;
@@ -33,14 +30,7 @@ mod on_device {
     /// Each kernel's threadgroup gives Metal's words on every device.
     #[test]
     fn every_device_sums_and_multiplies_half_simdgroups_as_metal() {
-        let bitcode = match llvm_assemble_text(&h::module()) {
-            Ok(bitcode) => bitcode,
-            Err(AssembleError::Missing(why)) => {
-                eprintln!("SKIPPED: {why}");
-                return;
-            }
-            Err(error) => panic!("half_simd_reductions: {error:?}"),
-        };
+        let bitcode = llvm_assemble_text(&h::module());
         let library = Library::from_air(&bitcode).expect("the library");
         // Each kernel's threads, the words they write, Metal's word where the crate models it, and
         // the word its `float` operations rounded once give, where its `half` arithmetic feeds it.
@@ -61,7 +51,7 @@ mod on_device {
                 Some(h::quads_once),
             ),
         ];
-        each_device(Label::HalfSimdReductions, |name, _, device| {
+        each_device(|name, _, device| {
             let kernel = device.core().translator.profile().subgroups().kernel;
             for (entry, n, words, want, once) in cases {
                 let function = library.function(entry).expect("the kernel");
@@ -78,20 +68,10 @@ mod on_device {
                 let output = device
                     .new_buffer(block.id, 0, out_len, Some(0))
                     .expect("the output");
-                let queue = device.new_command_queue(4).expect("a queue");
-                let command_buffer = queue.command_buffer().expect("a command buffer");
-                let mut encoder = command_buffer
-                    .compute_command_encoder(DispatchType::Serial)
-                    .expect("an encoder");
-                encoder.set_compute_pipeline_state(&state).expect("a state");
-                encoder.set_buffer(Some(&output), 0, 0).expect("a buffer");
-                encoder
-                    .dispatch_threads([n, 1, 1], [n, 1, 1])
-                    .unwrap_or_else(|error| panic!("{name} {entry}: the dispatch: {error}"));
-                encoder.end_encoding();
-                command_buffer.commit().expect("a commit");
-                finished(name, &command_buffer);
-                assert_eq!(command_buffer.error(), None, "{name} {entry}");
+                dispatched(&format!("{name} {entry}"), &device, &state, |encoder| {
+                    encoder.set_buffer(Some(&output), 0, 0)?;
+                    encoder.dispatch_threads([n, 1, 1], [n, 1, 1])
+                });
                 let contents = output.contents().expect("a Shared buffer");
                 // The word `float` arithmetic rounded once gives, where the note reaches it.
                 let notes = state.precision_notes();

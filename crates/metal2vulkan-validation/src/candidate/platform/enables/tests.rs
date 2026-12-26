@@ -55,8 +55,8 @@ impl Capture {
 
     /// Whether the capture states the member the registry calls `name` supported. A member no
     /// block states is not supported: a capture holds every member of every structure it read, so
-    /// an absent one is a structure the device does not expose (the requirement documents,
-    /// `roadmap-2022` and `vk12-floor`, state almost none).
+    /// an absent one is a structure the device does not expose (`runtime-floor`
+    /// states almost none).
     fn states(&self, name: &str) -> bool {
         self.members.get(name).copied().unwrap_or(false)
     }
@@ -195,7 +195,7 @@ fn a_member_the_vocabulary_does_not_name_carries_its_registry_name() {
             }
         }
     }
-    assert_eq!(unnamed, 12, "members the vocabulary does not name");
+    assert_eq!(unnamed, 11, "members the vocabulary does not name");
     // Every one of them is a name some committed capture states: a misspelled name would read as
     // a device that does not support the member, on every device.
     let captures: Vec<Capture> = committed_profiles()
@@ -370,14 +370,14 @@ fn a_member_is_enabled_only_through_a_listed_extension() {
     let alternative = Available::at(
         ApiVersion::V1_2,
         [
-            c"VK_NV_compute_shader_derivatives".to_owned(),
+            c"VK_ARM_rasterization_order_attachment_access".to_owned(),
             c"VK_EXT_vertex_attribute_divisor".to_owned(),
             c"VK_KHR_vertex_attribute_divisor".to_owned(),
         ],
     );
     assert_eq!(
-        alternative.exposing(Structure::Derivatives),
-        Some(Some(c"VK_NV_compute_shader_derivatives"))
+        alternative.exposing(Structure::RasterOrder),
+        Some(Some(c"VK_ARM_rasterization_order_attachment_access"))
     );
     assert_eq!(
         alternative.exposing(Structure::Divisor),
@@ -649,8 +649,7 @@ fn a_disagreeing_description_is_refused() {
 
 /// The executor's MoltenVK device (the Q1 refusals): its context enables subgroup size control
 /// and the memory model, so the opened kernel stage can require full subgroups, and the opened
-/// profile carries them; it enables no `fragmentShaderSampleInterlock`, which MoltenVK states and
-/// the runtime never enables.
+/// profile carries them.
 #[test]
 fn the_moltenvk_context_opens_full_subgroups_and_the_memory_model() {
     let description = at_1_2(load_description("moltenvk-m3").unwrap());
@@ -666,8 +665,6 @@ fn the_moltenvk_context_opens_full_subgroups_and_the_memory_model() {
     ] {
         assert!(set.features.contains(&feature), "{feature:?}");
     }
-    assert!(description.has(F::FragmentShaderSampleInterlock));
-    assert!(!set.features.contains(&F::FragmentShaderSampleInterlock));
     assert!(set
         .extensions
         .contains(&VkExtension::ExtSubgroupSizeControl));
@@ -716,23 +713,6 @@ fn the_opened_contexts_enable_their_lists() {
             "{feature:?}"
         );
     }
-}
-
-/// Where the device lists `VK_KHR_shader_fma` (moltenvk-m3), the context enables neither it nor
-/// `shaderFmaFloat32` (the runtime never does), and the opened description states neither, so a
-/// `float` `fma` compiles to the device's `Fma` as on the runtime.
-#[test]
-fn shader_fma_is_not_enabled_where_the_device_lists_it() {
-    let description = at_1_2(load_description("moltenvk-m3").unwrap());
-    assert!(description.extensions.contains(&VkExtension::KhrShaderFma));
-    let (supported, available) = modelled("moltenvk-m3", &description, ApiVersion::V1_2);
-    let enables = engine_list(&description, &supported, &available).unwrap();
-    assert_eq!(enables.chain.shader_fma.shader_fma_float32, vk::FALSE);
-    assert!(!enables.extensions.contains(c"VK_KHR_shader_fma"));
-    let set = enabled_set(&enables);
-    let opened = opened_description(description, &set).unwrap();
-    assert!(!opened.features.contains(&F::ShaderFmaFloat32));
-    assert!(!opened.extensions.contains(&VkExtension::KhrShaderFma));
 }
 
 /// No engine context enables `VK_EXT_depth_range_unrestricted`, which the runtime never enables,
@@ -1150,7 +1130,6 @@ fn promoted_structure_type(structure: Structure) -> vk::StructureType {
         Structure::Maintenance4 => chain.maintenance4.s_type,
         Structure::ImageRobustness => chain.image_robustness.s_type,
         Structure::AstcHdr => chain.astc_hdr.s_type,
-        Structure::SubgroupRotate => chain.subgroup_rotate.s_type,
         Structure::LocalRead => chain.local_read.s_type,
         Structure::Divisor => chain.divisor.s_type,
         Structure::Maintenance5 => chain.maintenance5.s_type,
@@ -1269,47 +1248,6 @@ fn the_executor_reads_and_enables_each_promoted_feature_where_the_product_reads_
                 other.structure,
                 member.structure
             );
-        }
-    }
-}
-
-/// The runtime probe's context enables each extension it measures exactly where the device lists
-/// it, with `VK_KHR_image_format_list` beside the modifier extension only below Vulkan 1.2, where
-/// that requirement is not core.
-#[test]
-fn the_runtime_probe_enables_what_it_measures_where_listed() {
-    let host = ash::ext::external_memory_host::NAME;
-    let modifier = ash::ext::image_drm_format_modifier::NAME;
-    let format_list = ash::khr::image_format_list::NAME;
-    let v1_1 = ApiVersion { major: 1, minor: 1 };
-    for version in [v1_1, ApiVersion::V1_2, ApiVersion::V1_3] {
-        for listed in [
-            vec![],
-            vec![host],
-            vec![modifier],
-            vec![modifier, format_list],
-            vec![host, modifier, format_list],
-        ] {
-            let available = Available::at(version, listed.iter().map(|name| (*name).to_owned()));
-            let mut enables = Enables::new(version);
-            let before = enables.extensions.clone();
-            let enabled = enable_runtime_probe(&mut enables, &available);
-            let below_1_2 = version < ApiVersion::V1_2;
-            let expect_modifier =
-                listed.contains(&modifier) && (!below_1_2 || listed.contains(&format_list));
-            assert_eq!(enabled.external_memory_host, listed.contains(&host));
-            assert_eq!(enabled.drm_format_modifier, expect_modifier);
-            let mut expected = before;
-            if enabled.external_memory_host {
-                expected.insert(host);
-            }
-            if expect_modifier {
-                expected.insert(modifier);
-                if below_1_2 {
-                    expected.insert(format_list);
-                }
-            }
-            assert_eq!(enables.extensions, expected, "{version:?} {listed:?}");
         }
     }
 }

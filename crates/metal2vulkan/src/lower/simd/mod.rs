@@ -7,8 +7,8 @@
 //! products, which Metal makes only on an Apple10 GPU and later, as
 //! `Unsupported{SimdgroupMatrix16x16x16, NotImplemented}`.
 //!
-//! **Width.** A Metal simdgroup is 32 lanes on every profile: `get_simdgroup_size` is the constant
-//! 32, and every operation below acts on the 32-lane simdgroup of the calling lane.
+//! **Width.** A Metal simdgroup is 32 lanes on every profile (canonicalization makes
+//! `get_simdgroup_size` the constant 32), and every operation below acts on the 32-lane simdgroup of the calling lane.
 //!
 //! **Tiers.** The function's simd class (`SelectCx::simd`) is raised to `CrossLane(ops)` with the
 //! operation classes the emitted SPIR-V needs, and `device::subgroup::tier` maps it to the tier
@@ -45,47 +45,80 @@
 //! 8 to 32), the `Direct` tier's pin to 32 lanes with full subgroups compiles the kernel in the
 //! widest mode, where each lane's value takes four times the registers of the narrowest one: a
 //! kernel whose values the compiler would hold in registers at a narrower width spills there, and
-//! its compile time grows to seconds and past them. A kernel the `Direct` tier would run on such a
-//! device takes the `Emulated` tier instead when its entry, inlined, holds more than
-//! [`WIDEST_PIN_FLOOR`] instructions and its values are estimated to hold more than
-//! [`WIDEST_PIN_WORDS`] 32-bit words at once ([`pressure`], [`widest_pin`]): both tiers are exact
-//! (the `Emulated` tier keeps every simdgroup operation, through workgroup memory and
-//! barriers), and the emulated kernel takes no required size, so the driver chooses
-//! its width. The census counts such a kernel once as [`WIDEST_PIN`]. A kernel the `Emulated`
-//! tier refuses (a 64-bit exchange, a scratch beside its arena past the device's shared memory)
-//! keeps the `Direct` tier.
+//! its GPU time grows many times over. A kernel the `Direct` tier would run on such a device takes
+//! the `Emulated` tier instead when its entry, inlined, holds more than [`WIDEST_PIN_FLOOR`]
+//! instructions and its values are estimated to hold more than [`WIDEST_PIN_WORDS`] 32-bit words at
+//! once ([`pressure`], [`widest_pin`]), or when it is a kernel of 8x8 products (below): both tiers
+//! are exact (the `Emulated` tier keeps every simdgroup operation, through workgroup memory and
+//! barriers), and the emulated kernel takes no required size, so the driver chooses its width. The
+//! census counts such a kernel once as [`WIDEST_PIN`]. A kernel the `Emulated` tier refuses (a
+//! 64-bit exchange, a scratch beside its arena past the device's shared memory) keeps the `Direct`
+//! tier.
 //!
-//! The bounds come from an authored kernel measured on an Iris Xe (RPL-P, ANV): `S` steps, each
-//! a branch on one of `K` live `float` accumulators whose arm stores a device word and loads the
-//! next (a lockstep pair in divergent flow: a subgroup barrier there), with `P` the arm's accesses
-//! go through a pointer it loads from memory (a resident-set search a step), then every
-//! accumulator updated. Pressure, not size, separates the cases: the driver's compile
-//! (`vkCreateComputePipelines`, ms) and the GPU time of a dispatch of 12,288 threads (ms), pinned
-//! (`Direct`) and emulated, one run each (compile times varied up to twice between runs):
+//! The bounds were measured on one card, an Iris Xe (RPL-P, ANV, Mesa 26.2.6), with authored
+//! kernels: live `float` accumulators over a number of steps, each of which loads a `float` from a
+//! bound buffer or through one of the pointers the kernel loaded first, applies its operation to
+//! one accumulator and updates every one. The GPU time of a dispatch of 65,536 threads in
+//! threadgroups of 64, the median of 9 alternating rounds, averaged over two passes:
 //!
-//! | `P K S`    | instructions | live words | compile, `Direct` | `Emulated` | GPU, `Direct` | `Emulated` |
-//! |------------|-------------:|-----------:|------------------:|-----------:|--------------:|-----------:|
-//! | `0 4 32`   |          818 |         12 |                20 |         35 |        0.0099 |     0.0184 |
-//! | `0 16 32`  |        1,994 |         24 |                63 |         73 |        0.029  |     0.028  |
-//! | `0 16 128` |        7,850 |         24 |               589 |        559 |        0.129  |     0.159  |
-//! | `1 4 32`   |          874 |         34 |               783 |        766 |        0.010  |     0.018  |
-//! | `0 32 64`  |        7,050 |         40 |             6,652 |        282 |        1.061  |     0.107  |
-//! | `1 16 2`   |          166 |         46 |                51 |         31 |        0.0076 |     0.0050 |
-//! | `1 16 4`   |          290 |         46 |               117 |         61 |        0.0154 |     0.0057 |
-//! | `1 16 16`  |        1,042 |         46 |               971 |        300 |        0.070  |     0.015  |
-//! | `1 16 64`  |        4,066 |         46 |            11,987 |      2,585 |        0.319  |     0.074  |
-//! | `1 16 512` |       32,290 |         46 |   past 8 GiB, end |      3,292 |             - |     1.709  |
-//! | `0 48 8`   |        1,362 |         56 |               458 |         38 |        0.168  |     0.021  |
-//! | `0 48 16`  |        2,618 |         56 |             1,332 |         85 |        0.400  |     0.037  |
-//! | `1 32 32`  |        3,618 |         62 |            18,428 |        996 |        1.221  |     0.051  |
-//! | `1 48 32`  |        5,186 |         78 |            25,799 |      1,277 |        1.985  |     0.081  |
+//! | each step | accumulators | loaded pointers | steps | instructions | words | GPU µs, pinned | emulated | the rule |
+//! |---|---:|---:|---:|---:|---:|---:|---:|---|
+//! | shuffle | 4 | 0 | 32 | 492 | 13 | 64 | 68 | pinned |
+//! | shuffle | 16 | 0 | 32 | 1,284 | 25 | 118 | 92 | pinned |
+//! | shuffle | 26 | 0 | 32 | 1,944 | 35 | 190 | 135 | pinned |
+//! | shuffle | 28 | 0 | 32 | 2,076 | 37 | 264 | 141 | emulated |
+//! | shuffle | 30 | 0 | 32 | 2,208 | 39 | 3,525 | 149 | emulated |
+//! | shuffle | 48 | 0 | 64 | 6,692 | 57 | 12,576 | 462 | emulated |
+//! | sum | 8 | 0 | 32 | 756 | 17 | 174 | 324 | pinned |
+//! | sum | 26 | 0 | 32 | 1,944 | 35 | 305 | 349 | pinned |
+//! | sum | 28 | 0 | 32 | 2,076 | 37 | 753 | 354 | emulated |
+//! | sum | 32 | 0 | 32 | 2,340 | 41 | 2,980 | 368 | emulated |
+//! | shuffle | 8 | 1 | 32 | 758 | 29 | 104 | 84 | pinned |
+//! | shuffle | 8 | 3 | 32 | 762 | 45 | 108 | 85 | emulated |
+//! | three maxima | 4 | 3 | 16 | 322 | 43 | 84 | 565 | emulated |
 //!
-//! At 34 estimated words or fewer the two compile alike (within 1.8 times either way) and the
-//! pinned kernel runs as fast or faster; from 40 the pinned compile takes 1.6 to 24 times the
-//! emulated one and its GPU time 1.5 to 25 times, so [`WIDEST_PIN_WORDS`] is 36. At or below
-//! [`WIDEST_PIN_FLOOR`] instructions every pinned compile measured took at most 102 ms. Answers
-//! were the same bits on both tiers in every run. The estimate's own cost is linear in the body:
-//! 5 ms of a 3.4 s release translation of a 162,914-instruction kernel.
+//! The pinned form spills from an estimate of about 35 to 39 words and then takes up to 27 times
+//! the emulated one's time, so [`WIDEST_PIN_WORDS`] is 36. Creation (`vkCreateComputePipelines`)
+//! took at most 40 ms in either form. The estimate's cost is linear in the body.
+//!
+//! The rule weighs neither the kind nor the number of the operations, so it does not always take
+//! the faster form (the known gaps of the runtime's README have the figures). The emulated form
+//! pays two workgroup barriers for each exchange, and a sum, a scan, a minimum or a maximum is
+//! five exchanges: many of them beside little other work cost more than the registers saved, as in
+//! the last row.
+//!
+//! **Kernels of 8x8 products.** An 8x8 product is one exchange in the `Emulated` tier, against
+//! sixteen shuffles in the widest mode, so a kernel of them takes the `Emulated` tier whatever its
+//! size where all of this holds:
+//!
+//! - its only operations that tier synchronizes a simdgroup for are 8x8 multiply-adds, each in a
+//!   block every thread of the threadgroup executes together ([`uniform`]);
+//! - its body, and each of its loops, holds a product, at most [`PRODUCT_ACCESSES`] memory operations
+//!   and calls for each, those of its matrices aside, and at most [`PRODUCT_INSTRUCTIONS`]
+//!   instructions for each;
+//! - the products' scratch, 512 bytes a simdgroup, fits for the most threads a threadgroup has
+//!   beside the 32 KiB of threadgroup memory Metal allows (48 KiB of shared memory), so no dispatch
+//!   the pin runs is refused.
+//!
+//! Its bounds were measured on the same card with 307 cases of kernels with `float` and `half`
+//! products, each at a threadgroup size of 32 to 1,024 threads, as above. The build timed took
+//! three memory operations for each product, and one case of the 210 it emulated was level (four
+//! products and nine loads of a `float4` in threadgroups of 512). The 95 cases it takes at two are,
+//! computed from that run's rows, 1.11 to 4.6 times as fast emulated, 2.2 on the mean; the gain is
+//! least in threadgroups of 1,024, whose barriers cost the most. Past the bounds other work
+//! outweighs the products:
+//!
+//! | kernel | threads in a threadgroup | GPU µs, pinned | emulated | the rule |
+//! |---|---:|---:|---:|---|
+//! | one product | 64 | 33.2 | 12.4 | emulated |
+//! | one product | 1,024 | 33.4 | 25.1 | emulated |
+//! | 19 products | 64 | 561.6 | 143.5 | emulated |
+//! | 19 products | 1,024 | 563.1 | 305.4 | emulated |
+//! | one product, 48 multiply-adds, `half` | 1,024 | 42.6 | 38.4 | emulated |
+//! | four products, nine loads of a `float4` | 512 | 127.5 | 128.0 | pinned |
+//! | one product, 32 loads | 1,024 | 56.8 | 65.6 | pinned |
+//! | one product after a loop of 128 loads | 1,024 | 152.5 | 177.1 | pinned |
+//! | four products in a branch on the simdgroup | 64 | 110.4 | 63.0 | pinned |
 //!
 //! **Quad-only kernels.** The 32 lanes are needed only by operations that read outside a quad; a
 //! kernel with none takes its quads from the subgroup at the size the device gives; the pin to 32
@@ -100,9 +133,7 @@
 //! (Vulkan 9.5.2), so at every size of 4 lanes or more each quad is four lanes of one subgroup;
 //! the kernel's simdgroup builtins derive from the linear index (`lower::dispatch`), whatever the
 //! size. Such a kernel pins nothing, so the widest mode is not weighed for it. A threadgroup that
-//! is not a multiple of the largest size runs the emulated variant, as a pinned kernel's does. A
-//! kernel with compute derivatives keeps the tier its class takes: their quads need its
-//! two-dimensional local size, which the flattened tiers do not keep.
+//! is not a multiple of the largest size runs the emulated variant, as a pinned kernel's does.
 //!
 //! **Partly live groups on subgroups**. On `Direct`, `PartialFragment` and `Cluster32`, an
 //! operation that reads another lane's value by its index (a matrix or AGX multiply-add's cells; a
@@ -190,9 +221,9 @@
 //! **Reconvergence**. An entry with a tangled instruction declares `MaximallyReconvergesKHR` where
 //! the profile has `shaderMaximalReconvergence`; otherwise it declares
 //! `SubgroupUniformControlFlowKHR` where available, and the artifact records
-//! `Reconvergence::ImplementationDefined` for every profile without maximal reconvergence. An
+//! `PrecisionNote::DeviceReconvergence` for every profile without maximal reconvergence. An
 //! emulated kernel whose tangled instructions are all emulated sites declares no mode and records
-//! `Guaranteed` (`workgroup::check`). Three kinds stand
+//! no note (`workgroup::check`). Three kinds stand
 //! where their invocations reach them together, which SPIR-V's own reconvergence gives but in a
 //! loop a back edge re-enters from inside a selection: a fragment's derivatives, implicit-LOD
 //! samples and LOD queries (`SelectCx::derivatives`), which are Metal's only where the quad
@@ -202,16 +233,18 @@
 //! together (`uniform::Uniformity` under the kernel's unit axes; a kernel compiled for partial
 //! threadgroups has none). An entry whose every group operation stands in a block the pass proves
 //! uniform for the threadgroup, with no re-entered loop around it, states no mode and records
-//! `Guaranteed`, its threadgroup barriers and a fragment's derivatives counting alike. Where one
-//! of them stands in such a loop the entry takes the mode, and records `ImplementationDefined`
+//! no note, its threadgroup barriers and a fragment's derivatives counting alike. Where one
+//! of them stands in such a loop the entry takes the mode, and records the note
 //! where the profile has no maximal reconvergence (`reentry`). The pass proves no loop uniform
 //! whose exit differs between invocations, even where a threadgroup barrier on every path through
 //! it makes every invocation run it as often: a group operation in such a loop keeps the mode.
+//! The mode keeps together the invocations of one selector value alone in an `OpSwitch` arm, so a
+//! switch with a group operation in an arm several values take is on the arm's index instead
+//! ([`SimdPlan::apart`]).
 
 pub mod agx;
 pub mod divergent;
 mod group;
-pub mod lockstep;
 pub mod matrix;
 pub mod pressure;
 pub mod reentry;
@@ -225,14 +258,18 @@ use std::collections::BTreeSet;
 
 use crate::air::error::IntrinsicError;
 use crate::air::intrinsics::{AirIntrinsic, Elem, Group, GroupOp, GroupScope, LlvmIntrinsic, Sign};
-use crate::air::ir::{Call, Callee, FastMath, Inst, InstId, InstKind, Value, ValueId};
+use crate::air::ir::{
+    Block, BlockId, Call, Callee, FastMath, Inst, InstId, InstKind, Value, ValueId,
+};
 use crate::budget::Meter;
+use crate::device::metal::apple_gpu;
 use crate::device::requirements::VkFeature;
 use crate::device::subgroup::{self, OpBits, SimdClass, Tier};
 use crate::error::{
     Capability, Error, Feature, InputError, InputErrorKind, Location, LowerFamily, StageIoCause,
     Unsupported,
 };
+use crate::graph::LoopForest;
 use crate::lower::arith;
 use crate::lower::arith::legal::{form_on, Form, Held, LoweredConst};
 use crate::lower::emit::EmitCx;
@@ -243,7 +280,7 @@ use crate::pipeline::sym::Stage;
 use crate::spirv::builder::{FunctionBuilder, ModuleBuilder};
 use crate::spirv::error::BResult;
 use crate::spirv::ids::{GlobalId, Value as SValue};
-use crate::spirv::ir::{ExecMode, GroupArith, IoDir, Type};
+use crate::spirv::ir::{ExecMode, GroupArith, IoDir};
 
 pub(crate) use group::QuadSeen;
 pub use group::{cluster_ops, direct_ops};
@@ -294,8 +331,6 @@ pub struct GroupPlan {
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SimdStrategy {
-    /// `get_simdgroup_size`: the constant 32 in the result's form.
-    Width(Form),
     /// `air.all`/`air.any` of a `bool` vector: `OpAll`/`OpAny`.
     VectorVote { all: bool },
     /// `air.is_uniform` whose result nothing observes: the asserted `true`.
@@ -311,7 +346,6 @@ pub enum SimdStrategy {
 impl FamilyStrategy for SimdStrategy {
     fn name(&self, plans: &FamilyPlans) -> Cow<'static, str> {
         match self {
-            SimdStrategy::Width(_) => "simd.width".into(),
             SimdStrategy::VectorVote { .. } => "simd.vector_vote".into(),
             SimdStrategy::Assumed => "simd.assumed_uniform".into(),
             SimdStrategy::Group(g) => group::name(g).into(),
@@ -322,7 +356,7 @@ impl FamilyStrategy for SimdStrategy {
 
     fn words(&self) -> u32 {
         match self {
-            SimdStrategy::Width(_) | SimdStrategy::Assumed => 12,
+            SimdStrategy::Assumed => 12,
             SimdStrategy::VectorVote { .. } => 8,
             SimdStrategy::Group(g) => group::words(g),
             SimdStrategy::Agx(a) => a.words(),
@@ -366,9 +400,16 @@ pub struct SimdPlan {
     /// inside a selection ([`reentry::settle`]). Elsewhere it states no mode and its
     /// reconvergence is guaranteed.
     pub reentry: Option<(ReconvergenceMode, bool)>,
+    /// The blocks that hold a tangled instruction which depends on reconvergence and which its
+    /// invocations may reach apart: a switch arm that runs one of them, and that several selector
+    /// values take, is chosen by its index (`structurize::emit`).
+    pub apart: BTreeSet<BlockId>,
     /// In the `Emulated` tier, the words each lane publishes to the scratch in the widest
     /// exchange of the function; 0 when no operation exchanges values.
     pub exchange_words: u32,
+    /// Each exchange borrows words of the static threadgroup arena in place of a scratch of its
+    /// own ([`workgroup`], **Memory**).
+    pub borrow_arena: bool,
     /// The predicated walk of a kernel with a synchronization outside workgroup-uniform control
     /// flow: an emulated site or threadgroup barrier in the `Emulated` tier, a workgroup barrier in
     /// every other tier.
@@ -417,7 +458,9 @@ pub struct SimdPlan {
 }
 
 /// Whether every cross-lane operation of a function stays inside its quad: some group operation,
-/// each of quad scope, and no simdgroup-scope operation, multiply-add, barrier or fence. Such a
+/// each of quad scope and none a fill past its quad ([`group::wide_fill`]), and no simdgroup-scope
+/// operation, multiply-add, barrier or fence (a threadgroup barrier may order memory at that
+/// scope, `barrier::simdgroup_scope`). Such a
 /// function needs no 32-lane group: its quads are four aligned subgroup lanes at any subgroup
 /// size that is a multiple of 4 (Vulkan 9.27.9), and its simdgroup builtins derive from the
 /// linear index (`lower::dispatch`), whatever the subgroup size.
@@ -428,7 +471,7 @@ pub fn quad_only(strategy: &[Option<Strategy>]) -> bool {
     for s in strategy.iter().flatten() {
         match s {
             Strategy::Simd(SimdStrategy::Group(g)) => {
-                if g.scope != GroupScope::Quad {
+                if g.scope != GroupScope::Quad || group::wide_fill(g) {
                     return false;
                 }
                 quad = true;
@@ -471,25 +514,151 @@ pub const WIDEST_PIN_FLOOR: usize = 256;
 /// docs, "The widest mode").
 pub const WIDEST_PIN_WORDS: u64 = 36;
 
+/// The memory operations and calls, its matrix operations' own aside, that a kernel, and each of its
+/// loops, may hold for each of its 8x8 products for [`widest_pin`] to emulate it for its products
+/// alone (the module docs, "The widest mode").
+pub const PRODUCT_ACCESSES: usize = 2;
+
+/// The instructions a kernel, and each of its loops, may hold for each of its 8x8 products for
+/// [`widest_pin`] to emulate it for its products alone (the module docs, "The widest mode").
+pub const PRODUCT_INSTRUCTIONS: usize = 128;
+
 /// Whether the kernel of `cx`, whose class the `Direct` tier runs on its device, takes the
 /// `Emulated` tier instead (the module docs, "The widest mode"): the device's kernel stage pins a
-/// size between a `minSubgroupSize` below 32 and a `maxSubgroupSize` of 32, and the entry holds
-/// more than [`WIDEST_PIN_FLOOR`] instructions whose values are estimated to hold more than
+/// size between a `minSubgroupSize` below 32 and a `maxSubgroupSize` of 32, and either the kernel's
+/// only exchanges are matrix products every thread of a threadgroup makes together
+/// ([`products_only`]), its other work is small beside them ([`products_lead`]) and their scratch
+/// takes no thread and no threadgroup memory from a dispatch ([`products_fit`]), or the entry holds
+/// more than
+/// [`WIDEST_PIN_FLOOR`] instructions whose values are estimated to hold more than
 /// [`WIDEST_PIN_WORDS`] 32-bit words at once. Read from the device's facts and the entry's
 /// structure alone; the estimate runs only where the device's facts and the size call for it.
-pub fn widest_pin(cx: &SelectCx<'_>, m: &mut Meter) -> Result<bool, Error> {
+pub fn widest_pin(
+    cx: &SelectCx<'_>,
+    strategy: &[Option<Strategy>],
+    m: &mut Meter,
+) -> Result<bool, Error> {
     let model = &cx.profile.fields().subgroup;
     let st = &model.kernel;
     let widest = cx.stage == Stage::Kernel
         && st.pinnable
         && st.sizes.min < group::SIMD_WIDTH
         && st.sizes.max == group::SIMD_WIDTH
-        && cx.body.insts.len() > WIDEST_PIN_FLOOR
         && subgroup::tier(&cx.simd, Stage::Kernel, model) == Ok(Tier::Direct);
     if !widest {
         return Ok(false);
     }
-    Ok(pressure::peak_words(cx.entry, cx.body, m)? > WIDEST_PIN_WORDS)
+    if products_fit(cx) && products_only(cx, strategy, m)? && products_lead(cx, strategy, m)? {
+        return Ok(true);
+    }
+    Ok(cx.body.insts.len() > WIDEST_PIN_FLOOR
+        && pressure::peak_words(cx.entry, cx.body, m)? > WIDEST_PIN_WORDS)
+}
+
+/// Whether strategy `s` is an 8x8 multiply-add, of matrices or of the AGX tile: one exchange in the
+/// `Emulated` tier, against the shuffles of its eight steps on a subgroup.
+fn is_product(s: &Strategy) -> bool {
+    match s {
+        Strategy::Simd(SimdStrategy::Agx(agx::AgxStrategy::MatMad(mad))) => mad.dim == 8,
+        _ => is_multiply_add(s),
+    }
+}
+
+/// Whether the only operations of a kernel for which the `Emulated` tier synchronizes a simdgroup
+/// are 8x8 products ([`is_product`]), one at least, each in a block every thread of the threadgroup
+/// executes together, so none is walked predicated ([`divergent`]).
+fn products_only(
+    cx: &SelectCx<'_>,
+    strategy: &[Option<Strategy>],
+    m: &mut Meter,
+) -> Result<bool, Error> {
+    let mut sites = strategy
+        .iter()
+        .flatten()
+        .filter(|s| workgroup::emulated_site(s))
+        .peekable();
+    if sites.peek().is_none() || !sites.all(is_product) {
+        return Ok(false);
+    }
+    let u = cx.uniformity(m)?;
+    Ok(cx.body.blocks.iter().all(|(b, block)| {
+        u.is_uniform(b)
+            || !block
+                .inst_ids()
+                .any(|id| strategy_at(cx, strategy, id).is_some_and(is_product))
+    }))
+}
+
+/// The strategy of instruction `id`, where it has one.
+fn strategy_at<'s>(
+    cx: &SelectCx<'_>,
+    strategy: &'s [Option<Strategy>],
+    id: InstId,
+) -> Option<&'s Strategy> {
+    strategy.get(cx.values.inst(id)?.index())?.as_ref()
+}
+
+/// Whether a kernel's 8x8 products outweigh its other work, which the `Emulated` tier may run slower
+/// than the widest mode does: the body, and each of its loops with the loops inside it, holds a
+/// product, at most [`PRODUCT_ACCESSES`] memory operations and calls for each, the matrix
+/// operations aside, and at most [`PRODUCT_INSTRUCTIONS`] instructions for each.
+fn products_lead(
+    cx: &SelectCx<'_>,
+    strategy: &[Option<Strategy>],
+    m: &mut Meter,
+) -> Result<bool, Error> {
+    let loops = LoopForest::compute(&cx.entry.cfg, m)?;
+    let mut lead = |blocks: &mut dyn Iterator<Item = BlockId>| -> Result<bool, Error> {
+        let (mut products, mut accesses, mut insts) = (0usize, 0usize, 0usize);
+        for id in blocks
+            .filter_map(|b| cx.body.blocks.get(b))
+            .flat_map(|block| block.inst_ids())
+        {
+            m.tick(1)?;
+            insts += 1;
+            match strategy_at(cx, strategy, id) {
+                Some(s) if is_product(s) => products += 1,
+                Some(Strategy::Simd(SimdStrategy::Matrix(_))) => {}
+                _ => {
+                    accesses += usize::from(cx.body.insts.get(id).is_some_and(|i| {
+                        matches!(
+                            i.kind,
+                            InstKind::Load { .. }
+                                | InstKind::Store { .. }
+                                | InstKind::AtomicRmw { .. }
+                                | InstKind::CmpXchg { .. }
+                                | InstKind::Fence(_)
+                                | InstKind::Call(_)
+                        )
+                    }));
+                }
+            }
+        }
+        Ok(products > 0
+            && accesses <= PRODUCT_ACCESSES * products
+            && insts <= PRODUCT_INSTRUCTIONS * products)
+    };
+    let mut all = lead(&mut cx.body.blocks.iter().map(|(b, _)| b));
+    for l in loops.loops() {
+        if !matches!(all, Ok(true)) {
+            break;
+        }
+        all = lead(&mut loops.blocks(l));
+    }
+    m.release(loops.ledger_bytes());
+    all
+}
+
+/// Whether the scratch of a kernel's products leaves every threadgroup Metal allows on the device:
+/// the most threads' simdgroups' beside all the threadgroup memory Metal allows.
+fn products_fit(cx: &SelectCx<'_>) -> bool {
+    let limits = &cx.profile.fields().limits;
+    let threads =
+        (limits.max_compute_work_group_invocations).min(apple_gpu::MAX_THREADS_PER_THREADGROUP);
+    let scratch = workgroup::bytes_per_simdgroup(workgroup::TILE_WORDS)
+        * u64::from(threads.div_ceil(group::SIMD_WIDTH));
+    u64::from(apple_gpu::MAX_THREADGROUP_MEMORY_LENGTH) + scratch
+        <= u64::from(limits.max_compute_shared_memory_size)
 }
 
 /// `c` raised by operation classes `ops`: a cross-lane class with them added. The matrix class
@@ -515,15 +684,7 @@ pub fn raise(c: SimdClass, ops: OpBits) -> SimdClass {
 /// is raised with the `Cluster32` classes instead. `tier` chooses between `Direct` and
 /// `Cluster32` by subgroup size alone, so the final class selects the tier whose classes it
 /// holds, or the refusal `select` then reports.
-///
-/// `uniform` is a kernel's workgroup uniformity where `partly_live` computed it; a kernel compiled
-/// without partial threadgroups whose tangled instructions it does not prove together computes it
-/// here.
-pub fn finish(
-    cx: &mut SelectCx<'_>,
-    uniform: Option<&uniform::Uniformity>,
-    m: &mut Meter,
-) -> Result<(), Error> {
+pub fn finish(cx: &mut SelectCx<'_>, m: &mut Meter) -> Result<(), Error> {
     // A fragment function's simdgroups are the pixels the device's rasterizer packs into a
     // subgroup, so an operation over the simdgroup's members combines a simdgroup Metal allows, not
     // the reference's. So does a quad operation beside a helper query in a function that discards,
@@ -582,10 +743,10 @@ pub fn finish(
     // A tangled instruction its invocations reach together wherever SPIR-V reconverges them
     // depends on reconvergence only in a loop a back edge re-enters from inside a selection,
     // which the emitted module shows (`reentry::settle`).
-    let together = together(cx, uniform, m)?;
+    let together = together(cx, m)?;
     let barriers = &cx.families.barrier;
     let fragment = cx.stage == Stage::Fragment;
-    let (mut others, mut reached) = (false, false);
+    let (mut others, mut reached) = (BTreeSet::new(), false);
     for &v in &cx.tangled {
         if (fragment && cx.derivatives.contains(&v))
             || barriers.threadgroup.contains(&v)
@@ -593,10 +754,18 @@ pub fn finish(
         {
             reached = true;
         } else {
-            others = true;
+            others.insert(v);
         }
     }
-    if others || reached {
+    let holds = |(b, block): (BlockId, &Block)| {
+        let mut values = block.inst_ids().filter_map(|id| cx.values.inst(id));
+        values.any(|v| others.contains(&v)).then_some(b)
+    };
+    let apart = match others.is_empty() {
+        true => BTreeSet::new(),
+        false => cx.body.blocks.iter().filter_map(holds).collect(),
+    };
+    if !others.is_empty() || reached {
         let model = &cx.profile.fields().subgroup;
         let (mode, defined) = if model.maximal_reconvergence {
             (ReconvergenceMode::Maximal, false)
@@ -605,9 +774,10 @@ pub fn finish(
         } else {
             (ReconvergenceMode::None, true)
         };
-        if others {
+        if !others.is_empty() {
             cx.families.simd.mode = mode;
             cx.families.simd.implementation_defined = defined;
+            cx.families.simd.apart = apart;
         } else {
             cx.families.simd.reentry = Some((mode, defined));
         }
@@ -692,10 +862,7 @@ pub fn declare(
     if !simd.groups && simd.predication.is_none() {
         return Ok(Declared::default());
     }
-    let u32_ = mb.ty(Type::Int {
-        width: 32,
-        signed: false,
-    })?;
+    let u32_ = mb.uint_ty(32)?;
     if plan.simd.1 == Tier::Emulated {
         let lane = mb.builtin(
             crate::spv::BuiltIn::LocalInvocationIndex,
@@ -705,14 +872,19 @@ pub fn declare(
         return Ok(Declared {
             lane: Some(lane),
             size: None,
-            emu: Some(workgroup::declare(mb, plan.stage, simd.exchange_words)?),
+            emu: Some(workgroup::declare(
+                mb,
+                plan.stage,
+                simd.exchange_words,
+                simd.borrow_arena,
+            )?),
             vote: None,
         });
     }
-    // Outside the emulated tier a predicated kernel votes in a word of its own, and only a
-    // simdgroup or quad operation reads the lane.
+    // Outside the emulated tier a predicated kernel votes in a word of its own or of its arena,
+    // and only a simdgroup or quad operation reads the lane.
     let vote = match &simd.predication {
-        Some(p) if p.vote_word => Some(workgroup::declare_vote(mb)?),
+        Some(p) if p.vote == divergent::Vote::Own => Some(workgroup::declare_vote(mb)?),
         _ => None,
     };
     if !simd.groups {
@@ -760,12 +932,10 @@ fn reads_live_lanes(s: &Strategy) -> bool {
     }
 }
 
-/// The tangled instructions of a kernel compiled without partial threadgroups or a flat grid that
+/// The tangled instructions of a kernel compiled without partial threadgroups that
 /// stand in a block every invocation of its workgroup executes together, the same number of times
-/// (`uniform`, under the kernel's unit axes: `divergent::workgroup_uniformity`): from `uniform`
-/// where `partly_live` computed it, else computed here where some tangled instruction is not a
-/// threadgroup barrier. Empty for every other function. A
-/// kernel compiled with partial threadgroups or a flat grid (`LoweringInputs::flat_grid`) has
+/// (`SelectCx::uniformity`, under the kernel's unit axes). Empty for every other function. A
+/// kernel compiled with partial threadgroups (`LoweringInputs::partial_threadgroups`) has
 /// none: its invocations past the grid return before the body, and SPIR-V reconverges only over
 /// all invocations, those that returned included ("Invocations may only resume executing the
 /// same dynamic instances when all invocations reach the same static instruction", SPIR-V 1.6
@@ -776,36 +946,20 @@ fn reads_live_lanes(s: &Strategy) -> bool {
 /// tangled only while they take no divergent branch (2.2.5, "Dynamic Instance"), and the lowering
 /// adds branches of its own the AIR does not hold (a bounds-checked load or store, an atomic's or
 /// a copy's loop), whose condition differs between invocations.
-fn together(
-    cx: &SelectCx<'_>,
-    uniform: Option<&uniform::Uniformity>,
-    m: &mut Meter,
-) -> Result<BTreeSet<ValueId>, Error> {
+fn together(cx: &SelectCx<'_>, m: &mut Meter) -> Result<BTreeSet<ValueId>, Error> {
     let mut together = BTreeSet::new();
     let barriers = &cx.families.barrier;
     let wanted = (cx.tangled.iter()).any(|&v| !barriers.threadgroup.contains(&v));
-    let returns_early = cx.inputs.partial_threadgroups || cx.inputs.flat_grid;
-    if cx.stage != Stage::Kernel || returns_early || !wanted {
+    if cx.stage != Stage::Kernel || cx.inputs.partial_threadgroups || !wanted {
         return Ok(together);
     }
-    let computed = match uniform {
-        Some(_) => None,
-        None => Some(divergent::workgroup_uniformity(cx, m)?),
-    };
-    if let Some(u) = uniform.or(computed.as_ref()) {
-        for (b, block) in cx.body.blocks.iter() {
-            if !u.is_uniform(b) {
-                continue;
-            }
-            for id in block.inst_ids() {
-                if let Some(v) = cx.values.inst(id).filter(|v| cx.tangled.contains(v)) {
-                    together.insert(v);
-                }
+    let u = cx.uniformity(m)?;
+    for (_, block) in cx.body.blocks.iter().filter(|(b, _)| u.is_uniform(*b)) {
+        for id in block.inst_ids() {
+            if let Some(v) = cx.values.inst(id).filter(|v| cx.tangled.contains(v)) {
+                together.insert(v);
             }
         }
-    }
-    if let Some(u) = &computed {
-        m.release(u.ledger_bytes());
     }
     Ok(together)
 }
@@ -828,29 +982,25 @@ fn together(
 /// has every bit, and the select keeps every source. Another stage's groups are not required whole
 /// (a vertex simdgroup past the draw's vertex count, a fragment's uncovered pixels), and neither
 /// is a kernel's partial threadgroup's last simdgroup (`LoweringInputs::partial_threadgroups`),
-/// so every such operation there ballots its live lanes, and its uniformity is not computed.
-///
-/// Returns a kernel's analysis when the body has such an operation, for the emulated tier's own
-/// use (`workgroup::check`), so it is computed once; the caller releases its ledger bytes.
+/// so every such operation there ballots its live lanes, and its uniformity is not asked for.
 pub fn partly_live(
     cx: &mut SelectCx<'_>,
     strategy: &[Option<Strategy>],
     m: &mut Meter,
-) -> Result<Option<uniform::Uniformity>, Error> {
+) -> Result<(), Error> {
     if !strategy.iter().flatten().any(reads_live_lanes) {
-        return Ok(None);
+        return Ok(());
     }
     // A kernel's partial threadgroup leaves its lanes past the grid out of every block, as
     // another stage's groups are not whole.
-    let u = if cx.stage == Stage::Kernel && !cx.inputs.partial_threadgroups {
-        Some(divergent::workgroup_uniformity(cx, m)?)
-    } else {
-        None
+    let u = match cx.stage == Stage::Kernel && !cx.inputs.partial_threadgroups {
+        true => Some(cx.uniformity(m)?),
+        false => None,
     };
     let mut reads = BTreeSet::new();
     let mut groups = false;
     for (b, block) in cx.body.blocks.iter() {
-        if u.as_ref().is_some_and(|u| u.is_uniform(b)) {
+        if u.is_some_and(|u| u.is_uniform(b)) {
             continue;
         }
         for id in block.inst_ids() {
@@ -877,7 +1027,7 @@ pub fn partly_live(
         simd.cluster_ops = simd.cluster_ops.union(ops);
     }
     simd.partly_live = reads;
-    Ok(u)
+    Ok(())
 }
 
 /// Record a fragment's quad operations whose quads are whole (`SimdPlan::whole_quads`): those
@@ -900,7 +1050,7 @@ pub fn whole_quads(
     {
         return Ok(());
     }
-    let u = uniform::Uniformity::of(cx.entry, cx.body, m)?;
+    let u = cx.uniformity(m)?;
     let mut whole = BTreeSet::new();
     for (b, block) in cx.body.blocks.iter() {
         if !u.is_uniform(b) {
@@ -919,7 +1069,6 @@ pub fn whole_quads(
             }
         }
     }
-    m.release(u.ledger_bytes());
     cx.families.simd.whole_quads = whole;
     Ok(())
 }
@@ -1035,7 +1184,7 @@ pub fn param_value(
     use crate::air::abi::{Builtin, ParamRole};
     use crate::spirv::ir::{BinOp, ConvOp};
     match b.role {
-        ParamRole::Builtin(Builtin::ThreadsPerSimdgroup) => return group::k(fb, group::SIMD_WIDTH),
+        ParamRole::Builtin(Builtin::ThreadsPerSimdgroup) => return fb.u32_value(group::SIMD_WIDTH),
         ParamRole::Builtin(Builtin::ThreadIndexInSimdgroup) => {
             return group::lane(cx, fb)?.metal(fb);
         }
@@ -1048,10 +1197,7 @@ pub fn param_value(
     let frag = crate::lower::stage_io::object_global(cx, coord)?;
     let frag = fb.module().global_value(frag)?;
     let frag = fb.load(frag, crate::spirv::ir::MemAccess::default())?;
-    let u32_ = fb.module().ty(Type::Int {
-        width: 32,
-        signed: false,
-    })?;
+    let u32_ = fb.uint_ty(32)?;
     // `FragCoord` is the pixel's center, or a sample's position inside the pixel: its integer
     // part is the pixel.
     let fx = fb.composite_extract(frag, &[0])?;
@@ -1062,6 +1208,18 @@ pub fn param_value(
     let y = group::bin_k(fb, BinOp::BitwiseAnd, y, 1)?;
     let y = group::bin_k(fb, BinOp::ShiftLeftLogical, y, 1)?;
     fb.binary(BinOp::BitwiseOr, x, y)
+}
+
+/// The dense id of operand `v`.
+fn value_id(cx: &SelectCx<'_>, v: Value) -> Result<ValueId, Error> {
+    let id = cx.values.id(v);
+    id.ok_or_else(|| cx.invariant("a simdgroup call's operand out of the value range"))
+}
+
+/// Operand `i` of `call`.
+fn arg(cx: &SelectCx<'_>, call: &Call, i: usize) -> Result<Value, Error> {
+    let arg = call.args.get(i).copied();
+    arg.ok_or_else(|| cx.invariant("a simdgroup call without its operands"))
 }
 
 /// Every operand must be a value emission produces in its lowered representation: a constant
@@ -1103,13 +1261,6 @@ pub fn select(
     }
     check_operands(cx, &call.args)?;
     match op {
-        AirIntrinsic::SimdgroupSize(_) => {
-            let form = form_on(cx.entry, cx.profile, inst.ty)?;
-            if !form.is_int() {
-                return Err(not_lowered());
-            }
-            Ok(SimdStrategy::Width(form))
-        }
         AirIntrinsic::BoolReduce(b) => Ok(SimdStrategy::VectorVote { all: b.all }),
         // The asserted `true` stands for the result only where nothing observes it (it fed
         // `llvm.assume`, which decode drops, directly or through phis). A result read anywhere else
@@ -1300,9 +1451,16 @@ pub fn emit(
     at: InstId,
     s: &SimdStrategy,
 ) -> BResult<()> {
-    match s {
+    let emit = |cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>| match s {
         SimdStrategy::Agx(a) => agx::emit(cx, fb, at, a),
         SimdStrategy::Matrix(m) => matrix::emit(cx, fb, at, m),
         _ => group::emit(cx, fb, at, s),
+    };
+    if cx.plan.families.simd.borrow_arena
+        && workgroup::simd_words(s).is_some_and(|words| words != 0 || cx.active.is_some())
+    {
+        workgroup::with_borrowed_arena(cx, fb, emit)
+    } else {
+        emit(cx, fb)
     }
 }

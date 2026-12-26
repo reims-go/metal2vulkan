@@ -9,16 +9,19 @@
 //!
 //! A step the runtime has no counterpart of answers `Unavailable` with its Metal call: the two
 //! fills (Apple SPI, whose Metal answers are carried), the whole-texture and slice copies,
-//! the two optimize calls, `synchronizeTexture:slice:level:`, and a
-//! copy with a depth, stencil or PVRTC blit option. A heap other than Private or Shared, and a
+//! and a copy with a depth, stencil or PVRTC blit option. A heap other than Private or Shared, and a
 //! buffer of Memoryless storage, which Metal makes no buffer of, are unavailable too.
 
-use super::{gpu_times, waited_for, RtDevice, WAIT};
+use super::{
+    gpu_times, host_address, on_a_thread, shared_block, waited_for, RtDevice, RtSide, WAIT,
+};
 use crate::case::{Answer, Failure};
 use crate::texture_query::Storage;
-use crate::work::{Clear, Done, Plane, Rect, Resource, Step, TextureKind, TextureSpec, Work};
+use crate::work::{
+    packed, Clear, Done, Plane, Rect, Resource, Step, TextureKind, TextureSpec, Work,
+};
 use metal2vulkan::metal::PixelFormat;
-use metal2vulkan_devtools::{engine_dir, llvm_assemble};
+use metal2vulkan_devtools::{engine_dir, try_llvm_assemble};
 use metal2vulkan_runtime as rt;
 use std::collections::BTreeSet;
 
@@ -64,6 +67,22 @@ pub(super) fn storage_mode(storage: Storage) -> rt::StorageMode {
     }
 }
 
+/// The runtime's name of a [`TextureKind`].
+fn texture_type(kind: TextureKind) -> rt::TextureType {
+    match kind {
+        TextureKind::Type1D => rt::TextureType::Type1D,
+        TextureKind::Type1DArray => rt::TextureType::Type1DArray,
+        TextureKind::Type2D => rt::TextureType::Type2D,
+        TextureKind::Type2DArray => rt::TextureType::Type2DArray,
+        TextureKind::Cube => rt::TextureType::Cube,
+        TextureKind::CubeArray => rt::TextureType::CubeArray,
+        TextureKind::Type3D => rt::TextureType::Type3D,
+        TextureKind::Type2DMultisample => rt::TextureType::Type2DMultisample,
+        TextureKind::Type2DMultisampleArray => rt::TextureType::Type2DMultisampleArray,
+        TextureKind::TextureBuffer => rt::TextureType::TextureBuffer,
+    }
+}
+
 /// The descriptor `spec` names. The runtime's descriptor has no `allowGPUOptimizedContents`
 /// ([`Side::texture`](crate::case::Side::texture) on this side says why it asks nothing).
 fn descriptor(spec: &TextureSpec) -> Answer<rt::TextureDescriptor> {
@@ -79,20 +98,11 @@ fn descriptor(spec: &TextureSpec) -> Answer<rt::TextureDescriptor> {
             Failure::named("NoSuchTextureUsage", format!("{stated}: {problem:?}"))
         })?;
     }
-    let texture_type = match spec.kind {
-        TextureKind::Type2D => rt::TextureType::Type2D,
-        TextureKind::Type2DArray => rt::TextureType::Type2DArray,
-        TextureKind::Cube => rt::TextureType::Cube,
-        TextureKind::Type3D => rt::TextureType::Type3D,
-        TextureKind::Type2DMultisample => rt::TextureType::Type2DMultisample,
-        TextureKind::Type2DMultisampleArray => rt::TextureType::Type2DMultisampleArray,
-        TextureKind::TextureBuffer => rt::TextureType::TextureBuffer,
-    };
     let (width, height) = (
         narrow(spec.width, "a width")?,
         narrow(spec.height, "a height")?,
     );
-    let mut d = rt::TextureDescriptor::new(texture_type, format, width, height);
+    let mut d = rt::TextureDescriptor::new(texture_type(spec.kind), format, width, height);
     d.depth = narrow(spec.depth.max(1), "a depth")?;
     d.array_length = narrow(spec.slices.max(1), "an array length")?;
     d.mipmap_level_count = narrow(spec.levels.max(1), "a level count")?;
@@ -149,18 +159,32 @@ struct Pending {
 /// A Shared buffer of `length` bytes in a block of its own, zeroed as `newBufferWithLength:` is.
 fn shared_buffer(on: &RtDevice, length: u64) -> Answer<(rt::Buffer, rt::Block)> {
     let length = length.max(1);
-    let block = (on.device.take_block(rt::MemoryClass::Shared, length)).map_err(of_rt)?;
-    let buffer = (on.device.new_buffer(block.id, 0, length, Some(0))).map_err(of_rt)?;
+    let (block, zeroes) = shared_block(&on.device, length)?;
+    let buffer = (on.device.new_buffer(block.id, 0, length, zeroes)).map_err(of_rt)?;
     Ok((buffer, block))
 }
 
 /// `bytes` written into a buffer the host reaches, at its start.
 pub(super) fn write(buffer: &rt::Buffer, bytes: &[u8]) -> Answer<()> {
-    let contents = (buffer.contents())
-        .ok_or_else(|| Failure::named("NoContents", "a buffer the host does not reach"))?;
-    // SAFETY: the buffer holds at least `bytes.len()` bytes, the host reaches them, and no command
-    // uses it yet.
-    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), contents.as_ptr(), bytes.len()) };
+    write_at(buffer, 0, bytes)
+}
+
+/// `bytes` written into a buffer the host reaches, from `offset`.
+pub(super) fn write_at(buffer: &rt::Buffer, offset: u64, bytes: &[u8]) -> Answer<()> {
+    let past = (offset.checked_add(bytes.len() as u64)).is_none_or(|end| end > buffer.length());
+    if past {
+        return Err(Failure::named(
+            "PastTheBuffer",
+            format!("{} bytes at {offset}", bytes.len()),
+        ));
+    }
+    let contents = host_address(buffer)?;
+    // SAFETY: the buffer holds the bytes from `offset`, checked just above, the host reaches them,
+    // and no command running reads them.
+    unsafe {
+        let to = contents.as_ptr().add(offset as usize);
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), to, bytes.len());
+    };
     Ok(())
 }
 
@@ -176,8 +200,7 @@ pub(super) fn read_buffer(buffer: &rt::Buffer, offset: u64, length: usize) -> An
             ),
         ));
     }
-    let contents = (buffer.contents())
-        .ok_or_else(|| Failure::named("NoContents", "a buffer the host does not reach"))?;
+    let contents = host_address(buffer)?;
     // SAFETY: `[offset, offset + length)` is inside the buffer's bytes, the host reaches them, and
     // the caller waited for the command buffer that wrote them.
     let bytes =
@@ -205,7 +228,7 @@ pub(super) fn buffer_of(
             Ok((buffer, vec![block]))
         }
         Storage::Managed => {
-            let bytes = (device.take_block(rt::MemoryClass::Shared, length)).map_err(of_rt)?;
+            let (bytes, _) = shared_block(device, length)?;
             let copy = match device.has_unified_memory() {
                 true => None,
                 false => {
@@ -258,6 +281,15 @@ pub(super) fn heap_of(
     Ok((block, range))
 }
 
+/// `heapTextureSizeAndAlign` of each of `specs`: its size and its alignment.
+fn heap_sizes(on: &RtDevice, specs: &[TextureSpec]) -> Answer<Vec<(u64, u64)>> {
+    let sized = |spec: &TextureSpec| {
+        let sized = (on.device.heap_texture_size_and_align(&descriptor(spec)?)).map_err(of_rt)?;
+        Ok((sized.size, sized.align))
+    };
+    specs.iter().map(sized).collect()
+}
+
 /// Make one resource, of the ones `made` already holds.
 fn make(on: &RtDevice, made: &[Made], resource: &Resource) -> Answer<Made> {
     let buffer_at = |at: usize| match made.get(at) {
@@ -295,6 +327,19 @@ fn make(on: &RtDevice, made: &[Made], resource: &Resource) -> Answer<Made> {
         Resource::HeapForTexture { spec, storage } => {
             let sized = (device.heap_texture_size_and_align(&descriptor(spec)?)).map_err(of_rt)?;
             heap(on, sized.size, *storage)
+        }
+        Resource::PackedHeap { specs, storage } => {
+            let (_, size) = packed(&heap_sizes(on, specs)?);
+            heap(on, size, *storage)
+        }
+        Resource::PackedTexture { heap, specs, at } => {
+            let (offsets, _) = packed(&heap_sizes(on, specs)?);
+            let placed = Resource::HeapTexture {
+                heap: *heap,
+                spec: specs[*at],
+                offset: offsets[*at],
+            };
+            make(on, made, &placed)
         }
         Resource::HeapBuffer {
             heap,
@@ -341,16 +386,13 @@ fn make(on: &RtDevice, made: &[Made], resource: &Resource) -> Answer<Made> {
             level_count,
             slice,
             slice_count,
-            flatten,
+            kind,
         } => {
             let parent = texture_at(*texture)?;
             let format = PixelFormat::try_from(*format).map_err(|problem| {
                 Failure::named("NoSuchPixelFormat", format!("{format}: {problem:?}"))
             })?;
-            let kind = match flatten {
-                true => rt::TextureType::Type2DMultisample,
-                false => parent.descriptor().texture_type,
-            };
+            let kind = kind.map_or(parent.descriptor().texture_type, texture_type);
             let (level, slice) = (narrow(*level, "a level")?, narrow(*slice, "a slice")?);
             let levels = level..level + narrow(*level_count, "a level count")?;
             let slices = slice..slice + narrow(*slice_count, "a slice count")?;
@@ -359,11 +401,38 @@ fn make(on: &RtDevice, made: &[Made], resource: &Resource) -> Answer<Made> {
                 (parent.new_texture_view(format, kind, levels, slices, index)).map_err(of_rt)?;
             Ok(Made::Texture(view))
         }
+        Resource::Swizzled {
+            texture,
+            format,
+            swizzle,
+        } => {
+            let parent = texture_at(*texture)?;
+            let format = PixelFormat::try_from(*format).map_err(|problem| {
+                Failure::named("NoSuchPixelFormat", format!("{format}: {problem:?}"))
+            })?;
+            let d = *parent.descriptor();
+            let faces = match d.texture_type {
+                rt::TextureType::Cube | rt::TextureType::CubeArray => 6,
+                _ => 1,
+            };
+            let ranges = (0..d.mipmap_level_count, 0..d.array_length * faces);
+            let index = on.texture_index(format, d.usage);
+            let view = parent.new_texture_view_with_swizzle(
+                format,
+                d.texture_type,
+                ranges.0,
+                ranges.1,
+                *swizzle,
+                index,
+            );
+            Ok(Made::Texture(view.map_err(of_rt)?))
+        }
     }
 }
 
 /// The interpreter's state as it runs a program.
 struct Run<'a> {
+    side: &'a RtSide<'a>,
     on: &'a RtDevice,
     queue: &'a rt::CommandQueue,
     /// The static notes of the textures the program made and of its uploads into a 32-bit float
@@ -374,6 +443,8 @@ struct Run<'a> {
     resources: &'a [Resource],
     kernels: Option<&'static str>,
     command_buffer: Option<rt::CommandBuffer>,
+    /// The command buffer a [`Step::OtherQueue`] set aside, which the next commit commits first.
+    aside: Option<rt::CommandBuffer>,
     encoder: Option<rt::BlitCommandEncoder>,
     pending: Vec<Pending>,
     reads: Vec<Option<Vec<u8>>>,
@@ -383,15 +454,16 @@ struct Run<'a> {
     gpu_times: Vec<[f64; 2]>,
 }
 
-/// Run `work` on `on`'s device through `queue`, answering what it read, with the static note of
+/// Run `work` on `side`'s device through `queue`, answering what it read, with the static note of
 /// each texture it makes (`Texture::precision_note`) and of each upload into a 32-bit float depth
 /// (`super::upload_note`) in `notes`.
 pub(super) fn run(
-    on: &RtDevice,
+    side: &RtSide<'_>,
     queue: &rt::CommandQueue,
     work: &Work,
     notes: &mut BTreeSet<rt::PrecisionNote>,
 ) -> Answer<Done> {
+    let on = side.on;
     let mut made: Vec<Made> = Vec::with_capacity(work.resources.len());
     for (at, resource) in work.resources.iter().enumerate() {
         let one = make(on, &made, resource).map_err(|failure| failure.at_resource(at))?;
@@ -399,6 +471,7 @@ pub(super) fn run(
         made.push(one);
     }
     let mut state = Run {
+        side,
         on,
         queue,
         notes,
@@ -406,6 +479,7 @@ pub(super) fn run(
         resources: &work.resources,
         kernels: work.kernels,
         command_buffer: None,
+        aside: None,
         encoder: None,
         pending: Vec::new(),
         reads: vec![None; work.reads()],
@@ -414,8 +488,13 @@ pub(super) fn run(
         errors: Vec::new(),
         gpu_times: Vec::new(),
     };
+    // A step may write from the host behind the commands encoded before it.
+    side.pieces_wait(true);
     for (at, step) in work.steps.iter().enumerate() {
-        state.step(step).map_err(|failure| failure.at_step(at))?;
+        on_a_thread(side.encodes_elsewhere(), || {
+            state.border(step).and_then(|()| state.step(step))
+        })
+        .map_err(|failure| failure.at_step(at))?;
     }
     state.close()?;
     let reads = (state.reads.into_iter().enumerate())
@@ -473,6 +552,36 @@ impl Run<'_> {
         Ok(command_buffer)
     }
 
+    /// Ahead of a `step` that begins an encoder: it may go into a command buffer of its own
+    /// (`RtSide::ahead_of_an_encoder`), but beside one set aside, of a queue that makes one alone.
+    fn border(&mut self, step: &Step) -> Answer<()> {
+        let begins = match step {
+            Step::ClearPass { .. } | Step::ReadSamples { .. } => true,
+            Step::ReplaceRegion { .. }
+            | Step::GetBytes { .. }
+            | Step::ReadBuffer { .. }
+            | Step::Release { .. }
+            | Step::Make { .. }
+            | Step::EndEncoder
+            | Step::SignalEvent { .. }
+            | Step::WaitEvent { .. }
+            | Step::OtherQueue
+            | Step::ReadEvent { .. }
+            | Step::Commit => false,
+            _ => self.encoder.is_none(),
+        };
+        let (Some(mut command_buffer), None) = (self.command_buffer.clone(), &self.aside) else {
+            return Ok(());
+        };
+        if !begins {
+            return Ok(());
+        }
+        self.end_encoding();
+        (self.side).ahead_of_an_encoder(self.queue, &mut command_buffer)?;
+        self.command_buffer = Some(command_buffer);
+        Ok(())
+    }
+
     /// The blit encoder the copies go into, opened on first use.
     fn encoder(&mut self) -> Answer<&mut rt::BlitCommandEncoder> {
         if self.encoder.is_none() {
@@ -498,6 +607,12 @@ impl Run<'_> {
             level: narrow(level, "a level")?,
             origin: narrow3(origin, "an origin")?,
         })
+    }
+
+    /// The slice and the level a step names, where it names them.
+    fn level(at: Option<(u64, u64)>) -> Answer<Option<(u32, u32)>> {
+        at.map(|(slice, level)| Ok((narrow(slice, "a slice")?, narrow(level, "a level")?)))
+            .transpose()
     }
 
     /// The runtime's option for a copy of `plane`; `None` for `MTLBlitOptionRowLinearPVRTC`, which
@@ -664,22 +779,65 @@ impl Run<'_> {
                     .copy_from_texture(&source, at, size, &destination, into))
                 .map_err(of_rt)
             }
-            Step::CopyWholeTexture { .. } => {
-                Err(Failure::unavailable("copyFromTexture:toTexture:"))
+            Step::CopyWholeTexture { from, to } => {
+                let (source, destination) = (self.texture(*from)?, self.texture(*to)?);
+                (self
+                    .encoder()?
+                    .copy_from_texture_to_texture(&source, &destination))
+                .map_err(of_rt)
             }
-            Step::CopyTextureSlices { .. } => Err(Failure::unavailable(
-                "copyFromTexture:sourceSlice:sourceLevel:toTexture:destinationSlice:\
-                 destinationLevel:sliceCount:levelCount:",
-            )),
+            Step::CopyTextureSlices {
+                from,
+                from_slice,
+                from_level,
+                to,
+                to_slice,
+                to_level,
+                slice_count,
+                level_count,
+            } => {
+                let (source, destination) = (self.texture(*from)?, self.texture(*to)?);
+                let at = Self::place(*from_slice, *from_level, &[0; 3])?;
+                let into = Self::place(*to_slice, *to_level, &[0; 3])?;
+                let past =
+                    Self::place(from_slice + slice_count, from_level + level_count, &[0; 3])?;
+                (self.encoder()?.copy_from_texture_slices_and_levels(
+                    &source,
+                    at.slice..past.slice,
+                    at.level..past.level,
+                    &destination,
+                    into.slice,
+                    into.level,
+                ))
+                .map_err(of_rt)
+            }
             Step::GenerateMipmaps { texture } => {
                 let texture = self.texture(*texture)?;
                 (self.encoder()?.generate_mipmaps(&texture)).map_err(of_rt)
             }
-            Step::OptimizeForGpuAccess { .. } => {
-                Err(Failure::unavailable("optimizeContentsForGPUAccess:"))
+            Step::OptimizeForGpuAccess { texture, at } => {
+                let texture = self.texture(*texture)?;
+                let at = Self::level(*at)?;
+                let encoder = self.encoder()?;
+                match at {
+                    None => encoder.optimize_contents_for_gpu_access(&texture),
+                    Some((slice, level)) => {
+                        encoder.optimize_contents_for_gpu_access_of_level(&texture, slice, level)
+                    }
+                }
+                .map_err(of_rt)
             }
-            Step::OptimizeForCpuAccess { .. } => {
-                Err(Failure::unavailable("optimizeContentsForCPUAccess:"))
+            Step::OptimizeForCpuAccess { texture, at } => {
+                let texture = self.texture(*texture)?;
+                let at = Self::level(*at)?;
+                let encoder = self.encoder()?;
+                match at {
+                    None => encoder.optimize_contents_for_cpu_access(&texture),
+                    Some((slice, level)) => {
+                        encoder.optimize_contents_for_cpu_access_of_level(&texture, slice, level)
+                    }
+                }
+                .map_err(of_rt)
             }
             Step::SynchronizeResource { resource } => {
                 let held = match self.made.get(*resource) {
@@ -703,8 +861,14 @@ impl Run<'_> {
                 }
                 .map_err(of_rt)
             }
-            Step::SynchronizeTexture { .. } => {
-                Err(Failure::unavailable("synchronizeTexture:slice:level:"))
+            Step::SynchronizeTexture {
+                texture,
+                slice,
+                level,
+            } => {
+                let texture = self.texture(*texture)?;
+                let (slice, level) = (narrow(*slice, "a slice")?, narrow(*level, "a level")?);
+                (self.encoder()?.synchronize_texture(&texture, slice, level)).map_err(of_rt)
             }
             Step::CopyBufferToBuffer {
                 from,
@@ -844,6 +1008,20 @@ impl Run<'_> {
                     .encode_signal_event(event.as_event(), *value)
                     .map_err(of_rt)
             }
+            Step::WaitEvent { event, value } => {
+                let event = self.shared_event(*event)?;
+                self.end_encoding();
+                (self.command_buffer()?)
+                    .encode_wait_for_event(event.as_event(), *value)
+                    .map_err(of_rt)
+            }
+            Step::OtherQueue => {
+                self.end_encoding();
+                let queue = (self.on.device.new_command_queue(1)).map_err(of_rt)?;
+                let other = queue.command_buffer().map_err(of_rt)?;
+                self.aside = self.command_buffer.replace(other);
+                Ok(())
+            }
             Step::ReadEvent { event } => {
                 let value = self.shared_event(*event)?.signaled_value();
                 let slot = self.slot();
@@ -952,7 +1130,7 @@ impl Run<'_> {
             Failure::named("NoKernels", "the program states no fixture for its kernels")
         })?;
         let path = engine_dir().join(format!("{fixture}{}", crate::fixture::RUNTIME_TEXT));
-        let bitcode = llvm_assemble(&path).map_err(|error| {
+        let bitcode = try_llvm_assemble(&path).map_err(|error| {
             Failure::named("NoFixture", format!("{}: {error:?}", path.display()))
         })?;
         let on = self.on;
@@ -1005,24 +1183,34 @@ impl Run<'_> {
         }
     }
 
-    /// Close the encoder, commit the command buffer, wait for it within [`WAIT`], record its
-    /// status, error and GPU times and answer every read-back asked for so far.
+    /// Close the encoder, commit the command buffer, behind the one set aside where there is one,
+    /// wait for each within [`WAIT`], record its status, error and GPU times and answer every
+    /// read-back asked for so far.
     fn close(&mut self) -> Answer<()> {
         self.end_encoding();
-        let Some(command_buffer) = self.command_buffer.take() else {
-            return Ok(());
-        };
-        command_buffer.commit().map_err(of_rt)?;
-        let Some(word) = waited_for(&command_buffer, WAIT) else {
-            self.statuses.push("NeverReturned".to_owned());
-            return Err(Failure::named(
-                "WaitRanOut",
-                "the command buffer did not complete inside the bound",
-            ));
-        };
-        self.statuses.push(word);
-        self.errors.push(error_word(command_buffer.error()));
-        self.gpu_times.push(gpu_times(&command_buffer));
+        let open = [self.aside.take(), self.command_buffer.take()];
+        {
+            self.side.ahead_of_the_commits()?;
+            for command_buffer in open.iter().flatten() {
+                command_buffer.commit().map_err(of_rt)?;
+            }
+        }
+        self.side.pieces_wait(true);
+        for command_buffer in open.iter().flatten() {
+            let ended = waited_for(command_buffer, WAIT)
+                .map(|_| self.side.stands_for(command_buffer))
+                .and_then(|ended| Some((waited_for(&ended, WAIT)?, ended)));
+            let Some((word, ended)) = ended else {
+                self.statuses.push("NeverReturned".to_owned());
+                return Err(Failure::named(
+                    "WaitRanOut",
+                    "the command buffer did not complete inside the bound",
+                ));
+            };
+            self.statuses.push(word);
+            self.errors.push(error_word(ended.error()));
+            self.gpu_times.push(gpu_times(command_buffer));
+        }
         for read in self.pending.drain(..) {
             let bytes = read_buffer(&read.buffer, 0, read.length)?;
             let bytes = match read.samples {

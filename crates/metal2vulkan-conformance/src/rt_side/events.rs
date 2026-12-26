@@ -8,14 +8,21 @@
 //! buffer held by an event the host raises is released before any refusal after its commit is
 //! answered, so no refusal leaves it held.
 
-use super::{waited_for, RtSide, QUEUE_COMMAND_BUFFERS};
+use super::{host_address, waited_for, RtSide, QUEUE_COMMAND_BUFFERS};
 use crate::case::{Answer, Failure};
 use crate::event_orders::{
     CrossQueueWait, HeldCommandBuffer, SignalBeforeWait, Status, WaitBehindRunningSignal,
     COMPLETED, COMPLETION, HALF, HELD_FOR, LONG_FILLS, LONG_FILL_BYTES, RUNNING_WINDOW, SCHEDULED,
     SCRATCH, SIGNALLING_BYTE, SIGNAL_WAIT, WAITING_BYTE,
 };
-use crate::scheduled_handlers::{Returned, ScheduledHandlerOrder, ARRIVAL, HOLD_LIMIT, WINDOW};
+use crate::host_writes::{
+    HostWrites, Seen, States, AFTER, BEFORE, DRAWN_BYTES, PARAMS, READ_BYTES, SETTLING, SIDE,
+    TEXTURE_BYTES,
+};
+use crate::scheduled_handlers::{
+    HandlersWithAnEncoderOpen, OpenEncoder, Returned, ScheduledHandlerOrder, ARRIVAL, ENDED,
+    HOLD_LIMIT, WINDOW,
+};
 use crate::shared_events::{EventRise, WAIT_MS};
 use metal2vulkan_runtime as rt;
 use std::ops::Range;
@@ -39,7 +46,7 @@ pub(super) fn settled(command_buffer: &rt::CommandBuffer, bound: Duration) -> St
 }
 
 /// One blit encoder on `command_buffer` filling `range` of `buffer` with `byte`.
-fn fill(
+pub(super) fn fill(
     command_buffer: &rt::CommandBuffer,
     buffer: &rt::Buffer,
     range: Range<u64>,
@@ -53,9 +60,8 @@ fn fill(
 
 /// The first `length` bytes of a Shared buffer, read once the command buffers that wrote them
 /// were waited for.
-fn read(buffer: &rt::Buffer, length: u64) -> Answer<Vec<u8>> {
-    let contents = (buffer.contents())
-        .ok_or_else(|| Failure::named("NoContents", "a buffer the host does not reach"))?;
+pub(super) fn read(buffer: &rt::Buffer, length: u64) -> Answer<Vec<u8>> {
+    let contents = host_address(buffer)?;
     // SAFETY: the probe made the buffer `length` bytes long, the host reaches them, and the caller
     // waited for the command buffers that wrote them.
     let bytes = unsafe { std::slice::from_raw_parts(contents.as_ptr(), length as usize) };
@@ -74,14 +80,14 @@ impl Drop for Raise<'_> {
 
 /// The names a command buffer's handlers logged, in the order they were called, each also sent so
 /// the probe waits for the one it reads after rather than guessing when the log is whole.
-struct HandlerLog {
+pub(super) struct HandlerLog {
     called: Arc<Mutex<Vec<String>>>,
     sender: mpsc::Sender<String>,
     arrived: mpsc::Receiver<String>,
 }
 
 impl HandlerLog {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let (sender, arrived) = mpsc::channel();
         Self {
             called: Arc::default(),
@@ -91,7 +97,10 @@ impl HandlerLog {
     }
 
     /// A handler that logs itself as `name`.
-    fn handler(&self, name: &'static str) -> impl FnOnce(&rt::CommandBuffer) + Send + 'static {
+    pub(super) fn handler(
+        &self,
+        name: &'static str,
+    ) -> impl FnOnce(&rt::CommandBuffer) + Send + 'static {
         let (called, sender) = (Arc::clone(&self.called), self.sender.clone());
         move |_: &rt::CommandBuffer| {
             if let Ok(mut called) = called.lock() {
@@ -102,7 +111,7 @@ impl HandlerLog {
     }
 
     /// Wait until the handler named `name` has been called, or `bound` runs out.
-    fn wait_for(&self, name: &str, bound: Duration) {
+    pub(super) fn wait_for(&self, name: &str, bound: Duration) {
         let deadline = Instant::now() + bound;
         loop {
             if (self.called.lock()).is_ok_and(|called| called.iter().any(|held| held == name)) {
@@ -116,7 +125,7 @@ impl HandlerLog {
     }
 
     /// The names logged so far, in order.
-    fn names(&self) -> Vec<String> {
+    pub(super) fn names(&self) -> Vec<String> {
         (self.called.lock())
             .map(|called| called.clone())
             .unwrap_or_default()
@@ -273,6 +282,167 @@ impl RtSide<'_> {
         })
     }
 
+    /// One command buffer that waits for a shared event at 1 and then runs what `encode` encodes;
+    /// [`SETTLING`] after its commit `host` runs, then the host sets the event. Its status once
+    /// it completed.
+    fn held_while(
+        &self,
+        encode: impl FnOnce(&rt::CommandQueue, &mut rt::CommandBuffer) -> Answer<()>,
+        host: impl FnOnce() -> Answer<()>,
+    ) -> Answer<Status> {
+        let event = self.on.device.new_shared_event().map_err(of_rt)?;
+        let queue = self.own_queue()?;
+        let mut held = queue.command_buffer().map_err(of_rt)?;
+        (held.encode_wait_for_event(event.as_event(), 1)).map_err(of_rt)?;
+        encode(&queue, &mut held)?;
+        held.commit().map_err(of_rt)?;
+        let raise = Raise(&event);
+        std::thread::sleep(SETTLING);
+        host()?;
+        drop(raise);
+        Ok(settled(&held, COMPLETION))
+    }
+
+    /// [`crate::case::Side::host_writes_behind_a_wait`].
+    pub(super) fn host_writes_behind_wait(&mut self, states: States) -> Answer<HostWrites> {
+        let device = &self.on.device;
+        let mut descriptor = rt::TextureDescriptor::new(
+            rt::TextureType::Type2D,
+            rt::PixelFormat::RGBA8Unorm,
+            SIDE,
+            SIDE,
+        );
+        descriptor.usage = rt::TextureUsage::SHADER_READ;
+        descriptor.storage_mode = rt::StorageMode::Shared;
+        let row = 4 * u64::from(SIDE);
+        let whole = rt::Region {
+            origin: [0; 3],
+            size: [SIDE, SIDE, 1],
+        };
+        let write = |texture: &rt::Texture, byte: u8| {
+            let bytes = vec![byte; TEXTURE_BYTES as usize];
+            (texture.replace_region(whole, 0, 0, bytes[..].into(), row, 0)).map_err(of_rt)
+        };
+
+        let copied = self.scratch(rt::MemoryClass::Shared, TEXTURE_BYTES)?;
+        let index = self.on.next_index(rt::IndexClass::Texture);
+        let texture = (device.new_texture(&descriptor, Some(index))).map_err(of_rt)?;
+        write(&texture, BEFORE)?;
+        let status = self.held_while(
+            |_, held| {
+                let mut blit = held.blit_command_encoder().map_err(of_rt)?;
+                let layout = rt::BufferLayout {
+                    offset: 0,
+                    bytes_per_row: row,
+                    bytes_per_image: 0,
+                };
+                let from = rt::TexturePlace::default();
+                (blit.copy_from_texture_to_buffer(&texture, from, whole.size, &copied, layout))
+                    .map_err(of_rt)?;
+                blit.end_encoding();
+                Ok(())
+            },
+            || write(&texture, AFTER),
+        )?;
+        let texture = Seen {
+            status,
+            bytes: read(&copied, TEXTURE_BYTES)?,
+        };
+
+        let state = (self.render_pipelines.get(states.draws.0 as usize))
+            .ok_or_else(|| Failure::named("NoSuchHandle", "the draws' render pipeline"))?;
+        let drawn = self.scratch(rt::MemoryClass::Shared, DRAWN_BYTES)?;
+        let mut commands = rt::IndirectCommandBufferDescriptor::new();
+        commands.command_types = rt::IndirectCommandType::DRAW;
+        commands.inherit_pipeline_state = true;
+        commands.inherit_buffers = true;
+        let commands = (device.new_indirect_command_buffer(&commands, 2)).map_err(of_rt)?;
+        let draw = |instance: u32| {
+            (commands.indirect_render_command(instance))
+                .and_then(|command| {
+                    command.draw_primitives(rt::PrimitiveType::Point, 0, 3, 1, instance)
+                })
+                .map_err(of_rt)
+        };
+        commands.reset(0..2).map_err(of_rt)?;
+        draw(0)?;
+        let status = self.held_while(
+            |queue, held| {
+                let pass = rt::RenderPassDescriptor {
+                    render_target_width: 16,
+                    render_target_height: 16,
+                    default_raster_sample_count: 1,
+                    ..rt::RenderPassDescriptor::default()
+                };
+                let mut render = held.render_command_encoder(&pass).map_err(of_rt)?;
+                render.set_render_pipeline_state(state).map_err(of_rt)?;
+                let params = PARAMS.map(u32::to_le_bytes).concat();
+                render.set_vertex_bytes(&params, 0).map_err(of_rt)?;
+                (render.set_vertex_buffer(Some(&drawn), 0, 1)).map_err(of_rt)?;
+                self.ahead_of_a_draw(queue, held, &mut render)?;
+                (render.execute_commands_in_buffer(&commands, 0..2)).map_err(of_rt)?;
+                render.end_encoding();
+                Ok(())
+            },
+            || {
+                commands.reset(0..1).map_err(of_rt)?;
+                draw(1)
+            },
+        )?;
+        let commands = Seen {
+            status,
+            bytes: read(&drawn, DRAWN_BYTES)?,
+        };
+
+        let state = self.held_pipeline(states.reads)?;
+        let names = self.scratch(rt::MemoryClass::Shared, 8)?;
+        let texel = self.scratch(rt::MemoryClass::Shared, READ_BYTES)?;
+        let len = (device.heap_texture_size_and_align(&descriptor)).map_err(of_rt)?;
+        let block = (device.take_block(rt::MemoryClass::Shared, len.size)).map_err(of_rt)?;
+        let heap = rt::HeapRange {
+            block: block.id,
+            offset: 0,
+            len: len.size,
+        };
+        let index = self.on.next_index(rt::IndexClass::Texture);
+        let mut made = None;
+        let status = self.held_while(
+            |_, held| {
+                let mut compute =
+                    (held.compute_command_encoder(rt::DispatchType::Serial)).map_err(of_rt)?;
+                compute.set_compute_pipeline_state(state).map_err(of_rt)?;
+                compute.set_buffer(Some(&names), 0, 0).map_err(of_rt)?;
+                compute.set_buffer(Some(&texel), 0, 1).map_err(of_rt)?;
+                compute.use_heap(block.id).map_err(of_rt)?;
+                (compute.dispatch_threadgroups([1; 3], [1; 3])).map_err(of_rt)?;
+                compute.end_encoding();
+                Ok(())
+            },
+            || {
+                let texture =
+                    (device.new_heap_texture(&descriptor, Some(index), heap, 0)).map_err(of_rt)?;
+                write(&texture, AFTER)?;
+                let id = texture.gpu_resource_id().to_bits().to_le_bytes();
+                let contents = host_address(&names)?;
+                // SAFETY: the buffer holds 8 bytes, and the one command that reads them waits
+                // for the event the host has not yet set.
+                unsafe { contents.as_ptr().copy_from_nonoverlapping(id.as_ptr(), 8) };
+                made = Some(texture);
+                Ok(())
+            },
+        )?;
+        drop(made);
+        let heap_texture = Seen {
+            status,
+            bytes: read(&texel, READ_BYTES)?,
+        };
+        Ok(HostWrites {
+            texture,
+            commands,
+            heap_texture,
+        })
+    }
+
     /// [`crate::case::Side::event_wait_behind_a_running_signal`].
     pub(super) fn wait_behind_a_running_signal(
         &mut self,
@@ -317,6 +487,10 @@ impl RtSide<'_> {
         let signalling_while_it_runs = status(&signalling);
         // Last: 0 says nothing above was read after the event's signal landed.
         let landed_before_the_reading = landed.signaled_value() != 0;
+        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+        if let Some(read) = &self.read_while_running {
+            let _ = read.send(());
+        }
         log.wait_for(COMPLETED, COMPLETION);
         let waiting_handlers_at_the_end = log.names();
         let waiting_at_the_end = match waiting_handlers_at_the_end.iter().any(|n| n == COMPLETED) {
@@ -425,6 +599,75 @@ impl RtSide<'_> {
             wait_answered,
             inside_the_completed_handler,
             handler_order: order.lock().map(|order| order.clone()).unwrap_or_default(),
+        })
+    }
+
+    /// [`OpenEncoder`]'s probe: the handlers and the `enqueue` between the encoder's making and its
+    /// end.
+    pub(super) fn handlers_with_an_encoder_open_probe(
+        &mut self,
+        encoder: OpenEncoder,
+    ) -> Answer<HandlersWithAnEncoderOpen> {
+        let queue = self.own_queue()?;
+        let scratch = self.scratch(rt::MemoryClass::Private, SCRATCH)?;
+        let command_buffer = queue.command_buffer().map_err(of_rt)?;
+        let order: Arc<Mutex<Vec<String>>> = Arc::default();
+        let named = |name: &'static str| {
+            let order = Arc::clone(&order);
+            move |_: &rt::CommandBuffer| {
+                if let Ok(mut order) = order.lock() {
+                    order.push(name.to_owned());
+                }
+            }
+        };
+        let open = || -> Answer<Status> {
+            (command_buffer.add_scheduled_handler(named(SCHEDULED))).map_err(of_rt)?;
+            (command_buffer.add_completed_handler(named(COMPLETED))).map_err(of_rt)?;
+            command_buffer.enqueue().map_err(of_rt)?;
+            Ok(status(&command_buffer))
+        };
+        let after_the_enqueue = match encoder {
+            OpenEncoder::Blit => {
+                let mut blit = command_buffer.blit_command_encoder().map_err(of_rt)?;
+                let answered = open()?;
+                blit.fill_buffer(&scratch, 0..SCRATCH, 1).map_err(of_rt)?;
+                blit.end_encoding();
+                answered
+            }
+            OpenEncoder::Compute => {
+                let compute = (command_buffer.compute_command_encoder(rt::DispatchType::Serial))
+                    .map_err(of_rt)?;
+                let answered = open()?;
+                compute.end_encoding();
+                answered
+            }
+            OpenEncoder::Render => {
+                let pass = rt::RenderPassDescriptor {
+                    render_target_width: 4,
+                    render_target_height: 4,
+                    default_raster_sample_count: 1,
+                    ..rt::RenderPassDescriptor::default()
+                };
+                let render = (command_buffer.render_command_encoder(&pass)).map_err(of_rt)?;
+                let answered = open()?;
+                render.end_encoding();
+                answered
+            }
+        };
+        let (done, last) = mpsc::channel();
+        let ended = named(ENDED);
+        (command_buffer.add_completed_handler(move |own: &rt::CommandBuffer| {
+            ended(own);
+            let _ = done.send(format!("{:?}", own.status()));
+        }))
+        .map_err(of_rt)?;
+        command_buffer.commit().map_err(of_rt)?;
+        let in_the_last_handler =
+            (last.recv_timeout(ARRIVAL)).map_or(Status::NeverSettled, Status::read);
+        Ok(HandlersWithAnEncoderOpen {
+            after_the_enqueue,
+            handler_order: order.lock().map(|order| order.clone()).unwrap_or_default(),
+            in_the_last_handler,
         })
     }
 }

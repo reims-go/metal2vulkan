@@ -14,7 +14,9 @@
 //! every reservation is charged to the [`Meter`] first. Blocks nest at most
 //! [`Limit::BitstreamNesting`] deep; a block's contents cannot read past its declared length, and
 //! its `END_BLOCK` must land exactly on it. Each entry ticks the meter with one unit plus its
-//! operand count. Malformed input is an [`InputError`] at the offending entry, never a panic.
+//! operand count, and each search of the block ids `BLOCKINFO` names (at a block's start and at a
+//! definition there) with the ids it may compare. Malformed input is an [`InputError`] at the
+//! offending entry, never a panic.
 
 mod abbrev;
 mod cursor;
@@ -26,9 +28,9 @@ pub(crate) mod writer;
 pub use abbrev::{Abbrev, AbbrevOp};
 
 use crate::budget::Meter;
-use crate::error::{BitstreamError, InputError, InputErrorKind, Location};
-use crate::error::{Error, InternalError, InternalKind, Limit};
-use cursor::Cursor;
+use crate::error::{invariant, BitstreamError, InputError, InputErrorKind, Location};
+use crate::error::{Error, Limit};
+pub(crate) use cursor::Cursor;
 
 /// The block id of `BLOCKINFO`.
 pub const BLOCKINFO_BLOCK_ID: u32 = 0;
@@ -86,6 +88,9 @@ struct Scope {
     abbrev_width: u32,
     /// The bit position where the block's `END_BLOCK` must end.
     end: u64,
+    /// The position of the block's id in [`Reader::blockinfo`] when it was entered. Entries are
+    /// only ever added at the end, so it holds while the block is open.
+    info: Option<usize>,
     /// `BLOCKINFO` abbreviations visible in this block: those defined before it was entered.
     inherited: usize,
     local: Vec<Abbrev>,
@@ -217,7 +222,7 @@ impl<'a> Reader<'a> {
                     let abbrev = self.read_definition(m)?;
                     m.tick(1 + op_units(abbrev.ops().len()))?;
                     let scope = self.scope_mut()?;
-                    grow(m, &mut scope.local)?;
+                    m.grow(&mut scope.local, 1)?;
                     scope.local.push(abbrev);
                 }
                 _ => {
@@ -265,12 +270,16 @@ impl<'a> Reader<'a> {
             .filter(|end| *end <= self.cursor.limit())
             .ok_or_else(|| self.error(BitstreamError::BadBlockLength))?;
         m.cap(Limit::BitstreamNesting, self.scopes.len() as u64 + 1)?;
-        let inherited = self.blockinfo_for(id).map_or(0, <[Abbrev]>::len);
-        grow(m, &mut self.scopes)?;
+        let info = self.blockinfo_at(id, m)?;
+        let inherited = info
+            .and_then(|i| self.blockinfo.get(i))
+            .map_or(0, |(_, list)| list.len());
+        m.grow(&mut self.scopes, 1)?;
         self.scopes.push(Scope {
             id,
             abbrev_width: width,
             end,
+            info,
             inherited,
             local: Vec::new(),
             records: 0,
@@ -343,18 +352,17 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn blockinfo_for(&self, block: u32) -> Option<&[Abbrev]> {
-        self.blockinfo
-            .iter()
-            .find(|(id, _)| *id == block)
-            .map(|(_, list)| list.as_slice())
+    /// The position of block id `block` in the `BLOCKINFO` list, whose search the meter counts.
+    fn blockinfo_at(&self, block: u32, m: &mut Meter) -> Result<Option<usize>, Error> {
+        m.tick(op_units(self.blockinfo.len()))?;
+        Ok(self.blockinfo.iter().position(|(id, _)| *id == block))
     }
 
     fn blockinfo_push(&mut self, block: u32, abbrev: Abbrev, m: &mut Meter) -> Result<(), Error> {
-        let index = match self.blockinfo.iter().position(|(id, _)| *id == block) {
+        let index = match self.blockinfo_at(block, m)? {
             Some(i) => i,
             None => {
-                grow(m, &mut self.blockinfo)?;
+                m.grow(&mut self.blockinfo, 1)?;
                 self.blockinfo.push((block, Vec::new()));
                 self.blockinfo.len() - 1
             }
@@ -363,7 +371,7 @@ impl<'a> Reader<'a> {
             Some((_, list)) => list,
             None => return Err(invariant("blockinfo index out of range")),
         };
-        grow(m, list)?;
+        m.grow(list, 1)?;
         list.push(abbrev);
         Ok(())
     }
@@ -375,7 +383,7 @@ impl<'a> Reader<'a> {
             return Err(self.error(BitstreamError::UnexpectedEnd));
         }
         let mut ops = Vec::new();
-        m.reserve(&mut ops, count(numops)?)?;
+        m.reserve_exact(&mut ops, count(numops)?)?;
         self.stream(|c| abbrev::read_definition(c, numops, ops))
     }
 
@@ -461,8 +469,7 @@ fn lookup<'s>(
     let index = usize::try_from(id.checked_sub(FIRST_APPLICATION_ABBREV)?).ok()?;
     if index < scope.inherited {
         blockinfo
-            .iter()
-            .find(|(block, _)| *block == scope.id)
+            .get(scope.info?)
             .and_then(|(_, list)| list.get(index))
     } else {
         scope.local.get(index - scope.inherited)
@@ -543,11 +550,7 @@ fn input_error(kind: BitstreamError, at: Location) -> Error {
     InputError::new(InputErrorKind::Bitstream(kind), at).into()
 }
 
-fn invariant(detail: &str) -> Error {
-    Error::Internal(InternalError::new(InternalKind::Invariant, detail))
-}
-
-/// Work units for `n` operands.
+/// Work units for `n` operands or compared ids.
 fn op_units(n: usize) -> u32 {
     u32::try_from(n).unwrap_or(u32::MAX)
 }
@@ -555,13 +558,4 @@ fn op_units(n: usize) -> u32 {
 /// A bounded count as a `usize`.
 fn count(n: u64) -> Result<usize, Error> {
     usize::try_from(n).map_err(|_| Error::LimitExceeded(Limit::LedgerBytes))
-}
-
-/// Charge for and reserve room for one more element when `v` is full (doubling).
-fn grow<T>(m: &mut Meter, v: &mut Vec<T>) -> Result<(), Error> {
-    if v.len() == v.capacity() {
-        let additional = v.len().max(4);
-        m.reserve(v, additional)?;
-    }
-    Ok(())
 }

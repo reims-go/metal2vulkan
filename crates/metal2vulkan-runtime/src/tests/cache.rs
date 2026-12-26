@@ -1,19 +1,21 @@
 //! The cache directory on the host: two generations under one cap, lowerings and render contents'
-//! records alike, a record read only as its own content's, a hit in old moved into young,
-//! a lookup that reads no state, the state file read at open with no listing and rebuilt where it
-//! is torn or missing, a settled store's removal thread ended with its last look, a removal cut
-//! short (a process's exit in it included) finished by the next open, the dead generations removed
-//! lowest first, a newer translator's open retiring both generations once and an older one's
-//! retiring nothing, a state with no versions read as older once, an earlier version's pipeline
-//! data removed at open, torn files removed, a blob that does
-//! not check refused, a blob named by its device's whole pipeline cache header, at most four
-//! blobs kept, a killed blob write's temporary file removed once a minute old, and stores in
-//! threads and processes sharing one directory without losing a count or reading a file another
-//! was writing.
+//! records alike, a record read only as its own content's, a hit in old moved into young after the
+//! lookup, or with the write that makes the next generation young, a lookup that reads no state, a
+//! lookup that asks the disk for no file the store's names lack, the names read once and bounded,
+//! the state file read at open with no listing and rebuilt where it is torn or missing, a
+//! removal cut short (a process's exit in it included) finished by the next open, the dead generations removed lowest first, a newer
+//! translator's open retiring both generations once and an older one's retiring nothing, a state
+//! with no versions read as older once, an earlier version's pipeline data removed at open, torn
+//! files removed, a blob that does not check refused, a blob named by its device's whole pipeline
+//! cache header, at most four blobs kept, a killed blob write's temporary file removed once a
+//! minute old, and stores in threads and processes sharing one directory without losing a count or
+//! reading a file another was writing.
 
 use crate::cache::{
-    blob_name, checksum, frame, prune_blobs, read_record, record_bytes, unframe, usable_header,
-    Caches, Lowerings, Pending, State, Store, Versions, BLOBS_KEPT, RECORD_LEN, REFUSALS,
+    checksum, frame, new_id, part_data, part_head, part_name, prune_parts, read_keys, read_record,
+    recent_name, recent_parts, recent_text, record_bytes, unframe, usable_header, Caches,
+    Lowerings, Names, Pending, State, Store, Versions, DEVICES_KEPT, LEFT_KEPT, MADE_IN,
+    NAMES_KEPT, RECORD_LEN, REFUSALS,
 };
 use crate::counters::Counters;
 use std::fs;
@@ -45,9 +47,9 @@ impl Drop for Scratch {
     }
 }
 
-/// The bytes of every file under `dir`; none where it is missing. A file or directory the store's
-/// removal thread takes while the walk lists it counts nothing: what the walk finds is never more
-/// than the directory held when it started.
+/// The bytes of every file under `dir`; none where it is missing. A file or directory another
+/// store removes while the walk lists it counts nothing: what the walk finds is never more than the
+/// directory held when it started.
 fn bytes_under(dir: &Path) -> u64 {
     let Ok(entries) = fs::read_dir(dir) else {
         return 0;
@@ -85,7 +87,7 @@ fn record_of(n: u32) -> (String, Vec<u8>) {
         bare: None,
     };
     (
-        Caches::record_file(&digest(n)),
+        Caches::record_file(&digest(n), false),
         record_bytes(&digest(n), &lowerings),
     )
 }
@@ -243,6 +245,8 @@ fn a_hit_in_old_moves_into_young_and_outlives_the_next_generation() {
     );
     assert!(old.exists() && !new.exists());
     assert_eq!(store.get(&name(0), whole), Some(vec![0; 100]));
+    assert!(old.exists() && !new.exists(), "the lookup moves nothing");
+    assert!(store.tidy() && !store.tidy(), "one file left to move");
     assert!(!old.exists() && new.exists(), "moved into young");
     assert_eq!(state(&store).bytes, 200, "the move counted");
     // Four more writes make generation 3 young; file 0 is in old, file 1 is gone.
@@ -253,6 +257,94 @@ fn a_hit_in_old_moves_into_young_and_outlives_the_next_generation() {
     assert_eq!(state(&store).young, 3);
     assert_eq!(store.get(&name(1), whole), None);
     assert_eq!(store.get(&name(0), whole), Some(vec![0; 100]));
+}
+
+/// A store makes no file in a directory a lookup opens files in, a write that makes the next
+/// generation young among its writes: each comes there by its rename alone, and none stays where it
+/// was made.
+#[test]
+fn a_store_makes_no_file_where_lookups_open_them() {
+    let scratch = Scratch::new("store-new");
+    let store = Store::open(scratch.0.clone(), 2000, Counters::new(), Versions::BUILT);
+    MADE_IN.take();
+    let files: Vec<_> = (0..12)
+        .map(|n| match n % 2 {
+            0 => (name(n), vec![n as u8; RECORD_LEN]),
+            _ => record_of(n),
+        })
+        .collect();
+    for (file, bytes) in &files {
+        assert!(store.put(file, bytes));
+    }
+    let young = state(&store).young;
+    assert!(young > 1, "the store moved on");
+    let made = MADE_IN.take();
+    // A kind's first write in a generation makes its file again once the kind's directory is there.
+    assert!(made.len() >= files.len(), "each write made its file");
+    for dir in &made {
+        for (file, _) in &files {
+            for number in 1..=young {
+                let read = store.generation(number).join(file);
+                assert_ne!(read.parent(), Some(&**dir), "made where lookups read");
+            }
+        }
+    }
+    let last = &files[11];
+    assert_eq!(store.get(&last.0, whole).as_ref(), Some(&last.1));
+    let left = fs::read_dir(store.generation(young).join("new")).expect("the directory");
+    assert_eq!(left.count(), 0, "a temporary file stayed");
+}
+
+/// A file of old that a lookup used, and whose move the store has not made yet, goes into the next
+/// generation with the write that makes it young, counted there, before the removal takes old: as
+/// many such files as fit beside the write in half the cap.
+#[test]
+fn a_file_a_lookup_used_is_not_removed_with_old() {
+    for (used, kept) in [(2, 2), (5, 4)] {
+        let scratch = Scratch::new(&format!("store-used-{used}"));
+        let store = Store::open(scratch.0.clone(), 1000, Counters::new(), Versions::BUILT);
+        for n in 0..10 {
+            assert!(store.put(&name(n), &[n as u8; 100]));
+        }
+        // Files 0 to 4 are in old, and 5 to 9 fill young.
+        for n in 0..used {
+            assert_eq!(store.get(&name(n), whole), Some(vec![n as u8; 100]));
+        }
+        assert!(store.put(&name(10), &[10; 100]));
+        store.settle();
+        assert!(!store.generation(1).exists(), "old before is removed");
+        assert!(!store.tidy(), "nothing left to move");
+        let young = store.generation(3);
+        let moved = (0..5).filter(|&n| young.join(name(n)).exists()).count() as u64;
+        assert_eq!(moved, kept, "of {used} used files");
+        let bytes = 100 * (kept + 1);
+        assert_eq!(state(&store), State { young: 3, bytes });
+        assert_eq!(bytes_under(&young), bytes);
+        assert_eq!(store.get(&name(0), whole), Some(vec![0; 100]));
+    }
+}
+
+/// The files lookups leave to be moved are bounded; one past the bound stays in old, where a
+/// lookup still finds it.
+#[test]
+fn the_files_lookups_leave_are_bounded() {
+    let scratch = Scratch::new("store-left");
+    let files = LEFT_KEPT as u32 + 2;
+    let cap = 2 * u64::from(files);
+    let store = Store::open(scratch.0.clone(), cap, Counters::new(), Versions::BUILT);
+    for n in 0..=files {
+        assert!(store.put(&name(n), &[1]));
+    }
+    for _ in 0..2 {
+        for n in 0..files {
+            assert_eq!(store.get(&name(n), whole), Some(vec![1]), "file {n}");
+        }
+    }
+    let mut moved = 0;
+    while store.tidy() {
+        moved += 1;
+    }
+    assert_eq!(moved, LEFT_KEPT);
 }
 
 #[test]
@@ -290,6 +382,144 @@ fn a_lookup_reads_no_state_and_sees_another_stores_move_at_its_next_write() {
     // The first's next write reads the state under its lock, and its lookups follow.
     assert!(first.put(&name(12), &[6; 100]));
     assert_eq!(first.get(&name(10), whole), Some(vec![5; 100]));
+}
+
+/// Every lookup's time is counted, a miss's and a hit's, in total and longest
+/// (`Metrics::cache_lookup_nanos`, `cache_lookup_max_nanos`); a write's is not.
+#[test]
+fn a_lookups_time_is_counted_and_a_writes_is_not() {
+    /// How long the slow lookup's decoding takes.
+    const SLOW: Duration = Duration::from_millis(20);
+    let scratch = Scratch::new("store-lookup-time");
+    let counters = Counters::new();
+    let store = Store::open(scratch.0.clone(), 1000, counters.clone(), Versions::BUILT);
+    let read = || {
+        let metrics = counters.metrics();
+        (metrics.cache_lookup_nanos, metrics.cache_lookup_max_nanos)
+    };
+    assert!(store.put(&name(0), &[0; 100]));
+    assert_eq!(read(), (0, 0), "a write is no lookup");
+    drop(store);
+    // A store on a directory it did not make asks the disk until it has the names.
+    let store = Store::open(scratch.0.clone(), 1000, counters.clone(), Versions::BUILT);
+    assert_eq!(store.get(&name(1), whole), None);
+    let (missed, longest) = read();
+    assert!(missed > 0, "the miss counted");
+    assert_eq!(missed, longest, "one lookup is the longest");
+    let slow = |bytes: &[u8]| {
+        std::thread::sleep(SLOW);
+        whole(bytes)
+    };
+    assert_eq!(store.get(&name(0), slow), Some(vec![0; 100]));
+    let (total, longest) = read();
+    let slow = SLOW.as_nanos() as u64;
+    assert!(longest >= slow, "the slow lookup took {longest} ns");
+    assert!(total >= missed + slow, "{total} ns in all");
+    assert!(!store.holds(&name(1), b"refused"));
+    let (after, still) = read();
+    assert!(after > total, "a marker's lookup counted");
+    assert!(still >= longest, "the longest stays");
+}
+
+/// A store on a new directory, and a newer translator's on one that holds files, knows both
+/// generations empty: a lookup of a file it did not write opens none, before any read of names
+/// and with none ever made, across its own moves to later generations too.
+#[test]
+fn a_store_asks_the_disk_for_no_file_of_a_generation_it_started() {
+    for older in [false, true] {
+        let scratch = Scratch::new(&format!("store-absent-{older}"));
+        let newer = Versions {
+            semantics: OLDER.semantics + 1,
+            ..OLDER
+        };
+        if older {
+            filled(&scratch, OLDER);
+        }
+        let store = Store::open(scratch.0.clone(), 1000, Counters::new(), newer);
+        let opens = || store.file_opens.load(Relaxed);
+        for n in 0..13 {
+            assert_eq!(store.get(&name(n), whole), None, "file {n}, absent");
+            assert_eq!(opens(), 0, "file {n}: a miss asked the disk");
+            assert!(store.put(&name(n), &[n as u8; 100]));
+            store.list();
+        }
+        assert_eq!(store.name_lists.load(Relaxed), 0, "no names read");
+        // Files 10 to 12 are in young, 5 to 9 in old, 0 to 4 in neither.
+        assert_eq!(store.get(&name(4), whole), None);
+        assert_eq!(opens(), 0, "a file of a dead generation");
+        assert_eq!(store.get(&name(12), whole), Some(vec![12; 100]));
+        assert_eq!(opens(), 1, "a file of young: one open");
+        assert_eq!(store.get(&name(9), whole), Some(vec![9; 100]));
+        assert_eq!(opens(), 2, "a file of old: old's open alone");
+        assert!(store.tidy(), "its move");
+        assert_eq!(store.get(&name(9), whole), Some(vec![9; 100]));
+        assert_eq!(opens(), 3, "moved into young: one open");
+    }
+}
+
+/// A store on a directory that holds files asks the disk until the names are read, once; then a
+/// miss opens nothing and a hit one file. A name whose file is gone is a miss, and a file another
+/// store writes after the read is one until the next open: never a wrong answer.
+#[test]
+fn a_store_that_read_the_names_asks_the_disk_for_no_other_file() {
+    let scratch = Scratch::new("store-names");
+    filled(&scratch, Versions::BUILT);
+    let store = Store::open(scratch.0.clone(), 1000, Counters::new(), Versions::BUILT);
+    let opens = || store.file_opens.load(Relaxed);
+    assert_eq!(store.get(&name(40), whole), None);
+    assert_eq!(
+        opens(),
+        2,
+        "each generation asked before the names are read"
+    );
+    store.list();
+    store.list();
+    assert!(store.is_listed());
+    assert_eq!(store.name_lists.load(Relaxed), 2, "young and old read once");
+    assert_eq!(store.get(&name(40), whole), None);
+    assert!(!store.holds(&name(41), b"refused"));
+    assert_eq!(opens(), 2, "a miss asked the disk");
+    assert_eq!(store.get(&name(11), whole), Some(vec![11; 100]));
+    assert_eq!(store.get(&name(6), whole), Some(vec![6; 100]));
+    assert_eq!(opens(), 4, "a hit opens its one file");
+    fs::remove_file(store.generation(3).join(name(11))).expect("removed");
+    assert_eq!(
+        store.get(&name(11), whole),
+        None,
+        "a name whose file is gone"
+    );
+    let other = Store::open(scratch.0.clone(), 1000, Counters::new(), Versions::BUILT);
+    assert!(other.put(&name(50), &[50; 100]));
+    assert_eq!(
+        store.get(&name(50), whole),
+        None,
+        "another store's later file"
+    );
+    let reopened = Store::open(scratch.0.clone(), 1000, Counters::new(), Versions::BUILT);
+    reopened.list();
+    assert_eq!(reopened.get(&name(50), whole), Some(vec![50; 100]));
+}
+
+/// A generation's names are bounded: past the bound, or where the directory could not be read, it
+/// holds none and every file may be there.
+#[test]
+fn a_generations_names_are_bounded() {
+    let files = |count: usize| Some((0..count as u64).collect());
+    let mut names = Names::new(1, true);
+    assert!(names.lacks(&name(1)));
+    names.add(files(NAMES_KEPT));
+    assert!(names.lacks(&name(1)), "at the bound");
+    names.add(files(NAMES_KEPT + 1));
+    assert!(!names.lacks(&name(1)), "past the bound");
+    names.add(files(1));
+    assert!(!names.lacks(&name(1)), "past it for good");
+    let mut unread = Names::new(1, true);
+    unread.add(None);
+    assert!(
+        !unread.lacks(&name(1)),
+        "a directory that could not be read"
+    );
+    assert!(!Names::new(1, false).lacks(&name(1)), "not read yet");
 }
 
 #[test]
@@ -358,7 +588,7 @@ const EXIT_CAP: u64 = 2 * EXIT_FILES as u64 * 10;
 const EXIT_DIR: &str = "M2V_RT_STORE_EXIT_DIR";
 
 /// A child of the exit test: fills generations 1 and 2, makes 3 young with its last write, so 1
-/// is dead and its removal thread starts, and exits at once. Does nothing when run alone.
+/// is dead, begins its removal, and exits at once. Does nothing when run alone.
 #[test]
 #[ignore = "a child of the exit-in-a-removal test"]
 fn store_exit_child() {
@@ -374,6 +604,7 @@ fn store_exit_child() {
     for n in 0..=2 * EXIT_FILES {
         assert!(store.put(&name(n), &[1; 10]));
     }
+    assert!(store.remove_some());
     std::process::exit(0);
 }
 
@@ -400,7 +631,12 @@ fn a_process_that_exits_in_a_removal_leaves_it_to_the_next_open() {
     };
     assert!(status.success(), "the child wrote every file");
     let dead = scratch.0.join("g1");
-    assert!(dead.exists(), "the child exited before its removal ended");
+    let left = bytes_under(&dead);
+    let whole_generation = u64::from(EXIT_FILES) * 10;
+    assert!(
+        0 < left && left < whole_generation,
+        "the child exited in its removal: {left} bytes left"
+    );
     let reopened = Store::open(
         scratch.0.clone(),
         EXIT_CAP,
@@ -422,40 +658,6 @@ fn a_process_that_exits_in_a_removal_leaves_it_to_the_next_open() {
         assert_eq!(reopened.get(&name(n), whole), Some(vec![1; 10]), "file {n}");
     }
     assert!(scratch.bytes() <= EXIT_CAP);
-}
-
-/// A settled store's removal thread has ended, its last look for a dead generation included:
-/// that look reads the state and rebuilds one that does not check, so a look still to come once
-/// `settle` returned would rebuild a state the test tears after it. Here that look waits 200 ms.
-#[test]
-fn a_settled_stores_removal_reads_the_state_no_more() {
-    use crate::cache::LAST_LOOK_PAUSE;
-    let scratch = Scratch::new("store-settled");
-    LAST_LOOK_PAUSE.store(200, Relaxed);
-    let store = Store::open(scratch.0.clone(), 1000, Counters::new(), Versions::BUILT);
-    // The move to generation 3 leaves generation 1 dead, and starts the removal.
-    for n in 0..13 {
-        assert!(store.put(&name(n), &[n as u8; 100]));
-    }
-    store.settle();
-    assert!(
-        !store.generation(1).exists(),
-        "the removal took generation 1"
-    );
-    // The open of the empty directory listed it once.
-    let listed = store.listings.load(Relaxed);
-    fs::write(scratch.0.join("state"), b"cut short").expect("the state torn");
-    std::thread::sleep(Duration::from_millis(400));
-    assert_eq!(
-        store.listings.load(Relaxed),
-        listed,
-        "nothing rebuilt the state"
-    );
-    assert_eq!(
-        fs::read(scratch.0.join("state")).expect("the state"),
-        b"cut short",
-        "nothing wrote the state"
-    );
 }
 
 #[test]
@@ -587,10 +789,11 @@ fn a_newer_translators_open_retires_both_generations_once() {
             );
         }
         assert!(stores[2].put(&name(13), &[13; 100]));
-        assert_eq!(stores[3].get(&name(13), whole), Some(vec![13; 100]));
+        assert_eq!(stores[2].get(&name(13), whole), Some(vec![13; 100]));
         drop(stores);
         let reopened = Store::open(scratch.0.clone(), 1000, Counters::new(), newer);
         reopened.settle();
+        assert_eq!(reopened.get(&name(13), whole), Some(vec![13; 100]));
         assert_eq!(
             state(&reopened),
             State {
@@ -751,7 +954,7 @@ fn a_torn_file_is_a_miss_and_is_removed() {
     fs::write(&path, &held[..held.len() - 1]).expect("cut short");
     let check = |bytes: &[u8]| unframe(bytes).map(<[u8]>::to_vec);
     assert_eq!(store.get(&name(1), check), None);
-    assert!(!path.exists(), "removed");
+    assert!(store.tidy() && !path.exists(), "removed");
     // A file that holds other bytes of the same length than `holds` asks for stays.
     assert!(store.put(&name(2), b"lowered"));
     assert!(!store.holds(&name(2), b"refused"));
@@ -765,8 +968,9 @@ fn a_torn_file_is_a_miss_and_is_removed() {
 #[test]
 fn a_variant_refusal_is_read_back_in_one_lookup_of_its_file() {
     let scratch = Scratch::new("store-refused");
-    let caches = Caches::new(Some(&scratch.0), 1000, &Counters::new());
+    // The writer makes the directory, so the caches' store has no names of it and asks the disk.
     let writer = Store::open(scratch.0.clone(), 1000, Counters::new(), Versions::BUILT);
+    let caches = Caches::new(Some(&scratch.0), 1000, &Counters::new());
     let store = caches.store_for_test().expect("a store");
     let opens = || store.file_opens.load(Relaxed);
     for (n, &(why, marker)) in (0u8..).zip(REFUSALS.iter()) {
@@ -786,6 +990,35 @@ fn a_variant_refusal_is_read_back_in_one_lookup_of_its_file() {
     let lowering = vec![0x5a; REFUSALS[0].1.len()];
     assert!(writer.put(&Caches::translation_file(&[0xdd; 32]), &lowering));
     assert_eq!(caches.refused(&[0xdd; 32]), None);
+}
+
+/// A file young holds is counted once: written again at its length, as where two threads lowered
+/// one function at once, and moved up from old after a write brought it into young. One written at
+/// another length is counted again, so the count is never less than what young holds.
+#[test]
+fn a_file_written_twice_is_counted_once() {
+    let scratch = Scratch::new("store-twice");
+    let store = Store::open(scratch.0.clone(), 1000, Counters::new(), Versions::BUILT);
+    for _ in 0..2 {
+        assert!(store.put(&name(0), &[1; 100]));
+        assert_eq!(state(&store).bytes, 100);
+    }
+    for n in 1..6 {
+        assert!(store.put(&name(n), &[1; 100]));
+    }
+    // The sixth file is the second generation's first.
+    let young = State {
+        young: 2,
+        bytes: 100,
+    };
+    assert_eq!(state(&store), young);
+    assert_eq!(store.get(&name(0), whole), Some(vec![1; 100]));
+    assert!(store.put(&name(0), &[1; 100]));
+    assert!(store.tidy(), "the lookup left the file to move");
+    assert_eq!(state(&store).bytes, 200, "a write and a move of one file");
+    assert_eq!(bytes_under(&store.generation(2)), 200);
+    assert!(store.put(&name(0), &[1; 90]));
+    assert_eq!(state(&store).bytes, 290, "another length");
 }
 
 #[test]
@@ -812,7 +1045,7 @@ fn stores_on_one_directory_share_its_files_and_its_count() {
 }
 
 #[test]
-fn a_blob_that_does_not_check_is_a_miss() {
+fn a_stage_entry_that_does_not_check_is_a_miss() {
     let data: Vec<u8> = (0..=255).collect();
     let file = framed(&data);
     assert_eq!(unframe(&file), Some(&data[..]));
@@ -849,7 +1082,7 @@ fn the_checksum_changes_with_any_one_bit() {
 }
 
 /// The `pipelines/` directories an earlier version kept pipeline data in under young and old are
-/// removed by the store's removal thread at open, and the lowerings stay.
+/// removed by the cache thread after the open, and the lowerings stay.
 /// A pipeline cache header of version one: its length, version, vendor and device words, and the
 /// `pipelineCacheUUID`.
 fn header(vendor: u32, device: u32, uuid: [u8; 16]) -> [u8; 32] {
@@ -863,7 +1096,7 @@ fn header(vendor: u32, device: u32, uuid: [u8; 16]) -> [u8; 32] {
 }
 
 #[test]
-fn only_a_version_one_header_names_a_blob() {
+fn only_a_version_one_header_names_a_part() {
     let whole = header(1, 2, [3; 16]);
     // A header and the count of a cache with nothing in it, as most drivers give.
     let empty = [&whole[..], &0u32.to_le_bytes()].concat();
@@ -882,89 +1115,102 @@ fn only_a_version_one_header_names_a_blob() {
 }
 
 #[test]
-fn a_blob_is_named_by_its_devices_whole_header() {
-    let name = blob_name(&header(1, 2, [3; 16]));
+fn a_part_is_named_by_its_devices_whole_header_and_its_number() {
+    let name = part_name(&header(1, 2, [3; 16]), 7);
     // Two driver versions of one device: their headers differ only in the UUID.
     let mut uuid = [3; 16];
     uuid[15] = 4;
-    assert_ne!(name, blob_name(&header(1, 2, uuid)), "a new driver's UUID");
-    assert_ne!(name, blob_name(&header(1, 5, [3; 16])), "another device");
-    assert_eq!(name, blob_name(&header(1, 2, [3; 16])));
-    assert_eq!(name.len(), "pipelines-".len() + 64, "{name}");
+    assert_ne!(
+        name,
+        part_name(&header(1, 2, uuid), 7),
+        "a new driver's UUID"
+    );
+    assert_ne!(name, part_name(&header(1, 5, [3; 16]), 7), "another device");
+    assert_ne!(name, part_name(&header(1, 2, [3; 16]), 8), "another part");
+    assert_eq!(name, part_name(&header(1, 2, [3; 16]), 7));
+    assert_eq!(name.len(), "pipelines-".len() + 64 + 1 + 16, "{name}");
 }
 
-/// The fill past capacity: six blobs of other headers, a temporary file and the state beside them;
-/// a device's seed keeps its own blob and the three most recently written of the others, removes
-/// the rest and touches nothing else, whether or not its own blob is there yet.
+/// The fill past capacity: six devices' parts and lists, an earlier version's whole cache, a
+/// temporary file and the state beside them. A device's seed keeps its own files and those of the
+/// three devices whose parts were written last, removes the rest and the whole cache, and touches
+/// nothing else, whether or not it has a part of its own yet.
 #[test]
-fn a_directory_keeps_at_most_four_blobs_the_oldest_removed() {
-    let scratch = Scratch::new("blobs");
+fn a_directory_keeps_the_parts_of_at_most_four_devices() {
+    let scratch = Scratch::new("devices");
     fs::create_dir_all(&scratch.0).expect("the directory");
     let base = std::time::SystemTime::now() - Duration::from_secs(600);
-    let others: Vec<String> = (0..6u8)
-        .map(|n| {
-            let name = blob_name(&header(1, 2, [n; 16]));
-            let file = fs::File::create(scratch.0.join(&name)).expect("a blob");
-            let time = base + Duration::from_secs(u64::from(n) * 10);
-            file.set_modified(time).expect("its time");
-            name
-        })
-        .collect();
-    let temp = format!("{}.1234.0.tmp", others[0]);
+    let put = |name: &str, after: u64| {
+        let file = fs::File::create(scratch.0.join(name)).expect("a file");
+        let time = base + Duration::from_secs(after);
+        file.set_modified(time).expect("its time");
+    };
+    let names = |device: u8| {
+        let header = header(1, 2, [device; 16]);
+        [
+            part_name(&header, 1),
+            part_name(&header, 2),
+            recent_name(&header),
+        ]
+    };
+    for device in 0..6u8 {
+        // The first part of each is older than every other device's second.
+        for (name, after) in names(device).iter().zip([0, 100, 0]) {
+            put(name, after + u64::from(device));
+        }
+    }
+    let own = header(1, 2, [9; 16]);
+    let whole = part_name(&own, 0)[.."pipelines-".len() + 64].to_owned();
+    put(&whole, 500);
+    let temp = format!("{}.1234.0.tmp", names(0)[0]);
     fs::write(scratch.0.join(&temp), b"half").expect("a temporary file");
     fs::write(scratch.0.join("state"), b"state").expect("a state");
-    let own = blob_name(&header(1, 2, [9; 16]));
-    let blobs = || {
-        let mut names: Vec<String> = fs::read_dir(&scratch.0)
-            .expect("the directory")
-            .flatten()
+    let held = || {
+        let mut names: Vec<String> = (fs::read_dir(&scratch.0).expect("the directory").flatten())
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .filter(|name| name.starts_with("pipelines-") && !name.ends_with(".tmp"))
             .collect();
         names.sort();
         names
     };
-    let mut kept = others[6 - (BLOBS_KEPT - 1)..].to_vec();
+    let mut kept: Vec<String> = (7 - DEVICES_KEPT as u8..6).flat_map(names).collect();
+    kept.extend([temp, "state".to_owned()]);
     kept.sort();
-    prune_blobs(&scratch.0, &own);
-    assert_eq!(
-        blobs(),
-        kept,
-        "the three most recently written of the others"
-    );
-    fs::write(scratch.0.join(&own), b"own").expect("its own blob");
-    prune_blobs(&scratch.0, &own);
-    kept.push(own.clone());
+    prune_parts(&scratch.0, &own);
+    assert_eq!(held(), kept, "the three written last of the others");
+    fs::write(scratch.0.join(part_name(&own, 3)), b"own").expect("its own part");
+    kept.push(part_name(&own, 3));
     kept.sort();
-    assert_eq!(blobs(), kept, "its own and those three: four");
-    assert!(scratch.0.join(&temp).exists(), "the temporary file stays");
-    assert!(scratch.0.join("state").exists(), "the state stays");
+    prune_parts(&scratch.0, &own);
+    assert_eq!(held(), kept, "its own and those three: four");
 }
 
-/// A killed write's temporary file beside a blob (its process ended between the write and the
-/// rename) is removed at a device's seed once it is older than a minute, whichever blob it was
-/// for; one younger, which a write in another process may still rename, stays, as does a
+/// A killed write's temporary file beside a part (its process ended between the write and the
+/// rename) is removed at a device's seed once it is older than a minute, whichever part or list it
+/// was for; one younger, which a write in another process may still rename, stays, as does a
 /// temporary file of anything else.
 #[test]
-fn a_directory_removes_a_killed_blob_write_s_temporary_file() {
+fn a_directory_removes_a_killed_write_s_temporary_file() {
     let scratch = Scratch::new("stale-temps");
     fs::create_dir_all(&scratch.0).expect("the directory");
-    let own = blob_name(&header(1, 2, [9; 16]));
-    let other = blob_name(&header(1, 2, [3; 16]));
+    let (own, other) = (header(1, 2, [9; 16]), header(1, 2, [3; 16]));
     let old = std::time::SystemTime::now() - Duration::from_secs(600);
     let killed = |name: &str| {
         let file = fs::File::create(scratch.0.join(name)).expect("a temporary file");
         file.set_modified(old).expect("its time");
     };
-    let stale = [format!("{own}.4321.7.tmp"), format!("{other}.4321.8.tmp")];
+    let stale = [
+        format!("{}.4321.7.tmp", part_name(&own, 1)),
+        format!("{}.4321.8.tmp", part_name(&other, 1)),
+        format!("{}.4321.9.tmp", recent_name(&own)),
+    ];
     for name in &stale {
         killed(name);
     }
     let foreign = "state.4321.0.tmp";
     killed(foreign);
-    let fresh = format!("{own}.4322.0.tmp");
+    let fresh = format!("{}.4322.0.tmp", part_name(&own, 1));
     fs::write(scratch.0.join(&fresh), b"half").expect("a write's temporary file");
-    prune_blobs(&scratch.0, &own);
+    prune_parts(&scratch.0, &own);
     for name in &stale {
         assert!(!scratch.0.join(name).exists(), "{name} removed");
     }
@@ -972,9 +1218,79 @@ fn a_directory_removes_a_killed_blob_write_s_temporary_file() {
     assert!(scratch.0.join(foreign).exists(), "another file's stays");
 }
 
-/// The lowerings waiting for the reaper: a file that would take a queue holding files past its
-/// bound is refused and nothing is queued; the rest come out in order, and each taken makes room.
-/// An empty queue takes a file larger than the bound, alone, and refuses the next until it is taken.
+/// A part's file gives its keys, read with its data's header alone, and its data, and neither where
+/// it is cut short, of another device, or a bit of it is flipped.
+#[test]
+fn a_part_that_does_not_check_is_a_miss() {
+    let scratch = Scratch::new("part");
+    fs::create_dir_all(&scratch.0).expect("the directory");
+    let own = header(1, 2, [9; 16]);
+    let keys = [3u64, u64::MAX, 0];
+    let listed: Vec<u8> = keys.iter().flat_map(|key| key.to_le_bytes()).collect();
+    let data = [&own[..], &[7; 100]].concat();
+    let whole = [&part_head(&listed, &data)[..], &listed, &data].concat();
+    let path = scratch.0.join("part");
+    let read = |bytes: &[u8]| {
+        fs::write(&path, bytes).expect("the file");
+        let keys = read_keys(&path, &own);
+        (keys, part_data(bytes).map(<[u8]>::to_vec))
+    };
+    let held = Some((keys.to_vec(), data.len() as u64));
+    assert_eq!(read(&whole), (held.clone(), Some(data.clone())));
+    assert_eq!(read(&whole[..whole.len() - 1]), (None, None), "cut short");
+    assert_eq!(read(&[]), (None, None), "empty");
+    assert_eq!(read(&whole[..20]), (None, None), "a cut head");
+    let flipped = |at: usize| {
+        let mut bytes = whole.clone();
+        bytes[at] ^= 1;
+        read(&bytes)
+    };
+    assert_eq!(flipped(0), (None, None), "its magic");
+    assert_eq!(flipped(45), (None, Some(data.clone())), "a key");
+    assert_eq!(flipped(40 + 24 + 20), (None, None), "its data's header");
+    assert_eq!(flipped(whole.len() - 1), (held, None), "its data");
+    let other = header(1, 5, [9; 16]);
+    fs::write(&path, &whole).expect("the file");
+    assert_eq!(read_keys(&path, &other), None, "another device's");
+    let count = [&whole[..8], &[0xff; 8], &whole[16..]].concat();
+    assert_eq!(read(&count), (None, None), "a count past the file");
+}
+
+/// The list of the parts by last use reads back as it was written, and a text it did not write
+/// reads as nothing.
+#[test]
+fn a_list_of_parts_reads_back() {
+    let ids = [5u64, u64::MAX, 0];
+    let text = recent_text(2, ids.into_iter());
+    assert_eq!(recent_parts(&text), Some((2, ids.to_vec())));
+    assert_eq!(
+        recent_parts(&recent_text(0, [].into_iter())),
+        Some((0, vec![]))
+    );
+    assert_eq!(recent_parts(""), None);
+    assert_eq!(recent_parts("2\nnot a number\n"), None);
+}
+
+/// A part's number is later than every one before it, taken on many threads at once.
+#[test]
+fn a_part_s_number_is_later_than_those_before_it() {
+    let ids = || (0..1000).map(|_| new_id()).collect::<Vec<_>>();
+    let mut all: Vec<Vec<u64>> = std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..4).map(|_| scope.spawn(ids)).collect();
+        let joined = threads.into_iter().map(|thread| thread.join());
+        joined.map(|ids| ids.expect("the numbers")).collect()
+    });
+    assert!(all.iter().all(|ids| ids.is_sorted()));
+    let mut all: Vec<u64> = all.drain(..).flatten().collect();
+    all.sort_unstable();
+    all.dedup();
+    assert_eq!(all.len(), 4000);
+}
+
+/// The lowerings waiting for the cache thread: a file that would take a queue holding files past
+/// its bound is refused and nothing is queued; the rest come out in order, and each taken makes
+/// room. An empty queue takes a file larger than the bound, alone, and refuses the next until it is
+/// taken.
 #[test]
 fn the_write_queue_refuses_a_file_past_its_bound() {
     let mut pending = Pending::new(10);
@@ -1007,9 +1323,6 @@ fn an_earlier_versions_pipeline_data_is_removed_at_open() {
         assert!(store.put(&name(n), &[n as u8; 100]));
     }
     assert_eq!(state(&store).young, 2);
-    // Its removal thread's last look would also take the earlier version's directories made
-    // below, so it ends before they are made.
-    store.settle();
     drop(store);
     let earlier: Vec<PathBuf> = [1, 2]
         .iter()
@@ -1061,6 +1374,11 @@ fn stress(store: &Arc<Store>, seed: u64, rounds: usize) -> usize {
             }
             Some(())
         });
+        // What the cache thread does between a device's lookups, but not after each.
+        if x & 0x300 == 0 {
+            while store.tidy() {}
+            store.remove_some();
+        }
         if found.is_none() {
             store.put(&name(k), &want);
         }

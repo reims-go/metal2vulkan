@@ -1,6 +1,6 @@
 //! The single generic graph-algorithm module: RPO, dominators, loop forest, SCC.
 //!
-//! Every graph algorithm of the new core lives here and runs over the [`Graph`] trait: the AIR IR
+//! Every graph algorithm of the two crates lives here and runs over the [`Graph`] trait: the AIR IR
 //! (`air::ir`), the structurizer (`structurize`), and the SPIR-V verifier (`spirv::verify`) all
 //! use these implementations and keep no private copy.
 //!
@@ -40,7 +40,7 @@ use std::fmt::Debug;
 use std::hash::Hash;
 
 use crate::budget::Meter;
-use crate::error::{Error, InternalError, InternalKind, Limit};
+use crate::error::{invariant, Error, InternalError, InternalKind, Limit};
 
 mod cfg;
 mod dom;
@@ -96,11 +96,6 @@ pub trait Graph {
 
 /// "No node / no loop" in the dense `u32` side tables.
 const NONE: u32 = u32::MAX;
-
-/// A broken [`Graph`] contract or an internal inconsistency.
-fn invariant(detail: impl Into<String>) -> Error {
-    Error::Internal(InternalError::new(InternalKind::Invariant, detail))
-}
 
 /// A `usize` count or index as a node-table `u32`, refusing sizes the `u32` tables cannot hold.
 fn to_u32(value: usize, what: &str) -> Result<u32, Error> {
@@ -233,10 +228,25 @@ fn metered<T>(
     result
 }
 
+/// The `K` tables of `stride` entries each that lie one after another in `words`.
+///
+/// A graph's facts are many tables of its node count, and most graphs are of a few nodes: the
+/// tables of one graph share one block of memory rather than taking one each.
+fn tables<const K: usize>(words: &mut [u32], stride: usize) -> [&mut [u32]; K] {
+    let mut rest = words.chunks_exact_mut(stride.max(1));
+    std::array::from_fn(|_| rest.next().unwrap_or_default())
+}
+
+/// Table `k` of [`tables`], its first `len` entries.
+fn table(words: &[u32], stride: usize, k: usize, len: usize) -> &[u32] {
+    let start = k * stride;
+    &words[start..start + len]
+}
+
 /// A slice index from a `u32` table entry.
 fn ix(v: u32) -> usize {
     v as usize
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

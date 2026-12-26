@@ -11,21 +11,20 @@
 //! exponent field, a denormal one by its bits), with `x`'s sign: so a zero remainder is the zero of
 //! `x`'s sign, and the device's denormal mode does not touch it.
 //!
-//! **Special operands** (as C99 and Metal answer, case 087758cb, and the half reading for `half`):
-//! `|x|` below `|y|` gives `x` itself, which covers a zero `x` and an infinite `y` (`fmod(x,
-//! ±inf) = x`); an infinite or NaN `x`, a NaN `y`, or a zero `y` gives a NaN of the device's
-//! arithmetic.
+//! **Special operands** (as C99 and Metal answer, and the half reading for `half`): `|x|` below
+//! `|y|` gives `x` itself, which covers a zero `x` and an infinite `y` (`fmod(x, ±inf) = x`); an
+//! infinite or NaN `x`, a NaN `y`, or a zero `y` gives a NaN of the device's arithmetic.
 //!
-//! **Denormal operands**, as Metal reads them (case 087758cb): a denormal dividend as itself
-//! (`fmod(2^-149, -1) = 2^-149`, `fmod(2^-127, 8) = 2^-127`) and a denormal divisor as a zero
-//! (`fmod(2, 2^-149)` and `fmod(-6588397.5, 2^-149)` are NaN), decided on the divisor's exponent
-//! field, so the answer is Metal's whatever the device's denormal mode.
+//! **Denormal operands**, as Metal reads them: a denormal dividend as itself (`fmod(2^-149, -1) =
+//! 2^-149`, `fmod(2^-127, 8) = 2^-127`) and a denormal divisor as a zero (`fmod(2, 2^-149)` and
+//! `fmod(-6588397.5, 2^-149)` are NaN), decided on the divisor's exponent field, so the answer is
+//! Metal's whatever the device's denormal mode.
 
 use crate::lower::arith::libm::E;
 use crate::spirv::builder::constructs::{ArmEnd, ArmFn, LoopFn, LoopSpec};
 use crate::spirv::error::BResult;
 use crate::spirv::ids::Value;
-use crate::spirv::ir::{BinOp, MemAccess, Type, UnOp};
+use crate::spirv::ir::{BinOp, MemAccess, UnOp};
 
 /// The significand `M` and the biased exponent `E` (at least 1) of the magnitude bits `a` of a
 /// finite `float`.
@@ -117,10 +116,7 @@ pub(crate) fn fmod(e: &mut E<'_, '_>, x: Value, y: Value) -> BResult<Value> {
 
 /// `r 2^(8 steps) mod m` for `r` below `m`: a loop of `steps` iterations of `r = (r << 8) mod m`.
 fn steps_mod(e: &mut E<'_, '_>, r: Value, m: Value, steps: Value) -> BResult<Value> {
-    let ut = e.fb.module().ty(Type::Int {
-        width: 32,
-        signed: false,
-    })?;
+    let ut = e.fb.uint_ty(32)?;
     let rv = e.fb.local_var(ut, None)?;
     let rp = e.fb.var_ptr(rv)?;
     let iv = e.fb.local_var(ut, None)?;

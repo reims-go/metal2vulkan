@@ -10,11 +10,13 @@ mod on_device {
     use crate::fill::ZEROS;
     use crate::memory::MakerTest;
     use crate::ring::{Writes, CHUNK};
-    use crate::tests::command::on_device::{each_device_in_both_forms_with, within, Resume};
-    use crate::tests::labels::Label;
+    use crate::tests::command::on_device::{
+        each_device_in_both_forms_with, stocked, within, Resume,
+    };
+    use crate::tests::draw::on_device::put;
     use crate::{
-        Device, DeviceOptions, HostBytes, MemoryClass, Metrics, PixelFormat, Region,
-        SiteAllocations, StorageMode, Texture, TextureDescriptor, TextureType, TextureUsage,
+        Device, DeviceOptions, MemoryClass, Metrics, PixelFormat, SiteAllocations, StorageMode,
+        Texture, TextureDescriptor, TextureType, TextureUsage,
     };
     use std::sync::atomic::Ordering::Relaxed;
 
@@ -89,15 +91,10 @@ mod on_device {
     }
 
     /// Writes the whole of `texture`, of `width` by `height`, from the host.
-    fn replace(name: &str, texture: &Texture, width: u32, height: u32) {
+    fn replace(texture: &Texture, width: u32, height: u32) {
         let row = u64::from(width) * 4;
         let bytes = vec![0x5au8; (row * u64::from(height)) as usize];
-        let whole = Region {
-            origin: [0; 3],
-            size: [width, height, 1],
-        };
-        (texture.replace_region(whole, 0, 0, HostBytes::from(&bytes[..]), row, 0))
-            .unwrap_or_else(|error| panic!("{name}: a replace: {error}"));
+        put(texture, 0, 0, &bytes);
     }
 
     #[test]
@@ -106,7 +103,7 @@ mod on_device {
             maker: MakerTest::Fail,
             ..DeviceOptions::default()
         };
-        each_device_in_both_forms_with(Label::AllocationSites, options, |name, _, device| {
+        each_device_in_both_forms_with(options, |name, _, device| {
             count_each_site(name, &device);
         });
     }
@@ -153,19 +150,19 @@ mod on_device {
         // A texture of 24 MiB, past every allocation of the pool, whose texture block's
         // device-local allocation fails: an allocation of its own. A spill of the block into
         // another type the device offers is the texture block's. The failure is set once the
-        // block-maker thread holds a wholly free unit of each class, so no unit it makes takes it.
-        within("a wholly free unit in each class", || {
-            core.pool.stocked(MemoryClass::Private) && core.pool.stocked(MemoryClass::Shared)
-        });
-        core.fail_private.store(1, Relaxed);
+        // block-maker thread holds a wholly free unit of each class and its makes are held, so no
+        // unit it makes takes it.
+        let still = stocked(core);
+        core.stands.fail_private.store(1, Relaxed);
         let before = device.counters().metrics();
         let own = texture(name, device, 2048, 3072);
         assert_eq!(
-            core.fail_private.load(Relaxed),
+            core.stands.fail_private.load(Relaxed),
             0,
             "{name}: the failure ran"
         );
         let moved = moved(&before, &device.counters().metrics());
+        drop(still);
         let texture_moved = moved.iter().find(|&&(site, ..)| site == "texture");
         assert!(
             texture_moved.is_some_and(|&(_, count, bytes, longest)| count == 1
@@ -208,11 +205,11 @@ mod on_device {
             "the first small replace",
             &[("staging region", 16 * MIB)],
             || {
-                replace(name, &small, 64, 64);
+                replace(&small, 64, 64);
             },
         );
         step(name, device, "a second small replace", &[], || {
-            replace(name, &placed, 64, 64);
+            replace(&placed, 64, 64);
         });
 
         // A copy larger than the first region goes through the regions in bands, and allocates
@@ -233,7 +230,7 @@ mod on_device {
                 core.work.pause();
                 std::thread::scope(|scope| {
                     let _resume = Resume(&core.work);
-                    let call = scope.spawn(|| replace(name, &large, 2048, 4096));
+                    let call = scope.spawn(|| replace(&large, 2048, 4096));
                     within("the call's return, the submit thread paused", || {
                         call.is_finished()
                     });

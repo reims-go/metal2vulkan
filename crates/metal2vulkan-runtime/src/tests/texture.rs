@@ -3,7 +3,9 @@
 //!
 //! - A descriptor Metal stops is refused, each rule by its own refusal: a zero extent, a height
 //!   or depth the type does not take, a cube that is not square, an array length or sample count
-//!   the type does not take, and levels past the full chain (one for 1D and multisample types).
+//!   the type does not take, levels past the full chain (one for 1D and multisample types), and a
+//!   depth or stencil format of a 1D or 3D type. Under a device cfg, that last one is refused of
+//!   the device, of a heap and by the heap's size query, and of a texture buffer in a heap.
 //! - An index has one owner, the object placed there last, in each class: a placement where
 //!   another object holds the index displaces it, and only the owner's vacating frees the index;
 //!   placing at one not granted is `Refusal::IndicesNotGranted`; the owner owns the index until
@@ -14,9 +16,6 @@
 //!   reads it.
 //! - The linear row rounding starts at the texel's bytes: rows laid at the row itself answer the
 //!   texel's bytes, rows padded to a power of two answer it, and rows padded otherwise answer none.
-//! - Over every venue's linear layout, a render target over a buffer stays in place only where the
-//!   subresource and its backing end within its own rows and the buffer. A sampled texture
-//!   keeps the bound of its texels.
 //! - Under a device cfg, on every device of the cfg's kind: bytes written with `replace_region`
 //!   read back with `get_bytes`, the same, for a level of a 2D texture, rows apart at a pitch with
 //!   padding, a 3D region two images deep, a slice of an array, a cube's face, a depth texture,
@@ -29,18 +28,13 @@
 //! - Under a device cfg, `replace_region` reads its bytes in place through `HostBytes::from_raw`,
 //!   from memory no slice covers, and copies the region's bytes once: `bytes_copied` grows by the
 //!   region's rows alone, not the padding between them, and the texture reads them back.
-//! - The zero source's copies over a block-compressed image write each element of every level,
-//!   layer and slice once, each within the zero source. Under a device cfg, a new texture reads
-//!   zero in every subresource in the place another texture wrote and gave back, Shared and
-//!   Private, colour, depth and block-compressed, and each counts one clear of its image's bytes;
-//!   the device's first texture, in memory no resource used, reads zero too, by one clear on every
-//!   device.
 
 use crate::arrays::Grants;
 use crate::error::{Error, Limit, Refusal};
-use crate::texture::{combined, components, linear_rounding, plane_within, shape};
+use crate::texture::{combined, linear_rounding, plane_within, shape};
 use crate::{IndexClass, PixelFormat, TextureDescriptor, TextureType};
 use ash::vk;
+use metal2vulkan::metal::format as formats;
 use metal2vulkan::metal::{TextureSwizzle, TextureSwizzleChannels};
 
 /// The refusal of `result`.
@@ -191,6 +185,48 @@ fn each_shape_metal_stops_is_refused() {
     assert!(shape(&d).is_ok());
 }
 
+/// A depth or stencil format takes the 2D and cube types alone, as Metal has it, whatever the
+/// extent; a colour one takes every type.
+#[test]
+fn a_depth_or_stencil_texture_of_a_1d_or_3d_type_is_refused() {
+    use TextureType as T;
+    let depths = (PixelFormat::ALL.iter()).filter(|&&pf| formats::is_depth_stencil(pf));
+    assert_eq!(
+        depths.clone().count(),
+        7,
+        "Metal's depth and stencil formats"
+    );
+    for &pixel_format in depths.chain([&PixelFormat::R32Float]) {
+        let depth_or_stencil = pixel_format != PixelFormat::R32Float;
+        for (texture_type, taken) in [
+            (T::Type1D, false),
+            (T::Type1DArray, false),
+            (T::Type2D, true),
+            (T::Type2DArray, true),
+            (T::Type2DMultisample, true),
+            (T::Type2DMultisampleArray, true),
+            (T::Cube, true),
+            (T::CubeArray, true),
+            (T::Type3D, false),
+        ] {
+            let one_d = matches!(texture_type, T::Type1D | T::Type1DArray);
+            let height = if one_d { 1 } else { 16 };
+            let d = TextureDescriptor::new(texture_type, pixel_format, 16, height);
+            let answer = shape(&d);
+            match depth_or_stencil && !taken {
+                true => assert_eq!(
+                    refused(answer),
+                    Refusal::DepthStencilTextureType {
+                        pixel_format,
+                        texture_type
+                    }
+                ),
+                false => assert!(answer.is_ok(), "{pixel_format:?} {texture_type:?}"),
+            }
+        }
+    }
+}
+
 #[test]
 fn an_index_has_one_owner_the_object_placed_there_last() {
     for (class, first) in [(IndexClass::Texture, 4096), (IndexClass::Sampler, 1)] {
@@ -227,43 +263,6 @@ fn an_index_has_one_owner_the_object_placed_there_last() {
             class: IndexClass::Sampler,
             index: 2
         }
-    );
-}
-
-#[test]
-fn a_views_components_are_the_swizzle_over_the_formats_mapping() {
-    use vk::ComponentSwizzle as C;
-    let mapping = |r, g, b, a| vk::ComponentMapping { r, g, b, a };
-    // `ash`'s mapping has no `PartialEq`: compare its four parts.
-    let parts =
-        |m: Option<vk::ComponentMapping>| m.map(|m| [m.r, m.g, m.b, m.a].map(|c| c.as_raw()));
-    let components = |m, swizzle| parts(components(m, swizzle));
-    let identity = vk::ComponentMapping::default();
-    assert_eq!(
-        components(identity, TextureSwizzleChannels::DEFAULT),
-        parts(Some(mapping(C::R, C::G, C::B, C::A)))
-    );
-    let swizzle = TextureSwizzleChannels::new(
-        TextureSwizzle::Blue,
-        TextureSwizzle::Zero,
-        TextureSwizzle::One,
-        TextureSwizzle::Red,
-    );
-    assert_eq!(
-        components(identity, swizzle),
-        parts(Some(mapping(C::B, C::ZERO, C::ONE, C::R)))
-    );
-    // `A8Unorm` held in red: Metal's alpha is the image's red.
-    let alpha_in_red = mapping(C::ZERO, C::ZERO, C::ZERO, C::R);
-    let alpha_everywhere = TextureSwizzleChannels::new(
-        TextureSwizzle::Alpha,
-        TextureSwizzle::Alpha,
-        TextureSwizzle::Red,
-        TextureSwizzle::One,
-    );
-    assert_eq!(
-        components(alpha_in_red, alpha_everywhere),
-        parts(Some(mapping(C::R, C::R, C::ZERO, C::ONE)))
     );
 }
 
@@ -336,6 +335,7 @@ fn a_views_swizzle_reads_its_parents_swizzled_channels() {
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
     use super::refused;
+    use crate::tests::blit::on_device::pattern;
     use crate::tests::devices_of_the_cfgs_kind;
     use crate::{
         BufferLayout, Device, DeviceOptions, Error, Gap, IndexClass, MemoryClass, PixelFormat,
@@ -344,13 +344,6 @@ mod on_device {
     };
     use metal2vulkan::metal::resource_word::TextureWord;
     use metal2vulkan::metal::TextureSwizzleChannels;
-
-    /// A byte pattern of `len` bytes, different at every offset of one call and between calls.
-    fn pattern(len: usize, seed: u8) -> Vec<u8> {
-        (0..len)
-            .map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed))
-            .collect()
-    }
 
     /// One round trip: `bytes_per_row` and `bytes_per_image` apart, the region's rows of `row`
     /// bytes, `rows` of them in each of `images`.
@@ -631,12 +624,71 @@ mod on_device {
         }
     }
 
+    /// A depth or stencil format of a 1D, 1D array or 3D type, and a texture buffer of one, is
+    /// refused by name of the device, of a heap and by the heap's size query, as Metal has it.
+    #[test]
+    fn every_device_refuses_a_depth_or_stencil_texture_of_a_1d_or_3d_type() {
+        use crate::tests::command::on_device::{each_device, private_heap_of};
+        use TextureType as T;
+        const LEN: u64 = 1 << 20;
+        each_device(|name, _, device| {
+            let (block, heap) = private_heap_of(name, &device, LEN);
+            let mut refusals = 0;
+            for pixel_format in [
+                PixelFormat::Depth16Unorm,
+                PixelFormat::Depth32Float,
+                PixelFormat::Stencil8,
+                PixelFormat::Depth24UnormStencil8,
+                PixelFormat::Depth32FloatStencil8,
+            ] {
+                for (texture_type, size) in [
+                    (T::Type1D, [16, 1, 1]),
+                    (T::Type1DArray, [16, 1, 1]),
+                    (T::Type3D, [16, 16, 4]),
+                    (T::Type3D, [16, 16, 1]),
+                    (T::TextureBuffer, [16, 1, 1]),
+                ] {
+                    let mut d =
+                        TextureDescriptor::new(texture_type, pixel_format, size[0], size[1]);
+                    (d.depth, d.storage_mode) = (size[2], StorageMode::Private);
+                    let mut answers = vec![
+                        ("size", device.heap_texture_size_and_align(&d).map(drop)),
+                        (
+                            "heap",
+                            device.new_heap_texture_for_views(&d, heap, 0).map(drop),
+                        ),
+                    ];
+                    // The device makes no texture buffer of any format: it lies over a buffer.
+                    if texture_type != T::TextureBuffer {
+                        answers.push(("device", device.new_texture_for_views(&d).map(drop)));
+                    }
+                    for (call, answer) in answers {
+                        let what = format!("{name}: {call}: {pixel_format:?} {texture_type:?}");
+                        match answer {
+                            Err(Error::Refused(refusal)) => assert_eq!(
+                                refusal,
+                                Refusal::DepthStencilTextureType {
+                                    pixel_format,
+                                    texture_type
+                                },
+                                "{what}"
+                            ),
+                            other => panic!("{what}: {other:?}"),
+                        }
+                        refusals += 1;
+                    }
+                }
+            }
+            println!("texture types: {name}: {refusals} depth and stencil asks refused");
+            (device.release_block(block)).unwrap_or_else(|error| panic!("{name}: {error}"));
+        });
+    }
+
     /// `replace_region` reads bytes given by a pointer and a length, which the test writes and
     /// never covers with a slice, and copies the region's bytes once, at the call.
     #[test]
     fn every_device_reads_replace_region_bytes_in_place_once() {
         use crate::tests::command::on_device::each_device;
-        use crate::tests::labels::Label;
         use crate::HostBytes;
         use std::alloc::Layout;
         // Five texels of four bytes in each of three rows, the rows 32 bytes apart.
@@ -644,7 +696,7 @@ mod on_device {
         const USED: usize = 20;
         const ROWS: usize = 3;
         const LEN: usize = (ROWS - 1) * ROW + USED;
-        each_device(Label::HostBytes, |name, _, device| {
+        each_device(|name, _, device| {
             let mut d = descriptor(TextureType::Type2D, PixelFormat::RGBA8Unorm, [8, 4, 1]);
             d.storage_mode = StorageMode::Shared;
             // No shader usage, and no index of its own (a colour render target takes one at
@@ -703,7 +755,7 @@ mod on_device {
     /// no device enables `VK_EXT_zero_initialize_device_memory`.
     #[test]
     fn every_device_reads_zero_from_a_new_texture_where_another_was_written() {
-        use crate::tests::command::on_device::{finished, within};
+        use crate::tests::command::on_device::{ran, within};
         use crate::texture::TextureObject;
         const OLD: u8 = 0xa5;
         let instance = crate::tests::validation::instance(&[]);
@@ -791,7 +843,7 @@ mod on_device {
                 "{name}: the first texture"
             );
             let after = counters.metrics();
-            let size = first.image_size();
+            let size = first.object().image_size();
             assert_eq!(
                 (
                     after.texture_clears - before.texture_clears,
@@ -877,9 +929,7 @@ mod on_device {
                         });
                     }
                     encoder.end_encoding();
-                    command_buffer.commit().expect("a commit");
-                    finished(&name, &command_buffer);
-                    assert_eq!(command_buffer.error(), None, "{name}: {format:?}");
+                    ran(&format!("{name}: {format:?}"), &command_buffer);
                     // SAFETY: the buffer is alive, `end` bytes long, and its copies completed.
                     let read =
                         unsafe { std::slice::from_raw_parts(contents.as_ptr(), end as usize) };
@@ -921,7 +971,7 @@ mod on_device {
                     for image in images(&old) {
                         assert!(image.iter().all(|&byte| byte == OLD), "{name}: {format:?}");
                     }
-                    let place = old.placed_memory();
+                    let place = old.object().placed_memory();
                     drop(old);
                     within("the written texture's place freed", || {
                         counters.gauges().textures == textures
@@ -931,7 +981,7 @@ mod on_device {
                     let new = (device.new_texture(&d, Some(4097)))
                         .unwrap_or_else(|error| panic!("{name}: {format:?}: {error}"));
                     assert_eq!(
-                        new.placed_memory(),
+                        new.object().placed_memory(),
                         place,
                         "{name}: {format:?} {storage:?}: its memory"
                     );
@@ -948,7 +998,7 @@ mod on_device {
                             after.texture_clears - before.texture_clears,
                             after.texture_clear_bytes - before.texture_clear_bytes,
                         ),
-                        (1, new.image_size()),
+                        (1, new.object().image_size()),
                         "{name}: {format:?} {storage:?}: the clears"
                     );
                     cleared += 1;
@@ -973,7 +1023,7 @@ mod on_device {
     /// clears and one such barrier, and both read zero.
     #[test]
     fn every_device_counts_one_zeroing_barrier_for_an_upload_that_clears_two_textures() {
-        use crate::tests::command::on_device::{finished, within};
+        use crate::tests::command::on_device::{ran, within};
         use crate::texture::TextureObject;
         const SIDE: u32 = 64;
         const ROW: u64 = SIDE as u64 * 4;
@@ -1032,9 +1082,7 @@ mod on_device {
                     .unwrap_or_else(|error| panic!("{name}: {error}"));
                 }
                 encoder.end_encoding();
-                command_buffer.commit().expect("a commit");
-                finished(&name, &command_buffer);
-                assert_eq!(command_buffer.error(), None, "{name}");
+                ran(&name, &command_buffer);
                 // SAFETY: the buffer is alive, `len` bytes long, and its copies completed.
                 unsafe { std::slice::from_raw_parts(contents.as_ptr(), len as usize) }.to_vec()
             };

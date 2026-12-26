@@ -9,7 +9,8 @@
 //! vertex buffer and index buffer; each bound and argument-buffer texture and sampler as the Metal
 //! oracle makes them (`runtime_textures`), each argument buffer holding each member's `gpuAddress`
 //! or `gpuResourceID` at its field and each member buffer and texture used for reading and
-//! writing, as a kernel's run makes and uses them (`runtime`); each
+//! writing, as a kernel's run makes and uses them (`runtime`); each visible-function table of the
+//! case's own function made of the state and bound at that stage (`runtime::function_tables`); each
 //! color attachment a Shared 2D texture of its format and extent, written from the case's bytes
 //! and loaded and stored by the pass, and the oracle's 1x1 `R8Unorm` attachment where
 //! rasterization is disabled, which no draw writes; the depth/stencil attachment's one aspect as
@@ -38,16 +39,18 @@ use super::runtime_multisample;
 use super::runtime_textures::{self, Bound, Indices, Wanted};
 use crate::candidate::engine::argument_buffers::{self, FieldKey};
 use crate::candidate::engine::graphics::{
-    self, Assembly, ColorTarget, RenderCase, RenderFinals, RenderFunction, RenderOutput,
+    self, Assembly, RenderCase, RenderFunction, RenderOutput,
 };
-use crate::candidate::engine::{product_refusal, resources, ComputeRun, RunAttempt, RuntimeDraw};
+use crate::candidate::engine::{
+    product_refusal, ComputeRun, FunctionOutput, RunAttempt, RuntimeDraw,
+};
 use crate::case::Stage;
 use crate::check::admission::{ExecutorError, NotSupported};
 use crate::coverage::ModuleCensus;
 use crate::executor_contract::multisample::{sample_read, uniform_stencil, SampleRead};
 use crate::executor_contract::tessellation;
 use crate::gpu::DeviceType;
-use crate::literal::LiteralDepthStencil;
+use crate::literal::{LiteralDepthStencil, LiteralRenderTarget};
 use metal2vulkan::bind::DrawCall;
 use metal2vulkan::device::DeviceProfile;
 use metal2vulkan::library::Library;
@@ -148,6 +151,21 @@ fn run(
         device.new_render_pipeline_state(&descriptor, |samplers| numbered(samplers))
     })?;
     stencil_output_drawn(case, device.translator().profile())?;
+    // The stage of the case's own function, which links and binds its tables.
+    let own = match case.companion_stage() {
+        Some(ShaderStage::Vertex) => ShaderStage::Fragment,
+        _ => ShaderStage::Vertex,
+    };
+    let own_function = case
+        .function(own)
+        .ok_or_else(|| ExecutorError::Failed(format!("the case draws no {own:?} function")))?;
+    let tables = runtime::function_tables(
+        draw.tables,
+        draw.linked,
+        &own_function.constants,
+        |descriptor| state.new_visible_function_table(descriptor),
+        |function| state.function_handle(function, own),
+    )?;
     let mut indices = Indices::new();
     let stages = case
         .stages()
@@ -158,12 +176,11 @@ fn run(
         .iter()
         .map(|buffer| {
             let what = format!("vertex buffer {}", buffer.buffer_index);
-            Ok((
-                buffer.buffer_index,
-                Placed::new(device, &what, &buffer.bytes)?,
-            ))
+            let stride = buffer.dynamic_stride.then_some(u64::from(buffer.stride));
+            let placed = Placed::new(device, &what, &buffer.bytes)?;
+            Ok((buffer.buffer_index, (placed, stride)))
         })
-        .collect::<Result<BTreeMap<u32, Placed>, ExecutorError>>()?;
+        .collect::<Result<BTreeMap<u32, (Placed, Option<u64>)>, ExecutorError>>()?;
     let index_buffer = case
         .index_buffer
         .as_deref()
@@ -197,10 +214,23 @@ fn run(
                     .set_render_pipeline_state(&state)
                     .map_err(fail("the pipeline state"))?;
                 stages.bind(&mut encoder)?;
-                for (&index, placed) in &vertex_buffers {
-                    encoder
-                        .set_vertex_buffer(Some(&placed.buffer), 0, index)
-                        .map_err(fail("a vertex buffer"))?;
+                for (&index, (placed, stride)) in &vertex_buffers {
+                    let buffer = Some(&placed.buffer);
+                    match *stride {
+                        None => encoder.set_vertex_buffer(buffer, 0, index),
+                        Some(stride) => encoder
+                            .set_vertex_buffer_with_attribute_stride(buffer, 0, stride, index),
+                    }
+                    .map_err(fail("a vertex buffer"))?;
+                }
+                for (index, table) in &tables {
+                    match own {
+                        ShaderStage::Vertex => {
+                            encoder.set_vertex_visible_function_table(Some(table), *index)
+                        }
+                        _ => encoder.set_fragment_visible_function_table(Some(table), *index),
+                    }
+                    .map_err(fail("a visible-function table"))?;
                 }
                 encoder
                     .set_depth_stencil_state(Some(&depth_stencil))
@@ -226,36 +256,27 @@ fn run(
             },
         )
     })?;
-    let output = stages.output(
-        case.output,
-        |stage| case.function(stage),
-        || {
-            Ok(RenderFinals {
-                buffers: stages.finals(),
-                argument_buffer_buffers: stages.member_finals(),
-                targets: targets.finals(device, device_type, &case.color_targets)?,
-                depth_stencil: targets.depth_stencil_finals(device, device_type)?,
-                ..RenderFinals::default()
-            })
-        },
-    )?;
+    let output = match case.output {
+        RenderOutput::Function(stage, output) => {
+            stages.output(stage, output, case.function(stage))?
+        }
+        output => targets.output(device, device_type, &case.color_targets, output)?,
+    };
     Ok(runtime::ran(
         identity,
         environment,
         output,
         ModuleCensus {
-            stage: match case.companion_stage() {
-                Some(ShaderStage::Vertex) => Stage::Fragment,
+            stage: match own {
+                ShaderStage::Fragment => Stage::Fragment,
                 _ => Stage::Vertex,
             },
-            subgroup: None,
             strategies: draw
                 .reductions
                 .iter()
                 .map(|&name| name.to_owned())
                 .collect(),
             precision: state.precision_notes().into_iter().collect(),
-            containment: None,
         },
     ))
 }
@@ -434,13 +455,6 @@ impl Stages {
         Ok(Stages { stages })
     }
 
-    /// What `stage` binds of textures and samplers, where the draw has that stage.
-    pub(super) fn of(&self, stage: ShaderStage) -> Option<&Bound> {
-        self.stages
-            .iter()
-            .find_map(|binds| (binds.stage == stage).then_some(&binds.bound))
-    }
-
     /// Bind every stage's buffers, textures and samplers on `encoder` through that stage's
     /// setters (`set_vertex_*`, `set_fragment_*`, `set_object_*`, `set_mesh_*`), and use each
     /// argument-buffer buffer and texture for reading and writing, as a kernel's run uses them.
@@ -515,83 +529,26 @@ impl Stages {
         Ok(())
     }
 
-    /// The bytes `output` selects once the draw completed: a texture or an argument-buffer texture
-    /// of a stage, read back from what that stage made of `function`'s resources (the function of
-    /// each stage the draw has), or what [`graphics::select_render_output`] selects of the run's
-    /// final contents, which `finals` reads.
-    pub(super) fn output<'a>(
+    /// The bytes `output` selects of what `function`, `stage`'s of the draw, bound, once the draw
+    /// completed ([`runtime::observed`]).
+    pub(super) fn output(
         &self,
-        output: RenderOutput,
-        function: impl Fn(ShaderStage) -> Option<&'a RenderFunction>,
-        finals: impl FnOnce() -> Result<RenderFinals, ExecutorError>,
+        stage: ShaderStage,
+        output: FunctionOutput,
+        function: Option<&RenderFunction>,
     ) -> Result<Vec<u8>, ExecutorError> {
-        match output {
-            RenderOutput::Texture {
-                stage,
-                binding,
-                origin,
-                dimensions,
-            } => {
-                let (Some(made), Some(texture)) = (
-                    self.of(stage)
-                        .and_then(|bound| bound.textures.get(&binding)),
-                    function(stage).and_then(|function| function.resources.textures.get(&binding)),
-                ) else {
-                    return Err(ExecutorError::Failed(format!(
-                        "output texture {binding} of {stage:?} is not bound"
-                    )));
-                };
-                runtime_textures::read_back(made, texture, origin, dimensions, runtime_error)
-            }
-            RenderOutput::ArgumentBufferTexture {
-                stage,
-                owner,
-                field_offset,
-                origin,
-                dimensions,
-            } => {
-                let key = (owner, field_offset);
-                let (Some(made), Some(texture)) = (
-                    self.of(stage).and_then(|bound| bound.members.get(&key)),
-                    function(stage)
-                        .and_then(|function| function.resources.argument_buffer_textures.get(&key)),
-                ) else {
-                    return Err(ExecutorError::Failed(format!(
-                        "output argument-buffer texture {owner}+{field_offset} of {stage:?} is not \
-                         made"
-                    )));
-                };
-                runtime_textures::read_back(made, texture, origin, dimensions, runtime_error)
-            }
-            output => {
-                graphics::select_render_output(output, &finals()?).map_err(ExecutorError::Failed)
-            }
-        }
-    }
-
-    /// Every stage's buffers' bytes now, by stage and Metal index.
-    pub(super) fn finals(&self) -> BTreeMap<(ShaderStage, u32), Vec<u8>> {
-        self.stages
-            .iter()
-            .flat_map(|binds| {
-                binds
-                    .buffers
-                    .iter()
-                    .map(move |(&index, placed)| ((binds.stage, index), placed.bytes()))
-            })
-            .collect()
-    }
-
-    /// Every stage's argument-buffer buffers' bytes now, by stage, owner and field offset.
-    pub(super) fn member_finals(&self) -> BTreeMap<(ShaderStage, u32, u32), Vec<u8>> {
-        self.stages
-            .iter()
-            .flat_map(|binds| {
-                binds.members.iter().map(move |(&(owner, field), placed)| {
-                    ((binds.stage, owner, field), placed.bytes())
-                })
-            })
-            .collect()
+        let binds = self.stages.iter().find(|binds| binds.stage == stage);
+        let (Some(binds), Some(function)) = (binds, function) else {
+            return Err(ExecutorError::Failed(format!(
+                "the draw has no {stage:?} stage to read its output of"
+            )));
+        };
+        let resources = &function.resources;
+        runtime::observed(
+            output,
+            (&binds.buffers, &binds.members, &binds.bound),
+            (&resources.textures, &resources.argument_buffer_textures),
+        )
     }
 }
 
@@ -687,7 +644,7 @@ impl Targets {
         let mut views = BTreeMap::new();
         let mut fills = Vec::new();
         for (&index, target) in &case.color_targets {
-            let format = resources::pixel_format(target.format);
+            let format = target.format.metal();
             let [width, height] = target.dimensions;
             let texture = attachment(
                 device,
@@ -738,7 +695,7 @@ impl Targets {
     /// modelled).
     pub(super) fn of_colors(
         device: &rt::Device,
-        colors: &BTreeMap<u32, ColorTarget>,
+        colors: &BTreeMap<u32, LiteralRenderTarget>,
         indices: &mut Indices,
     ) -> Result<Targets, ExecutorError> {
         let (grant, mut at) =
@@ -755,7 +712,7 @@ impl Targets {
             let next = at.next().ok_or_else(|| {
                 ExecutorError::Failed("the pass's attachments outnumber their indices".into())
             })?;
-            let format = resources::pixel_format(target.format);
+            let format = target.format.metal();
             let texture = attachment(device, format, target.dimensions, 1, (index, next), false)?;
             written(&texture, target, index)?;
             textures.insert(index, texture);
@@ -869,63 +826,85 @@ impl Targets {
         }))
     }
 
-    /// Each authored color target of `colors` with its bytes now, by Metal index: every sample of
-    /// a multisampled one (`runtime_multisample`).
-    pub(super) fn finals(
+    /// The bytes `output` selects of the pass's attachments once the draw completed, the color
+    /// targets authored as `colors`.
+    pub(super) fn output(
         &self,
         device: &rt::Device,
         device_type: DeviceType,
-        colors: &BTreeMap<u32, ColorTarget>,
-    ) -> Result<BTreeMap<u32, ColorTarget>, ExecutorError> {
-        colors
-            .iter()
-            .map(|(&index, authored)| {
-                let texture = self.textures.get(&index).ok_or_else(|| {
-                    ExecutorError::Failed(format!("color target {index} is not made"))
-                })?;
-                if let Some(view) = self.views.get(&index) {
-                    let read = sample_read(authored.format).map_err(ExecutorError::Failed)?;
-                    let bytes = runtime_multisample::read_back(
-                        device,
-                        device_type,
-                        texture,
-                        read,
-                        Some(view),
-                        &runtime_error,
-                    )?;
-                    return Ok((
-                        index,
-                        ColorTarget {
-                            bytes,
-                            ..authored.clone()
-                        },
-                    ));
-                }
-                let [width, height] = authored.dimensions;
+        colors: &BTreeMap<u32, LiteralRenderTarget>,
+        output: RenderOutput,
+    ) -> Result<Vec<u8>, ExecutorError> {
+        let absent =
+            |what: &str| ExecutorError::Failed(format!("the output {what} is not attached"));
+        match output {
+            RenderOutput::RenderTarget {
+                index,
+                origin,
+                dimensions,
+            } => {
+                let authored = colors
+                    .get(&index)
+                    .ok_or_else(|| absent(&format!("render target {index}")))?;
+                self.color(device, device_type, authored)?
+                    .select(origin, dimensions)
+            }
+            RenderOutput::Depth { origin, dimensions }
+            | RenderOutput::Stencil { origin, dimensions } => {
+                let depth = matches!(output, RenderOutput::Depth { .. });
+                self.depth_stencil_finals(device, device_type)?
+                    .ok_or_else(|| absent("depth/stencil attachment"))?
+                    .select(depth, origin, dimensions)
+            }
+            RenderOutput::Function(stage, _) => Err(format!(
+                "an output of the {stage:?} function is no attachment"
+            )),
+        }
+        .map_err(ExecutorError::Failed)
+    }
+
+    /// The color target `authored` with its bytes now: every sample of a multisampled one
+    /// (`runtime_multisample`).
+    fn color(
+        &self,
+        device: &rt::Device,
+        device_type: DeviceType,
+        authored: &LiteralRenderTarget,
+    ) -> Result<LiteralRenderTarget, ExecutorError> {
+        let index = authored.index;
+        let texture = self
+            .textures
+            .get(&index)
+            .ok_or_else(|| ExecutorError::Failed(format!("color target {index} is not made")))?;
+        let [width, height] = authored.dimensions;
+        let bytes = match self.views.get(&index) {
+            Some(view) => {
+                let read = sample_read(authored.format).map_err(ExecutorError::Failed)?;
+                runtime_multisample::read_back(
+                    device,
+                    device_type,
+                    texture,
+                    read,
+                    Some(view),
+                    &runtime_error,
+                )?
+            }
+            None => {
                 let row = width as usize * authored.format.bytes_per_pixel();
-                let image = row * height as usize;
-                let mut bytes = vec![0u8; image];
+                let mut bytes = vec![0u8; row * height as usize];
+                let image = bytes.len() as u64;
                 texture
-                    .get_bytes(
-                        &mut bytes,
-                        row as u64,
-                        image as u64,
-                        whole([width, height]),
-                        0,
-                        0,
-                    )
+                    .get_bytes(&mut bytes, row as u64, image, whole([width, height]), 0, 0)
                     .map_err(|error| {
                         runtime_error(&format!("color target {index} read-back"), error)
                     })?;
-                Ok((
-                    index,
-                    ColorTarget {
-                        bytes,
-                        ..authored.clone()
-                    },
-                ))
-            })
-            .collect()
+                bytes
+            }
+        };
+        Ok(LiteralRenderTarget {
+            bytes,
+            ..authored.clone()
+        })
     }
 }
 
@@ -1078,7 +1057,11 @@ fn made_attachment(
 }
 
 /// Write `target`'s bytes, color target `index`'s, into `texture`, its one-sample attachment.
-fn written(texture: &rt::Texture, target: &ColorTarget, index: u32) -> Result<(), ExecutorError> {
+fn written(
+    texture: &rt::Texture,
+    target: &LiteralRenderTarget,
+    index: u32,
+) -> Result<(), ExecutorError> {
     let [width, height] = target.dimensions;
     let row = width as usize * target.format.bytes_per_pixel();
     texture
@@ -1204,7 +1187,7 @@ mod tests {
     use metal2vulkan::metal::{CompareFunction, StencilOperation};
     use std::collections::BTreeMap;
 
-    /// On a device without `VK_EXT_shader_stencil_export` (the profile of the RTX 5080 venue),
+    /// On a device without `VK_EXT_shader_stencil_export` (the profile of an RTX 5080),
     /// whose runtime draws a fragment function's `[[stencil]]` output by bits, a draw under a
     /// stencil test that compares by a function other than `Always` and `Never` on a face needs the
     /// extension, as the runtime refuses it at the draw, whatever the faces' operations (`Keep`,

@@ -39,13 +39,6 @@
 //!   clear, then of the pattern. Each cell's name says how the device reads its attachment, through
 //!   the feedback loop or through copies into a shadow, with the pass's
 //!   `Metrics::attachment_loop_reads` and `Metrics::attachment_read_copies`.
-//! - `every_device_copies_out_a_real_size_float_picture_every_texel`: an `RGBA16Float` texture at
-//!   3840x2160, written whole by a blit of the complement, then by a render pass that loads it and
-//!   draws the float pattern over it, and again by a kernel, each time copied out whole by a blit
-//!   into a Shared buffer and into a buffer over host memory's import of 64,804 KiB, every texel
-//!   compared, the import's bytes past the picture too.
-//!
-//! `llvm-as` assembles the shaders; without it the tests skip visibly.
 
 /// The float pattern's values at `(x, y)`, each `k` of a channel holding `1 + k / 1024`, in the
 /// order a shader reads them (red, green, blue, alpha): red `x`, green `y`, each cut to 10 bits;
@@ -106,28 +99,24 @@ fn the_float_pattern_names_its_texel_is_exact_in_a_half_and_its_complement_diffe
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 pub(crate) mod on_device {
     use super::{float_pattern, half, single};
-    use crate::tests::command::on_device::{each_device, finished};
-    use crate::tests::import::on_device::{free, host_memory, releasing, wait_until};
-    use crate::tests::labels::Label;
+    use crate::tests::command::on_device::each_device;
+    use crate::tests::import::on_device::HostImport;
+    use crate::tests::real_size::on_device::completed;
     use crate::tests::real_size::on_device::{
         copy_in, copy_out, kernel, kernel_read, read, sampled, Cells, Pack, Readers,
     };
     use crate::tests::real_size::{complement, unorm_pattern};
     use crate::texture::TextureObject;
     use crate::{
-        Block, Buffer, BufferLayout, ClearColor, ColorAttachmentDescriptor, CommandBuffer,
-        CommandQueue, ComputePipelineState, Device, DispatchType, Error, FunctionDescriptor,
-        IndexClass, Library, LoadAction, MemoryClass, PixelFormat, PrimitiveType,
-        RenderPassDescriptor, RenderPipelineDescriptor, RenderPipelineState, SamplerState,
-        StageSource, StorageMode, Texture, TextureDescriptor, TexturePlace, TextureType,
-        TextureUsage,
+        Block, Buffer, BufferLayout, ClearColor, ColorAttachmentDescriptor, CommandQueue,
+        ComputePipelineState, Device, DispatchType, Error, FunctionDescriptor, IndexClass, Library,
+        LoadAction, MemoryClass, PixelFormat, PrimitiveType, RenderPassDescriptor,
+        RenderPipelineDescriptor, RenderPipelineState, SamplerState, StageSource, StorageMode,
+        Texture, TextureDescriptor, TexturePlace, TextureType, TextureUsage,
     };
     use ash::vk;
-    use metal2vulkan_devtools::{llvm_assemble_text, AssembleError};
-    use std::alloc::Layout;
+    use metal2vulkan_devtools::llvm_assemble_text;
     use std::ptr::NonNull;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Arc;
 
     /// The owned shaders. `float_read` and `float_sample` read texel `g` of texture 0 as
     /// `packed_read` and `packed_sample` do (`real_size.rs`, with their bindings: sampler 0,
@@ -370,23 +359,15 @@ declare <2 x i32> @air.convert.u.v2i32.f.v2f32(<2 x float>)
   %v = fdiv <4 x float> %kq, <float 2.550000e+02, float 2.550000e+02, float 2.550000e+02, float 2.550000e+02>
 "#;
 
-    /// The shaders' library, or None where `llvm-as` is missing.
-    pub(crate) fn library() -> Option<Library> {
+    /// The shaders' library.
+    pub(crate) fn library() -> Library {
         let text = (SHADERS.replace("FLOAT\n", FLOAT)).replace("UNORM\n", UNORM);
-        match llvm_assemble_text(&text) {
-            Ok(bitcode) => Some(Library::from_air(&bitcode).expect("the library")),
-            Err(AssembleError::Missing(why)) => {
-                eprintln!("SKIPPED: {why}");
-                None
-            }
-            Err(error) => panic!("the real-size over shaders: {error:?}"),
-        }
+        Library::from_air(&llvm_assemble_text(&text)).expect("the library")
     }
 
-    /// The two libraries the device tests take: `real_size.rs`'s readers and [`SHADERS`]; None
-    /// where `llvm-as` is missing.
-    fn libraries() -> Option<(Library, Library)> {
-        Some((crate::tests::real_size::on_device::library()?, library()?))
+    /// The two libraries the device tests take: `real_size.rs`'s readers and [`SHADERS`].
+    fn libraries() -> (Library, Library) {
+        (crate::tests::real_size::on_device::library(), library())
     }
 
     /// `real_size.rs`'s readers, and the float readers of [`SHADERS`], on a device.
@@ -709,11 +690,7 @@ declare <2 x i32> @air.convert.u.v2i32.f.v2f32(<2 x float>)
 
     /// A buffer's memory, held until [`Under::release`].
     enum Under {
-        Host {
-            block: Block,
-            mapping: (NonNull<u8>, Layout),
-            released: Arc<AtomicBool>,
-        },
+        Host(HostImport),
         Shared(Block),
     }
 
@@ -721,7 +698,7 @@ declare <2 x i32> @air.convert.u.v2i32.f.v2f32(<2 x float>)
         /// The memory's first byte.
         fn pointer(&self) -> NonNull<u8> {
             match self {
-                Under::Host { mapping, .. } => mapping.0,
+                Under::Host(host) => host.pointer,
                 Under::Shared(block) => block.contents.expect("a Shared block"),
             }
         }
@@ -744,15 +721,7 @@ declare <2 x i32> @air.convert.u.v2i32.f.v2f32(<2 x float>)
         /// host memory freed.
         fn release(self, device: &Device) {
             match self {
-                Under::Host {
-                    block,
-                    mapping,
-                    released,
-                } => {
-                    drop(block);
-                    wait_until(device, "the release", || released.load(Ordering::SeqCst));
-                    free(mapping);
-                }
+                Under::Host(host) => host.end(device),
                 Under::Shared(block) => (device.release_block(block)).expect("a release"),
             }
         }
@@ -763,23 +732,8 @@ declare <2 x i32> @air.convert.u.v2i32.f.v2f32(<2 x float>)
     fn under(name: &str, device: &Device, memory: Memory, len: u64) -> Option<(Buffer, Under)> {
         let (block, under) = match memory {
             Memory::Host => {
-                let Some((_, alignment)) = device.core().imports.host.as_ref() else {
-                    println!("real-size: {name}: imports no host memory; not run over it");
-                    return None;
-                };
-                let whole = len.next_multiple_of(*alignment);
-                let (pointer, mapping) = host_memory(whole, *alignment);
-                let (release, released) = releasing();
-                // SAFETY: the memory is the test's, mapped until it unmaps it after the release.
-                let (block, _) = unsafe { device.import_host_memory(pointer, whole, release) }
-                    .unwrap_or_else(|error| panic!("{name}: an import of {whole} bytes: {error}"));
-                let id = block.id;
-                let under = Under::Host {
-                    block,
-                    mapping,
-                    released,
-                };
-                (id, under)
+                let host = HostImport::sized(name, device, len)?;
+                (host.block.id, Under::Host(host))
             }
             Memory::Shared => {
                 let block = (device.take_block(MemoryClass::Shared, len))
@@ -797,11 +751,9 @@ declare <2 x i32> @air.convert.u.v2i32.f.v2f32(<2 x float>)
     /// the pattern, and sampling, `read()`, a blit out and sampling again each read every texel
     /// exact, and the buffer's bytes are the CPU's after. Each texture's form, in place or copied
     /// for its cause, and the over-copies counted, are printed.
-    fn overs(test: Label, shapes: &[Shape]) {
-        let Some(libraries) = libraries() else {
-            return;
-        };
-        each_device(test, |name, _, device| {
+    fn overs(shapes: &[Shape]) {
+        let libraries = libraries();
+        each_device(|name, _, device| {
             let reading = Reading::new(name, &device, &libraries);
             let first = IndexClass::Texture.range().start;
             let memories = [Memory::Host, Memory::Shared];
@@ -811,60 +763,61 @@ declare <2 x i32> @air.convert.u.v2i32.f.v2f32(<2 x float>)
             let queue = device.new_command_queue(4).expect("a queue");
             let on = (&device, &queue);
             let mut cells = Cells::new(name);
-            let pairs = shapes.iter().flat_map(|shape| memories.map(|m| (shape, m)));
-            for (index, (shape, memory)) in (first..).zip(pairs) {
+            let mut indices = first..;
+            for shape in shapes {
                 let len = shape.offset + shape.row * u64::from(shape.size[1]);
-                let Some((buffer, under)) = under(name, &device, memory, len) else {
-                    continue;
-                };
-                let what = format!("{} {}", shape.what, memory.what());
-                let t = shape.texels;
-                let mut d = TextureDescriptor::new(
-                    TextureType::Type2D,
-                    t.format(),
-                    shape.size[0],
-                    shape.size[1],
-                );
-                d.usage = shape.usage;
-                let texture = (buffer.new_texture(&d, Some(index), shape.offset, shape.row))
-                    .unwrap_or_else(|error| panic!("{name}: {what}: {error}"));
-                let form = held_as(&device, &texture);
-                let copies = || device.counters().metrics().over_copies;
-                let before = copies();
-                let at = (&texture, shape.size, t);
-                let (word, width) = (t.word() as usize, shape.size[0]);
-                let texel = t.texel() as usize;
-                under.write(&shape.memory(true));
-                let stale = shape.words(true);
-                let got = reading.read(name, on, true, at, &stale);
-                let cell = |how: &str| format!("{what}: {how}");
-                cells.check(&cell("the complement, sampled"), got, &stale, (word, width));
-                let memory_bytes = shape.memory(false);
-                under.write(&memory_bytes);
-                let words = shape.words(false);
+                let (stale_memory, stale) = (shape.memory(true), shape.words(true));
+                let (memory_bytes, words) = (shape.memory(false), shape.words(false));
                 let image = shape.image(false);
-                let got = reading.read(name, on, true, at, &words);
-                cells.check(&cell("sampled first"), got, &words, (word, width));
-                let got = reading.read(name, on, false, at, &words);
-                cells.check(&cell("read()"), got, &words, (word, width));
-                let got = copy_out(name, on, (&texture, shape.size), t.texel(), &image);
-                cells.check(&cell("copied out"), got, &image, (texel, width));
-                let got = reading.read(name, on, true, at, &words);
-                cells.check(&cell("sampled last"), got, &words, (word, width));
-                let kept = under.read(memory_bytes.len());
-                let pitch = (shape.row / texel as u64) as u32;
-                cells.check(
-                    &cell("the buffer's bytes after"),
-                    Ok(kept),
-                    &memory_bytes,
-                    (texel, pitch),
-                );
-                println!(
-                    "real-size: {name}: {what}: {form}, {} over-copies counted",
-                    copies() - before
-                );
-                drop((texture, buffer));
-                under.release(&device);
+                for (memory, index) in memories.into_iter().zip(indices.by_ref()) {
+                    let Some((buffer, under)) = under(name, &device, memory, len) else {
+                        continue;
+                    };
+                    let what = format!("{} {}", shape.what, memory.what());
+                    let t = shape.texels;
+                    let mut d = TextureDescriptor::new(
+                        TextureType::Type2D,
+                        t.format(),
+                        shape.size[0],
+                        shape.size[1],
+                    );
+                    d.usage = shape.usage;
+                    let texture = (buffer.new_texture(&d, Some(index), shape.offset, shape.row))
+                        .unwrap_or_else(|error| panic!("{name}: {what}: {error}"));
+                    let form = held_as(&device, &texture);
+                    let copies = || device.counters().metrics().over_copies;
+                    let before = copies();
+                    let at = (&texture, shape.size, t);
+                    let (word, width) = (t.word() as usize, shape.size[0]);
+                    let texel = t.texel() as usize;
+                    under.write(&stale_memory);
+                    let got = reading.read(name, on, true, at, &stale);
+                    let cell = |how: &str| format!("{what}: {how}");
+                    cells.check(&cell("the complement, sampled"), got, &stale, (word, width));
+                    under.write(&memory_bytes);
+                    let got = reading.read(name, on, true, at, &words);
+                    cells.check(&cell("sampled first"), got, &words, (word, width));
+                    let got = reading.read(name, on, false, at, &words);
+                    cells.check(&cell("read()"), got, &words, (word, width));
+                    let got = copy_out(name, on, (&texture, shape.size), t.texel(), &image);
+                    cells.check(&cell("copied out"), got, &image, (texel, width));
+                    let got = reading.read(name, on, true, at, &words);
+                    cells.check(&cell("sampled last"), got, &words, (word, width));
+                    let kept = under.read(memory_bytes.len());
+                    let pitch = (shape.row / texel as u64) as u32;
+                    cells.check(
+                        &cell("the buffer's bytes after"),
+                        Ok(kept),
+                        &memory_bytes,
+                        (texel, pitch),
+                    );
+                    println!(
+                        "real-size: {name}: {what}: {form}, {} over-copies counted",
+                        copies() - before
+                    );
+                    drop((texture, buffer));
+                    under.release(&device);
+                }
             }
             cells.all_exact();
         });
@@ -927,10 +880,8 @@ declare <2 x i32> @air.convert.u.v2i32.f.v2f32(<2 x float>)
     /// offset beside the buffer's rows.
     #[test]
     fn every_device_samples_icons_over_a_shared_block_refilled_each_frame_every_texel() {
-        let Some(libraries) = libraries() else {
-            return;
-        };
-        each_device(Label::RealSizeIconFrames, |name, _, device| {
+        let libraries = libraries();
+        each_device(|name, _, device| {
             let reading = Reading::new(name, &device, &libraries);
             let first = IndexClass::Texture.range().start;
             (device.grant_indices(IndexClass::Texture, first, FRAMED.len() as u32))
@@ -975,28 +926,18 @@ declare <2 x i32> @air.convert.u.v2i32.f.v2f32(<2 x float>)
     /// Textures over a buffer at an icon's size ([`ICONS`]), as [`overs`] reads them.
     #[test]
     fn every_device_reads_icon_size_textures_over_a_buffer_every_texel() {
-        overs(Label::RealSizeIconOvers, &ICONS);
+        overs(&ICONS);
     }
 
     /// Textures over a buffer at a picture's size ([`PICTURES`]), as [`overs`] reads them.
     #[test]
     fn every_device_reads_picture_size_textures_over_a_buffer_every_texel() {
-        overs(Label::RealSizePictureOvers, &PICTURES);
+        overs(&PICTURES);
     }
 
     /// An error's text, with its variant.
     fn said(error: Error) -> String {
         format!("{error} ({error:?})")
-    }
-
-    /// Commits `command_buffer` and waits for it: what it failed with, if it did.
-    fn completed(name: &str, command_buffer: &CommandBuffer) -> Result<(), String> {
-        command_buffer.commit().map_err(said)?;
-        finished(name, command_buffer);
-        match command_buffer.error() {
-            None => Ok(()),
-            Some(error) => Err(format!("the command buffer: {error:?}")),
-        }
     }
 
     /// The render state of `cover` and `fragment` into one colour attachment of `format`.
@@ -1098,11 +1039,9 @@ declare <2 x i32> @air.convert.u.v2i32.f.v2f32(<2 x float>)
     /// every texel compared.
     #[test]
     fn every_device_samples_its_attachment_in_its_own_pass_at_icon_size_every_texel() {
-        let Some(libraries) = libraries() else {
-            return;
-        };
-        each_device(Label::RealSizeAttachmentLoops, |name, _, device| {
-            let looped = device.core().feedback_loop;
+        let libraries = libraries();
+        each_device(|name, _, device| {
+            let looped = device.core().capabilities.feedback_loop;
             let reading = Reading::new(name, &device, &libraries);
             let own = &libraries.1;
             let first = IndexClass::Texture.range().start;
@@ -1277,9 +1216,7 @@ declare <2 x i32> @air.convert.u.v2i32.f.v2f32(<2 x float>)
     /// bytes past them as they were.
     #[test]
     fn every_device_copies_out_a_real_size_float_picture_every_texel() {
-        let Some(library) = library() else {
-            return;
-        };
+        let library = library();
         let shape = Shape {
             what: "RGBA16Float 3840x2160",
             texels: Texels::Rgba16Float,
@@ -1294,7 +1231,7 @@ declare <2 x i32> @air.convert.u.v2i32.f.v2f32(<2 x float>)
         downloaded.resize(DOWNLOAD as usize, TAIL);
         let mut filled = stale.clone();
         filled.resize(DOWNLOAD as usize, TAIL);
-        each_device(Label::RealSizeFloatPicture, |name, _, device| {
+        each_device(|name, _, device| {
             let first = IndexClass::Texture.range().start;
             (device.grant_indices(IndexClass::Texture, first, 1))
                 .unwrap_or_else(|error| panic!("{name}: a texture grant: {error}"));

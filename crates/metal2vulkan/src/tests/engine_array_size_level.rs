@@ -6,25 +6,22 @@
 //!   with the query declared without the operand, word for word, or meets the same typed outcome
 //!   (a runtime input the profile needs, or a capability it lacks), whatever level the call passes
 //!   (the constant 0, the constant 9, or a value the kernel loads). Every module links and passes
-//!   L3 (`G-val`), and each size query in it is at the constant level 0 (`OpImageQuerySizeLod`) or
-//!   of a storage view (`OpImageQuerySize`): the operand's value reaches no query.
-//! - Of a multisampled array, which has one level, the operand is no form of the query: decode
-//!   refuses the call `InvalidInput` (`DeclaredSignatureMismatch`, naming the declaration and the
-//!   function that calls it), on every profile.
+//!   L3 , and each size query in it is at the constant level 0 (`OpImageQuerySizeLod`) or of a
+//!   storage view (`OpImageQuerySize`): the operand's value reaches no query.
 //!
 //! MSL's `get_array_size()` takes no level, so no authored MSL compiles to the operand form; the
-//! kernels here are written as IR. `llvm-as` assembles them; without it the tests skip visibly.
+//! kernels here are written as IR.
 
 use crate::air::error::{DiagName, InputErrorKind, IntrinsicError};
 use crate::device::profile::DeviceProfile;
 use crate::error::{Error, Needs};
-use crate::pipeline::testing::{compile, link_and_validate, llvm_assemble_text, AssembleError};
+use crate::pipeline::testing::{compile, link_and_validate, llvm_assemble_text, spirv_insts};
 use crate::spirv::testing::committed_profiles;
 
-const OP_CONSTANT: u32 = 43;
-const OP_CONSTANT_NULL: u32 = 46;
-const OP_IMAGE_QUERY_SIZE_LOD: u32 = 103;
-const OP_IMAGE_QUERY_SIZE: u32 = 104;
+const OP_CONSTANT: u32 = crate::spv::Op::Constant as u32;
+const OP_CONSTANT_NULL: u32 = crate::spv::Op::ConstantNull as u32;
+const OP_IMAGE_QUERY_SIZE_LOD: u32 = crate::spv::Op::ImageQuerySizeLod as u32;
+const OP_IMAGE_QUERY_SIZE: u32 = crate::spv::Op::ImageQuerySize as u32;
 
 /// A kernel `k` that stores the array size of its texture `t` (`[[texture(0)]]`, of type `$TY`
 /// and access `$ACCESS`) to word 0 of `out` (`[[buffer(0)]]`), and copies word 1 of `out`, which
@@ -150,21 +147,14 @@ const LEVELS: [Level; 3] = [
     },
 ];
 
-fn assemble((name, ty, access): (&str, &str, &str), level: &Level) -> Option<Vec<u8>> {
+fn assemble((name, ty, access): (&str, &str, &str), level: &Level) -> Vec<u8> {
     let text = KERNEL
         .replace("$NAME", name)
         .replace("$TY", ty)
         .replace("$ACCESS", access)
         .replace("$DECL", level.decl)
         .replace("$CALL", level.call);
-    match llvm_assemble_text(&text) {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected {name}: {why}\n{text}"),
-    }
+    llvm_assemble_text(&text)
 }
 
 /// What a profile makes of a kernel.
@@ -194,11 +184,8 @@ fn outcome(bc: &[u8], p: &DeviceProfile, what: &str) -> Outcome {
 /// The instructions of a SPIR-V module, each with its opcode word.
 fn insts(words: &[u32]) -> Vec<&[u32]> {
     let mut out = Vec::new();
-    let mut i = 5;
-    while i < words.len() {
-        let n = ((words[i] >> 16) as usize).max(1);
-        out.push(&words[i..(i + n).min(words.len())]);
-        i += n;
+    for inst in spirv_insts(words) {
+        out.push(inst);
     }
     out
 }
@@ -238,14 +225,10 @@ fn an_array_size_query_with_a_level_compiles_as_the_query_without() {
     let profiles = committed_profiles().expect("profiles");
     let mut compiled = 0;
     for array in ARRAYS {
-        let Some(without) = assemble(array, &WITHOUT) else {
-            return;
-        };
+        let without = assemble(array, &WITHOUT);
         let mut levels = Vec::new();
         for level in &LEVELS {
-            let Some(bc) = assemble(array, level) else {
-                return;
-            };
+            let bc = assemble(array, level);
             levels.push((level.what, bc));
         }
         let mut on = 0;
@@ -296,10 +279,7 @@ fn a_multisampled_array_size_query_with_a_level_is_refused_at_decode() {
     let profiles = committed_profiles().expect("profiles");
     for array in MS_ARRAYS {
         let (name, ty, _) = array;
-        let (Some(without), Some(with)) = (assemble(array, &WITHOUT), assemble(array, &LEVELS[0]))
-        else {
-            return;
-        };
+        let (without, with) = (assemble(array, &WITHOUT), assemble(array, &LEVELS[0]));
         let mut on = 0;
         for (stem, p) in &profiles {
             let what = format!("{stem}: {name} of a {ty}");

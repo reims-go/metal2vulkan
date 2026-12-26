@@ -4,13 +4,14 @@ use super::*;
 use crate::budget::Budget;
 use crate::device::profile::DeviceProfile;
 use crate::pipeline::sym::{ResourceKind, ResourceSlot, Stage};
-use crate::spirv::builder::constructs::{ArmEnd, LoopSpec};
+use crate::pipeline::testing::{le_words, spirv_insts};
+use crate::spirv::builder::constructs::{ArmEnd, ArmFn, LoopSpec};
 use crate::spirv::builder::{FunctionBuilder, ModuleBuilder};
 use crate::spirv::error::BResult;
+use crate::spirv::ids::GlobalId;
 use crate::spirv::interp::{run, run_with_images, Buffer, Config, Image, Resources};
 use crate::spirv::ir::{
     natural_layout, Dim, ExecMode, ExecModel, ImageOperands, ImageType, ImageUsage, LayoutRule,
-    TexelMemory,
 };
 use crate::spirv::testing::{assert_valid, committed_profiles};
 
@@ -195,15 +196,6 @@ fn kernel_adding(k: u32, cross: bool, add: fn(u32) -> u32) -> TypedModule {
     b.finalize().expect("finalize")
 }
 
-fn words(bytes: &[u8]) -> Vec<u32> {
-    bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect()
-}
-
 fn resources(input: &[u32], out_words: usize) -> Resources {
     Resources {
         buffers: vec![
@@ -254,13 +246,11 @@ fn expected_adding(k: u32, cross: bool, seed: u32, seed2: u32, add: fn(u32) -> u
 /// The loop control of each `OpLoopMerge` (opcode 246) in a module's words.
 fn loop_controls(words: &[u32]) -> Vec<u32> {
     let mut out = Vec::new();
-    let mut at = 5;
-    while at < words.len() {
-        let (count, op) = ((words[at] >> 16) as usize, words[at] & 0xFFFF);
+    for inst in spirv_insts(words) {
+        let op = inst[0] & 0xFFFF;
         if op == 246 {
-            out.push(words[at + 3]);
+            out.push(inst[3]);
         }
-        at += count.max(1);
     }
     out
 }
@@ -300,6 +290,7 @@ fn three_regions_roll_into_one_loop_that_computes_the_same() {
     assert!(entry_insts(&m) < entry_insts(&orig));
     // The rolled loop asks `DontUnroll`, so a downstream compiler keeps it; the region's own
     // loop asks nothing.
+    m.rederive().expect("the rolled module's records");
     let spirv = assert_valid(m.clone(), &moltenvk());
     let mut controls = loop_controls(&spirv);
     controls.sort_unstable();
@@ -317,8 +308,8 @@ fn three_regions_roll_into_one_loop_that_computes_the_same() {
         let a = run(&orig, &Config::default(), resources(&input, 5)).expect("run unrolled");
         let b = run(&m, &Config::default(), resources(&input, 5)).expect("run rolled");
         let want = expected(3, false, seed, seed2);
-        assert_eq!(words(&a.buffers[1]), want, "the unrolled kernel");
-        assert_eq!(words(&b.buffers[1]), want, "the rolled kernel");
+        assert_eq!(le_words(&a.buffers[1]), want, "the unrolled kernel");
+        assert_eq!(le_words(&b.buffers[1]), want, "the rolled kernel");
     }
     // Nothing is left to roll.
     let again = roll(&mut m, 0, 1, &mut mt).expect("roll again");
@@ -345,6 +336,7 @@ fn a_chain_of_regions_rolls_carrying_the_previous_trips_value() {
         assert_eq!(orig.loops().len(), k as usize);
         assert_eq!(m.loops().len(), 2, "{k} regions: one region is left");
         assert!(w1 < w0, "{k} regions: {w0} -> {w1}");
+        m.rederive().expect("the rolled module's records");
         assert_valid(m.clone(), &moltenvk());
         for (seed, seed2) in [(3u32, 4u32), (20, 0), (0, 0), (1, 30)] {
             let input = [seed, 0, seed2];
@@ -353,11 +345,15 @@ fn a_chain_of_regions_rolls_carrying_the_previous_trips_value() {
             let b = run(&m, &Config::default(), resources(&input, words_out)).expect("rolled");
             let want = expected(k, true, seed, seed2);
             assert_eq!(
-                words(&a.buffers[1]),
+                le_words(&a.buffers[1]),
                 want,
                 "{k} regions: the unrolled kernel"
             );
-            assert_eq!(words(&b.buffers[1]), want, "{k} regions: the rolled kernel");
+            assert_eq!(
+                le_words(&b.buffers[1]),
+                want,
+                "{k} regions: the rolled kernel"
+            );
         }
     }
 }
@@ -456,6 +452,7 @@ fn regions_reading_their_own_lanes_roll_through_lifted_reads() {
         assert_eq!(orig.loops().len(), k as usize);
         assert_eq!(m.loops().len(), 2, "{what}: one region is left");
         assert!(w1 < w0, "{what}: {w0} -> {w1}");
+        m.rederive().expect("the rolled module's records");
         assert_valid(m.clone(), &moltenvk());
         for (seed, lanes) in [(1u32, [1u32, 2, 3, 4]), (20, [0, 40, 0, 7]), (0, [9; 4])] {
             let input = [seed, 0, lanes[0], lanes[1], lanes[2], lanes[3]];
@@ -463,8 +460,8 @@ fn regions_reading_their_own_lanes_roll_through_lifted_reads() {
             let a = run(&orig, &Config::default(), resources(&input, words_out)).expect("unrolled");
             let b = run(&m, &Config::default(), resources(&input, words_out)).expect("rolled");
             let want = lane_expected(k, shuffled, seed, lanes);
-            assert_eq!(words(&a.buffers[1]), want, "{what}: the unrolled kernel");
-            assert_eq!(words(&b.buffers[1]), want, "{what}: the rolled kernel");
+            assert_eq!(le_words(&a.buffers[1]), want, "{what}: the unrolled kernel");
+            assert_eq!(le_words(&b.buffers[1]), want, "{what}: the rolled kernel");
         }
     }
 }
@@ -482,136 +479,14 @@ fn small_modules_stay_as_they_are() {
     assert_eq!(m.blocks(), orig.blocks());
 }
 
-/// Two regions, each loading its own storage image and, when `x = seed + 5 (j + 1)` is not
-/// zero, writing `(x, j, 0, 0)` at `(j, 0)` of it.
-fn image_kernel() -> TypedModule {
-    let mut b = ModuleBuilder::new();
-    let input = buffer(&mut b, 0);
-    let u32_ = u32_ty(&mut b);
-    let ty = b
-        .ty(Type::Image(ImageType {
-            sampled_type: u32_,
-            dim: Dim::D2,
-            depth: false,
-            arrayed: false,
-            multisampled: false,
-            usage: ImageUsage::Storage,
-            format: crate::spv::ImageFormat::Rgba32ui,
-        }))
-        .expect("image type");
-    let images: Vec<GlobalId> = (0..2)
-        .map(|i| {
-            b.resource(
-                slot(crate::spirv::testing::heap_image(), i),
-                StorageClass::UniformConstant,
-                ty,
-            )
-            .expect("image")
-        })
-        .collect();
-    let uvec2 = b.ty(Type::Vector { elem: u32_, len: 2 }).expect("uvec2");
-    let uvec4 = b.ty(Type::Vector { elem: u32_, len: 4 }).expect("uvec4");
-    let void = b.ty(Type::Void).expect("void");
-    let mut f = b.function(void).expect("function");
-    let body = |f: &mut FunctionBuilder<'_>| -> BResult<()> {
-        let seed = load_at(f, input, 0)?;
-        for (j, img) in images.iter().enumerate() {
-            let j = j as u32;
-            let add = c32(f, 5 * (j + 1));
-            let x = f.binary(BinOp::IAdd, seed, add)?;
-            let p = f.module().global_value(*img)?;
-            let t = f.load(p, MemAccess::default())?;
-            let zero = c32(f, 0);
-            let jj = c32(f, j);
-            let jv = f.binary(BinOp::IAdd, seed, jj)?;
-            let jv = f.binary(BinOp::ISub, jv, seed)?;
-            let at = f.composite_construct(uvec2, &[jv, zero])?;
-            let texel = f.composite_construct(uvec4, &[x, jv, zero, zero])?;
-            let nz = f.binary(BinOp::INotEqual, x, zero)?;
-            f.if_(
-                &mut (),
-                nz,
-                Box::new(move |f, _| {
-                    f.write(
-                        t,
-                        at,
-                        texel,
-                        &ImageOperands::default(),
-                        TexelMemory::PRIVATE,
-                    )?;
-                    Ok(ArmEnd::FallThrough(Vec::new()))
-                }),
-                None,
-            )?;
-        }
-        f.ret(None)
-    };
-    body(&mut f).expect("body");
-    let main = f.finish().expect("finish");
-    b.entry(
-        ExecModel::GLCompute,
-        main,
-        vec![ExecMode::LocalSize { x: 1, y: 1, z: 1 }],
-    )
-    .expect("entry");
-    b.finalize().expect("finalize")
-}
-
-/// Two regions that write two images roll into a loop whose image write loads its trip's image in a
-/// switch on the trip; the images receive what the two regions wrote.
-#[test]
-fn regions_writing_their_own_images_roll_through_a_switch() {
-    let orig = image_kernel();
-    let mut m = orig.clone();
-    let loops = roll(&mut m, 0, 1, &mut meter()).expect("roll");
-    assert_eq!(loops, 1);
-    let switches = m
-        .blocks()
-        .iter()
-        .filter(|b| matches!(b.term, Terminator::Switch { .. }))
-        .count();
-    assert_eq!(switches, 1, "one switch picks the trip's image");
-    assert_valid(m.clone(), &moltenvk());
-    let images = || {
-        (0..2)
-            .map(|i| {
-                Image::new(
-                    slot(crate::spirv::testing::heap_image(), i),
-                    [2, 1, 1],
-                    1,
-                    1,
-                    1,
-                )
-            })
-            .collect::<Vec<_>>()
-    };
-    for seed in [0u32, 3, u32::MAX - 4] {
-        let res = || Resources {
-            buffers: vec![Buffer {
-                slot: Some(slot(ResourceKind::Buffer, 0)),
-                address: None,
-                bytes: seed.to_le_bytes().to_vec(),
-            }],
-            push: Vec::new(),
-            spec: Default::default(),
-        };
-        let (_, a) = run_with_images(&orig, &Config::default(), res(), images()).expect("unrolled");
-        let (_, b) = run_with_images(&m, &Config::default(), res(), images()).expect("rolled");
-        let texels = |imgs: &[Image]| -> Vec<Vec<[u32; 4]>> {
-            imgs.iter().map(|i| i.texels.clone()).collect()
-        };
-        assert_eq!(texels(&a), texels(&b), "seed {seed}");
-        if seed == 3 {
-            assert_eq!(a[0].texels[0], [8, 0, 0, 0]);
-            assert_eq!(a[1].texels[1], [13, 1, 0, 0]);
-        }
-    }
-}
-
 /// `for_each_value_mut` visits the operands `for_each_value` visits, in the same order.
 #[test]
 fn mutable_operand_visits_match_the_shared_ones() {
-    for m in [run_kernel(3, false), image_kernel(), lane_kernel(3, true)] {
+    for m in [
+        run_kernel(3, false),
+        fetch_kernel(3, Fetches::Offsets),
+        lane_kernel(3, true),
+    ] {
         for b in m.blocks() {
             for node in &b.insts {
                 let mut seen = Vec::new();
@@ -884,6 +759,7 @@ fn a_chain_inside_two_selections_rolls_with_its_offsets_computed_before_the_loop
         assert_eq!(muls(&m), 1, "{k} regions: every region in the loop");
         assert_eq!(m.loops().len(), 1);
         assert_eq!(m.loops()[0].unrolling, Unrolling::DontUnroll);
+        m.rederive().expect("the rolled module's records");
         assert_valid(m.clone(), &moltenvk());
         for input in nested_inputs() {
             let want = nested_expected(k, false, &input);
@@ -891,11 +767,15 @@ fn a_chain_inside_two_selections_rolls_with_its_offsets_computed_before_the_loop
             let a = run(&orig, &Config::default(), resources(&input, words_out)).expect("unrolled");
             let b = run(&m, &Config::default(), resources(&input, words_out)).expect("rolled");
             assert_eq!(
-                words(&a.buffers[1]),
+                le_words(&a.buffers[1]),
                 want,
                 "{k} regions: the unrolled kernel"
             );
-            assert_eq!(words(&b.buffers[1]), want, "{k} regions: the rolled kernel");
+            assert_eq!(
+                le_words(&b.buffers[1]),
+                want,
+                "{k} regions: the rolled kernel"
+            );
         }
     }
 }
@@ -914,21 +794,23 @@ fn a_region_whose_extra_add_reads_its_own_value_stays_out_of_the_loop() {
         2,
         "the first region, and the loop of the other five"
     );
+    m.rederive().expect("the rolled module's records");
     assert_valid(m.clone(), &moltenvk());
     for input in nested_inputs() {
         let want = nested_expected(6, true, &input);
         let a = run(&orig, &Config::default(), resources(&input, 8)).expect("unrolled");
         let b = run(&m, &Config::default(), resources(&input, 8)).expect("rolled");
-        assert_eq!(words(&a.buffers[1]), want, "the unrolled kernel");
-        assert_eq!(words(&b.buffers[1]), want, "the rolled kernel");
+        assert_eq!(le_words(&a.buffers[1]), want, "the unrolled kernel");
+        assert_eq!(le_words(&b.buffers[1]), want, "the rolled kernel");
     }
 }
 
 /// `k` regions reading `in = [seed, obase, sel_0, ...]`, each a switch on a selector loaded
 /// before the run, one per region, so the run's first block ends in a switch whose selector
 /// differs by trip: region `j` computes `x = seed + 10 (j + 1)`, then `y = 2 x` for selector 0,
-/// `x + 7` for 1, and `x + 1` otherwise, and stores `y` to `out[obase + 2 + j]`.
-fn switch_kernel(k: u32) -> TypedModule {
+/// `x + 7` for 1, and `x + 1` otherwise, and stores `y` to `out[obase + 2 + j]`. The switches are
+/// the use of a value one of several slots holds where `at_use` ([`FunctionBuilder::switch_at_use`]).
+fn switch_kernel(k: u32, at_use: bool) -> TypedModule {
     let mut b = ModuleBuilder::new();
     let input = buffer(&mut b, 0);
     let out = buffer(&mut b, 1);
@@ -944,34 +826,36 @@ fn switch_kernel(k: u32) -> TypedModule {
         for (j, sel) in (0..k).zip(sels) {
             let add = c32(f, 10 * (j + 1));
             let x = f.binary(BinOp::IAdd, seed, add)?;
-            let y = f.switch_(
-                &mut (),
-                sel,
-                vec![
-                    (
-                        vec![0],
-                        Box::new(move |f: &mut FunctionBuilder<'_>, _: &mut ()| {
-                            let two = c32(f, 2);
-                            Ok(ArmEnd::FallThrough(vec![f.binary(BinOp::IMul, x, two)?]))
-                        }),
-                    ),
-                    (
-                        vec![1],
-                        Box::new(move |f: &mut FunctionBuilder<'_>, _: &mut ()| {
-                            let seven = c32(f, 7);
-                            Ok(ArmEnd::FallThrough(vec![f.binary(
-                                BinOp::IAdd,
-                                x,
-                                seven,
-                            )?]))
-                        }),
-                    ),
-                ],
+            let cases: Vec<(Vec<u32>, ArmFn<'_, ()>)> = vec![
+                (
+                    vec![0],
+                    Box::new(move |f: &mut FunctionBuilder<'_>, _: &mut ()| {
+                        let two = c32(f, 2);
+                        Ok(ArmEnd::FallThrough(vec![f.binary(BinOp::IMul, x, two)?]))
+                    }),
+                ),
+                (
+                    vec![1],
+                    Box::new(move |f: &mut FunctionBuilder<'_>, _: &mut ()| {
+                        let seven = c32(f, 7);
+                        Ok(ArmEnd::FallThrough(vec![f.binary(
+                            BinOp::IAdd,
+                            x,
+                            seven,
+                        )?]))
+                    }),
+                ),
+            ];
+            let default: ArmFn<'_, ()> =
                 Box::new(move |f: &mut FunctionBuilder<'_>, _: &mut ()| {
                     let one = c32(f, 1);
                     Ok(ArmEnd::FallThrough(vec![f.binary(BinOp::IAdd, x, one)?]))
-                }),
-            )?;
+                });
+            let y = if at_use {
+                f.switch_at_use(&mut (), sel, cases, default)?
+            } else {
+                f.switch_(&mut (), sel, cases, default)?
+            };
             let y = *y.0.first().expect("phi");
             let at = c32(f, 2 + j);
             let idx = f.binary(BinOp::IAdd, obase, at)?;
@@ -996,8 +880,21 @@ fn switch_kernel(k: u32) -> TypedModule {
 /// overflowed an index.)
 #[test]
 fn a_switch_on_a_selector_from_before_the_run_takes_its_trips_selector() {
+    check_switch_run(false);
+}
+
+/// So does a switch over the slots a pointer or a texture may name (`TypedModule::switches_at_use`):
+/// the module lists the loop's switch, and no longer the block that ended in the second region's,
+/// which ends in the loop's exit test.
+#[test]
+fn a_run_that_starts_with_a_switch_at_use_rolls_to_a_valid_module() {
+    check_switch_run(true);
+}
+
+/// Rolls [`switch_kernel`]'s four regions and runs both forms for every pattern of selectors.
+fn check_switch_run(at_use: bool) {
     let k = 4u32;
-    let orig = switch_kernel(k);
+    let orig = switch_kernel(k, at_use);
     let mut m = orig.clone();
     let loops = roll(&mut m, 0, 1, &mut meter()).expect("roll");
     assert_eq!(loops, 1, "one run rolled");
@@ -1009,6 +906,8 @@ fn a_switch_on_a_selector_from_before_the_run_takes_its_trips_selector() {
         1,
         "the rolled loop"
     );
+    assert_eq!(!m.switches_at_use().is_empty(), at_use);
+    m.rederive().expect("the rolled module's records");
     assert_valid(m.clone(), &moltenvk());
     for pattern in 0u32..81 {
         let seed = 3 + pattern;
@@ -1030,12 +929,12 @@ fn a_switch_on_a_selector_from_before_the_run_takes_its_trips_selector() {
         let a = run(&orig, &Config::default(), resources(&input, words_out)).expect("unrolled");
         let b = run(&m, &Config::default(), resources(&input, words_out)).expect("rolled");
         assert_eq!(
-            words(&a.buffers[1]),
+            le_words(&a.buffers[1]),
             want,
             "selectors {sels:?}: the unrolled kernel"
         );
         assert_eq!(
-            words(&b.buffers[1]),
+            le_words(&b.buffers[1]),
             want,
             "selectors {sels:?}: the rolled kernel"
         );
@@ -1053,13 +952,14 @@ fn constants_that_grow_by_a_stride_come_from_the_trip_index() {
         assert_eq!(roll(&mut m, 0, 1, &mut meter()).expect("roll"), 1);
         assert_eq!(selects(&orig), 0);
         assert_eq!(selects(&m), 0, "{k} regions: strides, no selects");
+        m.rederive().expect("the rolled module's records");
         assert_valid(m.clone(), &moltenvk());
         for (seed, seed2) in [(1u32, 2u32), (20, 0), (0, 0), (7, 30)] {
             let input = [seed, 0, seed2];
             let words_out = 2 + k as usize;
             let b = run(&m, &Config::default(), resources(&input, words_out)).expect("rolled");
             assert_eq!(
-                words(&b.buffers[1]),
+                le_words(&b.buffers[1]),
                 expected(k, false, seed, seed2),
                 "{k} regions: the rolled kernel"
             );
@@ -1081,14 +981,15 @@ fn constants_off_a_stride_keep_their_selects() {
         2,
         "one select per trip but the last, for the adds alone"
     );
+    m.rederive().expect("the rolled module's records");
     assert_valid(m.clone(), &moltenvk());
     for (seed, seed2) in [(1u32, 2u32), (20, 0), (0, 0), (7, 30)] {
         let input = [seed, 0, seed2];
         let a = run(&orig, &Config::default(), resources(&input, 5)).expect("unrolled");
         let b = run(&m, &Config::default(), resources(&input, 5)).expect("rolled");
         let want = expected_adding(3, false, seed, seed2, add);
-        assert_eq!(words(&a.buffers[1]), want, "the unrolled kernel");
-        assert_eq!(words(&b.buffers[1]), want, "the rolled kernel");
+        assert_eq!(le_words(&a.buffers[1]), want, "the unrolled kernel");
+        assert_eq!(le_words(&b.buffers[1]), want, "the rolled kernel");
     }
 }
 
@@ -1138,8 +1039,8 @@ fn fetch_offset(j: u32) -> i32 {
 enum Fetches {
     /// Region `j` fetches image 0 at `(seed, 0)` plus its own constant offset ([`fetch_offset`]).
     Offsets,
-    /// Region `j` fetches its own image `j` at `(seed, 0)` plus its own constant offset.
-    ImagesAndOffsets,
+    /// [`Fetches::Offsets`] of region `j`'s own image `j`.
+    OwnImages,
     /// Region `j` fetches image 0 at `(x, 0)` with no offset, `x` the previous region's texel's
     /// first component (the first region's: `seed`): a coordinate carried from region to region.
     Carried,
@@ -1182,7 +1083,7 @@ fn fetch_kernel(k: u32, how: Fetches) -> TypedModule {
         let mut x = seed;
         for j in 0..k {
             let image = match how {
-                Fetches::ImagesAndOffsets => images[j as usize],
+                Fetches::OwnImages => images[j as usize],
                 _ => images[0],
             };
             let p = f.module().global_value(image)?;
@@ -1286,7 +1187,7 @@ fn fetch_expected(k: u32, how: Fetches, seed: u32, gate: u32) -> Vec<u32> {
             Fetches::Offsets | Fetches::SideEffect | Fetches::OtherBuffer => {
                 (0, seed as i32 + fetch_offset(j))
             }
-            Fetches::ImagesAndOffsets => (j, seed as i32 + fetch_offset(j)),
+            Fetches::OwnImages => (j, seed as i32 + fetch_offset(j)),
             Fetches::Carried => (0, x as i32),
         };
         let first = fetch_texel(image, at as u32);
@@ -1345,15 +1246,11 @@ fn offset_of(m: &TypedModule, inst: &Inst) -> Option<(i32, i32)> {
 
 /// Regions that fetch at their own constant offsets (an operand SPIR-V and Metal take only as a
 /// constant) roll into one loop whose fetch is in a switch on the trip, each arm the fetch at its
-/// trip's offset; with images of their own too, each arm loads its trip's image. The module is
-/// valid and writes what the regions wrote (the interpreter).
+/// trip's offset. The module is valid and writes what the regions wrote (the interpreter).
 #[test]
 fn regions_fetching_at_their_own_constant_offsets_roll_through_a_switch() {
-    for (k, how) in [
-        (5u32, Fetches::Offsets),
-        (3, Fetches::Offsets),
-        (4, Fetches::ImagesAndOffsets),
-    ] {
+    let how = Fetches::Offsets;
+    for k in [5u32, 3] {
         let orig = fetch_kernel(k, how);
         let mut m = orig.clone();
         let loops = roll(&mut m, 0, 1, &mut meter()).expect("roll");
@@ -1374,6 +1271,7 @@ fn regions_fetching_at_their_own_constant_offsets_roll_through_a_switch() {
             offsets, want,
             "{k} regions: each arm fetches at its trip's offset"
         );
+        m.rederive().expect("the rolled module's records");
         assert_valid(m.clone(), &moltenvk());
         for (seed, gate) in [(2u32, 1u32), (5, 1), (9, 0), (13, 1)] {
             let res = || fetch_resources(&[seed, gate, 0], k as usize + 3);
@@ -1383,12 +1281,12 @@ fn regions_fetching_at_their_own_constant_offsets_roll_through_a_switch() {
                 run_with_images(&m, &Config::default(), res(), fetch_images(k)).expect("rolled");
             let want = fetch_expected(k, how, seed, gate);
             assert_eq!(
-                words(&a.buffers[1]),
+                le_words(&a.buffers[1]),
                 want,
                 "{k} regions, seed {seed}: unrolled"
             );
             assert_eq!(
-                words(&b.buffers[1]),
+                le_words(&b.buffers[1]),
                 want,
                 "{k} regions, seed {seed}: rolled"
             );
@@ -1417,6 +1315,7 @@ fn a_coordinate_carried_from_the_previous_region_rolls_and_reads_what_it_read() 
         switch_arms(&m, |_| true).is_empty(),
         "nothing differs by trip but the coordinate"
     );
+    m.rederive().expect("the rolled module's records");
     assert_valid(m.clone(), &moltenvk());
     for (seed, gate) in [(0u32, 1u32), (3, 1), (7, 0), (15, 1)] {
         let res = || fetch_resources(&[seed, gate, 0], k as usize + 3);
@@ -1425,36 +1324,51 @@ fn a_coordinate_carried_from_the_previous_region_rolls_and_reads_what_it_read() 
         let (b, _) =
             run_with_images(&m, &Config::default(), res(), fetch_images(1)).expect("rolled");
         let want = fetch_expected(k, Fetches::Carried, seed, gate);
-        assert_eq!(words(&a.buffers[1]), want, "seed {seed}: unrolled");
-        assert_eq!(words(&b.buffers[1]), want, "seed {seed}: rolled");
+        assert_eq!(le_words(&a.buffers[1]), want, "seed {seed}: unrolled");
+        assert_eq!(le_words(&b.buffers[1]), want, "seed {seed}: rolled");
     }
 }
 
 /// Regions are not rolled where one does what the others do not: a store inside region 1 that the
 /// other regions lack, or region 1's store to another buffer (its instructions keyed alike, its
-/// pointer not the same). Each module stays as it was and writes what it wrote.
+/// pointer not the same); nor where each fetches its own image variable, which no lowering makes: a
+/// texture is an element of a heap array. Each module stays as it was and writes what it wrote.
 #[test]
-fn a_region_with_a_side_effect_of_its_own_is_not_rolled() {
-    for how in [Fetches::SideEffect, Fetches::OtherBuffer] {
+fn regions_that_differ_past_a_constant_are_not_rolled() {
+    for how in [
+        Fetches::SideEffect,
+        Fetches::OtherBuffer,
+        Fetches::OwnImages,
+    ] {
         let orig = fetch_kernel(3, how);
         let mut m = orig.clone();
         assert_eq!(roll(&mut m, 0, 1, &mut meter()).expect("roll"), 0);
         assert_eq!(m.loops().len(), 0);
         let res = fetch_resources(&[5, 1, 0], 6);
-        let (a, _) = run_with_images(&m, &Config::default(), res, fetch_images(1)).expect("run");
-        assert_eq!(words(&a.buffers[1]), fetch_expected(3, how, 5, 1));
+        let (a, _) = run_with_images(&m, &Config::default(), res, fetch_images(3)).expect("run");
+        assert_eq!(le_words(&a.buffers[1]), fetch_expected(3, how, 5, 1));
     }
 }
 
 /// `k` regions sampling (explicit LOD 0) a sampled image of `u32` texels through one sampler at
 /// `(j / 4, 1 / 2)` and constant offset `(j - 2, 0)`, then sampling the same sampled image again
 /// at `(1 / 2, 1 / 2)` with offset `(1, 0)` in every region, and, where `in[0] != 0`, storing
-/// both first components to `out[in[1] + 2 j + 2]` and `out[in[1] + 2 j + 3]`.
-fn sample_kernel(k: u32) -> TypedModule {
+/// both first components to `out[in[1] + 2 j + 2]` and `out[in[1] + 2 j + 3]`. Where `heap`, the
+/// image is element `in[2]` of a runtime array, loaded in each region through a non-uniform access
+/// chain, as an argument buffer's texture is.
+fn sample_kernel(k: u32, heap: bool) -> TypedModule {
     let mut b = ModuleBuilder::new();
     let input = buffer(&mut b, 0);
     let out = buffer(&mut b, 1);
-    let ty = sampled_image_ty(&mut b);
+    let mut ty = sampled_image_ty(&mut b);
+    if heap {
+        ty = b
+            .ty(Type::RuntimeArray {
+                elem: ty,
+                stride: None,
+            })
+            .expect("image array type");
+    }
     let image = b
         .resource(
             slot(crate::spirv::testing::heap_image(), 0),
@@ -1484,8 +1398,12 @@ fn sample_kernel(k: u32) -> TypedModule {
         };
         let gate = load_at(f, input, 0)?;
         let obase = load_at(f, input, 1)?;
+        let element = load_at(f, input, 2)?;
         for j in 0..k {
-            let p = f.module().global_value(image)?;
+            let mut p = f.module().global_value(image)?;
+            if heap {
+                p = f.access_chain_non_uniform(p, element)?;
+            }
             let t = f.load(p, MemAccess::default())?;
             let sp = f.module().global_value(sampler)?;
             let s = f.load(sp, MemAccess::default())?;
@@ -1547,7 +1465,7 @@ fn sample_kernel(k: u32) -> TypedModule {
 #[test]
 fn regions_sampling_at_their_own_constant_offsets_roll_with_their_sampled_images() {
     let k = 6u32;
-    let orig = sample_kernel(k);
+    let orig = sample_kernel(k, false);
     let mut m = orig.clone();
     assert_eq!(roll(&mut m, 0, 1, &mut meter()).expect("roll"), 1);
     let samples = |m: &TypedModule| {
@@ -1582,13 +1500,42 @@ fn regions_sampling_at_their_own_constant_offsets_roll_with_their_sampled_images
         k as usize,
         "each arm makes its sampled image"
     );
+    m.rederive().expect("the rolled module's records");
     assert_valid(m, &moltenvk());
+}
+
+/// The sampled images the roll makes again, in the switch's arms and after it, carry the mark of the
+/// one they are made from: an image that differs between invocations keeps its sampled images
+/// `NonUniform` (VUID-RuntimeSpirv-subgroupSize-10149), and the mark is decorated from the module's
+/// set alone.
+#[test]
+fn a_sampled_image_made_again_stays_non_uniform() {
+    let k = 6u32;
+    let mut m = sample_kernel(k, true);
+    let unmarked = |m: &TypedModule| {
+        let sampled: Vec<Value> = (m.blocks().iter())
+            .flat_map(|b| &b.insts)
+            .filter(|n| matches!(n.inst, Inst::SampledImage { .. }))
+            .filter_map(|n| n.result)
+            .collect();
+        let unmarked = (sampled.iter())
+            .filter(|r| !m.non_uniform.contains(r))
+            .count();
+        (sampled.len(), unmarked)
+    };
+    assert_eq!(unmarked(&m), (k as usize, 0));
+    assert_eq!(roll(&mut m, 0, 1, &mut meter()).expect("roll"), 1);
+    assert_eq!(
+        unmarked(&m),
+        (k as usize + 1, 0),
+        "an arm per trip and the one after the switch, none without the mark"
+    );
 }
 
 /// [`switched_operand`] names the operand [`Inst::for_each_value`] visits as the `ConstOffset`.
 #[test]
 fn the_switched_operand_is_the_constant_offset() {
-    for m in [fetch_kernel(3, Fetches::Offsets), sample_kernel(2)] {
+    for m in [fetch_kernel(3, Fetches::Offsets), sample_kernel(2, false)] {
         let mut seen = 0;
         for b in m.blocks() {
             for node in &b.insts {

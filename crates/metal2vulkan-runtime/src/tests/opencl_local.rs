@@ -28,17 +28,16 @@
 //! ([`BARRIER_THREE_OPERANDS`]), the multiply's the two-operand form Apple's OpenCL compiler
 //! writes ([`BARRIER_TWO_OPERANDS`]).
 //!
-//! The modules are LLVM text written here (`llvm-as`); without it the tests skip visibly.
+//! The modules are LLVM text written here (`llvm-as`).
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
-mod on_device {
-    use crate::tests::command::on_device::{each_device, finished};
-    use crate::tests::labels::Label;
+pub(crate) mod on_device {
+    use crate::tests::command::on_device::{dispatched, each_device};
     use crate::{
-        Block, Buffer, ComputePipelineDescriptor, Device, DispatchType, FunctionDescriptor,
-        Library, MemoryClass, StageSource,
+        Block, Buffer, ComputePipelineDescriptor, Device, FunctionDescriptor, Library, MemoryClass,
+        StageSource,
     };
-    use metal2vulkan_devtools::{llvm_assemble_text, AssembleError};
+    use metal2vulkan_devtools::llvm_assemble_text;
 
     /// The target, the wrappers of the work-item functions as Apple's OpenCL compiler writes
     /// them, and the module's versions; each kernel adds its `barrier`
@@ -105,7 +104,14 @@ declare void @air.wg.barrier(i32, i32) #5
 
     /// The node of argument `n`, a buffer at `index` of address space `space` (1 global, 3
     /// threadgroup) holding `ty`, `access` one of `read`, `read_write`.
-    fn buffer(n: u32, index: u32, access: &str, space: u32, ty: &str, name: &str) -> String {
+    pub(crate) fn buffer(
+        n: u32,
+        index: u32,
+        access: &str,
+        space: u32,
+        ty: &str,
+        name: &str,
+    ) -> String {
         format!(
             "!{{i32 {n}, !\"air.buffer\", !\"air.location_index\", i32 {index}, i32 1, !\"air.{access}\", !\"air.address_space\", i32 {space}, !\"air.arg_type_size\", i32 4, !\"air.arg_type_align_size\", i32 4, !\"air.arg_type_name\", !\"{ty}\", !\"air.arg_name\", !\"{name}\"}}"
         )
@@ -382,24 +388,16 @@ exit:
         )
     }
 
-    /// The descriptor of OpenCL mode of `entry` of the module `text` (after [`HEAD`]); `None`
-    /// without `llvm-as`.
-    fn descriptor(text: &str, entry: &str) -> Option<ComputePipelineDescriptor> {
-        let air = match llvm_assemble_text(&format!("{HEAD}{text}")) {
-            Ok(air) => air,
-            Err(AssembleError::Missing(why)) => {
-                eprintln!("SKIPPED: {why}");
-                return None;
-            }
-            Err(error) => panic!("{entry}: {error:?}"),
-        };
+    /// The descriptor of OpenCL mode of `entry` of the module `text` (after [`HEAD`]).
+    fn descriptor(text: &str, entry: &str) -> ComputePipelineDescriptor {
+        let air = llvm_assemble_text(&format!("{HEAD}{text}"));
         let library = Library::from_air(&air).expect("the library");
         let function = library.function(entry).expect("the kernel");
         let mut descriptor = ComputePipelineDescriptor::new(StageSource::Function(
             FunctionDescriptor::new(function),
         ));
         descriptor.open_cl_mode_enabled = true;
-        Some(descriptor)
+        descriptor
     }
 
     /// `__global_offset_and_num_dims` of a dispatch of `dims` dimensions at no offset.
@@ -438,34 +436,22 @@ exit:
 
     /// lsum over `groups` threadgroups of `group` threads, its `in[i] = i`, on every device of
     /// the cfg's kind; `check` judges each device's sums, one a threadgroup.
-    fn sums(test: Label, group: u32, groups: u32, check: impl Fn(&str, &[f32])) {
-        let Some(descriptor) = descriptor(&lsum(), "__entry_lsum") else {
-            return;
-        };
+    fn sums(group: u32, groups: u32, check: impl Fn(&str, &[f32])) {
+        let descriptor = descriptor(&lsum(), "__entry_lsum");
         let input: Vec<f32> = (0..group * groups).map(|i| i as f32).collect();
-        each_device(test, |name, _, device| {
+        each_device(|name, _, device| {
             let state = device
                 .new_compute_pipeline_state(&descriptor, crate::tests::no_constexpr_samplers)
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             let (_input_block, input) = shared(&device, &bytes_of(&input));
             let (_out_block, out) = shared(&device, &vec![0xff; groups as usize * 4]);
-            let queue = device.new_command_queue(4).expect("a queue");
-            let command_buffer = queue.command_buffer().expect("a command buffer");
-            let mut encoder = command_buffer
-                .compute_command_encoder(DispatchType::Serial)
-                .expect("an encoder");
-            encoder.set_compute_pipeline_state(&state).expect("a state");
-            (encoder.set_bytes(&offset_and_dims(1), 0)).expect("the offset");
-            encoder.set_buffer(Some(&input), 0, 3).expect("in");
-            encoder.set_buffer(Some(&out), 0, 4).expect("out");
-            (encoder.set_threadgroup_memory_length(group * 4, 0)).expect("tmp");
-            encoder
-                .dispatch_threads([group * groups, 1, 1], [group, 1, 1])
-                .unwrap_or_else(|error| panic!("{name}: the dispatch: {error}"));
-            encoder.end_encoding();
-            command_buffer.commit().expect("a commit");
-            finished(name, &command_buffer);
-            assert_eq!(command_buffer.error(), None, "{name}");
+            dispatched(name, &device, &state, |encoder| {
+                encoder.set_bytes(&offset_and_dims(1), 0)?;
+                encoder.set_buffer(Some(&input), 0, 3)?;
+                encoder.set_buffer(Some(&out), 0, 4)?;
+                encoder.set_threadgroup_memory_length(group * 4, 0)?;
+                encoder.dispatch_threads([group * groups, 1, 1], [group, 1, 1])
+            });
             check(name, &floats(&out));
         });
     }
@@ -474,7 +460,7 @@ exit:
     /// barrier, as the M3 Max sums them, on every device.
     #[test]
     fn every_device_sums_each_threadgroup_through_local_memory_in_opencl_mode() {
-        sums(Label::OpenclLocalLsum, 64, 4, |name, sums| {
+        sums(64, 4, |name, sums| {
             println!("{name}: lsum, each threadgroup's sum {sums:?}");
             assert_eq!(sums, [2016.0, 6112.0, 10208.0, 14304.0], "{name}: lsum");
         });
@@ -486,7 +472,7 @@ exit:
     /// device.
     #[test]
     fn every_device_sums_threadgroups_of_256_through_local_memory_across_waves_in_opencl_mode() {
-        sums(Label::OpenclLocalLsum256, 256, 64, |name, sums| {
+        sums(256, 64, |name, sums| {
             let wrong: Vec<(u32, f32, f32)> = (0..)
                 .zip(sums)
                 .map(|(g, &got)| (g, got, (65_536 * g + 32_640) as f32))
@@ -576,31 +562,28 @@ exit:
     /// `c` as the CPU does, on every device ([`multiplies`]).
     #[test]
     fn every_device_multiplies_matrices_through_two_local_tiles_in_opencl_mode() {
-        multiplies(Label::OpenclLocalTiledMatmul, Tiles::Local, 1);
+        multiplies(Tiles::Local, 1);
     }
 
     /// The same behind `barrier(CLK_LOCAL_MEM_FENCE | CLK_GLOBAL_MEM_FENCE)`.
     #[test]
     fn every_device_multiplies_matrices_through_local_tiles_behind_both_fence_flags() {
-        multiplies(Label::OpenclLocalTiledMatmulBoth, Tiles::Local, 3);
+        multiplies(Tiles::Local, 3);
     }
 
     /// The same with the tiles in the threadgroup's own part of a `__global` buffer, so what
     /// crosses waves goes through device memory, behind `barrier(CLK_GLOBAL_MEM_FENCE)` alone.
     #[test]
     fn every_device_multiplies_matrices_through_global_tiles_behind_the_global_fence_flag() {
-        multiplies(Label::OpenclLocalTiledMatmulGlobal, Tiles::Global, 2);
+        multiplies(Tiles::Global, 2);
     }
 
     /// Our tiled matrix multiply, its tiles where `tiles` says and its `barrier` called with
     /// `flags`, dispatched [`REPEATS`] times over 160 by 3200 threads in threadgroups of 32 by 4,
     /// computes every element of each `c` as the CPU does, on every device of the cfg's kind;
     /// `test` names the run.
-    fn multiplies(test: Label, tiles: Tiles, flags: u32) {
-        let Some(descriptor) = descriptor(&tiled_matmul(tiles, flags), "__entry_tiled_matmul")
-        else {
-            return;
-        };
+    fn multiplies(tiles: Tiles, flags: u32) {
+        let descriptor = descriptor(&tiled_matmul(tiles, flags), "__entry_tiled_matmul");
         let a: Vec<f32> = (0..M)
             .flat_map(|row| (0..K).map(move |k| value(row % PERIOD * K + k)))
             .collect();
@@ -624,7 +607,7 @@ exit:
         let tile = 32 * 32 * 4;
         // The global form's scratch: each threadgroup's two tiles.
         let scratch_len = u64::from(N / 32 * (M / WORK / 4) * 2 * tile);
-        each_device(test, |name, _, device| {
+        each_device(|name, _, device| {
             let state = device
                 .new_compute_pipeline_state(&descriptor, crate::tests::no_constexpr_samplers)
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
@@ -633,48 +616,39 @@ exit:
             let unwritten = vec![0xff; (M * N * 4) as usize];
             let outputs: Vec<(Block, Buffer)> =
                 (0..REPEATS).map(|_| shared(&device, &unwritten)).collect();
-            let queue = device.new_command_queue(4).expect("a queue");
-            let command_buffer = queue.command_buffer().expect("a command buffer");
-            let mut encoder = command_buffer
-                .compute_command_encoder(DispatchType::Serial)
-                .expect("an encoder");
-            encoder.set_compute_pipeline_state(&state).expect("a state");
-            (encoder.set_bytes(&offset_and_dims(2), 0)).expect("the offset");
-            encoder.set_buffer(Some(&a), 0, 3).expect("a");
-            encoder.set_buffer(Some(&b), 0, 4).expect("b");
-            encoder.set_bytes(&N.to_le_bytes(), 6).expect("n");
-            encoder.set_bytes(&K.to_le_bytes(), 7).expect("k");
-            // Held until the work is done.
-            let _scratch = match tiles {
-                Tiles::Local => {
-                    (encoder.set_threadgroup_memory_length(tile, 0)).expect("at");
-                    (encoder.set_threadgroup_memory_length(tile, 1)).expect("bt");
-                    None
+            dispatched(name, &device, &state, |encoder| {
+                encoder.set_bytes(&offset_and_dims(2), 0)?;
+                encoder.set_buffer(Some(&a), 0, 3)?;
+                encoder.set_buffer(Some(&b), 0, 4)?;
+                encoder.set_bytes(&N.to_le_bytes(), 6)?;
+                encoder.set_bytes(&K.to_le_bytes(), 7)?;
+                // Held until the work is done.
+                let _scratch = match tiles {
+                    Tiles::Local => {
+                        (encoder.set_threadgroup_memory_length(tile, 0)).expect("at");
+                        (encoder.set_threadgroup_memory_length(tile, 1)).expect("bt");
+                        None
+                    }
+                    Tiles::Global => {
+                        let block = (device.take_block(MemoryClass::Shared, scratch_len))
+                            .expect("a Shared block");
+                        let buffer = (device.new_buffer(block.id, 0, scratch_len, Some(0)))
+                            .expect("the scratch");
+                        encoder.set_buffer(Some(&buffer), 0, 8).expect("scratch");
+                        Some((block, buffer))
+                    }
+                };
+                for (_, c) in &outputs {
+                    encoder.set_buffer(Some(c), 0, 5)?;
+                    encoder.dispatch_threads([N, M / WORK, 1], [32, 4, 1])?;
                 }
-                Tiles::Global => {
-                    let block = (device.take_block(MemoryClass::Shared, scratch_len))
-                        .expect("a Shared block");
-                    let buffer = (device.new_buffer(block.id, 0, scratch_len, Some(0)))
-                        .expect("the scratch");
-                    encoder.set_buffer(Some(&buffer), 0, 8).expect("scratch");
-                    Some((block, buffer))
-                }
-            };
-            for (_, c) in &outputs {
-                encoder.set_buffer(Some(c), 0, 5).expect("c");
-                encoder
-                    .dispatch_threads([N, M / WORK, 1], [32, 4, 1])
-                    .unwrap_or_else(|error| panic!("{name}: the dispatch: {error}"));
-            }
-            encoder.end_encoding();
-            command_buffer.commit().expect("a commit");
-            finished(name, &command_buffer);
-            assert_eq!(command_buffer.error(), None, "{name}");
+                Ok(())
+            });
             let mut wrong = Vec::new();
             for (repeat, (_, c)) in outputs.iter().enumerate() {
                 let found = differences(&floats(c), &want);
                 println!(
-                    "{test} {name}: repeat {repeat}: {} of {} elements differ, by up to {}, \
+                    "{name}: repeat {repeat}: {} of {} elements differ, by up to {}, \
                      the first (row, column, got, want) {:?}",
                     found.count,
                     M * N,
@@ -687,7 +661,7 @@ exit:
             }
             assert!(
                 wrong.is_empty(),
-                "{test} {name}: elements differ, (repeat, elements, by up to): {wrong:?}"
+                "{name}: elements differ, (repeat, elements, by up to): {wrong:?}"
             );
         });
     }

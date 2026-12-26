@@ -32,7 +32,7 @@ fn u64_buffer(b: &mut ModuleBuilder, index: u32) -> GlobalId {
             layout: Some(layout),
         })
         .expect("block");
-    b.resource(slot(index), StorageClass::StorageBuffer, block)
+    b.resource(buffer_slot(index), StorageClass::StorageBuffer, block)
         .expect("resource")
 }
 
@@ -93,7 +93,7 @@ fn physical_resources() -> Resources {
     Resources {
         buffers: vec![
             Buffer {
-                slot: Some(slot(0)),
+                slot: Some(buffer_slot(0)),
                 address: Some(BASE),
                 bytes: [1u32, 2, 3, 4]
                     .iter()
@@ -101,7 +101,7 @@ fn physical_resources() -> Resources {
                     .collect(),
             },
             Buffer {
-                slot: Some(slot(1)),
+                slot: Some(buffer_slot(1)),
                 address: None,
                 bytes: BASE.to_le_bytes().to_vec(),
             },
@@ -115,7 +115,7 @@ fn physical_resources() -> Resources {
 fn physical_pointers_reach_addressed_buffers() {
     let m = physical_kernel(4, 0);
     let out = run_both(&m, Config::default(), &physical_resources());
-    assert_eq!(words(&out.buffers[0]), vec![11, 12, 13, 14]);
+    assert_eq!(le_words(&out.buffers[0]), vec![11, 12, 13, 14]);
 }
 
 #[test]
@@ -240,20 +240,26 @@ fn explicit_layouts_and_push_constants() {
     let f32_ = b.ty(Type::Float { width: 32 }).expect("f32");
     let u32_ = u32_ty(&mut b);
     let vec2 = b.ty(Type::Vector { elem: f32_, len: 2 }).expect("vec2");
-    let mat2 = b.ty(Type::Matrix { col: vec2, cols: 2 }).expect("mat2");
-    // Block { f32 s; mat2 m; } under std140: m at 16 with MatrixStride 16.
+    let len = b.scalar_const(u32_, 2).expect("length");
+    let pair = b
+        .ty(Type::Array {
+            elem: vec2,
+            len,
+            stride: Some(16),
+        })
+        .expect("vec2 array");
+    // Block { f32 s; vec2 m[2]; } under std430: m at 8, its second element at 24.
     let layout =
-        natural_layout(b.types(), LayoutRule::Std140, true, &[f32_, mat2]).expect("layout");
-    assert_eq!(layout.members[1].offset, 16);
-    assert_eq!(layout.members[1].matrix_stride, Some(16));
+        natural_layout(b.types(), LayoutRule::Std430, true, &[f32_, pair]).expect("layout");
+    assert_eq!(*layout.offsets, [0, 8]);
     let block = b
         .ty(Type::Struct {
-            members: [f32_, mat2].into(),
+            members: [f32_, pair].into(),
             layout: Some(layout),
         })
         .expect("block");
     let ubo = b
-        .resource(slot(1), StorageClass::Uniform, block)
+        .resource(buffer_slot(1), StorageClass::Uniform, block)
         .expect("ubo");
     b.push_member(PushField::DispatchRegion, u32_, 0)
         .expect("push");
@@ -263,12 +269,12 @@ fn explicit_layouts_and_push_constants() {
     let base = f.module().global_value(ubo).expect("ubo");
     let one = c32(&mut f, 1);
     let zero = c32(&mut f, 0);
-    // m[1][0] through the access chain, m[1][1] through a whole-matrix load.
+    // m[1][0] through the access chain, m[1][1] through a load of its element.
     let p = f.access_chain(base, &[one, one, zero]).expect("chain");
     let a = f.load(p, MemAccess::default()).expect("load");
-    let pm = f.access_chain(base, &[one]).expect("chain");
+    let pm = f.access_chain(base, &[one, one]).expect("chain");
     let m = f.load(pm, MemAccess::default()).expect("load");
-    let bb = f.composite_extract(m, &[1, 1]).expect("extract");
+    let bb = f.composite_extract(m, &[1]).expect("extract");
     let pp = f.module().global_value(push).expect("push");
     let pq = f.access_chain(pp, &[zero]).expect("chain");
     let c = f.load(pq, MemAccess::default()).expect("load");
@@ -287,19 +293,19 @@ fn explicit_layouts_and_push_constants() {
     )
     .expect("entry");
     let m = b.finalize().expect("finalize");
-    let mut ubo_bytes = vec![0u8; 48];
-    for (off, v) in [(32usize, 5.5f32), (36, -7.25)] {
+    let mut ubo_bytes = vec![0u8; 40];
+    for (off, v) in [(24usize, 5.5f32), (28, -7.25)] {
         ubo_bytes[off..off + 4].copy_from_slice(&v.to_bits().to_le_bytes());
     }
     let res = Resources {
         buffers: vec![
             Buffer {
-                slot: Some(slot(0)),
+                slot: Some(buffer_slot(0)),
                 address: None,
                 bytes: vec![0; 12],
             },
             Buffer {
-                slot: Some(slot(1)),
+                slot: Some(buffer_slot(1)),
                 address: None,
                 bytes: ubo_bytes,
             },
@@ -309,7 +315,7 @@ fn explicit_layouts_and_push_constants() {
     };
     let out = run_both(&m, Config::default(), &res);
     assert_eq!(
-        words(&out.buffers[0]),
+        le_words(&out.buffers[0]),
         vec![5.5f32.to_bits(), (-7.25f32).to_bits(), 0xdead_beef]
     );
 }
@@ -357,5 +363,5 @@ fn every_invocation_starts_its_private_global_at_the_initializer() {
         &buffers(&[16]),
     );
     let expected: Vec<u32> = (0..8).flat_map(|i| [7, 8 + i]).collect();
-    assert_eq!(words(&out.buffers[0]), expected);
+    assert_eq!(le_words(&out.buffers[0]), expected);
 }

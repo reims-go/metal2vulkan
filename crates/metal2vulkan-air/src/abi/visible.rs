@@ -1,93 +1,86 @@
 //! `!air.visible`: the functions a module exports to the Metal linker.
 //!
-//! Each list entry is `!{ptr @fn, !outputs, !inputs[, !stitching]}`:
+//! Each list entry is `!{ptr @fn, !outputs, !inputs[, !stitching][, !annotation]}`:
 //!
 //! - `!outputs` holds at most one `!{!"air.visible_output", <attr>*}` node, the return value;
 //! - `!inputs` holds one node per LLVM parameter, `!{i32 <param>, !"air.visible_input",
 //!   <attr>*}` or `!{i32 <param>, !"air.visible_padding"}`;
-//! - the attributes are `air.arg_type_name` and `air.arg_name`, each at most once;
+//! - the attributes are `air.arg_type_name`, `air.arg_name` and (inputs only) `air.arg_unused`, the
+//!   mark of a parameter the function does not read (it stays one of its parameters), each at most
+//!   once;
 //! - `!stitching` (a `[[stitchable]]` function) is `!{!"air.stitching_info", <result>,
 //!   <argument>*}`, where the result is `null` (a `void` function) or a stitching type, each
 //!   argument is `!{!"air.stitching_argument", <stitching type>[, !"<name>"]}`, and a stitching
 //!   type is `!{!"air.stitching_type", !<descriptor>, <helper>, <helper>, <helper>, <helper>}`
-//!   with each helper a function or `null`.
+//!   with each helper a function or `null`;
+//! - a module of AIR 2.3 writes a stitching type as `!{!"air.stitching_type", i32 <size>,
+//!   i32 <alignment>, <helper>, <helper>, <helper>}`, and `!stitching` lists its arguments' types
+//!   themselves, without the `air.stitching_argument` node around each, so without a name;
+//! - `!annotation` is `!{!"air.user_annotation", !"<text>"}`, the string of the function's
+//!   `[[user_annotation("...")]]`.
 //!
 //! The recursive MSL type descriptor of a stitching type is only required to be a node: it
 //! describes the value for a stitching graph, which no translation reads (the helper functions
 //! are ordinary functions of the module). Everything else is strict: an unknown key, a missing
 //! operand, or a repeated attribute is an [`AbiError`].
 
+use super::args::key_of;
+use super::core_image::{attrs, INPUT, RESULT_NAMES};
 use super::keys::Key;
-use super::md::{kept_diag, node_ops, saw_str, Ops, Site, Tok};
+use super::md::{saw_str, EntryHead, Ops, Site, Tok};
 use super::{
     Stitching, StitchingArgument, StitchingType, VisibleFunction, VisibleOutput, VisibleParam,
     VisibleParamKind,
 };
 use crate::budget::Meter;
-use crate::error::Error;
-use crate::error::{AbiError, DiagName};
-use crate::ir::{MdId, Module};
+use crate::error::{AbiError, DiagName, Error};
+use crate::ir::{FuncId, MdId, Module};
 
 /// Decode one `!air.visible` entry.
 pub(super) fn function(m: &Module, id: MdId, meter: &mut Meter) -> Result<VisibleFunction, Error> {
-    meter.tick(1)?;
-    let module_site = Site::module();
     let key = Some("air.visible");
-    let mut n = Ops::node(m, id, module_site.clone())?;
-    let func = match n.next(key)? {
-        Tok::Func(f) => f,
-        _ => return Err(module_site.err(AbiError::BadValue, key)),
-    };
-    let name = m
-        .func(func)
-        .and_then(|f| m.symbols().get(f.name))
-        .ok_or_else(|| module_site.err(AbiError::BadValue, key))?;
-    let name = kept_diag(name, meter)?;
-    let site = Site {
-        entry: Some(name.clone()),
-        arg: None,
-    };
-    n.site = site.clone();
-    let outputs_node = n.child(key)?;
-    let inputs_node = n.child(key)?;
-    let stitching = if n.is_done() {
-        None
-    } else {
-        Some(stitching(m, n.child(key)?, &site, meter)?)
-    };
-    n.finish()?;
+    let mut head = EntryHead::read(m, id, (key, key), meter)?;
+    let n = &mut head.rest;
+    let (mut stitched, mut user_annotation) = (None, None);
+    while !n.is_done() {
+        meter.tick(1)?;
+        let id = n.child(key)?;
+        let again = match annotation(m, id, &head.site, meter)? {
+            Some(text) => user_annotation.replace(text).is_some(),
+            None => (stitched.replace(stitching(m, id, &head.site, meter)?)).is_some(),
+        };
+        if again {
+            return Err(head.site.err(AbiError::BadValue, key));
+        }
+    }
+    let site = &head.site;
 
-    let output_ids = node_ops(m, outputs_node).ok_or_else(|| site.err(AbiError::BadValue, key))?;
     let mut outputs = Vec::new();
-    meter.reserve(&mut outputs, output_ids.len())?;
-    for &op in output_ids {
+    meter.reserve_exact(&mut outputs, head.outputs.len())?;
+    for &op in head.outputs {
         meter.tick(1)?;
         let op = op.ok_or_else(|| site.err(AbiError::BadValue, key))?;
         let mut o = Ops::node(m, op, site.clone())?;
-        match role(&mut o)? {
+        match key_of(&mut o)? {
             Key::VisibleOutput => {}
             other => return Err(site.err(AbiError::UnknownKey, Some(other.name()))),
         }
-        let (type_name, arg_name) = attrs(&mut o, meter)?;
-        if arg_name.is_some() {
-            return Err(site.err(AbiError::UnknownKey, Some(Key::ArgName.name())));
-        }
+        let type_name = attrs(&mut o, &[RESULT_NAMES], meter)?.type_name;
         outputs.push(VisibleOutput { type_name });
     }
 
-    let input_ids = node_ops(m, inputs_node).ok_or_else(|| site.err(AbiError::BadValue, key))?;
     let mut params = Vec::new();
-    meter.reserve(&mut params, input_ids.len())?;
-    for &op in input_ids {
-        meter.tick(1)?;
-        let op = op.ok_or_else(|| site.err(AbiError::BadValue, key))?;
-        let mut i = Ops::node(m, op, site.clone())?;
-        let param = i.u32(key)?;
-        i.site.arg = Some(param);
-        let kind = match role(&mut i)? {
+    meter.reserve_exact(&mut params, head.inputs.len())?;
+    for &op in head.inputs {
+        let (param, mut i) = head.input(m, op, key, meter)?;
+        let kind = match key_of(&mut i)? {
             Key::VisibleInput => {
-                let (type_name, name) = attrs(&mut i, meter)?;
-                VisibleParamKind::Input { type_name, name }
+                let a = attrs(&mut i, &[INPUT], meter)?;
+                VisibleParamKind::Input {
+                    type_name: a.type_name,
+                    name: a.name,
+                    unused: a.unused,
+                }
             }
             Key::VisiblePadding => {
                 i.finish()?;
@@ -98,41 +91,35 @@ pub(super) fn function(m: &Module, id: MdId, meter: &mut Meter) -> Result<Visibl
         params.push(VisibleParam { param, kind });
     }
     Ok(VisibleFunction {
-        func,
+        func: head.func,
         params,
         outputs,
-        stitching,
-        name,
+        stitching: stitched,
+        user_annotation,
+        name: head.name,
     })
 }
 
-/// The role key of a visible input or output node; a string the ABI does not define is
-/// `UnknownKey`, naming it.
-fn role(ops: &mut Ops<'_>) -> Result<Key, Error> {
-    let s = ops.string(None)?;
-    Key::parse(s).ok_or_else(|| ops.site.unknown(None, saw_str(s)))
-}
-
-/// `air.arg_type_name` and `air.arg_name`, each at most once, until the node ends.
-fn attrs(
-    ops: &mut Ops<'_>,
+/// The text of node `id` where it is `!{!"air.user_annotation", !"<text>"}`; `None` for any other
+/// node.
+pub(super) fn annotation(
+    m: &Module,
+    id: MdId,
+    site: &Site,
     meter: &mut Meter,
-) -> Result<(Option<DiagName>, Option<DiagName>), Error> {
-    let (mut type_name, mut name) = (None, None);
-    while !ops.is_done() {
-        meter.tick(1)?;
-        let k = role(ops)?;
-        let slot = match k {
-            Key::ArgTypeName => &mut type_name,
-            Key::ArgName => &mut name,
-            other => return Err(ops.site.err(AbiError::UnknownKey, Some(other.name()))),
-        };
-        if slot.is_some() {
-            return Err(ops.site.err(AbiError::BadValue, Some(k.name())));
-        }
-        *slot = Some(ops.diag(Some(k.name()), meter)?);
+) -> Result<Option<DiagName>, Error> {
+    let key = Some("air.user_annotation");
+    let mut n = Ops::node(m, id, site.clone())?;
+    if n.is_done() {
+        return Ok(None);
     }
-    Ok((type_name, name))
+    match n.next(key)? {
+        Tok::Str(b"air.user_annotation") => {}
+        _ => return Ok(None),
+    }
+    let text = n.diag(key, meter)?;
+    n.finish()?;
+    Ok(Some(text))
 }
 
 const STITCHING_INFO: &str = "air.stitching_info";
@@ -150,11 +137,16 @@ fn stitching(m: &Module, id: MdId, site: &Site, meter: &mut Meter) -> Result<Sti
         _ => return Err(site.err(AbiError::BadValue, key)),
     };
     let mut arguments = Vec::new();
-    meter.reserve(&mut arguments, n.len().saturating_sub(2))?;
+    meter.reserve_exact(&mut arguments, n.len().saturating_sub(2))?;
     while !n.is_done() {
         meter.tick(1)?;
         let arg_key = Some(STITCHING_ARGUMENT);
-        let mut a = Ops::node(m, n.child(key)?, site.clone())?;
+        let arg = n.child(key)?;
+        if let Some(ty) = sized_stitching_type(m, arg, site)? {
+            arguments.push(StitchingArgument { ty, name: None });
+            continue;
+        }
+        let mut a = Ops::node(m, arg, site.clone())?;
         tag(&mut a, STITCHING_ARGUMENT)?;
         let ty = stitching_type(m, a.child(arg_key)?, site)?;
         let name = if a.is_done() {
@@ -168,23 +160,53 @@ fn stitching(m: &Module, id: MdId, site: &Site, meter: &mut Meter) -> Result<Sti
     Ok(Stitching { result, arguments })
 }
 
-/// `!{!"air.stitching_type", !<descriptor>, <helper> x 4}`, each helper a function or `null`.
+/// `!{!"air.stitching_type", !<descriptor>, <helper> x 4}`, each helper a function or `null`, or
+/// AIR 2.3's form ([`sized_stitching_type`]).
 fn stitching_type(m: &Module, id: MdId, site: &Site) -> Result<StitchingType, Error> {
+    if let Some(ty) = sized_stitching_type(m, id, site)? {
+        return Ok(ty);
+    }
     let key = Some(STITCHING_TYPE);
     let mut n = Ops::node(m, id, site.clone())?;
     tag(&mut n, STITCHING_TYPE)?;
     // The MSL type descriptor: a node, not decoded (module documentation).
     n.child(key)?;
     let mut helpers = [None; 4];
-    for helper in &mut helpers {
+    read_helpers(&mut n, &mut helpers, site)?;
+    n.finish()?;
+    Ok(StitchingType { helpers })
+}
+
+/// AIR 2.3's stitching type, `!{!"air.stitching_type", i32 <size>, i32 <alignment>, <helper> x 3}`:
+/// the value's size and alignment in place of its descriptor, and one helper fewer. `None` for a
+/// node that is no stitching type or whose first operand is not a number.
+fn sized_stitching_type(m: &Module, id: MdId, site: &Site) -> Result<Option<StitchingType>, Error> {
+    let key = Some(STITCHING_TYPE);
+    let mut n = Ops::node(m, id, site.clone())?;
+    let tagged = matches!(n.next(key)?, Tok::Str(s) if s == STITCHING_TYPE.as_bytes());
+    if !tagged || !matches!(n.peek(), Some(Tok::Int { .. })) {
+        return Ok(None);
+    }
+    n.u32(key)?;
+    n.u32(key)?;
+    let mut helpers = [None; 4];
+    let [three @ .., _] = &mut helpers;
+    read_helpers(&mut n, three, site)?;
+    n.finish()?;
+    Ok(Some(StitchingType { helpers }))
+}
+
+/// The next operands of a stitching type, each a function or `null`, into `helpers`.
+fn read_helpers(n: &mut Ops<'_>, helpers: &mut [Option<FuncId>], site: &Site) -> Result<(), Error> {
+    let key = Some(STITCHING_TYPE);
+    for helper in helpers {
         *helper = match n.next(key)? {
             Tok::Func(f) => Some(f),
             Tok::Null => None,
             _ => return Err(site.err(AbiError::BadValue, key)),
         };
     }
-    n.finish()?;
-    Ok(StitchingType { helpers })
+    Ok(())
 }
 
 /// The node's leading tag string must be `want`; another is `UnknownKey`, naming it.

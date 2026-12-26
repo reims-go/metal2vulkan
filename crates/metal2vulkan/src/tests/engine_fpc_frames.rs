@@ -12,32 +12,24 @@
 //!   recorded beside Metal's.
 //! - Reach: at `k` 1, 2, 3, 4 and 8 every depth Metal answered correctly (its first wrong depth
 //!   measured at each) is answered as the MSL computes it: a lone function's stack holds `k`
-//!   activations, so the deepest correct depth is `k - 1`, Metal's, and a pair's holds at least
-//!   Metal's. Past the stack a call is not made and yields zero, which the expected values model.
-//!
-//! `llvm-as` assembles the fixture; a missing tool skips visibly.
+//!   activations, so the deepest correct depth is `k - 1`, Metal's, and a pair's stacks, one for
+//!   each function, hold at least Metal's. Past its stack a call is not made and yields zero, which
+//!   the expected values model.
 
-use super::engine_recursion::{buffer, compile_linked, depth, slot};
-use crate::device::VkLimit;
-use crate::error::{Capability, Error, Feature, Limit, Unsupported};
+use super::engine_recursion::{buffer, compile_linked, depth};
+use crate::error::{Error, Limit};
 use crate::library::FunctionConstantValues;
 use crate::pipeline::compile::LinkedSource;
+use crate::pipeline::facts::RuntimeFact;
 use crate::pipeline::testing::{
-    engine_dir, llvm_assemble, profile, typed_module_linked_with, AssembleError,
+    buffer_slot, engine_dir, link_and_validate, llvm_assemble, profile, typed_module_linked_with,
 };
 use crate::spirv::interp::{run, Config, Resources};
 use crate::spirv::ir::TypedModule;
 
 /// The fixture assembled.
-fn fixture() -> Option<Vec<u8>> {
-    match llvm_assemble(&engine_dir().join("fpc_frames.ll")) {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected fpc_frames: {why}"),
-    }
+fn fixture() -> Vec<u8> {
+    llvm_assemble(&engine_dir().join("fpc_frames.ll"))
 }
 
 const PAIR: &[&str] = &["fr_pa", "fr_pb"];
@@ -81,9 +73,7 @@ const BOUNDS: [(&str, &[&str], u32, u32); 14] = [
 /// its own; eight of the bounds are Metal's ([`BOUNDS`]).
 #[test]
 fn fpc_frames_compile_to_their_bounds_and_are_refused_past_them() {
-    let Some(bitcode) = fixture() else {
-        return;
-    };
+    let bitcode = fixture();
     let p = profile("moltenvk-m3").expect("profile");
     let refused = Err(Error::LimitExceeded(Limit::CallStackBytes));
     for (entry, linked, ours, metal) in BOUNDS {
@@ -94,28 +84,33 @@ fn fpc_frames_compile_to_their_bounds_and_are_refused_past_them() {
     }
 }
 
-/// A pair's stack holds its frames uniformly, each sized for either member, as many as `k L` bytes
-/// hold of the smaller: `frames_t`'s two stacks (one for each function the kernel may call) at `k`
-/// 4, 72 frames of 268 bytes each, pass the 16 KiB a thread every device holds and are refused
-/// `Unsupported{Recursion}`, where Metal runs them; at `k` 1 they fit.
+/// Each function of a pair has a stack of its own frames: `frames_t`'s word and 64-word array, two
+/// machines of them (one for each function the kernel may call), fit the 16 KiB a thread every device
+/// holds up to `k` 12. One deeper keeps them in the runtime's memory, and so does every depth Metal
+/// accepts, 255 KiB of its own frames at the deepest.
 #[test]
-fn a_pair_s_uniform_frames_pass_16_kib_at_depth_4() {
-    let Some(bitcode) = fixture() else {
-        return;
-    };
+fn a_pair_s_own_frames_pass_16_kib_into_the_runtime_s_memory() {
+    let bitcode = fixture();
     let p = profile("nvidia-rtx5080-laptop").expect("profile");
-    let refused = Err(Error::Unsupported(Unsupported::needs_any_of(
-        Feature::Recursion,
-        vec![vec![Capability::Limit {
-            limit: VkLimit::FunctionStorageBytesPerThread,
-            required: 2 * 72 * 268,
-            available: 16 * 1024,
-        }]],
-    )));
-    let r = compile_linked(&bitcode, "frames_t", T, 4, &p).map(|_| ());
-    assert_eq!(r, refused);
-    let r = compile_linked(&bitcode, "frames_t", T, 1, &p).map(|_| ());
-    assert_eq!(r, Ok(()));
+    // The two machines' stacks at depth `k`: `ceil(k 544 / 32)` words' frames and `k` arrays'
+    // twice over.
+    let arena = |k: u32| {
+        let a = compile_linked(&bitcode, "frames_t", T, k, &p)
+            .unwrap_or_else(|e| panic!("frames_t at {k}: {e}"));
+        link_and_validate(&a, &p).unwrap_or_else(|e| panic!("frames_t at {k}: L3: {e}"));
+        let slot = a.facts.iter().find_map(|f| match f {
+            RuntimeFact::PrivateArena { slot_bytes } => Some(*slot_bytes),
+            _ => None,
+        });
+        (a.interface.private_bytes, slot)
+    };
+    let (held, slot) = arena(12);
+    assert!((1..=16 * 1024).contains(&held) && slot.is_none(), "{held}");
+    for (k, least) in [(13, 16 * 1024), (64, 64 * 1024), (908, 908 * 1024)] {
+        let (held, slot) = arena(k);
+        assert_eq!(held, 0, "frames_t at {k}");
+        assert!(slot.is_some_and(|s| s > least), "frames_t at {k}: {slot:?}");
+    }
 }
 
 /// A function of the fixture, as its MSL computes it.
@@ -153,12 +148,20 @@ fn weighted(n: u32, words: u32, inner: u32) -> u32 {
     })
 }
 
-/// A call of `f(n)` with `frames` activations left on the stack: the first is its own, and with
-/// none left the call is not made and yields zero.
-fn call(f: Fr, n: u32, frames: u32) -> u32 {
-    let Some(left) = frames.checked_sub(1) else {
+/// The stack of function `f`: the second of a pair's is that of its larger frame.
+fn stack_of(f: Fr) -> usize {
+    usize::from(matches!(f, Fr::Pb(_) | Fr::Qb | Fr::Big))
+}
+
+/// A call of `f(n)` with `frames` activations left on each stack: the first is its own, and with
+/// none left on its stack the call is not made and yields zero.
+fn call(f: Fr, n: u32, frames: [u32; 2]) -> u32 {
+    let mut left = frames;
+    let own = &mut left[stack_of(f)];
+    let Some(fewer) = own.checked_sub(1) else {
         return 0;
     };
+    *own = fewer;
     let inner = |g: Fr| if n == 0 { 0 } else { call(g, n - 1, left) };
     match f {
         Fr::Live(count) => {
@@ -219,8 +222,7 @@ fn call(f: Fr, n: u32, frames: u32) -> u32 {
 
 /// A kernel's call in one mode: the kernel, the functions its pipeline links, the mode, the
 /// function it calls, Metal's deepest correct depth at `k` (at `k` 1, 2, 3, 4, 8 and
-/// 16), and the linked frames `L` and smallest member frame `s` of the lowering's stack (a lone
-/// function's ratio is 1).
+/// 16), and the reserved frames of its functions, the smaller first (a lone function's twice).
 type Reach = (
     &'static str,
     &'static [&'static str],
@@ -236,14 +238,21 @@ fn reaches() -> [Reach; 17] {
     let twice: fn(u32) -> u32 = |k| 2 * k - 1;
     let four: fn(u32) -> u32 = |k| 4 * k - 1;
     [
-        ("frames_live8", &["fr_live8"], 0, Fr::Live(8), lone, (1, 1)),
+        (
+            "frames_live8",
+            &["fr_live8"],
+            0,
+            Fr::Live(8),
+            lone,
+            (16, 16),
+        ),
         (
             "frames_live32",
             &["fr_live32"],
             0,
             Fr::Live(32),
             lone,
-            (1, 1),
+            (16, 16),
         ),
         (
             "frames_nest44",
@@ -251,7 +260,7 @@ fn reaches() -> [Reach; 17] {
             0,
             Fr::Nest(4),
             lone,
-            (1, 1),
+            (16, 16),
         ),
         (
             "frames_nest88",
@@ -259,29 +268,41 @@ fn reaches() -> [Reach; 17] {
             0,
             Fr::Nest(8),
             lone,
-            (1, 1),
+            (16, 16),
         ),
-        ("frames_nestv", &["fr_nestv"], 0, Fr::NestV, lone, (1, 1)),
-        ("frames_w8", &["fr_w8"], 0, Fr::W(8), lone, (1, 1)),
-        ("frames_w16", &["fr_w16"], 0, Fr::W(16), lone, (1, 1)),
-        ("frames_w32", &["fr_w32"], 0, Fr::W(32), lone, (1, 1)),
-        ("frames_w64", &["fr_w64"], 0, Fr::W(64), lone, (1, 1)),
-        ("frames_pair", PAIR, 0, Fr::Pa(0), twice, (96, 16)),
-        ("frames_pair", PAIR, 1, Fr::Pb(1), twice, (96, 16)),
-        ("frames_pair", PAIR, 2, Fr::Pa(2), twice, (96, 16)),
-        ("frames_quad", QUAD, 0, Fr::Qa, four, (352, 80)),
-        ("frames_s", S, 0, Fr::Small, four, (288, 16)),
-        ("frames_t", T, 0, Fr::Small, |k| 2 * k, (288, 16)),
-        ("frames_t", T, 1, Fr::Big, twice, (288, 16)),
-        ("frames_u", U, 0, Fr::Big, twice, (288, 16)),
+        ("frames_nestv", &["fr_nestv"], 0, Fr::NestV, lone, (16, 16)),
+        ("frames_w8", &["fr_w8"], 0, Fr::W(8), lone, (16, 16)),
+        ("frames_w16", &["fr_w16"], 0, Fr::W(16), lone, (16, 16)),
+        ("frames_w32", &["fr_w32"], 0, Fr::W(32), lone, (16, 16)),
+        ("frames_w64", &["fr_w64"], 0, Fr::W(64), lone, (16, 16)),
+        ("frames_pair", PAIR, 0, Fr::Pa(0), twice, (16, 80)),
+        ("frames_pair", PAIR, 1, Fr::Pb(1), twice, (16, 80)),
+        ("frames_pair", PAIR, 2, Fr::Pa(2), twice, (16, 80)),
+        ("frames_quad", QUAD, 0, Fr::Qa, four, (80, 272)),
+        ("frames_s", S, 0, Fr::Small, four, (16, 272)),
+        ("frames_t", T, 0, Fr::Small, |k| 2 * k, (16, 272)),
+        ("frames_t", T, 1, Fr::Big, twice, (16, 272)),
+        ("frames_u", U, 0, Fr::Big, twice, (16, 272)),
     ]
 }
 
-/// The activations the lowering's stack holds at `k`: `k L` bytes of frames of `s`, and at least
-/// `k`.
-fn activations(k: u32, (l, s): (u64, u64)) -> u32 {
-    let a = (u64::from(k) * l).div_ceil(s).max(u64::from(k));
-    u32::try_from(a).expect("activations")
+/// The activations the lowering's stacks hold at `k`: of a lone function `k`; of a pair, whose frames
+/// are `s` and `b` bytes, as many of each as `k` times both hold of the smaller, but of a function no
+/// more than `k` times two of the larger hold of its own.
+fn activations(k: u32, (s, b): (u64, u64)) -> [u32; 2] {
+    let k = u64::from(k);
+    if s == b {
+        return [k as u32; 2];
+    }
+    let every = (k * (s + b)).div_ceil(s);
+    [s, b].map(|own| (k * 2 * b).div_ceil(own).min(every) as u32)
+}
+
+/// The deepest depth at which `f`'s calls all find room on stacks of `frames` activations.
+fn deepest(f: Fr, frames: [u32; 2]) -> u32 {
+    (0..)
+        .find(|&d| call(f, d + 1, frames) != call(f, d + 1, [u32::MAX; 2]))
+        .expect("a depth past the stacks")
 }
 
 /// The typed module of `entry` at depth `k` with `linked` linked, on `moltenvk-m3` with a thread's
@@ -289,7 +310,7 @@ fn activations(k: u32, (l, s): (u64, u64)) -> u32 {
 /// deep stacks compile for the interpreter.
 fn typed(bitcode: &[u8], entry: &str, linked: &[&str], k: u32) -> TypedModule {
     let mut p = profile("moltenvk-m3").expect("profile");
-    p.edit(|f| f.function_storage = crate::device::profile::FunctionStorage::Assumed(192 * 1024));
+    p.edit(|f| f.function_storage = 192 * 1024);
     let none = FunctionConstantValues::defaults();
     let sources: Vec<LinkedSource<'_>> = linked
         .iter()
@@ -306,12 +327,12 @@ fn dispatch(m: &TypedModule, depths: &[u32], mode: u32) -> Vec<u32> {
     let n = depths.len();
     let res = Resources {
         buffers: vec![
-            buffer(slot(0), vec![0; n * 4]),
+            buffer(buffer_slot(0), vec![0; n * 4]),
             buffer(
-                slot(2),
+                buffer_slot(2),
                 depths.iter().flat_map(|d| d.to_le_bytes()).collect(),
             ),
-            buffer(slot(3), mode.to_le_bytes().to_vec()),
+            buffer(buffer_slot(3), mode.to_le_bytes().to_vec()),
         ],
         push: vec![0; 128],
         spec: Default::default(),
@@ -335,13 +356,13 @@ fn dispatch(m: &TypedModule, depths: &[u32], mode: u32) -> Vec<u32> {
 /// lowering's own stack each answer is the modelled one, a call past it yielding zero.
 #[test]
 fn fpc_frames_reach_every_depth_metal_answers() {
-    let Some(bitcode) = fixture() else {
-        return;
-    };
+    let bitcode = fixture();
     for (entry, linked, mode, root, metal, frames) in reaches() {
         for k in [1, 2, 3, 4, 8] {
-            let held = activations(k, frames);
+            let frames = activations(k, frames);
+            let held = deepest(root, frames);
             let reach = metal(k);
+            assert!(held >= reach, "{entry} mode {mode} at depth {k}: {held}");
             let mut ds: Vec<u32> = (0..4)
                 .chain(reach.saturating_sub(1)..=reach + 1)
                 .chain(held.saturating_sub(1)..=held + 1)
@@ -350,12 +371,12 @@ fn fpc_frames_reach_every_depth_metal_answers() {
             ds.dedup();
             let m = typed(&bitcode, entry, linked, k);
             let got = dispatch(&m, &ds, mode);
-            let want: Vec<u32> = ds.iter().map(|&d| call(root, d, held)).collect();
+            let want: Vec<u32> = ds.iter().map(|&d| call(root, d, frames)).collect();
             let at = format!("{entry} mode {mode} at depth {k}: {ds:?}");
             assert_eq!(got, want, "{at}");
             for (&d, &g) in ds.iter().zip(&got) {
                 if d <= reach {
-                    assert_eq!(g, call(root, d, u32::MAX), "{at}: depth {d}");
+                    assert_eq!(g, call(root, d, [u32::MAX; 2]), "{at}: depth {d}");
                 }
             }
         }

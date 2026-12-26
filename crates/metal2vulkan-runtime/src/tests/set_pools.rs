@@ -18,15 +18,14 @@
 //!   between iterations 100 and 200, and none is left once the device drops.
 //!
 //! Each command buffer's outputs are checked. A device that keeps its kernels' buffers at their
-//! addresses writes no set and holds no pool. `llvm-as` assembles the fixture; without it the
-//! tests skip visibly.
+//! addresses writes no set and holds no pool.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
     use crate::bound::{FREE_POOLS, POOL_SETS, RUN_SETS};
+    use crate::tests::command::on_device::ran;
     use crate::tests::command::on_device::{each_device, within, Arena};
-    use crate::tests::draw::on_device::{examples, run};
-    use crate::tests::labels::Label;
+    use crate::tests::draw::on_device::examples;
     use crate::tests::real_size::on_device::kernel;
     use crate::{Buffer, CommandBuffer, CommandQueue, ComputePipelineState, Device, DispatchType};
     use std::sync::Barrier;
@@ -107,6 +106,8 @@ mod on_device {
                     .unwrap_or_else(|error| panic!("{name}: dispatch {k}: {error}"));
             }
             encoder.end_encoding();
+            // The sets it wrote are among the device's metrics from here on.
+            command_buffer.metrics_for_test();
             command_buffer
         }
 
@@ -125,17 +126,15 @@ mod on_device {
         }
     }
 
-    fn state(name: &str, device: &Device) -> Option<ComputePipelineState> {
-        let library = examples()?;
-        Some(kernel(name, device, &library, "scale_and_offset"))
+    fn state(name: &str, device: &Device) -> ComputePipelineState {
+        let library = examples();
+        kernel(name, device, &library, "scale_and_offset")
     }
 
     #[test]
     fn every_device_shares_its_set_pools_and_keeps_at_most_seventeen() {
-        each_device(Label::SetPools, |name, _, device| {
-            let Some(state) = state(name, &device) else {
-                return;
-            };
+        each_device(|name, _, device| {
+            let state = state(name, &device);
             let bound = device.translator().profile().binds_kernel_buffers();
             let counters = device.counters();
             let pools = || counters.gauges().buffer_set_pools;
@@ -171,7 +170,7 @@ mod on_device {
                 },
                 "{name}: {past} dispatches in one command buffer: sets written and pools"
             );
-            run(name, &command_buffer);
+            ran(name, &command_buffer);
             drop(command_buffer);
             let kept = if bound { FREE_POOLS as u64 + 1 } else { 0 };
             within("the pools' return", || pools() == kept);
@@ -184,7 +183,7 @@ mod on_device {
                 kept,
                 "{name}: {again} dispatches from the kept pools"
             );
-            run(name, &command_buffer);
+            ran(name, &command_buffer);
             drop(command_buffer);
             within("the pools' second return", || pools() == kept);
             work.check(&format!("{name}: {again} dispatches"), again);
@@ -199,10 +198,8 @@ mod on_device {
 
     #[test]
     fn every_device_takes_sets_from_two_threads_at_once() {
-        each_device(Label::SetPoolsThreads, |name, _, device| {
-            let Some(state) = state(name, &device) else {
-                return;
-            };
+        each_device(|name, _, device| {
+            let state = state(name, &device);
             let bound = device.translator().profile().binds_kernel_buffers();
             let counters = device.counters();
             let mut arena = Arena::new(&device);
@@ -246,7 +243,7 @@ mod on_device {
                 false => assert_eq!((sets, pools), (0, 0), "{name}: sets and pools"),
             }
             for (at, command_buffer) in command_buffers.iter().enumerate() {
-                run(&format!("{name}: thread {at}"), command_buffer);
+                ran(&format!("{name}: thread {at}"), command_buffer);
             }
             for (at, work) in works.iter().enumerate() {
                 work.check(&format!("{name}: thread {at}"), DISPATCHES);
@@ -264,10 +261,8 @@ mod on_device {
     /// pools alive read the same after iterations 100 and 200, and none once the device is gone.
     #[test]
     fn every_device_s_set_pools_hold_flat_across_an_encode_and_retire_loop() {
-        each_device(Label::SetPoolsLoop, |name, _, device| {
-            let Some(state) = state(name, &device) else {
-                return;
-            };
+        each_device(|name, _, device| {
+            let state = state(name, &device);
             let bound = device.translator().profile().binds_kernel_buffers();
             let counters = device.counters();
             let pools = || counters.gauges().buffer_set_pools;
@@ -278,7 +273,7 @@ mod on_device {
             let mut read = Vec::new();
             for iteration in 1..=200 {
                 let command_buffer = work.encode(name, &queue, &state, dispatches);
-                run(name, &command_buffer);
+                ran(name, &command_buffer);
                 drop(command_buffer);
                 within("the command buffer's retirement", || {
                     counters.gauges().command_buffers == 0

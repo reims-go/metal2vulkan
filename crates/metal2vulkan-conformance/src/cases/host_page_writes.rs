@@ -88,13 +88,12 @@
 //! same later-command-buffer and CPU answers, so our run still has to drop the write to match
 //! either one.
 //!
-//! **These four recordings in fact came out deterministic**, one outcome over eight runs each, with
-//! the same-command-buffer site holding the written bytes: the suite's own program differs from the
-//! probe's in enough ways (it copies four kilobytes where the probe copies sixty-four, and it makes
-//! its library and pipeline first) that the cold reading did not reproduce here. That is the reason
-//! to leave `RUNS` at eight rather than to drop it to one: the answer is known to move, so a
-//! recording of one run would hold every later run to whichever side of it that run happened to
-//! see.
+//! **The four committed recordings hold one outcome each**, eight runs with the written bytes at
+//! the same-command-buffer site. `host-page-writes-visibility-read-only` recorded as the only case
+//! of its process holds more than one, and that is no change of Metal's answer: the first run reads
+//! the pages back without the write, as above. That is the reason to leave `RUNS` at eight rather
+//! than to drop it to one: a recording of one run would hold every later run to whichever side of
+//! it that run happened to see.
 //!
 //! # The window is wider than the write, because the bytes that did not move are the answer
 //!
@@ -118,9 +117,7 @@
 //! dispatch of 64 threads, no loop, two command buffers over 16 KiB of memory committed and waited
 //! for. The shapes that do fault are measured in the probe and are deliberately absent.
 
-use crate::case::{
-    call, drawn_or_refused, made, Abort, Case, Failure, Handle, Input, MetalSource, Side,
-};
+use crate::case::{call, drawn_or_refused, made, Abort, Case, Handle, Input, MetalSource, Side};
 use crate::fixture::{Fixture, METAL_TEXT, RUNTIME_TEXT};
 use crate::host_pages::{HostBufferSpec, PAGE_MULTIPLE};
 use crate::recording::ShaderRef;
@@ -426,6 +423,10 @@ impl Case for HostPageWrite {
         MetalSource::Run
     }
 
+    fn answers_vary(&self) -> bool {
+        true
+    }
+
     fn record_runs(&self) -> u32 {
         // The same-command-buffer read of a dropped write is not stable (the module docs), so the
         // recording holds the set of transcripts Metal produced rather than whichever one a single
@@ -436,16 +437,7 @@ impl Case for HostPageWrite {
     fn shaders(&self) -> Result<Vec<ShaderRef>, String> {
         let fixture = Fixture::new(self.row.shape.fixture());
         let entry = self.row.shape.entry();
-        [RUNTIME_TEXT, METAL_TEXT]
-            .into_iter()
-            .map(|extension| {
-                Ok(ShaderRef {
-                    fixture: format!("{}{extension}", fixture.name),
-                    entry: entry.clone(),
-                    source_sha256: crate::sha256_hex(fixture.text(extension)?.as_bytes()),
-                })
-            })
-            .collect()
+        fixture.shaders(&[&entry])
     }
 
     fn inputs(&self) -> Result<Vec<Input>, String> {
@@ -493,13 +485,7 @@ impl Case for HostPageWrite {
 
     fn run(&self, side: &mut dyn Side, sites: &mut Sites) -> Result<(), Abort> {
         let memory = made(sites, "host-buffer", side.host_buffer(&self.row.memory()))?;
-        let loaded = Fixture::new(self.row.shape.fixture())
-            .loaded()
-            .map_err(|why| Abort {
-                at: "library".to_owned(),
-                failure: Failure::named("FixtureNotRead", why),
-            })?;
-        let library = made(sites, "library", side.library(&loaded.source()))?;
+        let library = Fixture::new(self.row.shape.fixture()).library(side, sites, "library")?;
 
         // The destinations the GPU copies the memory into. Ordinary device memory, pre-filled with
         // a third byte, so a copy that moved nothing reads as itself.

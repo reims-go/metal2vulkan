@@ -2,19 +2,20 @@
 //! draws each vertex at the stride the encoder bound its buffer with
 //! (`setVertexBuffer:offset:attributeStride:atIndex:` and its forms), through fixed-function vertex
 //! input and through the shader's fetch of a state made for indirect command buffers, as an Apple
-//! M3 Max draws it (the conformance crate's `vertex-stride-*` recordings).
+//! M3 Max draws it (the conformance crate's `vertex-stride-*` recordings). At a stride vertex input
+//! does not fetch at, a draw goes through the content's pulled twin.
 //! A static layout outside the device's offset, stride or alignment limits reads the same
-//! attribute in the shader, even for direct draws.
+//! attribute in the shader, even for direct draws. So does an integer input read as a float
+//! when its scaled format is unavailable, and one of a 32-bit format, which has none.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
     use crate::tests::command::on_device::each_device;
-    use crate::tests::draw::on_device::{library, pass, run, state, target, Buffers};
-    use crate::tests::labels::Label;
+    use crate::tests::command::on_device::ran;
+    use crate::tests::draw::on_device::{first_words, library, pass, state, target, Buffers};
     use crate::{
-        Buffer, ColorAttachmentDescriptor, CullMode, Device, Error, FunctionDescriptor,
-        PixelFormat, PrimitiveType, RenderCommandEncoder, RenderPipelineDescriptor, StageSource,
-        TextureUsage,
+        ColorAttachmentDescriptor, CullMode, Device, Error, FunctionDescriptor, PixelFormat,
+        PrimitiveType, RenderCommandEncoder, RenderPipelineDescriptor, StageSource, TextureUsage,
     };
     use metal2vulkan::metal::VertexFormat;
     use metal2vulkan::pipeline::{
@@ -86,26 +87,129 @@ mod on_device {
         e.set_cull_mode(CullMode::None);
         body(&mut e);
         e.end_encoding();
-        run(name, &command_buffer);
+        ran(name, &command_buffer);
         state.inner.compiled.draws.bindings.is_empty()
     }
 
-    /// The words of Shared `buffer`, `words` of them, once the work that wrote them finished.
-    fn words(buffer: &Buffer, words: usize) -> Vec<u32> {
-        let contents = buffer.contents().expect("a Shared buffer");
-        // SAFETY: the buffer holds `words` words, which the finished draws wrote and whose writes
-        // reach the host.
-        unsafe { std::slice::from_raw_parts(contents.as_ptr().cast::<u32>(), words) }.to_vec()
+    /// Two vertices of `bytes`, 8 bytes each, read in `format` by the fixture's `float4` and `half4`
+    /// attributes hold `want`, and the shader fetched them.
+    fn reads_as_floats(
+        name: &str,
+        device: &Device,
+        library: &crate::Library,
+        format: VertexFormat,
+        bytes: [u8; 16],
+        want: [f32; 8],
+    ) {
+        let mut buffers = Buffers::new(device);
+        let attributes = buffers.of(device, &bytes);
+        for entry in ["int_attribute_to_float4", "int_attribute_to_half4"] {
+            // 2049 is halfway between two half values. The half entry's conversion to
+            // 16 bit is the device's own answer (rule 1): rounding to even gives 2048,
+            // and a compiler that folds the float -> half -> float round trip returns
+            // the fetched 2049 (the conformance ledger's int_attribute_to_half4 rows).
+            // That one element takes either value; every other element is exact. This
+            // narrows to 2048 alone when the module's half conversion is made exact
+            // against such a fold.
+            let halfway = format == VertexFormat::Short3 && entry == "int_attribute_to_half4";
+            let label = format!("{name}, {format:?}, {entry}");
+            let mut d = descriptor(library, entry, false);
+            let v = d.vertex_descriptor.as_mut().expect("a descriptor");
+            v.attributes.get_mut(&0).expect("attribute").format = format;
+            v.layouts.get_mut(&ATTRIBUTES).expect("layout").stride = Some(8);
+            let out = buffers.of(device, &[0xee; 32]);
+            let pulled = drawn(&label, device, &d, |e| {
+                ok(&label, e.set_vertex_buffer(Some(&out), 0, 0));
+                ok(
+                    &label,
+                    e.set_vertex_buffer(Some(&attributes), 0, ATTRIBUTES),
+                );
+                ok(&label, e.draw_primitives(PrimitiveType::Point, 0, 2, 1, 0));
+            });
+            assert!(pulled, "{label}");
+            let got = first_words(&out, 8);
+            let mut want = want.map(f32::to_bits);
+            if halfway {
+                let read = f32::from_bits(got[6]);
+                assert!(
+                    read == 2048.0 || read == 2049.0,
+                    "{label}: the halfway element reads {read}, not 2048 or 2049"
+                );
+                want[6] = got[6];
+            }
+            assert_eq!(got, want, "{label}");
+        }
+    }
+
+    /// Even with an aligned layout, a device missing the scaled vertex formats must fetch the
+    /// integer components in the shader. The unused bytes differ from the missing lanes' 0 and 1.
+    #[test]
+    fn missing_scaled_formats_pull_integer_attributes_as_floats() {
+        use crate::tests::command::on_device::each_device_with;
+        use crate::DeviceOptions;
+        use metal2vulkan::vk::Format;
+        let library = library(&engine_dir().join("dsx_int_attributes.ll"));
+        let options = || DeviceOptions {
+            described: Some(|mut d| {
+                d.formats.formats.remove(&Format::R8G8_USCALED);
+                d.formats.formats.remove(&Format::R16G16B16_SSCALED);
+                d
+            }),
+            ..DeviceOptions::default()
+        };
+        each_device_with(options, |name, _, device| {
+            for (format, bytes, want) in [
+                (
+                    VertexFormat::UChar2,
+                    [255, 128, 3, 4, 5, 6, 7, 8, 3, 254, 9, 10, 11, 12, 13, 14],
+                    [255.0, 128.0, 0.0, 1.0, 3.0, 254.0, 0.0, 1.0],
+                ),
+                (
+                    VertexFormat::Short3,
+                    [0, 128, 0, 4, 253, 255, 7, 8, 31, 0, 1, 254, 1, 8, 13, 14],
+                    [-32768.0, 1024.0, -3.0, 1.0, 31.0, -511.0, 2049.0, 1.0],
+                ),
+            ] {
+                reads_as_floats(name, &device, &library, format, bytes, want);
+            }
+        });
+    }
+
+    /// No Vulkan vertex format hands a float attribute a 32-bit integer's value, so on every device
+    /// the shader fetches and converts it: each component's integer value, the missing ones 0, 0
+    /// and 1.
+    #[test]
+    fn wide_integer_formats_read_as_floats() {
+        let library = library(&engine_dir().join("dsx_int_attributes.ll"));
+        each_device(|name, _, device| {
+            for (format, words, want) in [
+                (
+                    VertexFormat::UInt,
+                    [2047, 9, 31, 9],
+                    [2047.0, 0.0, 0.0, 1.0, 31.0, 0.0, 0.0, 1.0],
+                ),
+                (
+                    VertexFormat::Int2,
+                    [-2048, 1024, -3, 65504],
+                    [-2048.0, 1024.0, 0.0, 1.0, -3.0, 65504.0, 0.0, 1.0],
+                ),
+            ] {
+                let mut bytes = [0; 16];
+                let (chunks, _) = bytes.as_chunks_mut::<4>();
+                for (to, word) in chunks.iter_mut().zip::<[i32; 4]>(words) {
+                    *to = word.to_le_bytes();
+                }
+                reads_as_floats(name, &device, &library, format, bytes, want);
+            }
+        });
     }
 
     /// Give each vertex a distinct word, with padding around it. The draw has no indirect
     /// commands. The device must pull the attribute for each layout its binding cannot fetch.
     #[test]
     fn static_attributes_outside_fixed_function_are_read_in_the_shader() {
-        let Some(library) = library(&engine_dir().join("icb_render_stride_template.ll")) else {
-            return;
-        };
-        each_device(Label::VertexStaticStrides, |name, _, device| {
+        let library = library(&engine_dir().join("icb_render_stride_template.ll"));
+        each_device(|name, _, device| {
             let limit = device.core().limits.max_vertex_stride;
             for (offset, stride) in [(0, 4096), (1, 8), (0, 7)] {
                 let label = format!("{name}, offset {offset}, stride {stride}, limit {limit}");
@@ -135,7 +239,7 @@ mod on_device {
                         e.draw_primitives(PrimitiveType::Point, 0, VERTICES, 1, 0),
                     );
                 });
-                assert_eq!(words(&out, want.len()), want, "{label}");
+                assert_eq!(first_words(&out, want.len()), want, "{label}");
                 if stride > limit || offset % 4 != 0 || stride % 4 != 0 {
                     assert!(pulled, "{label}");
                 }
@@ -150,11 +254,9 @@ mod on_device {
     #[test]
     fn a_pulled_static_stride_does_not_wrap_into_a_small_binding() {
         use metal2vulkan::metal::VertexStepFunction::{PerInstance, PerVertex};
-        let Some(library) = library(&engine_dir().join("vertex_fetch_reach.ll")) else {
-            return;
-        };
+        let library = library(&engine_dir().join("vertex_fetch_reach.ll"));
         const FIRST: u32 = 715_827_883;
-        each_device(Label::VertexStaticReach, |name, _, device| {
+        each_device(|name, _, device| {
             for step in [PerVertex, PerInstance] {
                 let mut d = descriptor(&library, "vertex_fetch_reach", false);
                 let v = d.vertex_descriptor.as_mut().expect("a descriptor");
@@ -175,7 +277,7 @@ mod on_device {
                     ok(name, draw);
                 });
                 assert!(pulled, "{name}, {step:?}");
-                let got = words(&out, SEGMENT as usize / 4);
+                let got = first_words(&out, SEGMENT as usize / 4);
                 for id in FIRST..FIRST + VERTICES {
                     let slot = (id & 3) as usize * 2;
                     assert_eq!(&got[slot..slot + 2], &[0, id], "{name}, {step:?}");
@@ -192,9 +294,7 @@ mod on_device {
     /// vertex input and through a state made for indirect command buffers alike.
     #[test]
     fn every_device_draws_each_vertex_at_the_stride_its_bind_set() {
-        let Some(library) = library(&engine_dir().join("icb_render_stride_template.ll")) else {
-            return;
-        };
+        let library = library(&engine_dir().join("icb_render_stride_template.ll"));
         // Each draw: its bind offset and stride.
         const DRAWS: [(u64, u64); 5] = [(0, 4), (0, 8), (4, 12), (0, 8), (0, 0)];
         let mut want = Vec::new();
@@ -205,7 +305,7 @@ mod on_device {
             }
             assert_eq!(want.len() as u64, (at as u64 + 1) * SEGMENT / 4);
         }
-        each_device(Label::VertexStrides, |name, _, device| {
+        each_device(|name, _, device| {
             for pulled in [false, true] {
                 let label = format!("{name}, pulled {pulled}");
                 let mut buffers = Buffers::new(&device);
@@ -242,10 +342,138 @@ mod on_device {
                     draw(e, 4);
                 });
                 assert_eq!(in_shader, pulled, "{label}");
-                let got = words(&out, want.len());
+                let got = first_words(&out, want.len());
                 assert_eq!(got, want, "{label}: each vertex's element and id");
             }
             println!("{name}: each vertex at its bind's stride, fixed-function and pulled");
+        });
+    }
+
+    /// Strides Vulkan's vertex input fetches at none of: 1, 2 and 6, off the attribute's four
+    /// bytes, 3 at a bind offset of 4, and `MTLAttributeStrideStatic`, past every device's limit.
+    /// Each vertex reads the four bytes its stride reaches, zeros past the buffer, as an Apple M3
+    /// Max does (`vertex-stride-buffers-misaligned`, `vertex-stride-buffers-static`), and draws at
+    /// 8 before, between and after them read theirs. One content that fetches in the shader
+    /// serves them all.
+    #[test]
+    fn every_device_draws_at_strides_vertex_input_does_not_fetch_at() {
+        let library = library(&engine_dir().join("icb_render_stride_template.ll"));
+        const DRAWS: [(u64, u64); 8] = [
+            (0, 8),
+            (0, 1),
+            (0, 2),
+            (0, 8),
+            (4, 3),
+            (0, 6),
+            (8, u64::MAX),
+            (0, 8),
+        ];
+        let bytes = attribute_bytes();
+        let mut want = Vec::new();
+        for (offset, stride) in DRAWS {
+            for v in 0..VERTICES {
+                // The shader's displacement: the vertex times the stride's low 32 bits.
+                let at = offset + u64::from(v) * u64::from(stride as u32);
+                let element = usize::try_from(at)
+                    .ok()
+                    .and_then(|at| bytes.get(at..at + 4))
+                    .map_or(0, |word| {
+                        u32::from_le_bytes(word.try_into().expect("a word"))
+                    });
+                want.extend([element, v]);
+            }
+        }
+        each_device(|name, _, device| {
+            let mut buffers = Buffers::new(&device);
+            let attributes = buffers.of(&device, &bytes);
+            let out = buffers.of(&device, &vec![0xee; DRAWS.len() * SEGMENT as usize]);
+            let before = device.counters().metrics().pulled_twins;
+            drawn(name, &device, &descriptor(&library, ENTRY, false), |e| {
+                for (at, (offset, stride)) in (0..).zip(DRAWS) {
+                    ok(name, e.set_vertex_buffer(Some(&out), at * SEGMENT, 0));
+                    let bound = e.set_vertex_buffer_with_attribute_stride(
+                        Some(&attributes),
+                        offset,
+                        stride,
+                        ATTRIBUTES,
+                    );
+                    ok(name, bound);
+                    ok(
+                        name,
+                        e.draw_primitives(PrimitiveType::Point, 0, VERTICES, 1, 0),
+                    );
+                }
+            });
+            let got = first_words(&out, want.len());
+            assert_eq!(got, want, "{name}: each vertex's element and id");
+            let made = device.counters().metrics().pulled_twins - before;
+            assert_eq!(made, 1, "{name}: one pulled twin for every such draw");
+            println!("{name}: each vertex at a stride vertex input does not fetch at");
+        });
+    }
+
+    /// Bind offsets that are no multiple of the attribute's component size: a draw fetches from
+    /// the multiple below, as an Apple M3 Max does (`vertex-offset-misaligned`), whether the offset
+    /// comes with the buffer or alone, at a layout's own stride and at the bind's. Vulkan's vertex
+    /// input fetches at no other address (`VUID-vkCmdDraw-format-10389`).
+    #[test]
+    fn every_device_rounds_a_vertex_bind_s_offset_down_to_the_component() {
+        let library = library(&engine_dir().join("icb_render_stride_template.ll"));
+        const OFFSETS: [u64; 6] = [0, 1, 2, 3, 5, 7];
+        // Byte `b` holds `0x10 + b`, so an element names the bytes read.
+        let bytes: Vec<u8> = (0x10..0x50).collect();
+        each_device(|name, _, device| {
+            for (format, size) in [
+                (VertexFormat::UInt, 4),
+                (VertexFormat::UShort, 2),
+                (VertexFormat::UChar, 1),
+            ] {
+                let mut want = Vec::new();
+                for offset in OFFSETS {
+                    for v in 0..VERTICES {
+                        let at = (offset as usize / size) * size + 4 * v as usize;
+                        let mut element = [0; 4];
+                        element[..size].copy_from_slice(&bytes[at..at + size]);
+                        want.extend([u32::from_le_bytes(element), v]);
+                    }
+                }
+                for (stride, alone) in [(Some(4), false), (Some(4), true), (None, false)] {
+                    let label = format!("{name}, {format:?}, stride {stride:?}, alone {alone}");
+                    let mut d = descriptor(&library, ENTRY, false);
+                    let v = d.vertex_descriptor.as_mut().expect("a descriptor");
+                    v.attributes.get_mut(&0).expect("attribute").format = format;
+                    v.layouts.get_mut(&ATTRIBUTES).expect("layout").stride = stride;
+                    let mut buffers = Buffers::new(&device);
+                    let attributes = buffers.of(&device, &bytes);
+                    let out = buffers.of(&device, &vec![0xee; OFFSETS.len() * SEGMENT as usize]);
+                    let in_shader = drawn(&label, &device, &d, |e| {
+                        for (at, offset) in (0..).zip(OFFSETS) {
+                            ok(&label, e.set_vertex_buffer(Some(&out), at * SEGMENT, 0));
+                            let bound = match (stride, alone && at > 0) {
+                                (None, _) => e.set_vertex_buffer_with_attribute_stride(
+                                    Some(&attributes),
+                                    offset,
+                                    4,
+                                    ATTRIBUTES,
+                                ),
+                                (_, true) => e.set_vertex_buffer_offset(offset, ATTRIBUTES),
+                                (_, false) => {
+                                    e.set_vertex_buffer(Some(&attributes), offset, ATTRIBUTES)
+                                }
+                            };
+                            ok(&label, bound);
+                            ok(
+                                &label,
+                                e.draw_primitives(PrimitiveType::Point, 0, VERTICES, 1, 0),
+                            );
+                        }
+                    });
+                    assert!(!in_shader, "{label}: vertex input fetches");
+                    let got = first_words(&out, want.len());
+                    assert_eq!(got, want, "{label}: each vertex's element and id");
+                }
+            }
+            println!("{name}: each bind offset rounded down to the component");
         });
     }
 }

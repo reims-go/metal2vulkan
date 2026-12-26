@@ -849,7 +849,7 @@ declare i32 @air.x(i32)
     fn bitcast_callees_name_their_function() {
         use metal2vulkan_air::bitcode::PointeeTable;
         use metal2vulkan_air::ir::build::ModuleBuilder;
-        use metal2vulkan_air::ir::{AddrSpace, Call, FastMath, TailKind};
+        use metal2vulkan_air::ir::AddrSpace;
         let mut b = ModuleBuilder::new();
         let void = b.void();
         let fn_ty = b.fn_ty(void, &[]);
@@ -878,17 +878,13 @@ declare i32 @air.x(i32)
         );
         let mut f = b.define("k", fn_ty);
         for c in [twice, not_fn] {
-            f.push_void(InstKind::Call(Box::new(Call {
-                callee: Callee::Indirect {
+            f.push_void(InstKind::call(
+                Callee::Indirect {
                     callee: Value::Const(c),
                     fn_ty,
                 },
-                args: Box::new([]),
-                fmf: FastMath::NONE,
-                tail: TailKind::None,
-                attrs: None,
-                range: None,
-            })));
+                [],
+            ));
         }
         f.ret(None);
         f.finish();
@@ -914,7 +910,6 @@ declare i32 @air.x(i32)
     fn the_census_counts_calls_to_undefined_functions() {
         use metal2vulkan_air::bitcode::PointeeTable;
         use metal2vulkan_air::ir::build::ModuleBuilder;
-        use metal2vulkan_air::ir::{Call, FastMath, TailKind};
         let mut b = ModuleBuilder::new();
         let void = b.void();
         let fn_ty = b.fn_ty(void, &[]);
@@ -923,16 +918,7 @@ declare i32 @air.x(i32)
         let mut h = b.define("helper", fn_ty);
         h.ret(None);
         let helper = h.finish();
-        let call = |callee| {
-            InstKind::Call(Box::new(Call {
-                callee,
-                args: Box::new([]),
-                fmf: FastMath::NONE,
-                tail: TailKind::None,
-                attrs: None,
-                range: None,
-            }))
-        };
+        let call = |callee| InstKind::call(callee, []);
         let mut f = b.define("k", fn_ty);
         for callee in [
             Callee::Direct(linked),
@@ -969,29 +955,14 @@ declare i32 @air.x(i32)
         assert_eq!(unknown, vec![("air.some_future_op", 1)]);
     }
 
-    fn llvm_as() -> Option<PathBuf> {
-        if let Some(p) = std::env::var_os("METAL2VULKAN_LLVM_AS") {
-            return Some(PathBuf::from(p));
-        }
-        let path = std::env::var_os("PATH").unwrap_or_default();
-        ["/opt/homebrew/opt/llvm/bin", "/usr/local/opt/llvm/bin"]
-            .iter()
-            .map(PathBuf::from)
-            .chain(std::env::split_paths(&path))
-            .map(|d| d.join("llvm-as"))
-            .find(|p| p.is_file())
-    }
-
     /// Every public fixture `llvm-as` accepts audits as a match (the lane's end-to-end path on
     /// committed inputs; the corpus sweep is developer-local).
     #[test]
     fn public_fixtures_audit_as_matches() {
-        let (Some(as_tool), Ok(dis_tool)) = (llvm_as(), resolve_llvm_dis()) else {
-            eprintln!("SKIP public_fixtures_audit_as_matches: llvm-as or llvm-dis not found");
+        let Ok(dis_tool) = resolve_llvm_dis() else {
+            eprintln!("SKIP public_fixtures_audit_as_matches: llvm-dis not found");
             return;
         };
-        let scratch = crate::ScratchDir::new("bitcode-audit").unwrap();
-        let out = scratch.path().join("fixture.bc");
         let root = metal2vulkan_devtools::fixtures_dir();
         let mut fixtures: Vec<PathBuf> = [root.clone(), root.join("engine")]
             .iter()
@@ -1008,17 +979,12 @@ declare i32 @air.x(i32)
         let mut air_calls = 0;
         let mut unknown = BTreeMap::<String, usize>::new();
         for ll in fixtures {
-            let ok = Command::new(&as_tool)
-                .arg(&ll)
-                .arg("-o")
-                .arg(&out)
-                .output()
-                .is_ok_and(|o| o.status.success());
-            if !ok {
-                // A legacy top-level fixture this llvm-as rejects (see tests/air_input.rs).
+            // A legacy top-level fixture this llvm-as rejects (see tests/air_input.rs).
+            let Ok(bytes) = metal2vulkan_devtools::try_llvm_assemble(&ll)
+                .map_err(metal2vulkan_devtools::AssembleError::rejection)
+            else {
                 continue;
-            }
-            let bytes = std::fs::read(&out).unwrap();
+            };
             let r = audit_blob(&bytes, &dis_tool);
             // Decode includes the metadata ABI, so a legacy top-level fixture whose hand-written
             // metadata is not the AIR ABI grammar is refused (tests/air_abi.rs pins which). A
@@ -1052,7 +1018,7 @@ declare i32 @air.x(i32)
         assert!(air_calls > 800, "only {air_calls} air.* calls decoded");
         let unlisted: Vec<_> = unknown
             .keys()
-            .filter(|name| metal2vulkan_air::intrinsics::undecoded_family(name).is_none())
+            .filter(|name| !metal2vulkan_air::intrinsics::is_undecoded(name))
             .collect();
         assert!(
             unlisted.is_empty(),

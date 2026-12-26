@@ -14,12 +14,11 @@
 //! one dispatch of 64 threads, every access within 8 KiB buffers, which an Apple M3 Max runs at
 //! addresses rounded down to a multiple of 4.
 
-use crate::allowance::Allowance;
 use crate::case::{made, Abort, Case, Handle, Input, MetalSource, Side};
 use crate::compute_pass::{ComputePass, ComputeStep, Dispatching};
-use crate::fixture::{Fixture, METAL_TEXT, RUNTIME_TEXT};
+use crate::fixture::Fixture;
 use crate::recording::ShaderRef;
-use crate::transcript::{Digest, Sites};
+use crate::transcript::Sites;
 use metal2vulkan_devtools::vector_word_phases::{inputs, FIXTURE, THREADS, WORDS};
 
 /// The case.
@@ -71,38 +70,16 @@ impl Case for BufferBindOffAlignment {
         MetalSource::Run
     }
 
-    fn allowances(&self) -> Vec<Allowance> {
-        // One declaration, which loosens no value: a kernel the case runs holds SIMD-group access
-        // pairs, which the runtime's pipelines note on every device
-        // (`crate::replay::simdgroup_access_order_notice`).
-        vec![crate::replay::simdgroup_access_order_notice()]
-    }
-
     fn shaders(&self) -> Result<Vec<ShaderRef>, String> {
-        let mut shaders = Vec::new();
-        for extension in [RUNTIME_TEXT, METAL_TEXT] {
-            shaders.push(ShaderRef {
-                fixture: format!("{FIXTURE}{extension}"),
-                entry: WORDS.to_owned(),
-                source_sha256: crate::sha256_hex(fixture().text(extension)?.as_bytes()),
-            });
-        }
-        Ok(shaders)
+        fixture().shaders(&[WORDS])
     }
 
     fn inputs(&self) -> Result<Vec<Input>, String> {
         let f = fixture();
         let i = inputs();
         let steps = steps(Handle(0), Handle(0), Handle(0));
-        Ok(vec![
-            Input {
-                name: "air".to_owned(),
-                digest: Digest::sha256(f.text(RUNTIME_TEXT)?.as_bytes()),
-            },
-            Input {
-                name: "air-typed".to_owned(),
-                digest: Digest::sha256(f.text(METAL_TEXT)?.as_bytes()),
-            },
+        let mut inputs = f.inputs()?;
+        inputs.extend([
             Input::bytes("buffer:src", &i.src),
             Input::bytes("buffer:dst", &i.dst),
             // The pass, with its bind offsets: a case re-pointed at another offset is another
@@ -115,7 +92,8 @@ impl Case for BufferBindOffAlignment {
                 }
                 .words(),
             ),
-        ])
+        ]);
+        Ok(inputs)
     }
 
     fn run(&self, side: &mut dyn Side, sites: &mut Sites) -> Result<(), Abort> {

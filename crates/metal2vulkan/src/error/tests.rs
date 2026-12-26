@@ -1,8 +1,5 @@
 use super::*;
-use crate::air::error::{
-    AbiError, BitcodeError, BitstreamError, CanonError, ContainerError, ErrorClass, MissingInput,
-    RequestError, VerifyError,
-};
+use crate::air::error::{ContainerError, MissingInput, RequestError};
 
 fn one_of_each() -> Vec<Error> {
     vec![
@@ -81,95 +78,6 @@ fn only_transient_outcomes_are_retryable() {
             || matches!(&err, Error::Internal(i) if i.kind == InternalKind::AllocationFailed);
         assert_eq!(err.retry() == Retry::Later, transient, "{err:?}");
     }
-}
-
-fn map(kind: InputErrorKind) -> Error {
-    Error::from(InputError::new(kind, Location::module()))
-}
-
-/// The input-error-kind mapping.
-#[test]
-fn input_error_mapping() {
-    let malformed = [
-        InputErrorKind::Container(ContainerError::Truncated { need: 8, have: 4 }),
-        InputErrorKind::Bitstream(BitstreamError::BadVbr),
-        InputErrorKind::Bitcode(BitcodeError::UnknownRecord {
-            block: 12,
-            code: 99,
-        }),
-        InputErrorKind::Verify(VerifyError::UseNotDominated),
-        InputErrorKind::Abi(AbiError::TypeSizeMismatch),
-        InputErrorKind::Intrinsic(IntrinsicError::SignatureMismatch),
-        InputErrorKind::Intrinsic(IntrinsicError::ImmediateNotConstant),
-        InputErrorKind::Canon(CanonError::UndefCondition),
-        InputErrorKind::Canon(CanonError::CallTypeMismatch),
-    ];
-    for kind in malformed {
-        let class = InputError::new(kind.clone(), Location::module()).class();
-        assert_eq!(class, ErrorClass::Malformed, "{kind:?}");
-        let err = map(kind.clone());
-        assert_eq!(
-            err,
-            Error::InvalidInput(InputError::new(kind, Location::module()))
-        );
-    }
-
-    let not_implemented = [
-        (
-            InputErrorKind::Unsupported(crate::air::error::Feature::AddressSpace(7)),
-            Feature::AddressSpace(7),
-            None,
-        ),
-        (
-            InputErrorKind::Intrinsic(IntrinsicError::UnknownIntrinsic {
-                name: DiagName::new("air.some_future_op"),
-            }),
-            Feature::UnknownIntrinsic,
-            // The refusal names the intrinsic.
-            Some(DiagName::new("air.some_future_op")),
-        ),
-        (
-            InputErrorKind::Canon(CanonError::StaticInitNotEvaluable),
-            Feature::StaticInitializer,
-            None,
-        ),
-    ];
-    for (kind, feature, symbol) in not_implemented {
-        let class = InputError::new(kind.clone(), Location::module()).class();
-        assert_eq!(class, ErrorClass::Unsupported, "{kind:?}");
-        let mut expected = Unsupported::not_implemented(feature).at(Location::module());
-        expected.symbol = symbol;
-        assert_eq!(map(kind), Error::Unsupported(expected));
-    }
-
-    let request = RequestError::EntryNotFound {
-        requested: DiagName::new("main0"),
-        available: 2,
-    };
-    assert_eq!(
-        InputError::new(InputErrorKind::Request(request.clone()), Location::module()).class(),
-        ErrorClass::InvalidRequest
-    );
-    assert_eq!(
-        map(InputErrorKind::Request(request)),
-        Error::InvalidDescriptor(DescriptorError::EntryNotFound {
-            requested: DiagName::new("main0"),
-            available: 2,
-        })
-    );
-
-    assert_eq!(
-        InputError::new(
-            InputErrorKind::Limit(Limit::BitstreamNesting),
-            Location::module()
-        )
-        .class(),
-        ErrorClass::LimitExceeded
-    );
-    assert_eq!(
-        map(InputErrorKind::Limit(Limit::BitstreamNesting)),
-        Error::LimitExceeded(Limit::BitstreamNesting)
-    );
 }
 
 #[test]
@@ -259,16 +167,16 @@ fn a_tessellation_refusal_names_its_cause() {
         u.to_string(),
         "Tessellation: UncountedPatch; needs NotImplemented"
     );
-    use crate::air::error::{Feature as Air, Unsupported as AirUnsupported};
+    use crate::air::error::Unsupported as AirUnsupported;
     let at = Location::metadata(Some(DiagName::new("k")), Some(0), None);
     let front =
-        Unsupported::from(AirUnsupported::not_implemented(Air::Tessellation).at(at.clone()));
+        Unsupported::from(AirUnsupported::not_implemented(Feature::Tessellation).at(at.clone()));
     assert_eq!(
         front,
         Unsupported::tessellation(TessellationCause::ControlPointInput).at(at)
     );
     assert_eq!(
-        Unsupported::from(AirUnsupported::not_implemented(Air::Recursion)).cause,
+        Unsupported::from(AirUnsupported::not_implemented(Feature::Recursion)).cause,
         None
     );
 }
@@ -312,12 +220,12 @@ fn error_types_are_send_and_sync() {
 /// cancellation and internal errors unchanged, so transient stays transient.
 #[test]
 fn front_end_errors_map_one_to_one() {
-    use crate::air::error::{Error as Air, Feature as AirFeature, Unsupported as AirUnsupported};
+    use crate::air::error::{Error as Air, Unsupported as AirUnsupported};
     let at = Location::module();
     let cases = [
         (
             Air::Unsupported(
-                AirUnsupported::not_implemented(AirFeature::Recursion)
+                AirUnsupported::not_implemented(Feature::Recursion)
                     .at(at.clone())
                     .naming(DiagName::new("f")),
             ),
@@ -336,8 +244,8 @@ fn front_end_errors_map_one_to_one() {
             }),
         ),
         (
-            Air::InvalidRequest(RequestError::DuplicateFunctionConstant { index: 1 }),
-            Error::InvalidDescriptor(DescriptorError::DuplicateFunctionConstant { index: 1 }),
+            Air::InvalidRequest(RequestError::FunctionConstantIndex { index: 1 }),
+            Error::InvalidDescriptor(DescriptorError::FunctionConstantIndex { index: 1 }),
         ),
         (
             Air::InvalidRequest(RequestError::LinkedFunction {

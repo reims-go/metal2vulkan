@@ -7,8 +7,8 @@ use crate::ir::ConstId;
 /// The shape a stitchable library's initializer has: from the `ushort` function constant 0 (`x`)
 /// it stores `lanes = <(x >> i & 1) ^ 1>` built lane by lane into `undef` (`<4 x i32>`), `bits =
 /// zext <x & (1 << i) != 0>` built from scalar compares into an `undef` `<4 x i1>` (`<4 x i8>`),
-/// `high = trunc(x) >> 4 & 1` (`i8`), and `vector = trunc(zext((splat(x) >> <0, 1, 2, 3> & 1) !=
-/// 0))` computed on vectors throughout (`<4 x i8>`). The kernel stores, to buffers 0 to 3, the
+/// `high = trunc(x) >> 4 & 1` (`i8`), and `vector = trunc((splat(x) >> <0, 1, 2, 3> & 1) !=
+/// 0 ? 1 : 0)` computed on vectors throughout (`<4 x i8>`). The kernel stores, to buffers 0 to 3, the
 /// lanes of each vector packed one per byte (lane `i` at bits `8 i`) and `high`. `complete`
 /// false leaves lane 3 of `lanes` `undef` and masks the vector with ones. The specialization for
 /// `x`.
@@ -51,13 +51,7 @@ fn initialized(x: u16, complete: bool) -> Result<Entry, Error> {
     let ones = Value::Const(m.constant(v4i32, Const::Aggregate(ones.into())));
     static_init(&mut m, "init", |f| {
         let v = load(f, i16t, fc_addr);
-        let w = f.push(
-            i32t,
-            InstKind::Cast {
-                op: CastOp::ZExt,
-                v,
-            },
-        );
+        let w = f.push(i32t, InstKind::cast(CastOp::ZExt, v));
         // `lanes`, scalar steps inserted lane by lane.
         let mut acc = undef4;
         for (i, &at) in idx.iter().enumerate().take(if complete { 4 } else { 3 }) {
@@ -74,7 +68,7 @@ fn initialized(x: u16, complete: bool) -> Result<Entry, Error> {
                 },
             );
         }
-        // An incomplete vector takes one integer step, which its `undef` lane stops.
+        // An incomplete vector takes one integer step.
         let acc = if complete {
             acc
         } else {
@@ -86,14 +80,7 @@ fn initialized(x: u16, complete: bool) -> Result<Entry, Error> {
         for (i, &at) in idx.iter().enumerate() {
             let k = f.module().const_int(i32t, 1 << i);
             let b = f.bin(BinOp::And, w, k);
-            let c = f.push(
-                i1,
-                InstKind::ICmp {
-                    pred: IntPredicate::Ne,
-                    a: b,
-                    b: k0,
-                },
-            );
+            let c = f.push(i1, InstKind::icmp(IntPredicate::Ne, b, k0));
             acc = f.push(
                 v4i1,
                 InstKind::InsertElement {
@@ -103,22 +90,10 @@ fn initialized(x: u16, complete: bool) -> Result<Entry, Error> {
                 },
             );
         }
-        let z = f.push(
-            v4i8,
-            InstKind::Cast {
-                op: CastOp::ZExt,
-                v: acc,
-            },
-        );
+        let z = f.push(v4i8, InstKind::cast(CastOp::ZExt, acc));
         store(f, z, bits_addr);
         // `high`.
-        let t = f.push(
-            i8t,
-            InstKind::Cast {
-                op: CastOp::Trunc,
-                v,
-            },
-        );
+        let t = f.push(i8t, InstKind::cast(CastOp::Trunc, v));
         let s = f.bin(BinOp::LShr, t, k4);
         let h = f.bin(BinOp::And, s, k1b);
         store(f, h, high_addr);
@@ -138,26 +113,10 @@ fn initialized(x: u16, complete: bool) -> Result<Entry, Error> {
         let b = f.bin(BinOp::And, s, ones);
         let c = f.push(
             v4i1,
-            InstKind::ICmp {
-                pred: IntPredicate::Ne,
-                a: b,
-                b: Value::Const(zero4),
-            },
+            InstKind::icmp(IntPredicate::Ne, b, Value::Const(zero4)),
         );
-        let wide = f.push(
-            v4i32,
-            InstKind::Cast {
-                op: CastOp::ZExt,
-                v: c,
-            },
-        );
-        let narrow = f.push(
-            v4i8,
-            InstKind::Cast {
-                op: CastOp::Trunc,
-                v: wide,
-            },
-        );
+        let wide = f.push(v4i32, InstKind::select(c, ones, Value::Const(zero4)));
+        let narrow = f.push(v4i8, InstKind::cast(CastOp::Trunc, wide));
         store(f, narrow, vector_addr);
     });
     let fty = m.fn_ty(void, &[dev, dev, dev, dev]);
@@ -172,13 +131,7 @@ fn initialized(x: u16, complete: bool) -> Result<Entry, Error> {
             let e = if lane_ty == i32t {
                 e
             } else {
-                f.push(
-                    i32t,
-                    InstKind::Cast {
-                        op: CastOp::ZExt,
-                        v: e,
-                    },
-                )
+                f.push(i32t, InstKind::cast(CastOp::ZExt, e))
             };
             let k = f.module().const_int(i32t, 8 * i as u64);
             let e = f.bin(BinOp::Shl, e, k);
@@ -191,13 +144,7 @@ fn initialized(x: u16, complete: bool) -> Result<Entry, Error> {
     let b = packed(&mut f, v4i8, i8t, bits_addr);
     store(&mut f, b, arg(1));
     let h = load(&mut f, i8t, high_addr);
-    let h = f.push(
-        i32t,
-        InstKind::Cast {
-            op: CastOp::ZExt,
-            v: h,
-        },
-    );
+    let h = f.push(i32t, InstKind::cast(CastOp::ZExt, h));
     store(&mut f, h, arg(2));
     let v = packed(&mut f, v4i8, i8t, vector_addr);
     store(&mut f, v, arg(3));
@@ -247,12 +194,9 @@ fn a_static_initializer_evaluates_each_lane_of_its_integer_vectors() {
 }
 
 #[test]
-fn a_static_initializer_vector_with_an_undefined_lane_is_not_evaluated() {
-    // Lane 3 of `lanes` is never inserted: the vector holds an `undef` lane, which the evaluator
-    // does not carry through an integer step, so the module is refused as before.
-    let u = match initialized(22, false) {
-        Err(Error::Unsupported(u)) => u,
-        other => panic!("{:?}", other.map(|_| ())),
-    };
-    assert_eq!(u.feature, Feature::StaticInitializer);
+fn a_static_initializer_reads_an_undefined_lane_as_zero() {
+    // Lane 3 of `lanes` is never inserted.
+    let e = initialized(22, false).unwrap_or_else(|e| panic!("{e:?}"));
+    // `lanes` <1, 0, 0, 0>.
+    assert_eq!(stores(&e)[0], "store i32 1, %a0, align 4");
 }

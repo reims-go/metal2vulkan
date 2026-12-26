@@ -19,8 +19,7 @@
 //!   a pipeline of color 0 alone): `InvalidDescriptor(ColorAttachment)` at that index, dead or
 //!   live. With color 1 in the pipeline, the dead read compiles and reads nothing.
 //!
-//! The misses are counted by kind before a test fails. `llvm-as` assembles the fixtures; a missing
-//! tool skips visibly. No GPU is used.
+//! The misses are counted by kind before a test fails. No GPU is used.
 
 use std::collections::BTreeMap;
 
@@ -37,22 +36,10 @@ use crate::pipeline::descriptor::{
     ColorAttachmentDescriptor, FunctionDescriptor, RenderPipelineDescriptor, StageSource,
 };
 use crate::pipeline::testing::{
-    description, engine_dir, fetched_colors, llvm_assemble, AssembleError,
+    check_stages, description, engine_fixture, fetched_colors, spirv_insts,
 };
 use crate::pipeline::PrecisionNote;
-use crate::spirv::testing::check_words_valid;
 use crate::vk;
-
-fn fixture(name: &str) -> Option<Vec<u8>> {
-    match llvm_assemble(&engine_dir().join(format!("{name}.ll"))) {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected {name}.ll: {why}"),
-    }
-}
 
 /// The committed profile `stem` as a device, without `features`.
 fn device_without(stem: &str, features: &[VkFeature]) -> Device {
@@ -65,16 +52,12 @@ fn device_without(stem: &str, features: &[VkFeature]) -> Device {
 
 /// The devices of the raster order tests, each with whether it has the pixel interlock.
 fn devices() -> Vec<(&'static str, Device, bool)> {
-    let neither = [
-        VkFeature::FragmentShaderPixelInterlock,
-        VkFeature::FragmentShaderSampleInterlock,
-    ];
     vec![
         ("lavapipe", device_without("lavapipe", &[]), true),
         ("moltenvk-m3", device_without("moltenvk-m3", &[]), true),
         (
             "moltenvk-m3 without interlock",
-            device_without("moltenvk-m3", &neither),
+            device_without("moltenvk-m3", &[VkFeature::FragmentShaderPixelInterlock]),
             false,
         ),
     ]
@@ -114,17 +97,14 @@ fn specialized(
 /// Whether `words` interlocks: an interlock execution mode (`PixelInterlockOrderedEXT` 5366 to
 /// `ShadingRateInterlockUnorderedEXT` 5371) or an `OpBeginInvocationInterlockEXT` (5364).
 fn interlocks(words: &[u32]) -> bool {
-    const OP_EXECUTION_MODE: u32 = 16;
+    const OP_EXECUTION_MODE: u32 = crate::spv::Op::ExecutionMode as u32;
     const OP_BEGIN_INTERLOCK: u32 = 5364;
-    let mut at = 5;
-    while at < words.len() {
-        let len = (words[at] >> 16) as usize;
-        let op = words[at] & 0xffff;
-        let mode = words.get(at + 2).copied().unwrap_or(0);
+    for inst in spirv_insts(words) {
+        let op = inst[0] & 0xffff;
+        let mode = inst.get(2).copied().unwrap_or(0);
         if op == OP_BEGIN_INTERLOCK || (op == OP_EXECUTION_MODE && (5366..=5371).contains(&mode)) {
             return true;
         }
-        at += len.max(1);
     }
     false
 }
@@ -137,13 +117,6 @@ fn fragment(p: &RenderPipeline) -> &[u32] {
     &m.expect("a fragment stage").spirv
 }
 
-fn validate(p: &RenderPipeline, dev: &Device, what: &str) {
-    for m in &p.stages {
-        check_words_valid(&m.spirv, &p.requirements, dev.profile())
-            .unwrap_or_else(|e| panic!("{what} {:?}: L3: {e}", m.stage));
-    }
-}
-
 /// A raster order group on an input the specialized body never reads orders nothing (the module
 /// docs): dead, `dfr_color`, `dfr_buffer` (five colors) and `dfr_output` (one) compile without an
 /// interlock on `lavapipe`, `moltenvk-m3` and `moltenvk-m3` without either interlock, and
@@ -153,9 +126,10 @@ fn validate(p: &RenderPipeline, dev: &Device, what: &str) {
 /// device, the fragment stage noting `UnorderedFetchWithinDraw`.
 #[test]
 fn a_raster_order_group_on_an_input_dead_after_specialization_takes_no_interlock() {
-    let (Some(vs), Some(fs)) = (fixture("color_groups"), fixture("dfk_dead_rog")) else {
-        return;
-    };
+    let (vs, fs) = (
+        engine_fixture("color_groups"),
+        engine_fixture("dfk_dead_rog"),
+    );
     let budget = Budget::standard();
     let mut cases: Vec<(String, Device, bool, &str, Vec<usize>)> = Vec::new();
     for (name, dev, interlock) in devices() {
@@ -185,7 +159,7 @@ fn a_raster_order_group_on_an_input_dead_after_specialization_takes_no_interlock
                 misses.entry("interlocked".into()).or_default().push(what);
             }
             Ok(p) => {
-                validate(&p, dev, &what);
+                check_stages(&p, dev, &what);
                 checked += 1;
             }
             Err(Error::Unsupported(u)) if u.feature == Feature::RasterOrderGroups => {
@@ -210,11 +184,11 @@ fn a_raster_order_group_on_an_input_dead_after_specialization_takes_no_interlock
                         .contains(&PrecisionNote::UnorderedFetchWithinDraw)
                 });
                 assert!(noted, "{what}: not noted");
-                validate(&p, dev, &what);
+                check_stages(&p, dev, &what);
             }
             (true, Ok(p)) => {
                 assert!(interlocks(fragment(&p)), "{what}: no interlock");
-                validate(&p, dev, &what);
+                check_stages(&p, dev, &what);
             }
             // What the device lacks: the interlock.
             (false, Err(Error::Unsupported(u))) if u.feature == Feature::RasterOrderGroups => {}
@@ -235,9 +209,10 @@ fn a_raster_order_group_on_an_input_dead_after_specialization_takes_no_interlock
 /// color 1 in the pipeline, the dead read compiles.
 #[test]
 fn a_color_input_without_an_attachment_is_refused_dead_or_live() {
-    let (Some(vs), Some(fs)) = (fixture("color_groups"), fixture("dfk_dead_rog")) else {
-        return;
-    };
+    let (vs, fs) = (
+        engine_fixture("color_groups"),
+        engine_fixture("dfk_dead_rog"),
+    );
     let budget = Budget::standard();
     let mut misses = BTreeMap::<String, Vec<String>>::new();
     for stem in ["lavapipe", "moltenvk-m3"] {
@@ -274,7 +249,7 @@ fn a_color_input_without_an_attachment_is_refused_dead_or_live() {
             .compile_render_pipeline(&d, &budget)
             .unwrap_or_else(|e| panic!("dfr_lacks dead with color 1 on {stem}: {e}"));
         assert!(fetched_colors(&p).is_empty(), "{stem}");
-        validate(&p, &dev, stem);
+        check_stages(&p, &dev, stem);
     }
     for (kind, whats) in &misses {
         eprintln!("{}: {kind} (first: {})", whats.len(), whats[0]);

@@ -22,25 +22,26 @@
 //!   texture counted live while it lives (`Gauges::chroma_textures`).
 //!
 //! On every device too, what Metal refuses of the formats is refused (`Refusal::ChromaPairs`: a
-//! 2D array, an odd width, two levels, a view), and the uses the runtime does not build are gaps
-//! (`Gap::ChromaPairsUse`: shader-write and render-target usage, a swizzle).
+//! 2D array, an odd width, two levels, a view), a swizzle is a gap (`Gap::ChromaPairsUse`), and a
+//! texture whose usage names shader writes, a render target or nothing is made and read as one of
+//! shader-read usage is (the conformance case `texture-forms-read`), a pass that attaches it
+//! `Gap::ChromaPairsUse` of `RenderTarget`.
 //!
 //! The bytes are a hash of their place, so neighbouring pairs' chroma do not all differ by
-//! multiples of 4 and the decode's rounding shows. `llvm-as` assembles the kernels; without it the
-//! test skips visibly.
+//! multiples of 4 and the decode's rounding shows.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 pub(crate) mod on_device {
-    use crate::tests::command::on_device::{each_device, finished};
-    use crate::tests::labels::Label;
+    use crate::tests::command::on_device::{dispatched, each_device, ran};
+    use crate::tests::draw::on_device::kernel_state;
     use crate::texture::TextureObject;
     use crate::{
-        Buffer, ChromaPairsGap, ChromaPairsRule, ComputePipelineDescriptor, ComputePipelineState,
-        Device, DispatchType, Error, FunctionDescriptor, Gap, IndexClass, Library, MemoryClass,
-        PixelFormat, Refusal, SamplerDescriptor, SamplerMinMagFilter, SamplerState, StageSource,
-        Texture, TextureDescriptor, TextureSwizzle, TextureType, TextureUsage,
+        Buffer, ChromaPairsGap, ChromaPairsRule, ComputePipelineState, Device, Error, Gap,
+        IndexClass, Library, LoadAction, MemoryClass, PixelFormat, Refusal, RenderPassDescriptor,
+        SamplerDescriptor, SamplerMinMagFilter, SamplerState, StoreAction, Texture,
+        TextureDescriptor, TextureSwizzle, TextureType, TextureUsage,
     };
-    use metal2vulkan_devtools::{engine_dir, llvm_assemble, AssembleError};
+    use metal2vulkan_devtools::{engine_dir, llvm_assemble};
 
     /// The two formats, each with the FourCC whose surface lays its bytes out.
     const FORMATS: [(PixelFormat, &str); 2] = [
@@ -51,27 +52,15 @@ pub(crate) mod on_device {
     /// The threads of a threadgroup of every dispatch.
     pub(crate) const GROUP: u32 = 64;
 
-    /// The fixture's library, or None where `llvm-as` is missing.
-    pub(crate) fn library() -> Option<Library> {
-        let path = engine_dir().join("fpv_swizzled_reads.ll");
-        match llvm_assemble(&path) {
-            Ok(bitcode) => Some(Library::from_air(&bitcode).expect("the library")),
-            Err(AssembleError::Missing(why)) => {
-                eprintln!("SKIPPED: {why}");
-                None
-            }
-            Err(error) => panic!("{}: {error:?}", path.display()),
-        }
+    /// The fixture's library.
+    pub(crate) fn library() -> Library {
+        library_of("fpv_swizzled_reads")
     }
 
-    /// The kernel `name`'s state.
-    pub(crate) fn state(device: &Device, library: &Library, name: &str) -> ComputePipelineState {
-        let function = library.function(name).expect("the kernel");
-        let descriptor = ComputePipelineDescriptor::new(StageSource::Function(
-            FunctionDescriptor::new(function),
-        ));
-        (device.new_compute_pipeline_state(&descriptor, |samplers| Ok(vec![0; samplers.len()])))
-            .unwrap_or_else(|error| panic!("{name}: {error}"))
+    /// The owned fixture `stem`'s library.
+    pub(crate) fn library_of(stem: &str) -> Library {
+        let path = engine_dir().join(format!("{stem}.ll"));
+        Library::from_air(&llvm_assemble(&path)).expect("the library")
     }
 
     /// Byte `k` of a texture's rows, counted along the rows without their padding: a hash of `k`.
@@ -153,9 +142,7 @@ pub(crate) mod on_device {
         (blit.copy_from_buffer_to_buffer(&staged, 0, &private, 0, len))
             .unwrap_or_else(|error| panic!("{name}: the fill: {error}"));
         blit.end_encoding();
-        command_buffer.commit().expect("a commit");
-        finished(name, &command_buffer);
-        assert_eq!(command_buffer.error(), None, "{name}: the fill");
+        ran(&format!("{name}: the fill"), &command_buffer);
         private
     }
 
@@ -176,22 +163,13 @@ pub(crate) mod on_device {
             MemoryClass::Shared,
             &vec![0xab; 16 * n as usize],
         );
-        let queue = device.new_command_queue(1).expect("a queue");
-        let command_buffer = queue.command_buffer().expect("a command buffer");
-        let mut encoder =
-            (command_buffer.compute_command_encoder(DispatchType::Serial)).expect("an encoder");
-        encoder
-            .set_compute_pipeline_state(state)
-            .expect("the state");
-        encoder.set_texture(Some(texture), 0).expect("the texture");
-        (encoder.set_sampler_state(Some(sampler), 0)).expect("the sampler");
-        encoder.set_buffer(Some(&out), 0, 0).expect("the output");
-        encoder.set_buffer(Some(&at), 0, 1).expect("the positions");
-        (encoder.dispatch_threads([n, 1, 1], [GROUP.min(n), 1, 1])).expect("the dispatch");
-        encoder.end_encoding();
-        command_buffer.commit().expect("a commit");
-        finished(name, &command_buffer);
-        assert_eq!(command_buffer.error(), None, "{name}");
+        dispatched(name, device, state, |encoder| {
+            encoder.set_texture(Some(texture), 0)?;
+            encoder.set_sampler_state(Some(sampler), 0)?;
+            encoder.set_buffer(Some(&out), 0, 0)?;
+            encoder.set_buffer(Some(&at), 0, 1)?;
+            encoder.dispatch_threads([n, 1, 1], [GROUP.min(n), 1, 1])
+        });
         let contents = out.contents().expect("a Shared buffer");
         // SAFETY: the dispatch that wrote the buffer finished, and its writes reach the host; the
         // buffer holds `16 n` bytes.
@@ -199,6 +177,66 @@ pub(crate) mod on_device {
             unsafe { std::slice::from_raw_parts(contents.as_ptr().cast::<f32>(), 4 * n as usize) };
         (floats.chunks(4))
             .map(|c| std::array::from_fn(|k| c[k]))
+            .collect()
+    }
+
+    /// The coordinate and level of each read [`reads_outside`] makes of a `width` by `height`
+    /// texture of one level: its last texel, then ten outside, past each edge at each parity, far
+    /// past both, and inside at level 1.
+    pub(crate) fn outside(width: u32, height: u32) -> [[u32; 4]; 11] {
+        [
+            [width - 1, height - 1, 0, 0],
+            [width, 0, 0, 0],
+            [width + 1, 0, 0, 0],
+            [width + 1, height - 1, 0, 0],
+            [0, height, 0, 0],
+            [1, height + 1, 0, 0],
+            [width + 64, height + 64, 0, 0],
+            [width + 65, height + 65, 0, 0],
+            [u32::MAX, 0, 0, 0],
+            [0, 0, 1, 0],
+            [3, 3, 1, 0],
+        ]
+    }
+
+    /// The reads [`outside`] names of `texture`, of `width` by `height` texels, by one thread of
+    /// the owned fixture `oor_texture_reads`.
+    pub(crate) fn reads_outside(
+        name: &str,
+        device: &Device,
+        texture: &Texture,
+        (width, height): (u32, u32),
+    ) -> Option<Vec<[f32; 4]>> {
+        let library = library_of("oor_texture_reads");
+        let state = kernel_state(device, &library, "oor_texture_reads");
+        let at = outside(width, height);
+        let bytes: Vec<u8> = (at.iter().flatten())
+            .flat_map(|word| word.to_le_bytes())
+            .collect();
+        let at = buffer_of(name, device, MemoryClass::Shared, &bytes);
+        let out = buffer_of(name, device, MemoryClass::Shared, &[0xab; 16 * 11]);
+        dispatched(name, device, &state, |encoder| {
+            for slot in 0..3 {
+                encoder.set_texture(Some(texture), slot)?;
+            }
+            encoder.set_buffer(Some(&at), 0, 0)?;
+            encoder.set_buffer(Some(&out), 0, 1)?;
+            encoder.dispatch_threads([1, 1, 1], [1, 1, 1])
+        });
+        let contents = out.contents().expect("a Shared buffer");
+        // SAFETY: the dispatch that wrote the buffer finished, and its writes reach the host; the
+        // buffer holds eleven `float4`s.
+        let floats = unsafe { std::slice::from_raw_parts(contents.as_ptr().cast::<f32>(), 44) };
+        let reads = (floats.chunks(4)).map(|c| std::array::from_fn(|k| c[k]));
+        Some(reads.collect())
+    }
+
+    /// The reads of `got` ([`reads_outside`]) that are not Metal's `(0, 0, 0, 1)`, each with its
+    /// coordinate and level.
+    pub(crate) fn not_zero((width, height): (u32, u32), got: &[[f32; 4]]) -> Vec<String> {
+        (outside(width, height).iter().zip(got).skip(1))
+            .filter(|(_, got)| bits(**got) != bits([0.0, 0.0, 0.0, 1.0]))
+            .map(|([x, y, level, _], got)| format!("({x}, {y}) level {level}: {got:?}"))
             .collect()
     }
 
@@ -264,6 +302,37 @@ pub(crate) mod on_device {
         },
     ];
 
+    /// A read outside a 4:2:2 texture, whose texel is decoded from its pair and the pair beside it,
+    /// is Metal's zero texel of a format without alpha, `(0, 0, 0, 1)`: past each edge at each
+    /// parity, far past both, and at a level the texture has not; the last texel is Metal's decode.
+    #[test]
+    fn every_device_reads_zero_outside_a_four_two_two_texture() {
+        each_device(|name, _, device| {
+            let _textures = (device.grant_indices(IndexClass::Texture, 1, 1))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let (width, height) = (64, 8);
+            let mut wrong = Vec::new();
+            for (format, _) in FORMATS {
+                let label = format!("{name}: {format:?}");
+                let bytes = rows(width, height, 128);
+                let buffer = buffer_of(&label, &device, MemoryClass::Shared, &bytes);
+                let mut d = TextureDescriptor::new(TextureType::Type2D, format, width, height);
+                d.usage = TextureUsage::SHADER_READ;
+                let texture = (buffer.new_texture(&d, Some(1), 0, 128))
+                    .unwrap_or_else(|error| panic!("{label}: the texture: {error}"));
+                let Some(got) = reads_outside(&label, &device, &texture, (width, height)) else {
+                    return;
+                };
+                let last = texel(format, width, width - 1, height - 1);
+                assert_eq!(bits(got[0]), bits(last), "{label}: the last texel");
+                let off = not_zero((width, height), &got);
+                println!("{label}: {} of 10 reads outside are zero", 10 - off.len());
+                wrong.extend(off.into_iter().map(|off| format!("{format:?} {off}")));
+            }
+            assert!(wrong.is_empty(), "{name}: {wrong:#?}");
+        });
+    }
+
     /// The texels a case reads and samples: every texel of a 64 by 8 texture; the first 64 by 8 of
     /// a larger one, and its last row's last 64 texels.
     fn reached(width: u32, height: u32) -> Vec<(u32, u32)> {
@@ -276,193 +345,185 @@ pub(crate) mod on_device {
 
     #[test]
     fn every_device_reads_samples_and_gathers_four_two_two_textures_over_a_surface_buffer() {
-        let Some(library) = library() else {
-            return;
-        };
-        each_device(
-            Label::Chroma422TexturesOverASurfaceBuffer,
-            |name, _, device| {
-                let _textures = (device.grant_indices(IndexClass::Texture, 1, 2))
-                    .unwrap_or_else(|error| panic!("{name}: {error}"));
-                let _samplers = (device.grant_indices(IndexClass::Sampler, 1, 2))
-                    .unwrap_or_else(|error| panic!("{name}: {error}"));
-                let nearest = (device.new_sampler_state(&SamplerDescriptor::new(), 1))
-                    .unwrap_or_else(|error| panic!("{name}: {error}"));
-                let mut d = SamplerDescriptor::new();
-                d.min_filter = SamplerMinMagFilter::Linear;
-                d.mag_filter = SamplerMinMagFilter::Linear;
-                let linear = (device.new_sampler_state(&d, 2))
-                    .unwrap_or_else(|error| panic!("{name}: {error}"));
-                let read = state(&device, &library, "fpv_swz_read");
-                let sample = state(&device, &library, "fpv_swz_sample");
-                let gathers = ["x", "y", "z", "w"]
-                    .map(|c| state(&device, &library, &format!("fpv_swz_gather_{c}")));
-                let before = device.counters().metrics();
-                for (format, fourcc) in FORMATS {
-                    for case in &CASES {
-                        let (width, height) = case.size;
-                        let label = format!(
+        let library = library();
+        each_device(|name, _, device| {
+            let _textures = (device.grant_indices(IndexClass::Texture, 1, 2))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let _samplers = (device.grant_indices(IndexClass::Sampler, 1, 2))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let nearest = (device.new_sampler_state(&SamplerDescriptor::new(), 1))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let mut d = SamplerDescriptor::new();
+            d.min_filter = SamplerMinMagFilter::Linear;
+            d.mag_filter = SamplerMinMagFilter::Linear;
+            let linear =
+                (device.new_sampler_state(&d, 2)).unwrap_or_else(|error| panic!("{name}: {error}"));
+            let read = kernel_state(&device, &library, "fpv_swz_read");
+            let sample = kernel_state(&device, &library, "fpv_swz_sample");
+            let gathers = ["x", "y", "z", "w"]
+                .map(|c| kernel_state(&device, &library, &format!("fpv_swz_gather_{c}")));
+            let before = device.counters().metrics();
+            for (format, fourcc) in FORMATS {
+                for case in &CASES {
+                    let (width, height) = case.size;
+                    let label = format!(
                         "{name}: {format:?} over a {:?} '{fourcc}' buffer, {width}x{height} at \
                          {}",
                         case.class, case.pitch
                     );
-                        let buffer = buffer_of(
-                            &label,
-                            &device,
-                            case.class,
-                            &rows(width, height, case.pitch),
+                    let buffer = buffer_of(
+                        &label,
+                        &device,
+                        case.class,
+                        &rows(width, height, case.pitch),
+                    );
+                    let mut d = TextureDescriptor::new(TextureType::Type2D, format, width, height);
+                    d.usage = TextureUsage::SHADER_READ;
+                    let answer = (buffer.texture_copy_cause(&d, 0, case.pitch))
+                        .unwrap_or_else(|error| panic!("{label}: the answer: {error}"));
+                    let texture = (buffer.new_texture(&d, Some(1), 0, case.pitch))
+                        .unwrap_or_else(|error| panic!("{label}: the texture: {error}"));
+                    let made = texture.copied_over().map(|(_, copy)| copy.kind.cause);
+                    assert_eq!(made, answer, "{label}: the form made against the answer");
+                    let live = device.counters().gauges().chroma_textures;
+                    assert_eq!(live, 1, "{label}: the texture counted live");
+                    if case.in_place {
+                        assert_eq!(made, None, "{label}: in place");
+                    }
+
+                    let at = reached(width, height);
+                    let want: Vec<[f32; 4]> = (at.iter())
+                        .map(|&(x, y)| texel(format, width, x, y))
+                        .collect();
+                    let (w, h) = (width as f32, height as f32);
+                    let centre = |x: u32, y: u32| point((x as f32 + 0.5) / w, (y as f32 + 0.5) / h);
+                    let reads: Vec<[u8; 8]> = at.iter().map(|&(x, y)| texel_at(x, y)).collect();
+                    let centres: Vec<[u8; 8]> = at.iter().map(|&(x, y)| centre(x, y)).collect();
+                    let got = run(&label, &device, (&read, &texture, &nearest), &reads);
+                    let got_nearest = run(&label, &device, (&sample, &texture, &nearest), &centres);
+                    for (i, (want, &(x, y))) in want.iter().zip(&at).enumerate() {
+                        assert_eq!(bits(got[i]), bits(*want), "{label}: read ({x}, {y})");
+                        assert_eq!(
+                            bits(got_nearest[i]),
+                            bits(*want),
+                            "{label}: nearest sample ({x}, {y})"
                         );
-                        let mut d =
-                            TextureDescriptor::new(TextureType::Type2D, format, width, height);
-                        d.usage = TextureUsage::SHADER_READ;
-                        let answer = (buffer.texture_copy_cause(&d, 0, case.pitch))
-                            .unwrap_or_else(|error| panic!("{label}: the answer: {error}"));
-                        let texture = (buffer.new_texture(&d, Some(1), 0, case.pitch))
-                            .unwrap_or_else(|error| panic!("{label}: the texture: {error}"));
-                        let made = texture.copied_over().map(|(_, copy)| copy.kind.cause);
-                        assert_eq!(made, answer, "{label}: the form made against the answer");
-                        let live = device.counters().gauges().chroma_textures;
-                        assert_eq!(live, 1, "{label}: the texture counted live");
-                        if case.in_place {
-                            assert_eq!(made, None, "{label}: in place");
-                        }
+                    }
 
-                        let at = reached(width, height);
-                        let want: Vec<[f32; 4]> = (at.iter())
-                            .map(|&(x, y)| texel(format, width, x, y))
-                            .collect();
-                        let (w, h) = (width as f32, height as f32);
-                        let centre =
-                            |x: u32, y: u32| point((x as f32 + 0.5) / w, (y as f32 + 0.5) / h);
-                        let reads: Vec<[u8; 8]> = at.iter().map(|&(x, y)| texel_at(x, y)).collect();
-                        let centres: Vec<[u8; 8]> = at.iter().map(|&(x, y)| centre(x, y)).collect();
-                        let got = run(&label, &device, (&read, &texture, &nearest), &reads);
-                        let got_nearest =
-                            run(&label, &device, (&sample, &texture, &nearest), &centres);
-                        for (i, (want, &(x, y))) in want.iter().zip(&at).enumerate() {
-                            assert_eq!(bits(got[i]), bits(*want), "{label}: read ({x}, {y})");
-                            assert_eq!(
-                                bits(got_nearest[i]),
-                                bits(*want),
-                                "{label}: nearest sample ({x}, {y})"
-                            );
-                        }
-
-                        // The footprints whose top-left texel is in the first 63 by 7: a gather of
-                        // each component at the footprint's corner, and a linear sample there and a
-                        // quarter of the way from its top-left texel toward its top-right one.
-                        let corners: Vec<(u32, u32)> =
-                            (0..7).flat_map(|y| (0..63).map(move |x| (x, y))).collect();
-                        let corner_points: Vec<[u8; 8]> = (corners.iter())
-                            .map(|&(x, y)| point((x as f32 + 1.0) / w, (y as f32 + 1.0) / h))
-                            .collect();
-                        let quarter_points: Vec<[u8; 8]> = (corners.iter())
-                            .map(|&(x, y)| point((x as f32 + 0.75) / w, (y as f32 + 0.5) / h))
-                            .collect();
-                        let value = |x: u32, y: u32| texel(format, width, x, y);
-                        for (c, gather) in gathers.iter().enumerate() {
-                            let got = run(
-                                &label,
-                                &device,
-                                (gather, &texture, &nearest),
-                                &corner_points,
-                            );
-                            for (i, &(x, y)) in corners.iter().enumerate() {
-                                let quad = [
-                                    value(x, y + 1),
-                                    value(x + 1, y + 1),
-                                    value(x + 1, y),
-                                    value(x, y),
-                                ];
-                                let want: [f32; 4] = std::array::from_fn(|k| quad[k][c]);
-                                assert_eq!(
-                                    bits(got[i]),
-                                    bits(want),
-                                    "{label}: gather {c} at ({x}, {y})"
-                                );
-                            }
-                        }
-                        let got_corners = run(
+                    // The footprints whose top-left texel is in the first 63 by 7: a gather of
+                    // each component at the footprint's corner, and a linear sample there and a
+                    // quarter of the way from its top-left texel toward its top-right one.
+                    let corners: Vec<(u32, u32)> =
+                        (0..7).flat_map(|y| (0..63).map(move |x| (x, y))).collect();
+                    let corner_points: Vec<[u8; 8]> = (corners.iter())
+                        .map(|&(x, y)| point((x as f32 + 1.0) / w, (y as f32 + 1.0) / h))
+                        .collect();
+                    let quarter_points: Vec<[u8; 8]> = (corners.iter())
+                        .map(|&(x, y)| point((x as f32 + 0.75) / w, (y as f32 + 0.5) / h))
+                        .collect();
+                    let value = |x: u32, y: u32| texel(format, width, x, y);
+                    for (c, gather) in gathers.iter().enumerate() {
+                        let got = run(
                             &label,
                             &device,
-                            (&sample, &texture, &linear),
+                            (gather, &texture, &nearest),
                             &corner_points,
                         );
-                        let got_quarters = run(
-                            &label,
-                            &device,
-                            (&sample, &texture, &linear),
-                            &quarter_points,
-                        );
                         for (i, &(x, y)) in corners.iter().enumerate() {
-                            let mean = |weights: [((u32, u32), f64); 4]| -> [f64; 4] {
-                                std::array::from_fn(|c| {
-                                    (weights.iter())
-                                        .map(|&((x, y), weight)| f64::from(value(x, y)[c]) * weight)
-                                        .sum()
-                                })
-                            };
-                            let corner = mean([
-                                ((x, y), 0.25),
-                                ((x + 1, y), 0.25),
-                                ((x, y + 1), 0.25),
-                                ((x + 1, y + 1), 0.25),
-                            ]);
-                            let quarter = mean([
-                                ((x, y), 0.75),
-                                ((x + 1, y), 0.25),
-                                ((x, y), 0.0),
-                                ((x + 1, y), 0.0),
-                            ]);
-                            for (got, want, what) in [
-                                (got_corners[i], corner, "corner"),
-                                (got_quarters[i], quarter, "quarter"),
-                            ] {
-                                for c in 0..4 {
-                                    assert!(
+                            let quad = [
+                                value(x, y + 1),
+                                value(x + 1, y + 1),
+                                value(x + 1, y),
+                                value(x, y),
+                            ];
+                            let want: [f32; 4] = std::array::from_fn(|k| quad[k][c]);
+                            assert_eq!(
+                                bits(got[i]),
+                                bits(want),
+                                "{label}: gather {c} at ({x}, {y})"
+                            );
+                        }
+                    }
+                    let got_corners = run(
+                        &label,
+                        &device,
+                        (&sample, &texture, &linear),
+                        &corner_points,
+                    );
+                    let got_quarters = run(
+                        &label,
+                        &device,
+                        (&sample, &texture, &linear),
+                        &quarter_points,
+                    );
+                    for (i, &(x, y)) in corners.iter().enumerate() {
+                        let mean = |weights: [((u32, u32), f64); 4]| -> [f64; 4] {
+                            std::array::from_fn(|c| {
+                                (weights.iter())
+                                    .map(|&((x, y), weight)| f64::from(value(x, y)[c]) * weight)
+                                    .sum()
+                            })
+                        };
+                        let corner = mean([
+                            ((x, y), 0.25),
+                            ((x + 1, y), 0.25),
+                            ((x, y + 1), 0.25),
+                            ((x + 1, y + 1), 0.25),
+                        ]);
+                        let quarter = mean([
+                            ((x, y), 0.75),
+                            ((x + 1, y), 0.25),
+                            ((x, y), 0.0),
+                            ((x + 1, y), 0.0),
+                        ]);
+                        for (got, want, what) in [
+                            (got_corners[i], corner, "corner"),
+                            (got_quarters[i], quarter, "quarter"),
+                        ] {
+                            for c in 0..4 {
+                                assert!(
                                     (f64::from(got[c]) - want[c]).abs() <= 1e-6,
                                     "{label}: linear {what} at ({x}, {y}): {got:?} for {want:?}"
                                 );
-                                }
                             }
                         }
-                        println!(
-                            "{label}: made {}, every texel read, sampled and gathered as Metal's \
-                         decode",
-                            match made {
-                                None => "in place".to_owned(),
-                                Some(cause) => format!("copied for {cause:?}"),
-                            }
-                        );
-                        drop((texture, buffer));
-                        let live = device.counters().gauges().chroma_textures;
-                        assert_eq!(live, 0, "{label}: the texture no longer counted");
                     }
+                    println!(
+                        "{label}: made {}, every texel read, sampled and gathered as Metal's \
+                         decode",
+                        match made {
+                            None => "in place".to_owned(),
+                            Some(cause) => format!("copied for {cause:?}"),
+                        }
+                    );
+                    drop((texture, buffer));
+                    let live = device.counters().gauges().chroma_textures;
+                    assert_eq!(live, 0, "{label}: the texture no longer counted");
                 }
-                // Six kernel states, each with one content lowered for its texture slot 0 bound to a
-                // 4:2:2 texture, which every one of a case's eight dispatches runs.
-                let after = device.counters().metrics();
-                let contents = after.chroma_contents - before.chroma_contents;
-                let launches = after.chroma_launches - before.chroma_launches;
-                assert_eq!(
-                    contents, 6,
-                    "{name}: the contents lowered for 4:2:2 textures"
-                );
-                let dispatches = (8 * FORMATS.len() * CASES.len()) as u64;
-                assert_eq!(launches, dispatches, "{name}: the dispatches that ran them");
-                let bound = after.bound_dispatches - before.bound_dispatches;
-                let address = after.address_dispatches - before.address_dispatches;
-                println!(
-                    "{name}: chroma_contents +{contents}, chroma_launches +{launches}, \
+            }
+            // Six kernel states, each with one content lowered for its texture slot 0 bound to a
+            // 4:2:2 texture, which every one of a case's eight dispatches runs.
+            let after = device.counters().metrics();
+            let contents = after.chroma_contents - before.chroma_contents;
+            let launches = after.chroma_launches - before.chroma_launches;
+            assert_eq!(
+                contents, 6,
+                "{name}: the contents lowered for 4:2:2 textures"
+            );
+            let dispatches = (8 * FORMATS.len() * CASES.len()) as u64;
+            assert_eq!(launches, dispatches, "{name}: the dispatches that ran them");
+            let bound = after.bound_dispatches - before.bound_dispatches;
+            let address = after.address_dispatches - before.address_dispatches;
+            println!(
+                "{name}: chroma_contents +{contents}, chroma_launches +{launches}, \
                  bound_dispatches +{bound}, address_dispatches +{address}"
-                );
-            },
-        );
+            );
+        });
     }
 
     #[test]
     fn every_device_refuses_what_metal_refuses_of_four_two_two_textures() {
-        each_device(Label::Chroma422Refusals, |name, _, device| {
+        each_device(|name, _, device| {
             let _textures = (device.grant_indices(IndexClass::Texture, 2, 1))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             for (format, _) in FORMATS {
@@ -490,26 +551,12 @@ pub(crate) mod on_device {
                 odd.width = 63;
                 let mut levels = plain();
                 levels.mipmap_level_count = 2;
-                let mut written = plain();
-                written.usage = TextureUsage::SHADER_READ | TextureUsage::SHADER_WRITE;
-                let mut rendered = plain();
-                rendered.usage = TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET;
                 let mut swizzled = plain();
                 swizzled.swizzle.red = TextureSwizzle::Green;
                 for (d, want, what) in [
                     (array, refused(ChromaPairsRule::TextureType), "a 2D array"),
                     (odd, refused(ChromaPairsRule::OddWidth), "an odd width"),
                     (levels, refused(ChromaPairsRule::Levels), "two levels"),
-                    (
-                        written,
-                        gap(ChromaPairsGap::ShaderWrite),
-                        "shader-write usage",
-                    ),
-                    (
-                        rendered,
-                        gap(ChromaPairsGap::RenderTarget),
-                        "render-target usage",
-                    ),
                     (swizzled, gap(ChromaPairsGap::Swizzle), "a swizzle"),
                 ] {
                     match device.new_texture(&d, None) {
@@ -518,6 +565,34 @@ pub(crate) mod on_device {
                         }
                         Ok(_) => panic!("{name}: {format:?}, {what}: made"),
                     }
+                }
+                // Any usage makes the texture, and no pass takes it.
+                for usage in [
+                    TextureUsage::SHADER_READ | TextureUsage::SHADER_WRITE,
+                    TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET,
+                    TextureUsage::RENDER_TARGET,
+                    TextureUsage::UNKNOWN,
+                ] {
+                    let mut d = plain();
+                    d.usage = usage;
+                    let read = usage != TextureUsage::RENDER_TARGET;
+                    let texture = (device.new_texture(&d, read.then_some(2)))
+                        .unwrap_or_else(|error| panic!("{name}: {format:?} of {usage:?}: {error}"));
+                    assert_eq!(texture.descriptor().usage, usage, "{name}: {format:?}");
+                    let mut pass = RenderPassDescriptor::default();
+                    pass.color_attachments[0].texture = Some(texture.clone());
+                    pass.color_attachments[0].load_action = LoadAction::Clear;
+                    pass.color_attachments[0].store_action = StoreAction::Store;
+                    let queue = device.new_command_queue(1).expect("a queue");
+                    let command_buffer = queue.command_buffer().expect("a command buffer");
+                    match command_buffer.render_command_encoder(&pass) {
+                        Err(error) => assert_eq!(
+                            answered(error, "a pass"),
+                            gap(ChromaPairsGap::RenderTarget),
+                            "{name}: {format:?} of {usage:?}"
+                        ),
+                        Ok(_) => panic!("{name}: {format:?} of {usage:?}: a pass rendered it"),
+                    };
                 }
                 let texture = (device.new_texture(&plain(), Some(2)))
                     .unwrap_or_else(|error| panic!("{name}: {format:?}: {error}"));

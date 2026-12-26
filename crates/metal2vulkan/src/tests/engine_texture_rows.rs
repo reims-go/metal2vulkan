@@ -6,16 +6,14 @@
 //!   `rows_sampled_read`, `rows_size`, `rows_oob_*`) is, where the profile holds the set-1
 //!   texel-buffer arrays its rows reach ([`held`]); a slot sampled, gathered, compared, updated by
 //!   an atomic, written at a level, read through a sampler, or of another shape never is (the
-//!   `rows_never_*` kernels). Which functions write a texture through a handle in a way only its
-//!   image serves (`StageInterface::handle_image_writes`): `rows_heap_array_write` does,
-//!   `rows_heap_copy` and the slot kernels do not.
-//! - **Without the input** a module holds nothing of the rows: no `SpecKey::TextureRows`, no
-//!   `PushField::TextureRows` or `PushField::RowsTable`. The golden table (`tests::golden_hashes`)
+//!   `rows_never_*` kernels). A texture
+//!   reached through a handle keeps its image beside such a slot (`rows_beside_handle`).
+//! - **Without the input** a module holds nothing of the rows: no `SpecKey::TextureRows` and no
+//!   `PushField::TextureRows`. The golden table (`tests::golden_hashes`)
 //!   holds every other public fixture's module to its committed hash, the plain module as it was.
 //!   With the input, a function none of whose accesses may be rows compiles to the same words.
 //! - **With the input** each such access lowers on every committed profile that holds its arrays
-//!   and passes L3: its slot pushes its `TextureRows`, a handle's access pushes the table's
-//!   `RowsTable`, and the stage declares its `TextureRows` constant, false by default.
+//!   and passes L3: its slot pushes its `TextureRows`, and the stage declares its `TextureRows` constant, false by default.
 //! - **On the CPU interpreter**, with the constant true and a pitch pushed, a read answers texel
 //!   `(x, y)` from element `y * pitch + x` of the texel buffer, and Metal's out-of-bounds texel
 //!   (zero, alpha 1 for a format without alpha, from the resource ID's word) past the width, the
@@ -24,9 +22,6 @@
 //!   number at level 0 and Metal's `max(1, e >> l)` at level `l`. That is the image's answer for
 //!   the same read on every profile (`tests::engine_texture_oob`). With the constant false, or a
 //!   pitch of 0, the access is the image's.
-//!
-//! `llvm-as` assembles the fixtures (`xcrun metal-as` is not needed); without it the tests skip
-//! visibly.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -43,8 +38,8 @@ use crate::pipeline::sym::{
     HandleClass, PushField, ResourceKind, ResourceSlot, SlotClass, SlotRef, SpecKey, Stage,
 };
 use crate::pipeline::testing::{
-    compile_with, fixtures_dir, link_and_validate, link_standalone, llvm_assemble,
-    typed_module_with, AssembleError,
+    compile_with, fixtures_dir, link_and_validate, link_standalone, llvm_assemble, texture_ref,
+    typed_module_with,
 };
 use crate::spirv::interp::{run_with_images, Buffer, Config, Image, Order, Resources};
 use crate::spirv::ir::{Dim, ImageUsage, TypedModule};
@@ -52,16 +47,9 @@ use crate::spirv::testing::committed_profiles;
 use crate::tests::identity_harness;
 
 /// The fixture's bitcode: `rows/<name>.ll`.
-fn bitcode(name: &str) -> Option<Vec<u8>> {
+fn bitcode(name: &str) -> Vec<u8> {
     let path = fixtures_dir().join("rows").join(format!("{name}.ll"));
-    match llvm_assemble(&path) {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(e) => panic!("{}: {e:?}", path.display()),
-    }
+    llvm_assemble(&path)
 }
 
 /// The lowering inputs with `texture_rows` as given.
@@ -84,15 +72,6 @@ fn compiled(
         Ok(a) => Some(a),
         Err(Error::Unsupported(_) | Error::NeedsInput(_)) => None,
         Err(e) => panic!("{entry}: {e}"),
-    }
-}
-
-/// Texture slot `index` of a kernel.
-fn texture(index: u32) -> SlotRef {
-    SlotRef {
-        stage: Stage::Kernel,
-        class: SlotClass::Texture,
-        index,
     }
 }
 
@@ -132,6 +111,7 @@ const ROWS: &[(&str, &[(u32, bool, (bool, bool))])] = &[
     ("rows_oob_sampled_read", &[(0, false, (true, false))]),
     ("rows_oob_write", &[(0, true, (false, true))]),
     ("rows_oob_size", &[(0, false, (false, false))]),
+    ("rows_beside_handle", &[(0, false, (true, false))]),
 ];
 
 /// The kernels whose slots never may be: each samples, gathers, compares, updates by an atomic,
@@ -146,18 +126,11 @@ const NEVER: &[&str] = &[
     "rows_never_shapes",
 ];
 
-/// The kernels that reach their textures through an argument buffer, and whether each writes one
-/// in a way only its image serves.
-const HEAP: &[(&str, bool)] = &[("rows_heap_copy", false), ("rows_heap_array_write", true)];
-
 /// A plain 2D slot read, written or size-queried may be rows on every committed profile that holds
-/// its arrays, and on no other; the answer is the same under the input. A function that reaches
-/// no texture through a handle writes none there.
+/// its arrays, and on no other; the answer is the same under the input.
 #[test]
 fn plain_2d_reads_writes_and_sizes_may_be_rows() {
-    let Some(bc) = bitcode("rows") else {
-        return;
-    };
+    let bc = bitcode("rows");
     for &(entry, slots) in ROWS {
         let mut compiled_on = 0;
         for (stem, p) in committed_profiles().expect("profiles") {
@@ -173,7 +146,6 @@ fn plain_2d_reads_writes_and_sizes_may_be_rows() {
                         "{stem}: {entry}: slot {index} (input {rows})"
                     );
                 }
-                assert!(!a.interface.handle_image_writes, "{stem}: {entry}");
                 compiled_on += 1;
             }
         }
@@ -187,14 +159,10 @@ fn plain_2d_reads_writes_and_sizes_may_be_rows() {
 /// depth shape keeps its image on every committed profile, under the input too.
 #[test]
 fn the_never_list_keeps_its_slots_images() {
-    let Some(bc) = bitcode("rows") else {
-        return;
-    };
+    let bc = bitcode("rows");
     let through = bitcode("rows_through");
     let mut entries: Vec<(&[u8], &str)> = NEVER.iter().map(|e| (bc.as_slice(), *e)).collect();
-    if let Some(t) = &through {
-        entries.push((t.as_slice(), "rows_never_through"));
-    }
+    entries.push((through.as_slice(), "rows_never_through"));
     for (bc, entry) in entries {
         let mut compiled_on = 0;
         for (stem, p) in committed_profiles().expect("profiles") {
@@ -207,43 +175,6 @@ fn the_never_list_keeps_its_slots_images() {
                 assert!(
                     got.values().all(|r| !r),
                     "{stem}: {entry} (input {rows}): {got:?}"
-                );
-                compiled_on += 1;
-            }
-        }
-        assert!(compiled_on > 0, "{entry} compiled on no committed profile");
-        eprintln!("{entry}: {compiled_on} compiles checked");
-    }
-}
-
-/// `rows_heap_array_write` writes a 2D array texture through its handle, which only its image
-/// serves: the function's `handle_image_writes` says so, and under the input its plain 2D read
-/// through a handle stays the image's (no `RowsTable`). `rows_heap_copy` writes only a plain 2D
-/// texture through its handle: it says not, and under the input pushes the table's address where
-/// the profile holds an array its accesses reach.
-#[test]
-fn handle_image_writes_is_proven_from_structure() {
-    let Some(bc) = bitcode("rows") else {
-        return;
-    };
-    for &(entry, writes) in HEAP {
-        let mut compiled_on = 0;
-        for (stem, p) in committed_profiles().expect("profiles") {
-            for rows in [false, true] {
-                let Some(a) = compiled(&bc, entry, &p, rows) else {
-                    continue;
-                };
-                assert_eq!(a.interface.handle_image_writes, writes, "{stem}: {entry}");
-                let table = pushes(&a, PushField::RowsTable);
-                // The read's group is sampled, the write's storage: either access takes its rows
-                // where the profile holds its array, indexed `NonUniform`.
-                let d = p.descriptors();
-                let read = d.non_uniform_uniform_texel_buffer && held(&p, false, (true, false));
-                let write = d.non_uniform_storage_texel_buffer && held(&p, true, (false, true));
-                assert_eq!(
-                    table,
-                    rows && !writes && (read || write),
-                    "{stem}: {entry} (input {rows})"
                 );
                 compiled_on += 1;
             }
@@ -270,10 +201,9 @@ fn rows_constant(a: &FunctionArtifact) -> Option<u64> {
         .map(|s| s.default)
 }
 
-/// Whether `a` holds anything of the rows: their constant, a slot's numbers or the table.
+/// Whether `a` holds anything of the rows: their constant or a slot's numbers.
 fn has_rows(a: &FunctionArtifact) -> bool {
     rows_constant(a).is_some()
-        || pushes(a, PushField::RowsTable)
         || (a.interface.push.fields.iter()).any(|f| matches!(f.field, PushField::TextureRows(_)))
 }
 
@@ -281,12 +211,8 @@ fn has_rows(a: &FunctionArtifact) -> bool {
 /// accesses may be rows compiles to the same words as without it, on every committed profile.
 #[test]
 fn without_rows_the_module_is_the_plain_one() {
-    let Some(bc) = bitcode("rows") else {
-        return;
-    };
-    let all = (ROWS.iter().map(|(e, _)| *e))
-        .chain(NEVER.iter().copied())
-        .chain(HEAP.iter().map(|(e, _)| *e));
+    let bc = bitcode("rows");
+    let all = (ROWS.iter().map(|(e, _)| *e)).chain(NEVER.iter().copied());
     let mut same = 0;
     for entry in all {
         for (stem, p) in committed_profiles().expect("profiles") {
@@ -312,13 +238,11 @@ fn without_rows_the_module_is_the_plain_one() {
 
 /// Under the input each access that may be rows lowers on every committed profile and passes L3:
 /// each slot that may be rows pushes its `TextureRows`, the stage declares its `TextureRows`
-/// constant, false by default, and `rows_heap_copy` reads the table at `RowsTable`.
+/// constant, false by default.
 #[test]
 fn rows_lower_and_pass_l3_on_every_profile() {
-    let Some(bc) = bitcode("rows") else {
-        return;
-    };
-    let entries = (ROWS.iter().map(|(e, _)| *e)).chain(HEAP.iter().map(|(e, _)| *e));
+    let bc = bitcode("rows");
+    let entries = ROWS.iter().map(|(e, _)| *e);
     let mut lowered = 0;
     for entry in entries {
         for (stem, p) in committed_profiles().expect("profiles") {
@@ -328,7 +252,7 @@ fn rows_lower_and_pass_l3_on_every_profile() {
             link_and_validate(&a, &p).unwrap_or_else(|e| panic!("{stem}: {entry}: L3: {e}"));
             for (index, rows) in rows_slots(&a) {
                 assert_eq!(
-                    pushes(&a, PushField::TextureRows(texture(index))),
+                    pushes(&a, PushField::TextureRows(texture_ref(index))),
                     rows,
                     "{stem}: {entry}: slot {index}"
                 );
@@ -453,6 +377,14 @@ fn resources(plan: &Plan, p: &[[u32; 4]], out: usize, state: State) -> Resources
             PushField::TextureLevels(TEXTURE) => {
                 res.push[o..o + 4].copy_from_slice(&1u32.to_le_bytes());
             }
+            PushField::TextureSize(TEXTURE) => {
+                let size = if state.gate {
+                    state.numbers[1]
+                } else {
+                    EXTENT[0] | EXTENT[1] << 16
+                };
+                res.push[o..o + 4].copy_from_slice(&size.to_le_bytes());
+            }
             field if identity_harness::fills(field) => {}
             PushField::DispatchRegion | PushField::TailWord | PushField::TextureLevelBase(_) => {}
             other => panic!("unexpected push field {other:?}"),
@@ -461,11 +393,14 @@ fn resources(plan: &Plan, p: &[[u32; 4]], out: usize, state: State) -> Resources
     res
 }
 
-/// The texture's image (3 by 2, one level, every texel `(7, 7, 7, 7)`) at its slot's element, and
+/// The texture's image.
+const EXTENT: [u32; 3] = [3, 2, 1];
+
+/// The texture's image ([`EXTENT`], one level, every texel `(7, 7, 7, 7)`) at its slot's element, and
 /// its rows' view at the array a read (or a write, `storage`) reaches.
 fn images(plan: &Plan, storage: bool) -> Vec<Image> {
     let slot = identity_harness::texture_slot(plan, 0);
-    let mut image = Image::new(slot, [3, 2, 1], 1, 1, 1);
+    let mut image = Image::new(slot, EXTENT, 1, 1, 1);
     image.texels.fill([7.0f32.to_bits(); 4]);
     let image = identity_harness::texture(plan, 0, 0, image);
     let mut view = Image::new(rows_array(plan, storage), [10, 1, 1], 1, 1, 1);
@@ -525,9 +460,7 @@ fn element(k: usize) -> [u32; 4] {
 /// texel with the format's alpha; under the constant false, or a pitch of 0, it reads the image.
 #[test]
 fn rows_reads_answer_their_elements_and_metals_texel_outside() {
-    let Some(bc) = bitcode("rows") else {
-        return;
-    };
+    let bc = bitcode("rows");
     const MAX: u32 = u32::MAX;
     // (x, y, level), and the element read inside, `None` outside.
     let rows: [([u32; 4], Option<usize>); 8] = [
@@ -603,9 +536,7 @@ fn rows_reads_answer_their_elements_and_metals_texel_outside() {
 /// element lies in the view, leaves every element as it was.
 #[test]
 fn rows_writes_outside_are_dropped() {
-    let Some(bc) = bitcode("rows") else {
-        return;
-    };
+    let bc = bitcode("rows");
     let written = [1.0f32, 2.0, 3.0, 4.0].map(f32::to_bits);
     let coords = [
         [1, 1, 0, 0],
@@ -639,9 +570,7 @@ fn rows_writes_outside_are_dropped() {
 /// `l`, as Metal's query of the image does.
 #[test]
 fn rows_sizes_answer_the_pushed_extent() {
-    let Some(bc) = bitcode("rows") else {
-        return;
-    };
+    let bc = bitcode("rows");
     // A 300 by 70 texture: levels 0, 1, 2, 7 and 9.
     let numbers = [512, 300 | 70 << 16];
     let levels = [0, 1, 2, 7, 9];
@@ -671,4 +600,28 @@ fn rows_sizes_answer_the_pushed_extent() {
     }
     assert!(ran > 0, "no profile ran a rows size");
     eprintln!("rows sizes ran on {ran} profiles");
+}
+
+/// An imageblock slice written to a plain 2D texture is written to its image alone, so the slot is
+/// never rows, on every committed profile and under the input too.
+#[test]
+fn a_slot_an_imageblock_slice_writes_keeps_its_image() {
+    let text =
+        super::engine_imageblock::shared_slice_kernel("", super::engine_imageblock::ORIGIN_GUARD);
+    let bc = crate::pipeline::testing::llvm_assemble_text(&text);
+    let mut checked = 0;
+    for (stem, p) in committed_profiles().expect("profiles") {
+        for rows in [false, true] {
+            let Some(a) = compiled(&bc, "shared_slice", &p, rows) else {
+                continue;
+            };
+            assert_eq!(
+                rows_slots(&a),
+                BTreeMap::from([(0, false)]),
+                "{stem} (input {rows})"
+            );
+            checked += 1;
+        }
+    }
+    assert!(checked > 0, "no profile compiled the slice");
 }

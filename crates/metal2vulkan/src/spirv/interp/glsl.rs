@@ -95,7 +95,6 @@ pub(super) fn eval(p: &Prog<'_>, op: GlslOp, args: &[Value], vals: &[Val]) -> IR
             })
         }),
         GlslOp::SAbs => lanes(1, &|x| Ok(sext(at(x, 0)?, w).unsigned_abs() & mask(w))),
-        GlslOp::SSign => lanes(1, &|x| Ok(sext(at(x, 0)?, w).signum() as u64 & mask(w))),
         GlslOp::FMin => lanes(2, &|x| fmin(at(x, 0)?, at(x, 1)?)),
         GlslOp::FMax => lanes(2, &|x| fmax(at(x, 0)?, at(x, 1)?)),
         GlslOp::NMin => lanes(2, &|x| pick(at(x, 0)?, at(x, 1)?, true)),
@@ -120,13 +119,6 @@ pub(super) fn eval(p: &Prog<'_>, op: GlslOp, args: &[Value], vals: &[Val]) -> IR
             let (v, lo, hi) = (sext(at(x, 0)?, w), sext(at(x, 1)?, w), sext(at(x, 2)?, w));
             Ok(v.max(lo).min(hi) as u64 & mask(w))
         }),
-        GlslOp::Step => lanes(2, &|x| {
-            r(if f(at(x, 1)?)? < f(at(x, 0)?)? {
-                0.0
-            } else {
-                1.0
-            })
-        }),
         GlslOp::FMix => lanes(3, &|x| {
             let (a, b, t) = (at(x, 0)?, at(x, 1)?, at(x, 2)?);
             let one = r(1.0)?;
@@ -146,22 +138,6 @@ pub(super) fn eval(p: &Prog<'_>, op: GlslOp, args: &[Value], vals: &[Val]) -> IR
             }
             r(v)
         }),
-        GlslOp::ModfStruct => {
-            let (mut frac, mut whole) = (Vec::new(), Vec::new());
-            for x in comps(0)? {
-                let v = f(x)?;
-                let i = v.trunc();
-                whole.push(r(i)?);
-                frac.push(r(if v.is_infinite() {
-                    0.0f64.copysign(v)
-                } else {
-                    v - i
-                })?);
-            }
-            Ok(Val::C(
-                vec![Val::from_comps(frac), Val::from_comps(whole)].into(),
-            ))
-        }
         GlslOp::FrexpStruct => {
             let (mut mant, mut exps) = (Vec::new(), Vec::new());
             for x in comps(0)? {
@@ -193,30 +169,6 @@ pub(super) fn eval(p: &Prog<'_>, op: GlslOp, args: &[Value], vals: &[Val]) -> IR
                 u64::from(31 - v.leading_zeros())
             })
         }),
-        GlslOp::FindSMsb => lanes(1, &|x| {
-            let v = at(x, 0)? as u32;
-            // For a negative value, the most significant 0 bit.
-            let v = if v & 0x8000_0000 != 0 { !v } else { v };
-            Ok(if v == 0 {
-                u64::from(u32::MAX)
-            } else {
-                u64::from(31 - v.leading_zeros())
-            })
-        }),
-        GlslOp::Cross => {
-            let (a, b) = (comps(0)?, comps(1)?);
-            let g = |v: &[u64], i: usize| -> IResult<u64> {
-                v.get(i).copied().ok_or_else(|| malformed("cross operand"))
-            };
-            let term = |i: usize, j: usize| -> IResult<u64> {
-                float::sub(
-                    w,
-                    float::mul(w, g(&a, i)?, g(&b, j)?)?,
-                    float::mul(w, g(&a, j)?, g(&b, i)?)?,
-                )
-            };
-            Ok(Val::from_comps(vec![term(1, 2)?, term(2, 0)?, term(0, 1)?]))
-        }
         GlslOp::PackHalf2x16 => {
             let c = comps(0)?;
             let mut out = 0u64;

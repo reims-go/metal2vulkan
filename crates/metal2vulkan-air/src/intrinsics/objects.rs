@@ -5,30 +5,25 @@
 //! operands whose meaning lowering owns (or refuses). Ray intersection (`air.intersect`) is its
 //! own family (`intersect`).
 
-use super::sig::{HandleKind, Operand, Signature};
-use super::ty::{Elem, NumTy};
+use super::sig::{num, HandleKind, Operand, Signature};
+use super::ty::{self, Elem};
 use crate::ir::AddrSpace;
-
-fn num(elem: Elem, lanes: u32) -> Operand {
-    Operand::Num(NumTy { elem, lanes })
-}
 
 /// A byte-pointer overload token `p<space>i8`.
 fn byte_ptr(token: &str) -> Option<AddrSpace> {
-    let space = token.strip_prefix('p')?.strip_suffix("i8")?;
-    AddrSpace::from_raw(space.parse().ok()?).ok()
+    let (space, pointee) = ty::pointer(token)?;
+    (pointee == "i8").then_some(space)
 }
 
 /// An index-pointer overload token `p<space>i16` or `p<space>i32` in device or constant memory,
 /// as an indexed draw's index buffer takes: the space and whether the indices are 32-bit.
 fn index_ptr(token: &str) -> Option<(AddrSpace, bool)> {
-    let token = token.strip_prefix('p')?;
-    let (space, wide) = match (token.strip_suffix("i16"), token.strip_suffix("i32")) {
-        (Some(space), _) => (space, false),
-        (_, Some(space)) => (space, true),
+    let (space, pointee) = ty::pointer(token)?;
+    let wide = match pointee {
+        "i16" => false,
+        "i32" => true,
         _ => return None,
     };
-    let space = AddrSpace::from_raw(space.parse().ok()?).ok()?;
     matches!(space, AddrSpace::Device | AddrSpace::Constant).then_some((space, wide))
 }
 
@@ -37,12 +32,14 @@ fn index_ptr(token: &str) -> Option<(AddrSpace, bool)> {
 pub enum AsyncCopy {
     /// `air.simdgroup_async_copy_2d.p<dst>i8.p<src>i8`: `event (i64, i64, dst, i64, i64,
     /// <2 x i64>, src, i64, i64, <2 x i64>, <2 x i64>, i32)` between device and threadgroup
-    /// memory.
+    /// memory; Metal 2.3's form lacks the second `i64`, the element's alignment.
     Copy2d {
         /// The destination's address space: device or threadgroup.
         dst: AddrSpace,
         /// The source's address space: the other of the two.
         src: AddrSpace,
+        /// Whether the call states the element's alignment, after its size.
+        aligned: bool,
     },
     /// `air.get_null_simdgroup_event`: `event ()`.
     NullEvent,
@@ -69,7 +66,27 @@ impl AsyncCopy {
             (AddrSpace::Threadgroup, AddrSpace::Device)
                 | (AddrSpace::Device, AddrSpace::Threadgroup)
         );
-        pair.then_some(AsyncCopy::Copy2d { dst, src })
+        pair.then_some(AsyncCopy::Copy2d {
+            dst,
+            src,
+            aligned: true,
+        })
+    }
+
+    /// Metal 2.3's form of a copy, which states no alignment.
+    pub(super) fn alternative(self) -> Option<AsyncCopy> {
+        match self {
+            AsyncCopy::Copy2d {
+                dst,
+                src,
+                aligned: true,
+            } => Some(AsyncCopy::Copy2d {
+                dst,
+                src,
+                aligned: false,
+            }),
+            _ => None,
+        }
     }
 
     /// The typed signature.
@@ -77,9 +94,8 @@ impl AsyncCopy {
         let event = Operand::Handle(HandleKind::Event);
         let (i64s, v2i64) = (num(Elem::I64, 1), num(Elem::I64, 2));
         match *self {
-            AsyncCopy::Copy2d { dst, src } => Signature::new(
-                event,
-                &[
+            AsyncCopy::Copy2d { dst, src, aligned } => {
+                let params = [
                     i64s,
                     i64s,
                     Operand::Ptr(dst),
@@ -92,8 +108,10 @@ impl AsyncCopy {
                     v2i64,
                     v2i64,
                     num(Elem::I32, 1),
-                ],
-            ),
+                ];
+                let [_, unaligned @ ..] = &params;
+                Signature::new(event, if aligned { &params } else { unaligned })
+            }
             AsyncCopy::NullEvent => Signature::new(event, &[]),
             AsyncCopy::IsNullEvent => Signature::new(num(Elem::I1, 1), &[event]),
             AsyncCopy::WaitEvents => Signature::new(
@@ -113,6 +131,9 @@ pub enum FunctionTable {
     Size,
     /// `air.is_null_visible_function_table`: `i1 (table)`.
     IsNull,
+    /// `air.get_null_visible_function_table`: `table ()`, the table a default constructor makes.
+    /// `canon` replaces each with the null pointer.
+    NullVisible,
     /// `air.get_null_intersection_function_table`: `table ()`.
     NullIntersection,
     /// `air.set_buffer_intersection_function_table.p1i8`: `void (table, ptr addrspace(1),
@@ -120,10 +141,10 @@ pub enum FunctionTable {
     SetIntersectionBuffer,
     /// Word `word` of the visible-function table whose resource id is `id`: `i32 (i64 id, i32
     /// word)`, the words of `pipeline::table` (1 for a table, its size, its entries), and 0 for
-    /// an id that names no table the pipeline state made (the null table). Not an AIR
-    /// intrinsic: no name parses to it. Devirtualization makes it of an operation on a table
-    /// loaded from memory, an argument buffer's member, and the access family reads it through the
-    /// stage's function-table directory and set-1 heap.
+    /// the null id (the null table). Not an AIR intrinsic: no name parses to it.
+    /// Devirtualization makes it of an operation on a table loaded from memory, an argument
+    /// buffer's member, and the access family reads it at the id, the device address of the
+    /// table's words.
     Word,
 }
 
@@ -133,6 +154,7 @@ impl FunctionTable {
             "get_function_pointer_visible_function_table" => FunctionTable::GetFunctionPointer,
             "get_size_visible_function_table" => FunctionTable::Size,
             "is_null_visible_function_table" => FunctionTable::IsNull,
+            "get_null_visible_function_table" => FunctionTable::NullVisible,
             "get_null_intersection_function_table" => FunctionTable::NullIntersection,
             "set_buffer_intersection_function_table.p1i8" => FunctionTable::SetIntersectionBuffer,
             _ => return None,
@@ -150,6 +172,7 @@ impl FunctionTable {
             }
             FunctionTable::Size => Signature::new(i32s, &[vft]),
             FunctionTable::IsNull => Signature::new(num(Elem::I1, 1), &[vft]),
+            FunctionTable::NullVisible => Signature::new(vft, &[]),
             FunctionTable::NullIntersection => Signature::new(ift, &[]),
             FunctionTable::SetIntersectionBuffer => {
                 Signature::new(Operand::Void, &[ift, Operand::Ptr(AddrSpace::Device), i32s])
@@ -395,6 +418,9 @@ pub enum IndirectCommand {
     SetRenderPipeline,
     /// `air.reset_render_command`: `void (cmd, i32)`.
     ResetRenderCommand,
+    /// `air.copy_render_command`: `void (cmd, i32, cmd, i32)`: the command, then the source
+    /// command buffer and its command's index.
+    CopyRenderCommand,
     /// `air.set_{kernel,vertex}_buffer_*_command.p<space>i8`: `void (cmd, i32, ptr, i64, i32)`,
     /// the attribute stride before the buffer index (`strided`); the fragment, object and mesh
     /// forms have no `i64`. AIR 2.5 (Metal compiler 31001.723) declares the kernel and vertex
@@ -439,6 +465,9 @@ pub enum IndirectCommand {
     /// `air.set_object_threadgroup_memory_length_render_command`: `void (cmd, i32, i32, i32)`:
     /// the index, the length, then its binding.
     SetObjectThreadgroupMemoryLength,
+    /// `air.get_size_command_buffer`: `i32 (cmd)`: the commands the command buffer holds
+    /// (`command_buffer::size`, Metal 2.2 and later). It names no command and writes nothing.
+    Size,
 }
 
 impl IndirectCommand {
@@ -491,6 +520,8 @@ impl IndirectCommand {
             "draw_primitives_render_command" => return Some(IndirectCommand::DrawPrimitives),
             "set_pipeline_state_render_command" => return Some(IndirectCommand::SetRenderPipeline),
             "reset_render_command" => return Some(IndirectCommand::ResetRenderCommand),
+            "copy_render_command" => return Some(IndirectCommand::CopyRenderCommand),
+            "get_size_command_buffer" => return Some(IndirectCommand::Size),
             "set_barrier_render_command" => {
                 return Some(IndirectCommand::RenderBarrier { enabled: true })
             }
@@ -679,7 +710,10 @@ impl IndirectCommand {
             }
             IndirectCommand::DrawMesh { .. } => Signature::new(void, &[cmd, i32s, v3, v3, v3]),
             IndirectCommand::SetStageInRegion => Signature::new(void, &[cmd, i32s, v3, v3]),
-            IndirectCommand::CopyComputeCommand => Signature::new(void, &[cmd, i32s, cmd, i32s]),
+            IndirectCommand::CopyComputeCommand | IndirectCommand::CopyRenderCommand => {
+                Signature::new(void, &[cmd, i32s, cmd, i32s])
+            }
+            IndirectCommand::Size => Signature::new(i32s, &[cmd]),
             IndirectCommand::SetImageblockSize => {
                 Signature::new(void, &[cmd, i32s, num(Elem::I16, 2)])
             }

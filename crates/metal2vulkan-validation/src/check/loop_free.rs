@@ -220,11 +220,8 @@ impl DecodedModule {
 /// `llvm-as` of `air_ll` (opaque-pointer bitcode), in a scratch directory removed on return. The
 /// checker's source for a row that retains no bitcode; tests use it to author real blobs.
 pub fn assemble(air_ll: &str) -> Result<Vec<u8>, String> {
-    use metal2vulkan_devtools::{llvm_assemble, AssembleError};
-    let scratch = crate::ScratchDir::new("loop-free-assemble")?;
-    let path = scratch.path().join("module.ll");
-    std::fs::write(&path, air_ll).map_err(|error| format!("write {}: {error}", path.display()))?;
-    llvm_assemble(&path).map_err(|error| match error {
+    use metal2vulkan_devtools::{try_llvm_assemble_text, AssembleError};
+    try_llvm_assemble_text(air_ll).map_err(|error| match error {
         AssembleError::Missing(why) => {
             format!("the row retains no bitcode and llvm-as is unavailable: {why}")
         }
@@ -705,7 +702,7 @@ impl CallGraph {
                 .1
                 .module
                 .func(func)
-                .and_then(|function| function.body.as_ref())
+                .and_then(|function| function.body.as_deref())
             {
                 let cfg = match Cfg::build(body, &mut meter) {
                     Ok(cfg) => cfg,

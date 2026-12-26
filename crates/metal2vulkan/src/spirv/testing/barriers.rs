@@ -51,11 +51,11 @@
 use std::collections::HashMap;
 
 use crate::budget::{Budget, Meter};
-use crate::error::{Error, InternalError, InternalKind};
+use crate::error::{invariant, Error};
 use crate::graph::{Cfg, Graph, PostDomTree};
 use crate::spirv::ids::{BlockId, FuncId, GlobalId, Value, VarId};
 use crate::spirv::ir::{
-    GlobalKind, Inst, Scope, StorageClass, Terminator, Type, TypedModule, ValueOrigin,
+    GlobalKind, Inst, Scope, StorageClass, Terminator, TypedModule, ValueOrigin,
 };
 
 /// What [`workgroup_barriers`] found.
@@ -69,13 +69,6 @@ pub struct BarrierReport {
     /// Workgroup barriers in other functions, which the check does not analyze (a call of one
     /// in a divergent block is not reported either).
     pub in_callees: u32,
-}
-
-fn invariant(what: &str) -> Error {
-    Error::Internal(InternalError::new(
-        InternalKind::Invariant,
-        what.to_string(),
-    ))
 }
 
 /// The builtins every invocation of a workgroup reads alike.
@@ -117,17 +110,6 @@ struct FnGraph<'a> {
     pos: &'a HashMap<BlockId, u32>,
 }
 
-fn targets(t: &Terminator) -> Vec<BlockId> {
-    match t {
-        Terminator::Branch(b) => vec![*b],
-        Terminator::CondBranch { t, f, .. } => vec![*t, *f],
-        Terminator::Switch { default, cases, .. } => std::iter::once(*default)
-            .chain(cases.iter().map(|(_, b)| *b))
-            .collect(),
-        _ => Vec::new(),
-    }
-}
-
 impl Graph for FnGraph<'_> {
     type Node = u32;
 
@@ -146,9 +128,9 @@ impl Graph for FnGraph<'_> {
             .blocks
             .get(node as usize)
             .and_then(|b| self.m.blocks().get(b.index()))
-            .map(|b| targets(&b.term))
-            .unwrap_or_default();
+            .map(|b| &b.term);
         term.into_iter()
+            .flat_map(Terminator::targets)
             .filter(|t| {
                 self.m
                     .blocks()
@@ -215,11 +197,7 @@ fn writes_workgroup(m: &TypedModule, inst: &Inst) -> bool {
 
 /// The storage class of pointer value `p`'s type.
 fn pointer_class(m: &TypedModule, p: Value) -> Option<StorageClass> {
-    let ty = m.value(p).ok()?.ty;
-    match m.types().get(ty).ok()? {
-        Type::Pointer { class, .. } => Some(*class),
-        _ => None,
-    }
+    m.pointer(p).ok().map(|(class, _)| class)
 }
 
 /// The analysis state of one module.
@@ -663,20 +641,18 @@ pub fn workgroup_barriers_of(m: &TypedModule, entry: FuncId) -> Result<BarrierRe
             if let Some(x) = marked.get_mut(bp) {
                 *x = true;
             }
-            let stop = pdom.ipdom(bpu);
-            for t in targets(&blk.term) {
-                let mut x = pos.get(&t).copied();
-                while let Some(xb) = x {
-                    if Some(xb) == stop {
-                        break;
-                    }
+            for t in blk.term.targets() {
+                for xb in pos
+                    .get(&t)
+                    .into_iter()
+                    .flat_map(|&to| pdom.decided(bpu, to))
+                {
                     if let Some(s) = a.div_block.get_mut(xb as usize) {
                         if !*s {
                             *s = true;
                             changed = true;
                         }
                     }
-                    x = pdom.ipdom(xb);
                 }
             }
         }

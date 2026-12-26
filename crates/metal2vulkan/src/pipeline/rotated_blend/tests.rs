@@ -2,13 +2,11 @@
 //! channel by channel, and Vulkan's of the image holding it rotated, under the chosen state and
 //! second output.
 
-use std::path::Path;
-
 use super::*;
-use crate::device::{Device, DeviceDescription};
+use crate::device::Device;
 use crate::error::Needs;
 use crate::metal::PixelFormat;
-use crate::pipeline::testing::profile;
+use crate::pipeline::testing::{description, moltenvk, profile};
 
 /// One texel's four channels.
 type Texel = [f64; 4];
@@ -152,8 +150,9 @@ fn texels(seed: u64) -> impl Iterator<Item = (Texel, Texel, Texel, Texel)> {
 }
 
 /// That Vulkan's blend `chosen` of `a` on the rotated image on `p` stores Metal's blend rotated,
-/// over pseudo-random texels: the function's first output rotated.
-fn check(a: &ColorAttachmentDescriptor, chosen: &RotatedBlend) {
+/// over pseudo-random texels: the function's first output rotated, and the blend color where the
+/// blend reads it so.
+fn check(a: &ColorAttachmentDescriptor, chosen: &RotatedBlend, p: &DeviceProfile) {
     for v in texels(u64::from(a.source_rgb_blend_factor.as_raw())).take(16) {
         let (s, s1, d, c) = v;
         let first = rotated(s);
@@ -168,7 +167,11 @@ fn check(a: &ColorAttachmentDescriptor, chosen: &RotatedBlend) {
                 }),
             ),
         };
-        let got = vulkan_blend(&state, (first, second, rotated(d), c));
+        let constants = match rotates_blend_color(a, p) {
+            true => rotated(c),
+            false => c,
+        };
+        let got = vulkan_blend(&state, (first, second, rotated(d), constants));
         assert_eq!(got, rotated(metal_blend(a, v)), "{a:?}: {chosen:?}");
     }
 }
@@ -186,10 +189,6 @@ fn attachment(
     a.destination_alpha_blend_factor = da;
     a.alpha_blend_operation = alpha;
     a
-}
-
-fn moltenvk() -> DeviceProfile {
-    profile("moltenvk-m3").expect("profile")
 }
 
 /// Every pair of Metal's color factors, under alpha factors that read nothing, the source's or
@@ -212,6 +211,8 @@ fn every_admitted_blend_stores_metals_rotated() {
         F::OneMinusSourceAlpha,
         F::DestinationAlpha,
         F::Source1Alpha,
+        F::BlendColor,
+        F::OneMinusBlendAlpha,
     ];
     let (mut admitted, mut synthesized, mut refused) = (0, 0, 0);
     for op in [O::Add, O::Subtract, O::ReverseSubtract, O::Min, O::Max] {
@@ -222,7 +223,7 @@ fn every_admitted_blend_stores_metals_rotated() {
                         let a = attachment((sr, dr, op), (sa, da, op));
                         match rotated_blend(&a, &p) {
                             Ok(Some(chosen)) => {
-                                check(&a, &chosen);
+                                check(&a, &chosen, &p);
                                 admitted += 1;
                                 synthesized +=
                                     usize::from(matches!(chosen, RotatedBlend::Synthesized(..)));
@@ -231,7 +232,7 @@ fn every_admitted_blend_stores_metals_rotated() {
                             Err(e) => {
                                 assert_eq!(
                                     e,
-                                    Unsupported::not_implemented(Feature::Format).into(),
+                                    Unsupported::format_use(FormatCause::RotatedBlend).into(),
                                     "{a:?}"
                                 );
                                 refused += 1;
@@ -343,12 +344,44 @@ fn source_alpha_blends_read_a_second_output_of_the_source_alpha() {
     ];
     for (a, want) in cases {
         assert_eq!(rotated_blend(&a, &p), Ok(Some(want)), "{a:?}");
-        check(&a, &want);
+        check(&a, &want, &p);
+    }
+}
+
+/// A blend that reads the blend color's own channels reads the constants rotated, its alpha then in
+/// the image's red; one that reads no more of it than its alpha reads them in Metal's order.
+#[test]
+fn a_blend_color_is_read_rotated_only_where_its_channels_are() {
+    use vk::BlendFactor as B;
+    use BlendFactor as F;
+    use BlendOperation as O;
+    let p = moltenvk();
+    let add = |s, d| (s, d, O::Add);
+    let (own, rest) = (B::CONSTANT_COLOR, B::ONE_MINUS_CONSTANT_COLOR);
+    let (whole, less) = (B::CONSTANT_ALPHA, B::ONE_MINUS_CONSTANT_ALPHA);
+    for (color, alpha, turned, factors) in [
+        (F::BlendColor, F::BlendAlpha, true, [own, rest]),
+        (F::BlendColor, F::BlendColor, true, [own, rest]),
+        (F::BlendAlpha, F::BlendAlpha, false, [whole, less]),
+        (F::BlendAlpha, F::BlendColor, false, [whole, less]),
+    ] {
+        let one_minus = |f| match f {
+            F::BlendColor => F::OneMinusBlendColor,
+            _ => F::OneMinusBlendAlpha,
+        };
+        let a = attachment(add(color, one_minus(color)), add(alpha, one_minus(alpha)));
+        assert_eq!(rotates_blend_color(&a, &p), turned, "{a:?}");
+        let Ok(Some(chosen @ RotatedBlend::Direct(state))) = rotated_blend(&a, &p) else {
+            panic!("{a:?}");
+        };
+        assert_eq!([state.src_color, state.dst_color], factors, "{a:?}");
+        check(&a, &chosen, &p);
     }
 }
 
 /// What no Vulkan factor gives on the rotated image: Metal's destination alpha or saturated
-/// source alpha in a color factor, the blend color's red, green or blue, different operations,
+/// source alpha in a color factor, the blend color's alpha beside its own channel, different
+/// operations,
 /// and Metal's own second output read where the image's alpha is not its alpha.
 #[test]
 fn blends_no_factor_gives_are_refused_typed() {
@@ -366,7 +399,7 @@ fn blends_no_factor_gives_are_refused_typed() {
             add(F::SourceAlphaSaturated, F::One),
         ),
         attachment(
-            add(F::BlendColor, F::OneMinusBlendColor),
+            add(F::BlendColor, F::OneMinusBlendAlpha),
             add(F::BlendAlpha, F::OneMinusBlendAlpha),
         ),
         attachment((F::One, F::One, O::Add), (F::One, F::One, O::Max)),
@@ -374,7 +407,7 @@ fn blends_no_factor_gives_are_refused_typed() {
     ] {
         assert_eq!(
             rotated_blend(&a, &p),
-            Err(Unsupported::not_implemented(Feature::Format).into()),
+            Err(Unsupported::format_use(FormatCause::RotatedBlend).into()),
             "{a:?}"
         );
     }
@@ -386,10 +419,7 @@ fn blends_no_factor_gives_are_refused_typed() {
 fn a_second_output_needs_dual_source_blending() {
     use BlendFactor as F;
     use BlendOperation as O;
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../metal2vulkan-validation/profiles/moltenvk-m3.json");
-    let text = std::fs::read_to_string(path).expect("profile");
-    let mut desc = DeviceDescription::from_khronos_json(&text, None).expect("description");
+    let mut desc = description("moltenvk-m3").expect("description");
     assert!(desc.features.remove(&VkFeature::DualSrcBlend));
     let p = Device::from_queries(desc)
         .expect("device")
@@ -500,8 +530,8 @@ fn the_lane_s_blends_store_metal_s_rotated() {
         let a = attachment((sr, dr, op), (sa, da, op));
         let on_mvk = rotated_blend(&a, &mvk).expect("admitted").expect("blended");
         let on_lvp = rotated_blend(&a, &lvp).expect("admitted").expect("blended");
-        check(&a, &on_mvk);
-        check(&a, &on_lvp);
+        check(&a, &on_mvk, &mvk);
+        check(&a, &on_lvp, &lvp);
         assert_eq!(inexact(&a, &lvp), i > 1, "{a:?}");
         assert_eq!(inexact(&a, &mvk), i > 1, "{a:?}");
         assert_eq!(on_mvk, on_lvp, "{a:?}");
@@ -589,4 +619,33 @@ fn an_alpha_in_red_blend_stores_metals_alpha() {
     off.pixel_format = PixelFormat::A8Unorm;
     off.blending_enabled = false;
     assert_eq!(alpha_in_red_blend(&off, &p), Ok(None));
+}
+
+/// Metal 4's placeholders in an `A8Unorm` attachment's blend are their slots' defaults there too: a
+/// source factor of one, a destination factor of zero, added.
+#[test]
+fn an_alpha_in_red_blend_takes_metal_4s_placeholders_as_their_defaults() {
+    use BlendFactor as F;
+    use BlendOperation as O;
+    let p = moltenvk();
+    let blend = |alpha| {
+        let mut a = attachment((F::One, F::Zero, O::Add), alpha);
+        a.pixel_format = PixelFormat::A8Unorm;
+        alpha_in_red_blend(&a, &p)
+    };
+    for (held, meant) in [
+        ((F::Unspecialized, F::One, O::Max), (F::One, F::One, O::Max)),
+        (
+            (F::SourceAlpha, F::Unspecialized, O::Subtract),
+            (F::SourceAlpha, F::Zero, O::Subtract),
+        ),
+        (
+            (F::One, F::OneMinusSourceAlpha, O::Unspecialized),
+            (F::One, F::OneMinusSourceAlpha, O::Add),
+        ),
+    ] {
+        let want = blend(meant).expect("a blend");
+        assert!(want.is_some());
+        assert_eq!(blend(held), Ok(want), "{held:?}");
+    }
 }

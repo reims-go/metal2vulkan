@@ -8,8 +8,7 @@
 //! intrinsics). `air.sincos` stores its cosine through the access family's store. Everything not
 //! lowered yet is refused as `Unsupported{Lowering(Arith), NotImplemented}`: `air.pack` to the
 //! packed float formats `rg11b10f` and `rgb9e5` (their unpacking is lowered), `i1` results of
-//! `air.convert` from anything but a `float` or `half` (whose reading is Metal's), and the few
-//! chunked-vector operations [`chunk`] lists. A vector of other than 2 to 4 lanes is held as a
+//! `air.convert` from a `double`, and the few chunked-vector operations [`chunk`] lists. A vector of other than 2 to 4 lanes is held as a
 //! composite of chunks and operated on per chunk ([`chunk`]).
 //!
 //! This family also owns the **lowered representation of non-pointer values** ([`legal`]):
@@ -19,12 +18,11 @@
 //! type only: `i1` is `bool`, other integers are held zero-extended in a 32- or 64-bit unsigned
 //! container (so `i8`/`i16`/`i2`/`i40` need no narrow capability), `float` and `double` are native (`f64` needs `shaderFloat64`), and `half` and `bfloat` are held widened
 //! in an `f32` that is always a value of the narrow format ([`narrow`]): each operation rounds its
-//! `f32` result back to the format, so no profile needs `shaderFloat16`; where the device's 16-bit
-//! `+ - *`, kept apart, is Metal's `half` arithmetic and the profile has `shaderFloat16`, a `half`
-//! `+ - *` is that instruction between exact conversions instead ([`ArithStrategy::F16`]): where
-//! it is measured to be, and where the 16-bit float controls the module then declares make it so
-//! by the Vulkan spec ([`narrow::controlled_modes`]). Its contraction is the AIR's own, as
-//! `float`'s is: kept apart unless its flags carry both `contract` and `reassoc`.
+//! `f32` result back to the format, so no profile needs `shaderFloat16`; where the profile has
+//! `shaderFloat16`, a `half` `+ - *`, kept apart, is the device's 16-bit instruction between exact
+//! conversions instead ([`ArithStrategy::F16`]), Metal's by the Vulkan spec under the 16-bit float
+//! controls the module then declares ([`narrow::controlled_modes`]). Its contraction is the AIR's
+//! own, as `float`'s is: kept apart unless its flags carry both `contract` and `reassoc`.
 //!
 //! Precision: a `half` rounding keeps half denormals, as Metal does; a `float` or `half` fused
 //! multiply-add (`air.fma`, `llvm.fma`, and `llvm.fmuladd`, which Metal fuses) is the device's
@@ -70,6 +68,7 @@ pub mod exact_division;
 pub mod extended_range;
 pub mod fma;
 pub mod half_chain;
+pub mod interleave;
 pub mod legal;
 pub mod libm;
 pub mod math;
@@ -80,6 +79,7 @@ pub mod output_precision;
 pub mod pack;
 pub mod srgb;
 pub mod texel_round;
+pub mod zero_minus;
 
 #[cfg(test)]
 mod tests;
@@ -191,6 +191,10 @@ pub enum ArithStrategy {
     FNeg {
         form: Form,
     },
+    /// An `fsub` from the constant `+0` that keeps its zero's sign ([`zero_minus`]).
+    ZeroMinus {
+        form: Form,
+    },
     IntCompare {
         pred: IntPredicate,
         form: Form,
@@ -299,8 +303,7 @@ pub enum ArithStrategy {
     },
     /// Metal's precise division on `float` or `half` lanes (an `fdiv` without `arcp` on `float`,
     /// any `fdiv` on `half`): the device's `OpFDiv`, its divisor kept in Vulkan's range, a `half`
-    /// one's 16 bits wide under the 16-bit float controls ([`divide::native`],
-    /// `PrecisionNote::NativeDivision`).
+    /// one's on the widened operands ([`divide::native`], `PrecisionNote::NativeDivision`).
     NativeDivide {
         form: Form,
     },
@@ -314,6 +317,11 @@ pub enum ArithStrategy {
         dir: PackDir,
         format: PackFormat,
         floats: Form,
+    },
+    /// `air.interleave` or, `apart`, `air.deinterleave` of a word of form `word`.
+    Interleave {
+        apart: bool,
+        word: Form,
     },
     /// A `zext`/`sext` to a 64-bit integer that the access family consumes as a narrow GEP index
     /// (`access::index`): nothing is emitted, and no 64-bit value is formed.
@@ -365,9 +373,6 @@ pub enum ArithStrategy {
     SinCos {
         shape: chunk::Shape,
         store: Box<access::AccessStrategy>,
-        /// `air.fast_sincos` on `float`: [`FloatFn::FastSin`] and [`FloatFn::FastCos`], which
-        /// flush past the last evaluated quadrant as Metal's `fast::sincos` does.
-        fast: bool,
     },
     /// `air.dot` of chunked vectors of `lanes` lanes of `elem` ([`chunk::dot`]).
     ChunkedDot {
@@ -388,6 +393,9 @@ pub enum ArithStrategy {
     /// undefined aggregate, supplied: the null pointer in the result's representation
     /// ([`aggregate`]).
     Null(DemoteTy),
+    /// An `extractvalue` of a pointer member that a constant's or threadgroup global's address, or
+    /// a place in one, supplied: its offset there ([`aggregate`]).
+    Place(u32),
     /// An `extractvalue` of member `path` of the member-wise phi `of` ([`aggregate::phi_type`]): a
     /// composite extract from the phi's value.
     Member {
@@ -413,7 +421,9 @@ impl FamilyStrategy for ArithStrategy {
             }
             S::Float { form, .. } if form.is_narrow() => "arith.float.bfloat",
             S::F16 { .. } => ops::F16,
-            S::Float { .. } | S::FNeg { .. } | S::FloatCompare { .. } => "arith.float",
+            S::Float { .. } | S::FNeg { .. } | S::ZeroMinus { .. } | S::FloatCompare { .. } => {
+                "arith.float"
+            }
             S::FastDivide { .. } => FAST_DIVIDE,
             S::NativeDivide { .. } => divide::NATIVE,
             S::Cast { .. } => "arith.cast",
@@ -484,6 +494,8 @@ impl FamilyStrategy for ArithStrategy {
                 dir: PackDir::Pack, ..
             } => "arith.pack",
             S::Pack { .. } => "arith.unpack",
+            S::Interleave { apart: false, .. } => "arith.interleave",
+            S::Interleave { .. } => "arith.deinterleave",
             S::IndexExtension => "arith.index_extension",
             S::IndexWord(_) => "arith.index_word",
             S::SinCos { .. } => "arith.sincos",
@@ -497,6 +509,7 @@ impl FamilyStrategy for ArithStrategy {
             S::Handle(_) => "arith.aggregate.handle",
             S::Forward(_) => "arith.aggregate.forward",
             S::Null(_) => "arith.aggregate.null",
+            S::Place(_) => "arith.aggregate.place",
             S::Member { .. } => "arith.aggregate.member",
         })
     }
@@ -507,7 +520,7 @@ impl FamilyStrategy for ArithStrategy {
         use ArithStrategy as S;
         match self {
             S::IndexExtension | S::PointerAggregate => 0,
-            S::Handle(_) | S::Forward(_) => 4,
+            S::Handle(_) | S::Forward(_) | S::Place(_) => 4,
             S::Member { path, .. } => {
                 6u32.saturating_add(u32::try_from(path.len()).unwrap_or(u32::MAX))
             }
@@ -529,6 +542,7 @@ impl FamilyStrategy for ArithStrategy {
             S::NativeDivide { form } => divide::native_words(*form),
             // The bits' two conversions, the operation, and the mask's and its types' share.
             S::FNeg { .. } | S::Select => 8,
+            S::ZeroMinus { .. } => zero_minus::WORDS,
             S::Cast { from, to, .. } => 64 + conversion_words(*from, *to),
             S::Bitcast {
                 plan: BitcastPlan::Packed { .. } | BitcastPlan::Words { .. } | BitcastPlan::Lanes,
@@ -573,8 +587,9 @@ impl FamilyStrategy for ArithStrategy {
                 format,
                 floats,
             } => pack::words(*format, *dir, *floats),
-            S::SinCos { shape, store, fast } => {
-                chunk::sin_cos_words(*shape, *fast).saturating_add(store.words())
+            S::Interleave { word, .. } => interleave::words(*word),
+            S::SinCos { shape, store } => {
+                chunk::sin_cos_words(*shape).saturating_add(store.words())
             }
             S::ChunkedDot { lanes, elem, .. } => chunk::dot_words(*lanes, *elem),
             S::Chunked {
@@ -638,7 +653,12 @@ fn conversion_words(from: Form, to: Form) -> u32 {
         return 0;
     }
     if !from.is_float() && to.float_fmt() == Some(FloatFmt::Half) {
-        return narrow::round_integer_words(to);
+        // As if unsigned, whose exact integers are the fewer.
+        return if narrow::holds_integers(from, false, to) {
+            0
+        } else {
+            narrow::round_integer_words(to)
+        };
     }
     let odd = if from.float_fmt() == Some(FloatFmt::F64) || !from.is_float() {
         if from.container() == 64 && !from.is_float() {
@@ -703,7 +723,7 @@ pub struct ArithPlan {
     /// (`stage_io::word_color`). Selected as a copy of the `float`.
     pub float_held_conversions: BTreeSet<InstId>,
     /// Whether the module defines precise `fmod`'s routine ([`declare`]): a call takes Metal's
-    /// precise `fmod` on `float` or `half` lanes ([`libm::uses`]), recorded at selection.
+    /// precise `fmod` on `float` or `half` lanes ([`libm::takes_fmod`]), recorded at selection.
     pub fmod: bool,
     /// Whether a selected fused multiply-add takes the device's `Fma` ([`fma::Route::Native`], or
     /// [`fma::Route::F16Native`] on 16-bit floats), whose note [`finish`] records.
@@ -712,6 +732,10 @@ pub struct ArithPlan {
     /// padded or bfloat form ([`ArithPlan::converts`]) by the device's arithmetic
     /// ([`extended_range`]): [`finish`] then records `PrecisionNote::DevicePackConversion`.
     pub extended_range: bool,
+    /// Whether the function takes a NaN as 0 by `OpIsNan`, as Metal does, outside a conversion that
+    /// records `PrecisionNote::DevicePackConversion` anyway ([`ArithPlan::tests_nan`]): [`finish`]
+    /// records the note where the entry declares no `SignedZeroInfNanPreserve` for 32 bits.
+    pub nan_tests: bool,
     /// How the module rounds an `f32` to `half` ([`narrow::round`]), decided by [`finish`] from
     /// the profile ([`narrow::quantize_form`]): the device's conversion to 16 bits and its
     /// widening under the float controls that make it Metal's, else that conversion as it is
@@ -727,11 +751,11 @@ pub struct ArithPlan {
     /// texel takes the rounding's NaN (`narrow::round_texel`). Decided by [`finish`], on every
     /// profile that rounds so.
     pub native_half_nans: bool,
-    /// Whether the module computes `half` under the 16-bit float controls
-    /// ([`narrow::half_controls`]), decided by [`finish`] from the profile: its `half` `/` and
+    /// Whether the module computes `half` on the device's 16-bit instructions
+    /// ([`narrow::half_in_16_bits`]), decided by [`finish`] from the profile: its `half` `/` and
     /// `sqrt` are the device's 16-bit instructions and it holds its `half` values at 16 bits
     /// (`spirv::half_hold`), whatever [`ArithPlan::quantize`] is.
-    pub controls: bool,
+    pub sixteen_bit_half: bool,
 }
 
 impl ArithPlan {
@@ -739,6 +763,12 @@ impl ArithPlan {
     /// `form`, which convert by the device's arithmetic ([`ArithPlan::extended_range`]).
     pub fn converts(&mut self, _form: crate::metal::format::ExtendedRange) {
         self.extended_range = true;
+    }
+
+    /// Record that the function takes a NaN as 0 by `OpIsNan`, which a device may fold in an entry
+    /// without `SignedZeroInfNanPreserve` for 32 bits ([`ArithPlan::nan_tests`]).
+    pub fn tests_nan(&mut self) {
+        self.nan_tests = true;
     }
 
     /// Record a fused multiply-add, selected: the device's `Fma`, on `float` or on 16-bit floats
@@ -765,7 +795,9 @@ pub const FAST_DIVIDE: &str = "arith.fdiv.fast";
 /// Complete the arith family's plan once every instruction and parameter is selected: declare
 /// `SignedZeroInfNanPreserve` for each required width the profile supports, and note
 /// `DeviceSignedZeroInfNan` for one it does not (the device's behavior is accepted and
-/// reported); then record `NativeFma` where a fused multiply-add takes the device's `Fma`
+/// reported), and `DevicePackConversion` where the function's own NaN tests run without the mode
+/// for 32 bits ([`ArithPlan::nan_tests`]); then record `NativeFma` where a fused multiply-add
+/// takes the device's `Fma`
 /// ([`ArithPlan::native_fma`]), and `NativeNanEncoding` where the entry reaches a signalling
 /// `float` NaN constant ([`nan::holds_signalling_float`]).
 pub fn finish(cx: &mut SelectCx<'_>, m: &mut Meter) -> Result<(), Error> {
@@ -773,7 +805,7 @@ pub fn finish(cx: &mut SelectCx<'_>, m: &mut Meter) -> Result<(), Error> {
     cx.families.arith.native_half = narrow::native_rounding(cx.families.arith.quantize).is_some();
     // Under the float controls a `half`'s NaN is the device's conversion's.
     cx.families.arith.native_half_nans = cx.families.arith.quantize == QuantizeForm::Controlled;
-    cx.families.arith.controls = narrow::half_controls(cx.profile);
+    cx.families.arith.sixteen_bit_half = narrow::half_in_16_bits(cx.profile);
     // An extended-range, padded or bfloat texel's conversion is the device's arithmetic.
     if cx.families.arith.extended_range {
         cx.precision.insert(PrecisionNote::DevicePackConversion);
@@ -791,6 +823,10 @@ pub fn finish(cx: &mut SelectCx<'_>, m: &mut Meter) -> Result<(), Error> {
         } else {
             cx.precision.insert(PrecisionNote::DeviceSignedZeroInfNan);
         }
+    }
+    // Without the mode a device may assume no NaN and fold the function's own tests.
+    if cx.families.arith.nan_tests && !cx.families.arith.modes.contains(&32) {
+        cx.precision.insert(PrecisionNote::DevicePackConversion);
     }
     // Every family selected its fused multiply-adds by now (a cube position's at selection).
     if cx.families.arith.native_fma {
@@ -862,28 +898,23 @@ fn result_form(cx: &SelectCx<'_>, inst: &Inst) -> Result<Form, Error> {
 /// this family materializes, or a value of a type lowered on the profile (instruction results
 /// are selected on their own; parameters by their family).
 fn check_operands(cx: &SelectCx<'_>, operands: &[Value]) -> Result<(), Error> {
-    for v in operands {
-        if matches!(v, Value::Const(_)) && cx.constant(*v).is_none() {
-            return Err(not_lowered());
-        }
-        cx.lowered_repr(*v, ty_of(cx, *v)?)?;
+    operands.iter().try_for_each(|v| check_operand(cx, *v))
+}
+
+/// [`check_operands`] of one operand.
+fn check_operand(cx: &SelectCx<'_>, v: Value) -> Result<(), Error> {
+    if matches!(v, Value::Const(_)) && cx.constant(v).is_none() {
+        return Err(not_lowered());
     }
-    Ok(())
+    cx.lowered_repr(v, ty_of(cx, v)?).map(|_| ())
 }
 
-/// The value operands of a non-call instruction, in order.
-fn operands_of(kind: &InstKind) -> Vec<Value> {
-    let mut out = Vec::new();
-    kind.for_each_value(|v| out.push(v));
-    out
-}
-
-/// The integer constant `v`, if it is one.
-fn const_int(cx: &SelectCx<'_>, v: Value) -> Option<u64> {
-    let Value::Const(c) = v else { return None };
-    match cx.entry.module.consts().get(c)?.value {
-        Const::Int(b) => Some(b),
-        _ => None,
+/// Call `f` on each value operand of `inst` as this family reads them, in order: a call's
+/// arguments, any other instruction's operands.
+fn for_each_operand(inst: &Inst, mut f: impl FnMut(Value)) {
+    match &inst.kind {
+        InstKind::Call(call) => call.args.iter().copied().for_each(f),
+        kind => kind.for_each_value(&mut f),
     }
 }
 
@@ -1082,19 +1113,28 @@ pub fn float_binop_notes(
     fmf: FastMath,
     p: &DeviceProfile,
 ) -> Option<BTreeSet<PrecisionNote>> {
+    let mut notes = BTreeSet::new();
+    note_float_binop(&mut notes, op, fmt, fmf, p).then_some(notes)
+}
+
+/// Add [`float_binop_notes`] to `notes`; whether the operator has any to add, being a float one.
+fn note_float_binop(
+    notes: &mut BTreeSet<PrecisionNote>,
+    op: AirBin,
+    fmt: FloatFmt,
+    fmf: FastMath,
+    p: &DeviceProfile,
+) -> bool {
     if !op.is_float() {
-        return None;
+        return false;
     }
     // The NaN Metal answers is left to the device, noted.
     let native_nan = |answers: bool| answers.then_some(PrecisionNote::NativeNanEncoding);
     if divide::precise(op, fmt, fmf) {
-        return Some(
-            [Some(PrecisionNote::NativeDivision), native_nan(true)]
-                .into_iter()
-                .flatten()
-                .chain(device_float_notes(scalar_float(fmt), true, false))
-                .collect(),
-        );
+        notes.insert(PrecisionNote::NativeDivision);
+        notes.extend(native_nan(true));
+        notes.extend(device_float_notes(scalar_float(fmt), true, false));
+        return true;
     }
     // A `float` remainder with every flag is Metal's `fast::fmod`, with that function's notes.
     if op == AirBin::FRem && fmt == FloatFmt::F32 && every_flag(fmf) {
@@ -1102,30 +1142,30 @@ pub fn float_binop_notes(
             held: Held::Float(FloatFmt::F32),
             lanes: 1,
         };
-        return float_call(FloatFn::Fmod, true, fmf, f, FloatFacts::on(p)).map(|l| l.notes);
+        return float_call(notes, FloatFn::Fmod, true, fmf, f, fma::routes(p)).is_some();
     }
     // A fast `float` division is the device's `OpFDiv`, its `f32` denormals the device's: no
     // device is measured to read a quotient's as Metal does.
     if op == AirBin::FDiv && fmt == FloatFmt::F32 {
-        let mut notes = BTreeSet::from([
+        notes.extend([
             PrecisionNote::DeviceArithmetic,
             PrecisionNote::NativeDivision,
             PrecisionNote::DeviceDenormals,
         ]);
         notes.extend(native_nan(true));
-        return Some(notes);
+        return true;
     }
     // A `float` `+ - *` and remainder answer the device's NaN, noted ([`nan`]), and leave their
     // denormals to the device ([`leave_denormals`]).
     // Metal's `half` and `bfloat` remainders are not measured.
     let answer = binop_answer(op, fmt);
     let nans = answer.is_none();
-    let mut notes: BTreeSet<_> = device_float_notes(scalar_float(fmt), true, nans).collect();
+    notes.extend(device_float_notes(scalar_float(fmt), true, nans));
     if matches!(op, AirBin::FDiv | AirBin::FRem) {
         notes.insert(PrecisionNote::DeviceArithmetic);
     }
     notes.extend(native_nan(answer.is_some()));
-    Some(notes)
+    true
 }
 
 /// The NaN Metal answers for the float binary operator `op` on format `fmt`, which its lowering
@@ -1260,14 +1300,20 @@ fn select_in(
     if let InstKind::Call(call) = &inst.kind {
         return select_call(cx, at, inst, call, chunk, m);
     }
-    let mut ops = operands_of(&inst.kind);
     // A constant element index is a literal of the instruction, never a materialized value.
-    if let InstKind::ExtractElement { idx, .. } | InstKind::InsertElement { idx, .. } = &inst.kind {
-        if matches!(idx, Value::Const(_)) {
-            ops.retain(|v| v != idx);
+    let literal = match inst.kind {
+        InstKind::ExtractElement { idx, .. } | InstKind::InsertElement { idx, .. } => {
+            matches!(idx, Value::Const(_)).then_some(idx)
         }
-    }
-    check_operands(cx, &ops)?;
+        _ => None,
+    };
+    let mut checked = Ok(());
+    for_each_operand(inst, |v| {
+        if checked.is_ok() && literal != Some(v) {
+            checked = check_operand(cx, v);
+        }
+    });
+    checked?;
     // The result is a value of a lowered type (or the operation is refused).
     let result = cx.lowered_repr(Value::Inst(at), inst.ty)?;
     Ok(match &inst.kind {
@@ -1295,15 +1341,13 @@ fn select_in(
                     return select_float_fn(cx, (FloatFn::Fmod, true), *fmf, f);
                 }
                 // Metal divides `float` without `arcp` correctly rounded, a denormal operand
-                // read as a zero and a denormal quotient flushed (a probe cases 914cc4d2, 711cc190,
-                // and c10cba13, every lane), and `half` under every flag set rounded once from the
-                // exact quotient (4c363561, 54f0fe8e, every lane): the device's quotient, its
-                // divisor kept in Vulkan's range ([`divide::native`]), its NaN the device's (Metal
-                // answers its canonical one). No device is measured to read a quotient's denormals
-                // as Metal does.
+                // read as a zero and a denormal quotient flushed (case c10cba13, every lane), and
+                // `half` under every flag set rounded once from the exact quotient (4c363561,
+                // 54f0fe8e, every lane): the device's quotient, its divisor kept in Vulkan's range
+                // ([`divide::native`]), its NaN the device's (Metal answers its canonical one). No
+                // device is measured to read a quotient's denormals as Metal does.
                 Held::Float(fmt) if divide::precise(*op, fmt, *fmf) => {
-                    let notes = float_binop_notes(*op, fmt, *fmf, cx.profile);
-                    cx.precision.extend(notes.unwrap_or_default());
+                    note_float_binop(&mut cx.precision, *op, fmt, *fmf, cx.profile);
                     note_rewrites(cx, (*op, *fmf), *a, *b);
                     fp_env(cx, *fmf, f);
                     leave_denormals(cx, f);
@@ -1311,22 +1355,24 @@ fn select_in(
                     with_nan(cx, s, Some(nan::NanAnswer::Canonical))
                 }
                 Held::Float(fmt) if op.is_float() => {
-                    let notes = float_binop_notes(*op, fmt, *fmf, cx.profile);
-                    cx.precision.extend(notes.unwrap_or_default());
+                    note_float_binop(&mut cx.precision, *op, fmt, *fmf, cx.profile);
                     note_rewrites(cx, (*op, *fmf), *a, *b);
                     fp_env(cx, *fmf, f);
                     let contract = contraction(*fmf);
                     // Metal divides `float` under `arcp` as `x` times its fast reciprocal of `y`
-                    // (a probe cases 914cc4d2 and 711cc190, every flag set measured, every lane),
-                    // its reciprocal flushing past `2^126` and at a denormal `y`: the device's
-                    // `OpFDiv(x, y)`. Its NaN is the device's, noted; its `f32` denormals the
-                    // device's ([`float_binop_notes`]).
+                    // (every flag set measured), its reciprocal flushing past `2^126` and at a
+                    // denormal `y`: the device's `OpFDiv(x, y)`. Its NaN is the device's, noted;
+                    // its `f32` denormals the device's ([`float_binop_notes`]).
                     if *op == AirBin::FDiv
                         && fmf.contains(FastMath::ARCP)
                         && f.float_fmt() == Some(FloatFmt::F32)
                     {
                         let s = S::FastDivide { form: f, contract };
                         with_nan(cx, s, Some(nan::NanAnswer::Canonical))
+                    } else if zero_minus::takes(cx, *op, *fmf, f, *a) {
+                        // Metal's zero, and its denormals and its NaN the device's.
+                        leave_denormals(cx, f);
+                        with_nan(cx, S::ZeroMinus { form: f }, binop_answer(*op, fmt))
                     } else if f16_arithmetic(cx.profile, *op, f) {
                         // The device's own `half` arithmetic, its contraction the AIR's own as
                         // `float`'s is. Kept apart, it is Metal's under the float controls its
@@ -1410,7 +1456,7 @@ fn select_in(
             },
         },
         // A constant index out of range (or `undef`) gives poison.
-        InstKind::ExtractElement { vec, idx } => match (idx, const_int(cx, *idx)) {
+        InstKind::ExtractElement { vec, idx } => match (idx, cx.entry.module.int(*idx)) {
             (Value::Const(_), Some(i)) if i < u64::from(lanes_of(cx, *vec)?) => {
                 S::ExtractConst(u32::try_from(i).map_err(|_| not_lowered())?)
             }
@@ -1419,7 +1465,7 @@ fn select_in(
                 index: form_in(cx, *idx, None)?,
             },
         },
-        InstKind::InsertElement { vec, idx, .. } => match (idx, const_int(cx, *idx)) {
+        InstKind::InsertElement { vec, idx, .. } => match (idx, cx.entry.module.int(*idx)) {
             (Value::Const(_), Some(i)) if i < u64::from(lanes_of(cx, *vec)?) => {
                 S::InsertConst(u32::try_from(i).map_err(|_| not_lowered())?)
             }
@@ -1611,13 +1657,12 @@ fn air_math(f: MathFn) -> Result<Fun, Error> {
         M::Clz { .. } => Fun::Int(IntFn::Clz),
         M::Ctz { .. } => Fun::Int(IntFn::Ctz),
         M::SinCos => Fun::SinCos,
-        // Canonicalization replaces every runtime routine's call and every `mad`, `mul24` and
-        // `mad24` call (`air::canon::routine`).
-        M::Frexp | M::Ilogb | M::Mad | M::Mul24(_) | M::Mad24(_) => {
-            return Err(Error::Internal(crate::error::InternalError::new(
-                crate::error::InternalKind::Invariant,
-                "a runtime routine's, mad's, mul24's or mad24's call survived canonicalization",
-            )))
+        // Canonicalization replaces every runtime routine's call and every `nextafter`, `mad`,
+        // `mul24` and `mad24` call (`air::canon::routine`).
+        M::Frexp { .. } | M::Ilogb { .. } | M::NextAfter | M::Mad | M::Mul24(_) | M::Mad24(_) => {
+            return Err(crate::error::invariant(
+                "a call canonicalization writes as plain AIR survived it",
+            ))
         }
     })
 }
@@ -1659,7 +1704,6 @@ fn llvm_math(op: &LlvmIntrinsic) -> Result<Fun, Error> {
         LlvmIntrinsic::NarrowInt { .. }
         | LlvmIntrinsic::Memset { .. }
         | LlvmIntrinsic::Memcpy { .. }
-        | LlvmIntrinsic::Memmove { .. }
         | LlvmIntrinsic::Agx(_) => return Err(not_lowered()),
     })
 }
@@ -1669,25 +1713,16 @@ fn llvm_math(op: &LlvmIntrinsic) -> Result<Fun, Error> {
 /// are their own functions; the fast-math accuracy table is single precision, so a narrow `fast_`
 /// call keeps the precise function:
 ///
-/// - `air.fast_tanh`, `air.fast_sinh`, `air.fast_cosh`, `air.fast_atanh`, `air.fast_sin`,
-///   `air.fast_cos` and `air.fast_tan` are the device's instructions: their own variants for
-///   their notes
-///   ([`FloatFn::FastTanh`], [`FloatFn::FastSinh`], [`FloatFn::FastCosh`],
-///   [`FloatFn::FastAtanh`], [`FloatFn::FastSin`], [`FloatFn::FastCos`], [`FloatFn::FastTan`]);
-/// - `air.fast_asinh` with every flag is MSL Table 8.2's formula, the canonical NaN at `-inf`
-///   ([`FloatFn::FastAsinh`]);
-/// - `air.fast_acosh` is MSL Table 8.2's formula of Metal's fast `log` and `sqrt`
-///   ([`FloatFn::FastAcosh`]), the device's `Acosh`;
+/// - `air.fast_sin`, `air.fast_cos`, `air.fast_tan`, `air.fast_asin`, `air.fast_acos`,
+///   `air.fast_atan`, `air.fast_sinh`, `air.fast_cosh`, `air.fast_tanh`, `air.fast_asinh`,
+///   `air.fast_acosh`, `air.fast_atanh`, `air.fast_log2` and `air.fast_fmedian3` keep the precise
+///   function: each is the device's instruction, or its picks, in both modes. Where Metal answers a
+///   NaN otherwise in the fast mode, [`nan::function_answer`] tells the two apart by the symbol;
 /// - `air.fast_fract` is not bounded below one, and with every flag is the canonical NaN at an
 ///   infinity ([`FloatFn::FastFract`]);
-/// - `air.fast_fmedian3` answers `b` for two NaN first operands beside a number, where precise
-///   `median3` answers the number ([`FloatFn::FastMedian3`]);
 /// - `air.fast_pow`'s magnitude is `exp2(y · log2|x|)` ([`FloatFn::FastPow`]);
 /// - `air.fast_atan2` is `atan(y / x)` turned by `±π`, NaN at `0 / 0` and `inf / inf`
 ///   ([`FloatFn::FastAtan2`]);
-/// - `air.fast_asin`, `air.fast_acos`, and `air.fast_atan` are Metal's fast functions, which
-///   answer `fast::asin` of a zero and of a denormal as `+0` and `fast::atan` of one as its signed zero
-///   ([`FloatFn::FastAsin`], [`FloatFn::FastAcos`], [`FloatFn::FastAtan`]);
 /// - `air.fast_rsqrt` is Metal's fast `rsqrt` ([`FloatFn::FastRsqrt`]), apart from the correctly
 ///   rounded precise one;
 /// - `air.fast_sqrt` is the device's `Sqrt` ([`FloatFn::FastSqrt`]);
@@ -1696,8 +1731,6 @@ fn llvm_math(op: &LlvmIntrinsic) -> Result<Fun, Error> {
 ///   `log2(x) · log10 2`, and `exp2(y · log2 x)` ([`FloatFn::FastExp`], [`FloatFn::FastExp10`],
 ///   [`FloatFn::FastLog`], [`FloatFn::FastLog10`], [`FloatFn::FastPowr`]); `air.fast_pow`'s
 ///   magnitude is the last of `|x|`;
-/// - `air.fast_log2` is Metal's `log2`, the precise one ([`FloatFn::FastLog2`]), which the fast
-///   formulas' `log2` is too;
 /// - `air.fast_sinpi`, `air.fast_cospi`, and `air.fast_tanpi` are Metal's precise functions
 ///   ([`FloatFn::FastSinPi`], [`FloatFn::FastCosPi`], [`FloatFn::FastTanPi`]).
 ///
@@ -1711,12 +1744,15 @@ fn llvm_math(op: &LlvmIntrinsic) -> Result<Fun, Error> {
 /// `+0` for `-0` under fast math too (A1 case f9a12252). The exceptions measured are
 /// `fast_atan2`'s quotient beyond a divisor of `2^126`, which a call without every flag takes
 /// from Metal's reciprocal, flushed there (probe cases 6802ab13 and c11eb8cb), and the device's
-/// reciprocal here (`FloatFn::FastAtan2`), and `fast_asinh` at
-/// infinities, which only a call with every flag answers as a NaN (A1 case aed3faaa without
-/// flags, our probe with them). The other flag combinations are not measured; they take the
+/// reciprocal here (`FloatFn::FastAtan2`). The other flag combinations are not measured; they take the
 /// answer of a call without flags. A function the device has an instruction for answers its
-/// special operands as the instruction does in every combination (`fract`, `sign`).
+/// special operands as the instruction does in every combination (`fract`), but `sign`, on every
+/// format: Metal's `+0` of a NaN, which MSL states and the instruction leaves open, unless the
+/// call carries `nnan` ([`FloatFn::FastSign`]).
 fn refine_float(op: FloatFn, fast: bool, fmf: FastMath, f: Form) -> FloatFn {
+    if op == FloatFn::Sign && fmf.contains(FastMath::NNAN) {
+        return FloatFn::FastSign;
+    }
     if f.float_fmt() != Some(FloatFmt::F32) {
         return op;
     }
@@ -1734,28 +1770,14 @@ fn refine_float(op: FloatFn, fast: bool, fmf: FastMath, f: Form) -> FloatFn {
         return op;
     }
     match op {
-        FloatFn::Tanh => FloatFn::FastTanh,
-        FloatFn::Asinh if every_flag(fmf) => FloatFn::FastAsinh,
-        FloatFn::Sinh => FloatFn::FastSinh,
-        FloatFn::Cosh => FloatFn::FastCosh,
-        FloatFn::Acosh => FloatFn::FastAcosh,
-        FloatFn::Atanh => FloatFn::FastAtanh,
         FloatFn::Exp10 => FloatFn::FastExp10,
         FloatFn::Log10 => FloatFn::FastLog10,
         FloatFn::Fract => FloatFn::FastFract,
-        FloatFn::Median3 => FloatFn::FastMedian3,
         FloatFn::Pow => FloatFn::FastPow,
-        FloatFn::Sin => FloatFn::FastSin,
-        FloatFn::Cos => FloatFn::FastCos,
-        FloatFn::Tan => FloatFn::FastTan,
-        FloatFn::Asin => FloatFn::FastAsin,
-        FloatFn::Acos => FloatFn::FastAcos,
-        FloatFn::Atan => FloatFn::FastAtan,
         FloatFn::Sqrt => FloatFn::FastSqrt,
         FloatFn::Rsqrt => FloatFn::FastRsqrt,
         FloatFn::Exp => FloatFn::FastExp,
         FloatFn::Log => FloatFn::FastLog,
-        FloatFn::Log2 => FloatFn::FastLog2,
         FloatFn::Powr => FloatFn::FastPowr,
         FloatFn::Atan2 => FloatFn::FastAtan2 {
             by_reciprocal: !every_flag(fmf),
@@ -1810,6 +1832,10 @@ fn select_call(
             op: AirIntrinsic::Pack(p),
             ..
         } if chunk.is_none() => return select_pack(cx, inst, call, p),
+        Callee::Air {
+            op: AirIntrinsic::Interleave(i),
+            ..
+        } if chunk.is_none() => return select_interleave(cx, inst, call, i.apart),
         Callee::Llvm { op, .. } => llvm_math(op)?,
         _ => return Err(not_lowered()),
     };
@@ -1849,7 +1875,7 @@ fn select_call(
                 IntFn::Fshl | IntFn::Fshr => args.get(2),
                 _ => None,
             };
-            match amount.and_then(|v| const_int(cx, *v)) {
+            match amount.and_then(|v| cx.entry.module.int(*v)) {
                 Some(c) => ArithStrategy::IntFnBy {
                     f: op,
                     k: (c % u64::from(f.bits())) as u8,
@@ -1897,12 +1923,12 @@ fn select_float_fn(
     fmf: FastMath,
     f: Form,
 ) -> Result<ArithStrategy, Error> {
-    let facts = FloatFacts::on(cx.profile);
-    let lowered = float_call(op, fast, fmf, f, facts).ok_or_else(not_lowered)?;
-    cx.precision.extend(lowered.notes);
+    let routes = fma::routes(cx.profile);
+    let lowered =
+        float_call(&mut cx.precision, op, fast, fmf, f, routes).ok_or_else(not_lowered)?;
     fp_env(cx, fmf, f);
     if let FloatLowering::Fn(op) = lowered.how {
-        let fmod = libm::uses(op, f).contains(&libm::Fun::Fmod);
+        let fmod = libm::takes_fmod(op, f);
         let arith = &mut cx.families.arith;
         arith.fmod |= fmod;
     }
@@ -1963,39 +1989,33 @@ fn min_max_family(op: FloatFn) -> bool {
 }
 
 /// Whether Metal's minimum and maximum function `op` on lanes of form `f` takes the device's
-/// `NMin`, `NMax` or `NClamp` as they are, not measured to be Metal's, noted `NativeMinMax`:
-/// `fmin`, `fmax`, `min3`, `max3` and `clamp` ([`min_max_family`]) on `float` and `half`
-/// ([`math::metal_picks`]), `saturate` on every float format, which no device is measured to
-/// answer as Metal's `clamp(x, +0, 1)`, and `median3` and
-/// `fast::median3` on every device: `min(max(c, min(a, b)), max(a, b))` of the device's `NMin` and
-/// `NMax` (`math::median3`), Metal's answer but of two NaNs, whose NaN is the device's, of
-/// `fast::median3`'s two NaN first operands beside a number, which it answers as precise `median3`
-/// does where Metal's fast form answers `b` (undefined under fast math, MSL section 8.1), and of an
-/// `f32` denormal, which Metal compares as a zero.
+/// `NMin`, `NMax` or `NClamp` as they are, noted `NativeMinMax`: `fmin`, `fmax`, `min3`, `max3` and
+/// `clamp` ([`min_max_family`]) on `float` and `half` ([`math::metal_picks`]), `saturate` on every
+/// float format, Metal's `clamp(x, +0, 1)`, and `median3` and `fast::median3` on every device:
+/// `min(max(c, min(a, b)), max(a, b))` of the device's `NMin` and `NMax` (`math::median3`), Metal's
+/// answer but of two NaNs, whose NaN is the device's, of `fast::median3`'s two NaN first operands
+/// beside a number, which it answers as precise `median3` does where Metal's fast form answers `b`
+/// (undefined under fast math, MSL section 8.1), and of an `f32` denormal, which Metal compares as
+/// a zero.
 fn native_min_max(op: FloatFn, f: Form) -> bool {
     let picks = math::metal_picks(f.float_fmt());
-    (min_max_family(op) && (picks || op == FloatFn::Saturate))
-        || matches!(op, FloatFn::Median3 | FloatFn::FastMedian3)
+    (min_max_family(op) && (picks || op == FloatFn::Saturate)) || op == FloatFn::Median3
 }
 
 /// Whether the float binary operator `op` on lanes of form `f` takes the device's 16-bit
 /// arithmetic ([`ArithStrategy::F16`]): a `half` `fadd`, `fsub` or `fmul`, on one to four lanes
-/// (a chunk's own form), where profile `p` has `shaderFloat16` and computes under the 16-bit
-/// float controls ([`narrow::half_controls`]), which its entry then declares
-/// ([`narrow::computes_in_16_bits`]), its `half` roundings taking them too
-/// ([`QuantizeForm::Controlled`]); a driver that folds the conversion's round trip (NVIDIA's)
-/// leaves a 16-bit instruction's rounding as it is. Under those controls the instruction is
+/// (a chunk's own form), where profile `p` has `shaderFloat16` ([`narrow::half_in_16_bits`]),
+/// whose entry then declares the 16-bit float controls the device offers and Vulkan allows
+/// ([`narrow::controlled_modes`]); a driver that folds the conversion's round trip (NVIDIA's)
+/// leaves a 16-bit instruction's rounding as it is. Under all of them the instruction is
 /// Metal's by the Vulkan spec ([`ops::f16_binary`]). A `half` `fdiv` is Metal's precise division
-/// ([`divide::native`]): under those controls the device's 16-bit `OpFDiv`, its native form, and
-/// elsewhere the device's `float` quotient of the widened operands rounded to `half`, as Metal's
-/// fast and relaxed compiles answer the device's 16-bit quotient of widened operands as a `float`
-/// one and it has no form that keeps it apart. A `half` `frem` is not measured.
+/// ([`divide::native`]): the device's `float` quotient of the widened operands rounded to `half`. A
+/// `half` `frem` is not measured.
 fn f16_arithmetic(p: &DeviceProfile, op: AirBin, f: Form) -> bool {
     matches!(op, AirBin::FAdd | AirBin::FSub | AirBin::FMul)
         && f.float_fmt() == Some(FloatFmt::Half)
         && (1..=4).contains(&f.lanes)
-        && p.fields().leaf.float16
-        && narrow::half_controls(p)
+        && narrow::half_in_16_bits(p)
 }
 
 /// How [`select_call`] lowers a float function call.
@@ -2013,27 +2033,10 @@ enum FloatLowering {
 /// that its lowering does not.
 struct FloatCall {
     how: FloatLowering,
-    notes: BTreeSet<PrecisionNote>,
     nan: Option<nan::NanAnswer>,
 }
 
-/// The facts of a profile a float function call's lowering and notes read.
-#[derive(Clone, Copy, Debug)]
-struct FloatFacts {
-    /// The fused multiply-add routes ([`fma::routes`]).
-    routes: fma::Routes,
-}
-
-impl FloatFacts {
-    /// Profile `p`'s.
-    fn on(p: &DeviceProfile) -> FloatFacts {
-        FloatFacts {
-            routes: fma::routes(p),
-        }
-    }
-}
-
-/// The notes of a call of float function `op` on form `f` lowered as the function itself: the
+/// Add to `notes` those of a call of float function `op` on form `f` lowered as the function itself: the
 /// device's precision where the call takes the device's instruction for one of Metal's functions,
 /// `fabs`, `sign`, `fract` and `fast::sqrt` included ([`FloatFn::native_instruction`],
 /// `NativeTranscendentals`), else the function's precision ([`FloatFn::precision`]); its
@@ -2042,23 +2045,22 @@ impl FloatFacts {
 /// [`device_float_notes`]).
 ///
 /// A call of precise `fmod` by its routine, whose answer is the one right value, Metal's on every
-/// device ([`libm::Fun::correctly_rounded`]), records no precision note, but on `half`, whose zero
+/// device ([`libm::takes_fmod`]), records no precision note, but on `half`, whose zero
 /// remainder of a nonzero dividend is the `float` remainder's sign, where Metal answers `+0`, on
 /// every device ([`FloatFn::half_zero_of_float`], `NativeTranscendentals`).
-fn function_notes(
+fn note_function(
+    notes: &mut BTreeSet<PrecisionNote>,
     op: FloatFn,
     f: Form,
     (denormals, nans): (bool, bool),
-) -> BTreeSet<PrecisionNote> {
-    let uses = libm::uses(op, f);
+) {
+    let fmod = libm::takes_fmod(op, f);
     // The device's instruction for one of Metal's functions, and the device's `fast::sqrt`: its
     // precision is Vulkan's, and its `f32` denormals the device's.
-    let native_uses = uses.iter().any(|r| r.native()) || op.native_instruction();
-    let exact = !native_uses && !uses.is_empty() && uses.iter().all(|r| r.correctly_rounded());
-    let mut notes = BTreeSet::new();
+    let native_uses = !(fmod || libm::operands(op, f).is_empty()) || op.native_instruction();
     if native_uses {
         notes.insert(PrecisionNote::NativeTranscendentals);
-    } else if !exact {
+    } else if !fmod {
         notes.extend(precision_note(op.precision()));
     }
     // A `half` `fmod`'s zero, the `float` remainder's sign.
@@ -2070,67 +2072,62 @@ fn function_notes(
         notes.insert(PrecisionNote::NativeDivision);
     }
     notes.extend(device_float_notes(f, denormals || native_uses, nans));
-    notes
 }
 
 /// The note of a fused multiply-add: `NativeFma`, since every route takes the device's `Fma`
 /// ([`fma::Route::Native`], [`fma::Route::F16Native`]), which [`finish`] records for every one a
 /// family takes.
-fn native_fma() -> BTreeSet<PrecisionNote> {
-    BTreeSet::from([PrecisionNote::NativeFma])
-}
+const FMA_NOTE: PrecisionNote = PrecisionNote::NativeFma;
 
 /// The lowering of float function `op` called with the `fast_` prefix if `fast` and with
-/// fast-math flags `fmf`, on operands of form `f`, on a profile with float facts `facts`
-/// ([`FloatFacts`]); `None` where the form refuses the function (it is not a float, or a `double`
+/// fast-math flags `fmf`, on operands of form `f`, on a profile whose fused multiply-adds take
+/// `routes` ([`fma::routes`]); `None` where the form refuses the function (it is not a float, or a `double`
 /// the function does not take). A Metal NaN the call answers is the device's, noted
 /// `NativeNanEncoding` (as [`with_nan`] records it), and Metal's minimum and maximum functions are
 /// the device's, noted `NativeMinMax` ([`native_min_max`]); the `f32` denormals the device reads
 /// where Metal's table covers the call are noted `DeviceDenormals` ([`coverage_left`]). Each is a
 /// static note of the call's lowering, never decided by a measurement of the device.
 fn float_call(
+    notes: &mut BTreeSet<PrecisionNote>,
     op: FloatFn,
     fast: bool,
     fmf: FastMath,
     f: Form,
-    facts: FloatFacts,
+    routes: fma::Routes,
 ) -> Option<FloatCall> {
-    let mut call = float_call_of(op, fast, fmf, f, facts)?;
-    let mut native = BTreeSet::new();
+    let call = float_call_of(notes, op, fast, fmf, f, routes)?;
     if call.nan.is_some() {
-        native.insert(PrecisionNote::NativeNanEncoding);
+        notes.insert(PrecisionNote::NativeNanEncoding);
     }
     if let FloatLowering::Fn(op) = call.how {
         if native_min_max(op, f) {
-            native.insert(PrecisionNote::NativeMinMax);
+            notes.insert(PrecisionNote::NativeMinMax);
         }
     }
     // The `f32` denormals the device reads, which Metal's table covers ([`leave_denormals`]).
     if coverage_left(call.how, f) {
-        native.insert(PrecisionNote::DeviceDenormals);
+        notes.insert(PrecisionNote::DeviceDenormals);
     }
-    call.notes.extend(native);
     Some(call)
 }
 
 /// [`float_call`] before the device's NaN and minimum and maximum notes.
 fn float_call_of(
+    notes: &mut BTreeSet<PrecisionNote>,
     op: FloatFn,
     fast: bool,
     fmf: FastMath,
     f: Form,
-    facts: FloatFacts,
+    routes: fma::Routes,
 ) -> Option<FloatCall> {
     if !f.is_float() || (f.bits() == 64 && !op.allows_f64()) {
         return None;
     }
-    let routes = facts.routes;
     let op = refine_float(op, fast, fmf, f);
     // `float` and `half` fused multiply-adds take the profile's route ([`fma`]); a `bfloat` one
     // corrects its tie, and a `double` one is `GLSL.std.450 Fma` at the device's precision.
     // `llvm.fmuladd` on `float` and `half` is the fused one too: LLVM lets the implementation
-    // choose, and Metal fuses it (a probe case f7850ba7, every lane), so it needs no
-    // `FastMathRewrites`.
+    // choose, and Metal fuses it (case f7850ba7, every lane), so it needs no `FastMathRewrites`.
     if matches!(op, FloatFn::Fma | FloatFn::MulAdd) {
         if let Some(fma) = fma::Fma::by(routes, f) {
             // The device's `float` instruction answers the device's NaN, noted; a `half` result's
@@ -2143,9 +2140,9 @@ fn float_call_of(
                 }
                 _ => device.then_some(nan::NanAnswer::Canonical),
             };
+            notes.insert(FMA_NOTE);
             return Some(FloatCall {
                 how: FloatLowering::Fma(fma),
-                notes: native_fma(),
                 nan,
             });
         }
@@ -2161,13 +2158,11 @@ fn float_call_of(
     // as for any function.
     if matches!(op, FloatFn::Mix | FloatFn::Dot) {
         let fmt = f.float_fmt()?;
-        let mut notes = BTreeSet::from([if op == FloatFn::Mix {
-            PrecisionNote::NativeMix
-        } else {
-            PrecisionNote::NativeDot
-        }]);
         if op == FloatFn::Mix {
+            notes.insert(PrecisionNote::NativeMix);
             notes.extend(device_float_notes(f, true, false));
+        } else {
+            notes.insert(PrecisionNote::NativeDot);
         }
         let nan = match (op, fmt) {
             (FloatFn::Mix, FloatFmt::F32) => Some(nan::NanAnswer::Canonical),
@@ -2175,7 +2170,6 @@ fn float_call_of(
         };
         return Some(FloatCall {
             how: FloatLowering::Fn(op),
-            notes,
             nan,
         });
     }
@@ -2187,10 +2181,9 @@ fn float_call_of(
     if fast && op == FloatFn::Fmod && f.float_fmt() == Some(FloatFmt::F32) {
         if let Some(fma) = fma::Fma::by(routes, f) {
             let device = fma.route.device_float();
-            let notes = BTreeSet::from([PrecisionNote::DeviceArithmetic]);
+            notes.extend([PrecisionNote::DeviceArithmetic, FMA_NOTE]);
             return Some(FloatCall {
                 how: FloatLowering::FastFmod(fma),
-                notes: notes.into_iter().chain(native_fma()).collect(),
                 nan: device.then_some(nan::NanAnswer::Canonical),
             });
         }
@@ -2203,8 +2196,9 @@ fn float_call_of(
     let nan = answer.filter(|_| !metal_nans);
     // A function whose denormals Metal's table reads ([`denormal::covered`]) is noted where the
     // device's reading is left ([`call_coverage`], [`float_call`]); the device's instruction for
-    // one of Metal's functions records its denormals itself ([`function_notes`]).
-    let mut notes = function_notes(
+    // one of Metal's functions records its denormals itself ([`note_function`]).
+    note_function(
+        notes,
         op,
         f,
         (
@@ -2218,7 +2212,6 @@ fn float_call_of(
     }
     Some(FloatCall {
         how: FloatLowering::Fn(op),
-        notes,
         nan,
     })
 }
@@ -2253,7 +2246,8 @@ pub fn float_call_notes(
         lanes: u8::try_from(call.ty.lanes).ok()?,
     };
     let fast = call.precision == crate::air::intrinsics::Precision::Fast;
-    float_call(op, fast, fmf, f, FloatFacts::on(p)).map(|lowered| lowered.notes)
+    let mut notes = BTreeSet::new();
+    float_call(&mut notes, op, fast, fmf, f, fma::routes(p)).map(|_| notes)
 }
 
 impl PrecisionNote {
@@ -2315,9 +2309,8 @@ pub(super) fn select_sincos(
     if !f.is_float() || (f.bits() == 64 && !FloatFn::Sin.allows_f64()) {
         return Err(not_lowered());
     }
-    // `fast::sincos` answers as `fast::sin` and `fast::cos` do, `+0` for both past the last
-    // evaluated quadrant (a probe cases 914cc4d2 and 711cc190, every lane); the fast-math table is
-    // single precision, so a narrow call keeps the precise functions.
+    // `fast::sincos` answers as `fast::sin` and `fast::cos` do (a probe cases 914cc4d2 and
+    // 711cc190, every lane), which are the functions `sin` and `cos` in both modes.
     let symbol_fast = matches!(
         &call.callee,
         crate::air::ir::Callee::Air {
@@ -2325,22 +2318,16 @@ pub(super) fn select_sincos(
             ..
         } if math.precision == crate::air::intrinsics::Precision::Fast
     );
-    let fast = symbol_fast && f.float_fmt() == Some(FloatFmt::F32);
-    let (sin, cos) = chunk::sin_cos_fns(fast);
     // Each result's NaN is the device's, noted as a call of its own's (`float_call`'s rule): Metal's
     // `sincos` answers its `sin` and `cos`, word for word (cases 7b283404 and f6524207, every
-    // pair). Each records its notes as a call of its own (`function_notes`).
-    for op in [sin, cos] {
+    // pair). Each records its notes as a call of its own (`note_function`).
+    for op in [FloatFn::Sin, FloatFn::Cos] {
         let answer = f
             .float_fmt()
             .and_then(|fmt| nan::function_answer(op, symbol_fast, every_flag(call.fmf), fmt));
         let metal_nans = f.float_fmt().is_some_and(|fmt| op.metal_nans(fmt));
-        let notes = function_notes(
-            op,
-            f,
-            (!op.metal_denormals(), !metal_nans && answer.is_none()),
-        );
-        cx.precision.extend(notes);
+        let left = (!op.metal_denormals(), !metal_nans && answer.is_none());
+        note_function(&mut cx.precision, op, f, left);
         note_native_nan(cx, answer.filter(|_| !metal_nans));
     }
     fp_env(cx, call.fmf, f);
@@ -2351,19 +2338,12 @@ pub(super) fn select_sincos(
         .and_then(crate::air::ir::Align::from_bytes);
     let store = Inst {
         ty: inst.ty,
-        kind: InstKind::Store {
-            val: Value::Inst(at),
-            ptr,
-            align,
-            volatile: false,
-            atomic: None,
-        },
+        kind: InstKind::store(Value::Inst(at), ptr, align),
     };
     let store = access::select(cx, at, &store, m)?;
     Ok(ArithStrategy::SinCos {
         shape,
         store: Box::new(store),
-        fast,
     })
 }
 
@@ -2373,14 +2353,12 @@ fn select_pack(
     call: &crate::air::ir::Call,
     p: &Pack,
 ) -> Result<ArithStrategy, Error> {
-    // The float lane count; packing to a packed float format is not lowered.
-    let lanes = match (
-        math::pack_layout(p.format),
-        math::float_unpack_lanes(p.format),
-    ) {
+    // The float lane count.
+    let floating = math::packed_float_lanes(p.format);
+    let lanes = match (math::pack_layout(p.format), floating) {
         (Some((widths, _)), _) => widths.len(),
-        (None, Some(n)) if p.dir == PackDir::Unpack => usize::from(n),
-        _ => return Err(not_lowered()),
+        (None, Some(n)) => usize::from(n),
+        (None, None) => return Err(not_lowered()),
     };
     let x = *call
         .args
@@ -2391,24 +2369,40 @@ fn select_pack(
         PackDir::Pack => (form(cx, x)?, result_form(cx, inst)?),
         PackDir::Unpack => (result_form(cx, inst)?, form(cx, x)?),
     };
-    let word = Form {
-        held: Held::Int {
-            bits: math::packed_bits(p.format),
-            container: 32,
-        },
-        lanes: 1,
-    };
+    let word = pack::packed_word(math::packed_bits(p.format));
     if !floats.is_float() || usize::from(floats.lanes) != lanes || packed != word {
         return Err(cx.invariant("an air.pack whose types disagree with its format"));
     }
     // The device's conversion: GLSL.std.450's instruction for the format, or its multiply,
     // `RoundEven` and clamp, whose rounding Vulkan leaves to the device (`DevicePackConversion`).
-    cx.precision.insert(PrecisionNote::DevicePackConversion);
+    // A pack to a packed float format is computed on the bits.
+    if p.dir == PackDir::Unpack || floating.is_none() {
+        cx.precision.insert(PrecisionNote::DevicePackConversion);
+    }
     Ok(ArithStrategy::Pack {
         dir: p.dir,
         format: p.format,
         floats,
     })
+}
+
+fn select_interleave(
+    cx: &mut SelectCx<'_>,
+    inst: &Inst,
+    call: &crate::air::ir::Call,
+    apart: bool,
+) -> Result<ArithStrategy, Error> {
+    let x = *call
+        .args
+        .first()
+        .ok_or_else(|| cx.invariant("a bit interleave without an operand"))?;
+    check_operands(cx, &[x])?;
+    let (from, to) = (form(cx, x)?, result_form(cx, inst)?);
+    let (word, pair) = if apart { (from, to) } else { (to, from) };
+    if !word.is_int() || word.lanes != 1 || pair != interleave::pair(word) {
+        return Err(cx.invariant("a bit interleave whose pair is not half its word"));
+    }
+    Ok(ArithStrategy::Interleave { apart, word })
 }
 
 fn select_convert(
@@ -2436,10 +2430,13 @@ fn select_convert(
             to,
         });
     }
-    // A `float` or `half` to `bool` is Metal's measured reading. No reading exists of a `bfloat`
-    // (whose denormals are `f32` denormals) or `double` source.
+    // A `float`, `half` or `bfloat` to `bool` is Metal's measured reading. No reading exists of a
+    // `double` source.
     if to.is_bool() {
-        let measured = matches!(from.float_fmt(), Some(FloatFmt::F32 | FloatFmt::Half));
+        let measured = matches!(
+            from.float_fmt(),
+            Some(FloatFmt::F32 | FloatFmt::Half | FloatFmt::BFloat)
+        );
         if c.src_kind != NumKind::Float || !measured || from.lanes != to.lanes {
             return Err(not_lowered());
         }
@@ -2553,23 +2550,62 @@ fn operand(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, v: Value) -> BResu
     }
 }
 
+/// The SPIR-V values of an instruction's operands, in order: up to four held in place, as all but a
+/// call of many arguments has, else a list.
+enum Operands {
+    None,
+    /// The first so many of the four.
+    Few([SValue; 4], usize),
+    Many(Vec<SValue>),
+}
+
+impl Operands {
+    /// Append `x`.
+    fn push(&mut self, x: SValue) {
+        match self {
+            Operands::None => *self = Operands::Few([x; 4], 1),
+            Operands::Few(held, n) => match held.get_mut(*n) {
+                Some(free) => {
+                    *free = x;
+                    *n += 1;
+                }
+                None => *self = Operands::Many(held.iter().copied().chain([x]).collect()),
+            },
+            Operands::Many(all) => all.push(x),
+        }
+    }
+}
+
+impl std::ops::Deref for Operands {
+    type Target = [SValue];
+
+    fn deref(&self) -> &[SValue] {
+        match self {
+            Operands::None => &[],
+            Operands::Few(held, n) => held.get(..*n).unwrap_or(held),
+            Operands::Many(all) => all,
+        }
+    }
+}
+
 /// The SPIR-V values of the first `n` operands (all when `None`) of instruction `inst`.
 fn operand_values(
     cx: &mut EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,
     inst: &Inst,
     n: Option<usize>,
-) -> BResult<Vec<SValue>> {
-    let vals: Vec<Value> = match &inst.kind {
-        InstKind::Call(call) => call.args.to_vec(),
-        kind => operands_of(kind),
-    };
-    let take = n.unwrap_or(vals.len()).min(vals.len());
-    let mut out = Vec::with_capacity(take);
-    for v in vals.into_iter().take(take) {
-        out.push(operand(cx, fb, v)?);
-    }
-    Ok(out)
+) -> BResult<Operands> {
+    let mut out = Operands::None;
+    let mut left = n.unwrap_or(usize::MAX);
+    let mut made = Ok(());
+    for_each_operand(inst, |v| {
+        if left == 0 || made.is_err() {
+            return;
+        }
+        left -= 1;
+        made = operand(cx, fb, v).map(|x| out.push(x));
+    });
+    made.map(|()| out)
 }
 
 fn nth(cx: &mut EmitCx<'_>, xs: &[SValue], i: usize) -> BResult<SValue> {
@@ -2600,7 +2636,7 @@ pub fn emit(
         S::IndexExtension => return Ok(()),
         // No SPIR-V value: its extractions resolve through provenance.
         S::PointerAggregate => return Ok(()),
-        S::Handle(k) => crate::memory::leaf::k32(fb, *k)?,
+        S::Handle(k) | S::Place(k) => fb.u32_value(*k)?,
         S::Forward(v) => cx.operand(fb, *v)?,
         S::Null(d) => aggregate::null_value(cx, fb, d)?,
         S::Member { of, path, bools } => {
@@ -2612,10 +2648,10 @@ pub fn emit(
             }
         }
         S::IndexWord(w) => access::index::emit_word(cx, fb, w)?,
-        S::SinCos { shape, store, fast } => {
+        S::SinCos { shape, store } => {
             let p = nth(cx, &xs, 0)?;
             let lib = lib(cx);
-            let (sin, cos) = chunk::sin_cos(fb, *shape, p, *fast, &lib)?;
+            let (sin, cos) = chunk::sin_cos(fb, *shape, p, &lib)?;
             // The access family's store reads the stored value as the call's result.
             cx.define(result, cos);
             access::emit(cx, fb, at, store)?;
@@ -2646,6 +2682,7 @@ fn arity(s: &ArithStrategy) -> Option<usize> {
         | S::Freeze(_)
         | S::Convert { .. }
         | S::Pack { .. }
+        | S::Interleave { .. }
         | S::ExtractConst(_)
         | S::SinCos { .. }
         | S::WordBitcast { .. }
@@ -2660,6 +2697,7 @@ fn arity(s: &ArithStrategy) -> Option<usize> {
         | S::Handle(_)
         | S::Forward(_)
         | S::Null(_)
+        | S::Place(_)
         | S::Member { .. } => Some(0),
         S::Chunked { parts, .. } => parts.first().and_then(|(_, p)| arity(p)),
         _ => None,
@@ -2684,6 +2722,7 @@ fn value(
         | S::Handle(_)
         | S::Forward(_)
         | S::Null(_)
+        | S::Place(_)
         | S::Member { .. } => return Err(cx.fail("a strategy with no value of its own")),
         S::Chunked {
             lanes,
@@ -2744,6 +2783,10 @@ fn value(
         S::NativeDivide { form } => {
             let (p, q) = (a(cx, 0)?, a(cx, 1)?);
             divide::native(fb, *form, p, q)?
+        }
+        S::ZeroMinus { form } => {
+            let q = a(cx, 1)?;
+            zero_minus::emit(fb, *form, q)?
         }
         S::FNeg { .. } => {
             let p = a(cx, 0)?;
@@ -2878,6 +2921,14 @@ fn value(
             match dir {
                 PackDir::Pack => pack::pack(fb, *format, *floats, p)?,
                 PackDir::Unpack => pack::unpack(fb, *format, *floats, p)?,
+            }
+        }
+        S::Interleave { apart, word } => {
+            let x = a(cx, 0)?;
+            if *apart {
+                interleave::deinterleave(fb, *word, x)?
+            } else {
+                interleave::interleave(fb, *word, x)?
             }
         }
     })

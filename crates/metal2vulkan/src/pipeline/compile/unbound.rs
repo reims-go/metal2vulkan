@@ -1,7 +1,6 @@
 //! What a function reads and writes through anything but its bound slots, decided from the
 //! specialized entry's AIR and its memory plan: `StageInterface::reads_unbound_resources`,
-//! `StageInterface::writes_unbound_resources`, `StageInterface::unbound_storage_textures` and
-//! `StageInterface::handle_image_writes`.
+//! `StageInterface::writes_unbound_resources` and `StageInterface::unbound_storage_textures`.
 //!
 //! A bound slot is what the encoder sets: a buffer, texture or sampler argument, an element of a
 //! buffer-table argument, and the words of an argument buffer bound at a buffer index. An access
@@ -15,7 +14,8 @@
 //!   asynchronous-copy and `llvm.mem*` forms of them;
 //! - texture operations that touch texels: samples, gathers, reads and block reads (reads),
 //!   writes and imageblock slices (writes), atomics (both). Queries, null tests and fences touch
-//!   no texel.
+//!   no texel;
+//! - a read of a visible-function table loaded from memory, at its resource ID.
 //!
 //! Some operations are both, whatever their operands: an indirect command buffer's operations
 //! (its records are only reached through an argument buffer), ray tracing, and a call the
@@ -30,11 +30,6 @@
 //! not declare `access::sample` or `access::read` (one that declares no access counts). An
 //! intersection and a call the entry cannot see into are storage accesses too; an indirect
 //! command buffer's operations and the other ray tracing operations touch no texture.
-//!
-//! Of the writes through such a texture, those only the texture's image serves, never its rows
-//! (`StageInterface::handle_image_writes`), are an atomic, an imageblock slice write, and a write
-//! of a texture that is not a plain 2D one (an array, multisampled, depth, 3D, cube or texture
-//! buffer texture). An intersection and a call the entry cannot see into count too.
 //!
 //! What the function reaches beyond its bound slots, for any use
 //! (`StageInterface::reaches_unbound_handles`), is wider than its accesses: an operation of any
@@ -55,7 +50,7 @@
 
 use crate::air;
 use crate::air::intrinsics::{
-    Access, AccessKind, AirIntrinsic, AtomicOp, LlvmIntrinsic, SimdMatrix, TexOp,
+    Access, AccessKind, AirIntrinsic, AtomicOp, FunctionTable, LlvmIntrinsic, SimdMatrix, TexOp,
 };
 use crate::air::ir::{
     AddrSpace, Callee, CastOp, Const, ConstExpr, ConstId, Inst, InstKind, Type, Value,
@@ -65,7 +60,7 @@ use crate::memory::provenance::{HandleClass, Repr, Root};
 
 /// What a function reads and writes through anything but its bound slots (see the module).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Unbound {
+pub(super) struct Unbound {
     pub(super) reads: bool,
     pub(super) writes: bool,
     /// Some access through such a texture reaches it through its storage image.
@@ -73,10 +68,6 @@ pub(crate) struct Unbound {
     /// Some operation takes a resource's handle or a buffer pointer that may come from something
     /// other than a bound slot, for any use (see the module).
     pub(super) handles: bool,
-    /// Some write through such a texture reaches it through its image alone, never its rows: a
-    /// texture atomic, an imageblock slice write, or a write of a texture that is not a plain 2D
-    /// one (`StageInterface::handle_image_writes`).
-    pub(crate) image_writes: bool,
 }
 
 impl Unbound {
@@ -85,7 +76,6 @@ impl Unbound {
         writes: true,
         storage_textures: true,
         handles: true,
-        image_writes: true,
     };
 
     fn add(&mut self, reads: bool, writes: bool) {
@@ -95,7 +85,7 @@ impl Unbound {
 }
 
 /// What entry `e` reads and writes through anything but its bound slots (see the module).
-pub(crate) fn unbound(e: &air::Entry, memory: &MemoryPlan) -> Unbound {
+pub(super) fn unbound(e: &air::Entry, memory: &MemoryPlan) -> Unbound {
     let Some(body) = e.module.func(e.func).and_then(|f| f.body.as_ref()) else {
         return Unbound::default();
     };
@@ -199,23 +189,15 @@ pub(crate) fn unbound(e: &air::Entry, memory: &MemoryPlan) -> Unbound {
                             let storage_read = matches!(t.op, TexOp::Read | TexOp::BlockRead)
                                 && !matches!(t.access, Some(Access::Sample | Access::Read));
                             out.storage_textures |= handle && (writes || storage_read);
-                            // A write of a plain 2D texture may reach its rows; any other texture
-                            // write, and an atomic, reaches the image alone.
-                            let image = &t.image;
-                            let plain = image.dim == crate::air::intrinsics::ImageDim::D2
-                                && !image.array
-                                && !image.ms
-                                && !image.depth;
-                            out.image_writes |= handle
-                                && match t.op {
-                                    TexOp::Write => !plain,
-                                    TexOp::WriteImageblockSlice | TexOp::Atomic(_) => true,
-                                    _ => false,
-                                };
                         }
                         AirIntrinsic::IndirectCommand(_)
                         | AirIntrinsic::AccelerationStructure(_) => {
                             out.add(true, true);
+                            out.handles = true;
+                        }
+                        // A visible-function table's word, read at the table's resource ID.
+                        AirIntrinsic::FunctionTable(FunctionTable::Word) => {
+                            out.add(true, false);
                             out.handles = true;
                         }
                         AirIntrinsic::Intersect(_) => out = Unbound::ALL,
@@ -225,7 +207,7 @@ pub(crate) fn unbound(e: &air::Entry, memory: &MemoryPlan) -> Unbound {
                         _ => out.add(buffers, false),
                     },
                     Callee::Llvm { op, .. } => match op {
-                        LlvmIntrinsic::Memcpy { .. } | LlvmIntrinsic::Memmove { .. } => {
+                        LlvmIntrinsic::Memcpy { .. } => {
                             let at = |i: usize| args.get(i).is_some_and(|a| through(*a));
                             out.add(at(1), at(0));
                         }

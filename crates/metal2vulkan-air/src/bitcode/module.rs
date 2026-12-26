@@ -17,21 +17,22 @@
 //! Records that identify symbols to LLVM's own tooling rather than describe the program are
 //! checked and dropped: `HASH`, and LLVM 23's `GUIDLIST`.
 
+use std::sync::Arc;
+
 use super::attrs::{self, AttrList, Groups};
 use super::codes::*;
 use super::constants::{self, ConstCx};
 use super::enum_attrs::EnumAttrTable;
 use super::function::{self, FnCx};
-use super::markers;
 use super::metadata::{self, KindTable, MdCx, MdIds, MdValue};
-use super::stream::{Item, Stream};
-use super::types::{self, grow, BitcodeTypes, TypeIds, NO_TYPE_ID};
+use super::stream::{spells, Item, Stream};
+use super::types::{self, BitcodeTypes, TypeIds, NO_TYPE_ID};
 use super::{DecodeOptions, ModuleTables, ModuleValue};
 use crate::bitstream::Reader;
 use crate::budget::Meter;
 use crate::container::BITCODE_MAGIC;
 use crate::error::{BitcodeError, ContainerError, InputError, InputErrorKind, Location};
-use crate::error::{Error, Feature};
+use crate::error::{Error, Feature, Unsupported};
 use crate::intrinsics::{self, DeclClass};
 use crate::ir::{
     AddrSpace, Align, CallConv, Const, ConstId, Constant, DataLayout, FuncId, Function, Global,
@@ -103,7 +104,7 @@ impl Names {
                     _ => return Err(s.malformed(B, code)),
                 }
             }
-            grow(m, entries)?;
+            m.grow(entries, 1)?;
             entries.push(NameEntry {
                 value,
                 offset,
@@ -177,7 +178,6 @@ pub(crate) fn decode(
         type_ids: TypeIds::default(),
         value_type_ids: Vec::new(),
         intrinsics: Vec::new(),
-        marker_consts: Vec::new(),
         function_blocks: 0,
         fn_entries: Vec::new(),
         block_bits: Vec::new(),
@@ -362,8 +362,6 @@ struct ModuleDecoder<'a> {
     value_type_ids: Vec<u32>,
     /// Every declaration named `air.*`/`llvm.*` with its class, in function id order.
     intrinsics: Vec<(FuncId, DeclClass)>,
-    /// With `opts.drop_unused_markers`, every constant operand of a dropped marker call.
-    marker_consts: Vec<ConstId>,
     function_blocks: u32,
     fn_entries: Vec<(FuncId, u64)>,
     /// The bit position of each function block's `ENTER_SUBBLOCK`, in stream order.
@@ -490,7 +488,7 @@ impl<'a> ModuleDecoder<'a> {
                     b"air.static_init" => Section::StaticInit,
                     _ => Section::Other(self.parts.symbols.intern(&name, m)?),
                 };
-                grow(m, &mut self.sections)?;
+                m.grow(&mut self.sections, 1)?;
                 self.sections.push(section);
             }
             MODULE_GLOBALVAR => self.global(s, m)?,
@@ -549,6 +547,8 @@ impl<'a> ModuleDecoder<'a> {
                 t.get(start..end)
             })
             .ok_or_else(|| s.err(BitcodeError::BadStringTable))?;
+        // Every record may name the whole table, and interning hashes the name each time.
+        m.tick(u32::try_from(bytes.len() / 8).unwrap_or(u32::MAX))?;
         Ok(Named {
             name: self.parts.symbols.intern(bytes, m)?,
             base: 2,
@@ -576,9 +576,9 @@ impl<'a> ModuleDecoder<'a> {
         m: &mut Meter,
     ) -> Result<ConstId, Error> {
         let id = self.parts.consts.intern(c, m)?;
-        grow(m, &mut self.values)?;
+        m.grow(&mut self.values, 1)?;
         self.values.push(ModuleValue {
-            id: Some(id),
+            id,
             bc_type,
             object_bc_type: Some(object_bc_type),
         });
@@ -645,7 +645,7 @@ impl<'a> ModuleDecoder<'a> {
         };
         let g = self.parts.globals.push(global, m)?;
         if let Some(v) = init.checked_sub(1) {
-            grow(m, &mut self.pending_inits)?;
+            m.grow(&mut self.pending_inits, 1)?;
             self.pending_inits.push((g, v));
         }
         let ptr = self.parts.types.intern(Type::Ptr { space }, m)?;
@@ -735,20 +735,17 @@ impl<'a> ModuleDecoder<'a> {
                 Some(r.ok_or_else(|| s.malformed(MODULE_BLOCK, C))?)
             }
         };
-        let (attrs, ret_attrs, mut param_attrs, enums) = match resolved {
+        let (attrs, ret_attrs, param_attrs, enums) = match resolved {
             Some(r) => (r.func, r.ret, r.params, r.enums),
             None => Default::default(),
         };
         let mut params = Vec::new();
-        m.reserve(&mut params, arity)?;
-        let missing = arity.saturating_sub(param_attrs.len());
-        m.reserve(&mut param_attrs, missing)?;
-        param_attrs.resize(arity, Default::default());
-        params.extend(
-            param_attrs
-                .into_iter()
-                .map(|attrs| Param { attrs, name: None }),
-        );
+        m.reserve_exact(&mut params, arity)?;
+        let mut given = param_attrs.into_iter();
+        params.resize_with(arity, || Param {
+            attrs: given.next().unwrap_or_default(),
+            name: None,
+        });
         let f = self.parts.funcs.push(
             Function {
                 name,
@@ -771,12 +768,12 @@ impl<'a> ModuleDecoder<'a> {
             self.enum_attrs.set_func(f, enums);
         }
         if let Some(words) = offset {
-            grow(m, &mut self.fn_entries)?;
+            m.grow(&mut self.fn_entries, 1)?;
             self.fn_entries.push((f, words));
         }
         if !is_proto {
-            grow(m, &mut self.defined)?;
-            grow(m, &mut self.defined_types)?;
+            m.grow(&mut self.defined, 1)?;
+            m.grow(&mut self.defined_types, 1)?;
             self.defined.push(f);
             self.defined_types.push(fn_bc_type);
         } else if let Some(class) = self
@@ -786,7 +783,7 @@ impl<'a> ModuleDecoder<'a> {
             .and_then(|n| intrinsics::classify(n, name, ty, &self.parts.types))
         {
             // Classified once per declaration; calls only read their immediates.
-            grow(m, &mut self.intrinsics)?;
+            m.grow(&mut self.intrinsics, 1)?;
             self.intrinsics.push((f, class));
         }
         let ptr = self.parts.types.intern(Type::Ptr { space }, m)?;
@@ -812,7 +809,7 @@ impl<'a> ModuleDecoder<'a> {
             .get(index)
             .ok_or_else(|| s.malformed(FUNCTION_BLOCK, 0))?;
         self.function_blocks = self.function_blocks.saturating_add(1);
-        grow(m, &mut self.block_bits)?;
+        m.grow(&mut self.block_bits, 1)?;
         self.block_bits.push(bit);
         let bc_types = self
             .bc_types
@@ -831,7 +828,7 @@ impl<'a> ModuleDecoder<'a> {
             self.values.len().saturating_sub(known),
         )?;
         for v in self.values.iter().skip(known) {
-            let ptr = v.id.and_then(|c| self.parts.consts.ty(c));
+            let ptr = self.parts.consts.ty(v.id);
             let tid = match (v.bc_type, v.object_bc_type, ptr) {
                 (Some(own), _, _) => own,
                 (None, Some(object), Some(ptr)) => self.type_ids.id(bc_types, ptr, &[object], m)?,
@@ -844,6 +841,7 @@ impl<'a> ModuleDecoder<'a> {
             types,
             consts,
             funcs,
+            globals,
             metadata,
             data_layout,
             ..
@@ -858,6 +856,7 @@ impl<'a> ModuleDecoder<'a> {
             symbols,
             module_md: metadata,
             funcs,
+            globals,
             values: &self.values,
             attr_lists: &self.attr_lists,
             md_kinds: self.kinds.kinds,
@@ -867,15 +866,10 @@ impl<'a> ModuleDecoder<'a> {
             alloca_space: data_layout.alloca_space,
             inst_total: &mut self.inst_total,
             keep_enums: self.opts.enum_attrs,
-            keep_marker_operands: self.opts.drop_unused_markers,
         };
         let decoded = function::decode(s, &mut cx, func, m)?;
         for (call, enums) in decoded.call_enums {
             self.enum_attrs.set_call(func, call, enums);
-        }
-        for c in decoded.marker_consts {
-            grow(m, &mut self.marker_consts)?;
-            self.marker_consts.push(c);
         }
         let f = self
             .parts
@@ -885,7 +879,7 @@ impl<'a> ModuleDecoder<'a> {
         for (p, name) in f.params.iter_mut().zip(decoded.param_names) {
             p.name = name;
         }
-        f.body = Some(decoded.body);
+        f.body = Some(Arc::new(decoded.body));
         Ok(())
     }
 
@@ -941,7 +935,7 @@ impl<'a> ModuleDecoder<'a> {
         }
         // Sorted copies keep the check O(n log n) in the number of functions.
         let mut entries = Vec::new();
-        m.reserve(&mut entries, self.fn_entries.len())?;
+        m.reserve_exact(&mut entries, self.fn_entries.len())?;
         entries.extend_from_slice(&self.fn_entries);
         entries.sort_unstable();
         if entries
@@ -967,13 +961,11 @@ impl<'a> ModuleDecoder<'a> {
             match words.checked_mul(32) {
                 Some(b) if b == bit => {}
                 Some(b) if blocks.binary_search(&b).is_ok() => {
-                    return Err(InputError::new(
-                        InputErrorKind::Unsupported(Feature::BitcodeRecord {
-                            block: VALUE_SYMTAB_BLOCK,
-                            code: VST_FNENTRY,
-                        }),
-                        Location::module(),
-                    )
+                    return Err(Unsupported::not_implemented(Feature::BitcodeRecord {
+                        block: VALUE_SYMTAB_BLOCK,
+                        code: VST_FNENTRY,
+                    })
+                    .at(Location::module())
                     .into())
                 }
                 _ => return Err(entry_malformed()),
@@ -995,7 +987,7 @@ impl<'a> ModuleDecoder<'a> {
         for pair in ops.as_chunks::<2>().0 {
             m.tick(1)?;
             if pair.iter().any(|&w| w != 0) {
-                grow(m, &mut self.guid_values)?;
+                m.grow(&mut self.guid_values, 1)?;
                 self.guid_values.push(self.guid_entries);
             }
             self.guid_entries = self.guid_entries.saturating_add(1);
@@ -1010,7 +1002,7 @@ impl<'a> ModuleDecoder<'a> {
             let global = usize::try_from(v)
                 .ok()
                 .and_then(|i| self.values.get(i))
-                .and_then(|v| self.parts.consts.get(v.id?))
+                .and_then(|v| self.parts.consts.get(v.id))
                 .is_some_and(|c| matches!(c.value, Const::GlobalAddr(_) | Const::FuncAddr(_)));
             if !global {
                 return Err(InputError::new(
@@ -1035,18 +1027,19 @@ impl<'a> ModuleDecoder<'a> {
             usize::try_from(id)
                 .ok()
                 .and_then(|i| values.get(i))
-                .and_then(|v| v.id)
+                .map(|v| v.id)
         };
         let mut cx = ConstCx {
             bc_types,
             types: &self.parts.types,
             consts: &mut self.parts.consts,
+            globals: &self.parts.globals,
         };
         let base = values.len() as u64;
         let decoded = constants::decode(s, &mut cx, base, &prior, m)?;
         m.reserve(&mut self.values, decoded.len())?;
         self.values.extend(decoded.into_iter().map(|c| ModuleValue {
-            id: Some(c.id),
+            id: c.id,
             bc_type: Some(c.bc_type),
             object_bc_type: None,
         }));
@@ -1069,8 +1062,7 @@ impl<'a> ModuleDecoder<'a> {
             let found = (|| {
                 let v = values.get(usize::try_from(id).ok()?)?;
                 let want = bc_types?.ty(ty)?;
-                let id = v.id?;
-                (consts.ty(id)? == want).then_some(id)
+                (consts.ty(v.id)? == want).then_some(v.id)
             })();
             found.map_or(MdValue::Bad, MdValue::Const)
         };
@@ -1078,7 +1070,7 @@ impl<'a> ModuleDecoder<'a> {
             usize::try_from(id)
                 .ok()
                 .and_then(|i| values.get(i))
-                .and_then(|v| consts.get(v.id?))
+                .and_then(|v| consts.get(v.id))
                 .is_some_and(|c| matches!(c.value, Const::GlobalAddr(_) | Const::FuncAddr(_)))
         };
         let types: &crate::ir::TypeTable = types;
@@ -1111,12 +1103,12 @@ impl<'a> ModuleDecoder<'a> {
                 let func = usize::try_from(v)
                     .ok()
                     .and_then(|i| values.get(i))
-                    .and_then(|v| match consts.get(v.id?)?.value {
+                    .and_then(|v| match consts.get(v.id)?.value {
                         Const::FuncAddr(f) => Some(f),
                         _ => None,
                     })
                     .ok_or_else(|| s.err(BitcodeError::BadValueRef))?;
-                grow(m, entries)?;
+                m.grow(entries, 1)?;
                 entries.push((func, offset));
                 Ok(())
             }
@@ -1134,14 +1126,14 @@ impl<'a> ModuleDecoder<'a> {
             if code != SYNC_SCOPE_NAME {
                 return Err(s.err(BitcodeError::UnknownRecord { block: B, code }));
             }
-            let name = s.chars(m, B, code, 0)?;
             // LLVM's two built-in scope names; any other scope is refused where it is used.
-            let scope = match name.as_slice() {
-                b"singlethread" => Some(SyncScope::SingleThread),
-                b"" => Some(SyncScope::System),
-                _ => None,
+            let name = s.text(B, code, 0)?;
+            let scope = if name.is_empty() {
+                Some(SyncScope::System)
+            } else {
+                spells(name, b"singlethread").then_some(SyncScope::SingleThread)
             };
-            grow(m, scopes)?;
+            m.grow(scopes, 1)?;
             scopes.push(scope);
             Ok(())
         })
@@ -1173,12 +1165,12 @@ impl<'a> ModuleDecoder<'a> {
             let c = usize::try_from(v)
                 .ok()
                 .and_then(|i| self.values.get(i))
-                .and_then(|v| v.id)
+                .map(|v| v.id)
                 .ok_or_else(bad)?;
             let global = self.parts.globals.get_mut(g).ok_or_else(bad)?;
             global.init = Some(c);
         }
-        let tables = ModuleTables {
+        Ok(ModuleTables {
             parts: self.parts,
             types: self.bc_types.unwrap_or_default(),
             values: self.values,
@@ -1189,12 +1181,7 @@ impl<'a> ModuleDecoder<'a> {
             function_blocks: self.function_blocks,
             fn_entries: self.fn_entries,
             enum_attrs: self.enum_attrs,
-        };
-        if self.opts.drop_unused_markers {
-            markers::drop_unused(tables, &self.intrinsics, &self.marker_consts, m)
-        } else {
-            Ok(tables)
-        }
+        })
     }
 }
 
@@ -1241,7 +1228,7 @@ fn unnamed_addr(v: u64) -> UnnamedAddr {
 }
 
 /// A `log2 + 1` alignment field (0 = none). `None` for an out-of-range value.
-fn align(v: u64) -> Option<Option<Align>> {
+pub(super) fn align(v: u64) -> Option<Option<Align>> {
     match v.checked_sub(1) {
         None => Some(None),
         Some(log2) => Align::from_log2(u8::try_from(log2).ok()?).map(Some),

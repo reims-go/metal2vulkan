@@ -18,10 +18,13 @@
 //!   texel's leading lanes and every later lane is 0, alpha included, in every pixel format: a
 //!   4-lane element is the whole texel, a 1-lane one `(v, 0, 0, 0)`, a 2-lane one `(x, y, 0, 0)`,
 //!   which the format then keeps as a texture write keeps any texel (an `R` format the first
-//!   lane, `A8Unorm` the alpha of 0). Measured on an M4 and the M3 Max (a probe `slice`) for
-//!   `half`, `float`, `short` and `int` elements of each width into formats of one, two and four
-//!   components, through a texture slot and through an argument buffer, with Metal's validation
-//!   layer on and off alike.
+//!   lane, `A8Unorm` the alpha of 0). Metal defines no such write: "The storage type of the
+//!   imageblock slice must be compatible with the texture format of the target texture, as listed
+//!   in Table 2.8" (Metal Shading Language Specification, 2.11), which pairs an element with
+//!   formats of as many channels. An M4 and an M3 Max gave the zeros where nothing lies behind the
+//!   member in its cell (`half`, `float`, `short` and `int` elements of each width into formats of
+//!   one, two and four components, through a slot and through an argument buffer); with members
+//!   behind it, the M3 Max wrote their bytes into the later channels.
 //!
 //! The copy is one counted loop over the block's cells in the writing invocation (a builder
 //! loop), each iteration a contained arena leaf load
@@ -32,8 +35,7 @@
 //! Only these are pinned (else `Unsupported{Imageblocks, NotImplemented}`,
 //! `ImageblockCause::SliceWrite`): the origin operand the
 //! constant zero, the trailing flag the constant `false`, the flag a constant, a field pointer
-//! whose roots are all imageblock cells at one exact in-cell offset (in a tile function whose pass
-//! keeps fewer bytes of its cells, `LoweringInputs::kept_imageblock_bytes`, a field within them),
+//! whose roots are all imageblock cells at one exact in-cell offset,
 //! and a static texture slot or a heap element (a texture loaded from an argument buffer), not a
 //! switch. An integer element spells no signedness (neither the AIR symbol nor the texture
 //! argument's ABI metadata carries one): its texel class is the slot's from another operation, else
@@ -42,8 +44,8 @@
 //!
 //! A heap element is written as a heap `write` writes it: through its group's formatless storage
 //! class, at level 0, the write dropped through the null element, a narrower element as a slot's is
-//! (the texel does not depend on the member's format, so no binder check is needed). An integer
-//! element's class is the group's from another operation (no slot has a format input to give it).
+//! (the texel does not depend on the member's format, so nothing checks it). An integer element's
+//! class is the group's from another operation (no slot has a format input to give it).
 
 use crate::air::intrinsics::{Elem, TexRole, Texture};
 use crate::air::ir::{InstId, Value, ValueId};
@@ -81,10 +83,11 @@ pub struct Slice {
     pub leaf: Leaf,
     /// The element's texel conversion; its lanes are the element's.
     pub texel: TexelForm,
+    /// How an integer texel's lanes are saturated to the bound format's channels, as a write's
+    /// are (`super::int_range`).
+    pub saturate: super::IntRange,
     /// Discard a texel outside the texture in the shader (no robustness discards it).
     pub guard: bool,
-    /// The cell loads are contained.
-    pub contained: bool,
     /// The slot's storage class (`super::storage_class`): a converting one moves or encodes each
     /// texel's channels (`RotateArgb`'s rotation, `SrgbEncode`'s codes).
     pub class: StorageImageClass,
@@ -96,10 +99,10 @@ pub struct Slice {
 impl Slice {
     pub(super) fn words(&self) -> u32 {
         self.leaf.cost()
-            + if self.contained { 64 } else { 0 }
             + if self.guard { 48 } else { 0 }
             + super::emit::class_write_words(self.class)
             + if self.cooperative { 24 } else { 0 }
+            + self.saturate.words()
             + 320
     }
 }
@@ -110,7 +113,7 @@ fn imageblocks() -> Error {
 
 /// Whether `v` is the constant `i1` `b`.
 fn is_flag(cx: &SelectCx<'_>, v: Value, b: bool) -> bool {
-    super::const_int(cx, v) == Some(u64::from(b))
+    cx.entry.module.int(v) == Some(u64::from(b))
 }
 
 /// The texel class of an integer element written to `slot`: the slot's from another operation,
@@ -118,7 +121,7 @@ fn is_flag(cx: &SelectCx<'_>, v: Value, b: bool) -> bool {
 /// `StorageImageChoice` (an input on every profile: `NeedsInput(StorageTextureFormat)` without
 /// one). The choice's declared format gives the type, or, for a formatless choice, the type it
 /// keeps (`StorageImageChoice::numeric`); the function then depends on it
-/// (`RuntimeFact::StorageTextureNumericType`), so the binder keys the slot's choice even where a
+/// (`RuntimeFact::StorageTextureNumericType`), so the consumer keys the slot's choice even where a
 /// formatless declaration serves its format. A bound float format leaves the element's texels
 /// undefined: refused.
 fn integer_class(cx: &mut SelectCx<'_>, slot: SlotRef) -> Result<TexelClass, Error> {
@@ -194,14 +197,14 @@ pub(super) fn select(
         return Err(imageblocks());
     }
     let size = if is_flag(cx, flag, true) {
-        Some(imageblock::operand(cx, size)?)
+        Some(cx.value_operand(size)?)
     } else if is_flag(cx, flag, false) {
         None
     } else {
         return Err(imageblocks());
     };
     let level = storage_level(cx, ops, image)?;
-    let cell_bytes = imageblock::use_imageblock(cx, imageblock::CellUse::Read)?;
+    let cell_bytes = imageblock::use_imageblock(cx, imageblock::CellUse::Cells)?;
     let roots_ok = cx
         .memory
         .roots_of(ptr)
@@ -229,18 +232,12 @@ pub(super) fn select(
         _ => return Err(imageblocks()),
     };
     let bytes = lane_bytes * u32::from(lanes);
-    // A tile function's slice of words its pass does not keep is unmeasured
-    // (`access::tile::KeptCells`).
-    let limit = cx
-        .inputs
-        .kept_imageblock_bytes
-        .map_or(cell_bytes, |kept| kept.min(cell_bytes));
     let field = cx
         .memory
         .offset(ptr)
         .and_then(|o| o.exact())
         .and_then(|o| u32::try_from(o).ok())
-        .filter(|o| roots_ok && o.checked_add(bytes).is_some_and(|end| end <= limit))
+        .filter(|o| roots_ok && o.checked_add(bytes).is_some_and(|end| end <= cell_bytes))
         .ok_or_else(imageblocks)?;
     let slot = match image {
         ImageRef::Slot(index) => Some(SlotRef {
@@ -251,7 +248,17 @@ pub(super) fn select(
         ImageRef::Heap { .. } => None,
     };
     let (conv, class) = match conv {
-        Some(c) => (c, TexelClass::Float),
+        Some(c) => {
+            // A slice through a handle stores no texture held through a view of another format, so
+            // the function has no form under `LoweringInputs::alias_handles`.
+            if image.heap() {
+                cx.families.texture.handle_float_writes = true;
+                if cx.inputs.alias_handles {
+                    return Err(imageblocks());
+                }
+            }
+            (c, TexelClass::Float)
+        }
         None => {
             let class = match (slot, image) {
                 (Some(slot), _) => integer_class(cx, slot)?,
@@ -289,6 +296,7 @@ pub(super) fn select(
         },
         bytes,
         path,
+        on_word: false,
     };
     let guard = slot::write_guard(cx, false);
     let class = super::storage_class(cx, image)?;
@@ -301,7 +309,12 @@ pub(super) fn select(
     if conv == TexelConv::F16 {
         super::half_write_nans(cx, image)?;
     }
-    mark(cx, image, |u| u.write = true);
+    let texel = TexelForm { conv, lanes };
+    let saturate = super::int_range(cx, image, TexelForm { conv, lanes: 4 })?;
+    mark(cx, image, |u| {
+        u.write = true;
+        u.slice = true;
+    });
     // Every invocation shares the write where its guard selects local id 0 at a uniform point.
     let cooperative = match super::cooperative::guard(cx, call, m)? {
         Some(cond) => {
@@ -322,9 +335,9 @@ pub(super) fn select(
         field,
         cell_bytes,
         leaf,
-        texel: TexelForm { conv, lanes },
+        texel,
+        saturate,
         guard,
-        contained: imageblock::contained(cx),
         class,
         cooperative,
     })))

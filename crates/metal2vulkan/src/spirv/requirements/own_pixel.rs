@@ -1,18 +1,18 @@
 //! Which texture slots a fragment module reads only at the fragment's own pixel.
 //!
 //! A runtime that serves a draw's read of a texture its own render pass renders through a copy
-//! (the runtime's `texture/attached_reads.rs`) needs to copy only the texels the draw can read.
-//! A fragment reads at its own pixel when every texel access of the slot is an `OpImageFetch` of
-//! a single-sampled, non-arrayed 2D image at level 0, with no offset, whose coordinate is, lane
-//! for lane, Metal's saturating `uint(x)` of `FragCoord`'s x and y, or that clamped below the
-//! image's level-0 size less one (the shader's containment, `lower::texture`'s `clamp_below`,
-//! where the device's robustness does not return Metal's out-of-bounds texel; its level clamp
-//! `UMin(0, levels - 1)` is level 0).
+//! needs to copy only the texels the draw can read. A fragment reads at its own pixel when every
+//! texel access of the slot is an `OpImageFetch` of a single-sampled, non-arrayed 2D image at level
+//! 0, with no offset, whose coordinate is, lane for lane, Metal's saturating `uint(x)` of
+//! `FragCoord`'s x and y, or that clamped below the image's level-0 size less one (the shader's
+//! containment, `lower::texture`'s `clamp_below`, where the device's robustness does not return
+//! Metal's out-of-bounds texel; its level clamp `UMin(0, levels - 1)` is level 0).
 //!
 //! - **The conversion** is the one `lower::arith::math`'s `ToInt` emits for `uint(x)`:
 //!   `ConvertFToU(NClamp(x, 0, largest float below 2^32))`, then, where they are emitted, the
 //!   maximum selected where `x >= 2^32` and 0 where `x` is a NaN (`lower::arith::nan`'s
-//!   `is_nan`: `OpIsNan`, or `(bits(x) & 0x7fffffff) > 0x7f800000`). Its `x` may be
+//!   `is_nan`: `OpIsNan`, or `(bits(x) & 0x7fffffff) > 0x7f800000`); or for `ushort(x)`, whose
+//!   clamp ends below `2^16`, with a mask of its 16 bits. Its `x` may be
 //!   `FragCoord`'s lanes, or the pixel-center form `floor(FragCoord) + 0.5` lowering gives a
 //!   `[[position]]` read under sample shading (`lower::stage_io`'s `pixel_center`).
 //! - **Why it is the own pixel.** `FragCoord`'s x and y are the shaded location's, a sample's
@@ -20,12 +20,13 @@
 //!   y components ... hold the location of the sample or the pixel center"); a helper
 //!   invocation's are those of a pixel of the 2×2 quad of a shaded one (the quad scope:
 //!   "neighboring framebuffer locations"), at most one pixel beside it, so possibly left of or
-//!   above the framebuffer. Each is finite, and below `2^24` on a framebuffer narrower and
-//!   shorter than `2^24` pixels, which the fact presumes (Metal's largest texture is 16384
-//!   pixels a side; a runtime checks its render area): there neither select takes its other
-//!   arm, the clamp takes the coordinate to `max(x, 0)`, and the conversion truncates it to
-//!   `max(p, 0)`. A bare `OpConvertFToU`, undefined at a helper's negative coordinate, leaves the
-//!   slot out.
+//!   above the framebuffer. Each is finite, and below 65535 on a framebuffer of at most 65535
+//!   pixels a side, which the fact presumes (Metal's largest texture is 16384 pixels a side; a
+//!   runtime checks its render area): there neither select takes its other arm, the clamp takes
+//!   the coordinate to `max(x, 0)`, and the conversion truncates it to `max(p, 0)`. The
+//!   conversion to 16 bits (`ushort2(FragCoord.xy)`) clamps to the largest float below `2^16`,
+//!   and the mask of its 16 bits, or any whose low 16 bits are ones, keeps that index. A bare
+//!   `OpConvertFToU`, undefined at a helper's negative coordinate, leaves the slot out.
 //! - **The texels read.** A fragment exists only inside its draw's scissors (`[x0, x1)` on an
 //!   axis), and a helper beside one, so each read lies in `[max(x0 - 1, 0), x1 + 1)`, or under
 //!   the shader's clamp below the level's width `w`,
@@ -40,10 +41,10 @@
 //! texel, or a load, `OpSampledImage`, `OpImage` or copy that carries the image on to those. A
 //! coordinate is traced through copies, bitcasts and conversions between integers of at least 16
 //! bits, extracts, shuffles and constructs, and the steps above. Anything else on the way (other
-//! arithmetic, a select on another condition, a clamp or limit below `2^24`, a phi, a parameter,
-//! a load of another variable, a constant lane) leaves the slot out, as does any other use of its
-//! image: a sample, a gather, a storage read or write, a texel pointer, a call, a store, a phi or
-//! select of the image.
+//! arithmetic, a select on another condition, a clamp or limit below 65535, a mask that drops one
+//! of the low 16 bits, a phi, a parameter, a load of another variable, a constant lane) leaves the
+//! slot out, as does any other use of its image: a sample, a gather, a storage read or write, a
+//! texel pointer, a call, a store, a phi or select of the image.
 //!
 //! **Under the identity domains** no variable holds one slot's image: a slot's image is the
 //! element of its class's set-1 image array (`ResourceKind::Heap`) at the low word of its resource
@@ -90,9 +91,13 @@ const NONE: u32 = u32::MAX;
 /// The deepest coordinate trace followed; a deeper one leaves its slot out.
 const MOST_STEPS: u32 = 32;
 
-/// `2^24`: a framebuffer coordinate lies below it on a framebuffer narrower and shorter than
-/// `2^24` pixels, which the fact presumes (the module docs).
-const FRAMEBUFFER_BOUND: f32 = 16_777_216.0;
+/// The largest 16-bit integer: a framebuffer coordinate lies below it on a framebuffer of at most
+/// that many pixels a side, which the fact presumes (the module docs).
+const FRAMEBUFFER_BOUND: f32 = 65_535.0;
+
+/// The bits a pixel's index holds, being below [`FRAMEBUFFER_BOUND`]: a mask that keeps them all
+/// keeps the index.
+const INDEX_BITS: u64 = 0xffff;
 
 #[cfg(test)]
 mod tests;
@@ -198,7 +203,8 @@ pub fn own_pixel_textures(
     // The places come first where the first pass finds the slots' elements by their definitions.
     let mut places: Option<Vec<u32>> = None;
     if !pushed.is_empty() {
-        places = Some(placed_results(m, meter)?);
+        meter.charge(4 * m.values().len())?;
+        places = Some(m.places());
     }
     let ids = Ids {
         m,
@@ -304,7 +310,8 @@ pub fn own_pixel_textures(
                     Use::Elsewhere => false,
                     Use::Fetch { coord, ops } => {
                         if places.is_none() {
-                            places = Some(placed_results(m, meter)?);
+                            meter.charge(4 * m.values().len())?;
+                            places = Some(m.places());
                         }
                         let trace = Trace {
                             m,
@@ -332,38 +339,10 @@ pub fn own_pixel_textures(
     Ok(slots.difference(&out).copied().collect())
 }
 
-/// Where each instruction's result lies in its block's instructions, by value (`u32::MAX` for a
-/// value no instruction defines), charged to `meter`.
-fn placed_results(m: &TypedModule, meter: &mut Meter) -> Result<Vec<u32>, Error> {
-    meter.charge(4 * m.values().len())?;
-    let mut places = vec![u32::MAX; m.values().len()];
-    for b in m.blocks() {
-        for (i, n) in b.insts.iter().enumerate() {
-            let (Some(r), Ok(i)) = (n.result, u32::try_from(i)) else {
-                continue;
-            };
-            if let Some(place) = places.get_mut(r.index()) {
-                *place = i;
-            }
-        }
-    }
-    Ok(places)
-}
-
-/// The instruction defining `v`, found in its block at its place in `places` ([`placed_results`]);
-/// `None` for any other value.
-fn defined<'m>(m: &'m TypedModule, places: &[u32], v: Value) -> Option<&'m Inst> {
-    let ValueOrigin::Inst(b) = m.value(v).ok()?.origin else {
-        return None;
-    };
-    let at = *places.get(v.index())?;
-    let n = m.blocks().get(b.index())?.insts.get(at as usize)?;
-    (n.result == Some(v)).then_some(&n.inst)
-}
-
-/// Whether `v` is the result of an `OpLoad` ([`defined`] by `places`).
+/// Whether `v` is the result of an `OpLoad` (found by `places`).
 fn loaded(m: &TypedModule, places: &[u32], v: Value) -> bool {
-    matches!(defined(m, places, v), Some(Inst::Load { .. }))
+    m.placed(places, v)
+        .is_some_and(|n| matches!(n.inst, Inst::Load { .. }))
 }
 
 /// The index of texture slot `slot`; `None` for a slot of any other class.
@@ -405,7 +384,7 @@ impl Ids<'_> {
             return Ok(None);
         }
         let m = self.m;
-        Ok(match defined(m, places, v) {
+        Ok(match m.placed(places, v).map(|n| &n.inst) {
             Some(Inst::AccessChain { base, indices, .. }) if Some(*base) == self.push_block => {
                 let Some(first) = indices.first() else {
                     return Ok(None);
@@ -579,14 +558,26 @@ struct Trace<'m> {
     carried: &'m [u32],
     /// The slot traced.
     slot: u32,
-    /// Where each instruction's result lies in its block ([`placed_results`]).
+    /// Where each instruction's result lies in its block ([`TypedModule::places`]).
     places: &'m [u32],
+}
+
+/// `lanes`, of a coordinate an operation that keeps a pixel's index passes through: each lane that
+/// holds one, and [`Lane::Other`] for the rest.
+fn pixel_indices(lanes: Vec<Lane>) -> Vec<Lane> {
+    lanes
+        .into_iter()
+        .map(|lane| match lane {
+            Lane::Index(_) | Lane::Clamped(_) => lane,
+            _ => Lane::Other,
+        })
+        .collect()
 }
 
 impl<'m> Trace<'m> {
     /// The instruction defining `v`, found in its block at its place; `None` for any other value.
     fn def(&self, v: Value) -> Option<&'m Inst> {
-        defined(self.m, self.places, v)
+        self.m.placed(self.places, v).map(|n| &n.inst)
     }
 
     /// Whether `OpImageFetch` of `image` at `coord` with `ops` reads the fragment's own pixel of
@@ -693,23 +684,10 @@ impl<'m> Trace<'m> {
     /// Whether `v` is a plain 32-bit float constant whose every scalar is at least
     /// [`FRAMEBUFFER_BOUND`].
     fn at_least_bound(&self, v: Value) -> BResult<bool> {
-        let m = self.m;
-        if !self.is_f32(v)? {
-            return Ok(false);
-        }
-        let ValueOrigin::Const(c) = m.value(v)?.origin else {
-            return Ok(false);
-        };
-        let at_least = |bits: u64| {
-            u32::try_from(bits).is_ok_and(|bits| f32::from_bits(bits) >= FRAMEBUFFER_BOUND)
-        };
-        Ok(match &m.consts().get(c)?.kind {
-            ConstKind::Plain(Constant::Scalar { bits, .. }) => at_least(bits.0),
-            ConstKind::Plain(Constant::Composite { parts, .. }) => parts
-                .iter()
-                .all(|part| m.consts().scalar_bits(*part).is_some_and(|b| at_least(b.0))),
-            _ => false,
-        })
+        Ok(self.is_f32(v)?
+            && self.scalars_are(v, |bits| {
+                u32::try_from(bits).is_ok_and(|bits| f32::from_bits(bits) >= FRAMEBUFFER_BOUND)
+            })?)
     }
 
     /// Whether condition `cond` is false wherever its operand is a pixel's coordinate: Metal's
@@ -764,16 +742,20 @@ impl<'m> Trace<'m> {
 
     /// Whether `v` is a plain 32-bit constant whose every scalar is `bits`.
     fn all_scalars(&self, v: Value, bits: u32) -> BResult<bool> {
+        self.scalars_are(v, |b| b == u64::from(bits))
+    }
+
+    /// Whether `v` is a plain constant whose every scalar's bits are as `is` states.
+    fn scalars_are(&self, v: Value, is: impl Fn(u64) -> bool) -> BResult<bool> {
         let m = self.m;
         let ValueOrigin::Const(c) = m.value(v)?.origin else {
             return Ok(false);
         };
-        let want = u64::from(bits);
         Ok(match &m.consts().get(c)?.kind {
-            ConstKind::Plain(Constant::Scalar { bits, .. }) => bits.0 == want,
+            ConstKind::Plain(Constant::Scalar { bits, .. }) => is(bits.0),
             ConstKind::Plain(Constant::Composite { parts, .. }) => parts
                 .iter()
-                .all(|part| m.consts().scalar_bits(*part).is_some_and(|b| b.0 == want)),
+                .all(|part| m.consts().scalar_bits(*part).is_some_and(|b| is(b.0))),
             _ => false,
         })
     }
@@ -814,11 +796,7 @@ impl<'m> Trace<'m> {
     /// Whether `v` is an integer scalar or vector of at least 16 bits a lane.
     fn wide_int(&self, v: Value) -> BResult<bool> {
         let m = self.m;
-        let ty = match m.types().get(m.value(v)?.ty)? {
-            Type::Vector { elem, .. } => *elem,
-            _ => m.value(v)?.ty,
-        };
-        Ok(matches!(m.types().get(ty)?, Type::Int { width, .. } if *width >= 16))
+        Ok(matches!(m.types().scalar(m.value(v)?.ty)?, Type::Int { width, .. } if *width >= 16))
     }
 
     /// The lanes of `v` (the module docs).
@@ -871,11 +849,10 @@ impl<'m> Trace<'m> {
     /// Whether `v`'s scalars are 32-bit floats.
     fn is_f32(&self, v: Value) -> BResult<bool> {
         let m = self.m;
-        let ty = match m.types().get(m.value(v)?.ty)? {
-            Type::Vector { elem, .. } => *elem,
-            _ => m.value(v)?.ty,
-        };
-        Ok(matches!(m.types().get(ty)?, Type::Float { width: 32 }))
+        Ok(matches!(
+            m.types().scalar(m.value(v)?.ty)?,
+            Type::Float { width: 32 }
+        ))
     }
 
     /// The lanes of the result of `inst`, of `width` lanes.
@@ -898,9 +875,10 @@ impl<'m> Trace<'m> {
                 a,
             } => self.lanes(*a, next, memo)?,
             // Metal's saturating conversion's core (`lower::arith::math`'s `ToInt`):
-            // `ConvertFToU(NClamp(x, 0, largest float below 2^32))`, the pixel's index (0 for a
-            // helper invocation's left of or above the framebuffer). A bare `OpConvertFToU` is
-            // undefined at such a helper's negative coordinate: it leaves the slot out.
+            // `ConvertFToU(NClamp(x, 0, hi))`, `hi` the largest float below 2^32, or below 2^16 for
+            // a 16-bit result, the pixel's index (0 for a helper invocation's left of or above the
+            // framebuffer). A bare `OpConvertFToU` is undefined at such a helper's negative
+            // coordinate: it leaves the slot out.
             Inst::Convert {
                 op: ConvOp::ConvertFToU,
                 a,
@@ -933,18 +911,20 @@ impl<'m> Trace<'m> {
                 // Integers to integers of at least 16 bits a lane, one lane for one: a pixel
                 // index is below 2^15 (Vulkan's largest framebuffer is far smaller).
                 if self.wide_int(*a)? && self.width(*a)? == width {
-                    let lanes = self.lanes(*a, next, memo)?;
-                    lanes
-                        .into_iter()
-                        .map(|lane| match lane {
-                            Lane::Index(axis) => Lane::Index(axis),
-                            Lane::Clamped(axis) => Lane::Clamped(axis),
-                            _ => Lane::Other,
-                        })
-                        .collect()
+                    pixel_indices(self.lanes(*a, next, memo)?)
                 } else {
                     other
                 }
+            }
+            // A mask that keeps every bit of a pixel's index: the 16 of a coordinate converted to
+            // 16 bits, held in 32.
+            Inst::Binary {
+                op: BinOp::BitwiseAnd,
+                a,
+                b,
+                ..
+            } if self.scalars_are(*b, |bits| bits & INDEX_BITS == INDEX_BITS)? => {
+                pixel_indices(self.lanes(*a, next, memo)?)
             }
             Inst::CompositeExtract { composite, indices } => match indices.as_ref() {
                 [i] => {

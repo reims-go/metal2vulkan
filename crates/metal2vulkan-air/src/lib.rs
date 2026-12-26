@@ -37,9 +37,8 @@
 // translator accepts both crate-wide for the same reason).
 #![allow(clippy::too_many_arguments, clippy::type_complexity)]
 
-// Panic-lint policy for the new core: the AIR readers and canonicalization may not unwrap or index
-// unchecked; tests are exempt. `budget` and `graph`, the translator's own modules before this crate
-// and outside that policy there, are outside it here too.
+// Panic-lint policy: the AIR readers and canonicalization may not unwrap or index unchecked; tests
+// are exempt, and so are `budget` and `graph`.
 #[cfg_attr(not(test), deny(clippy::unwrap_used, clippy::indexing_slicing))]
 pub mod abi;
 #[cfg_attr(not(test), deny(clippy::unwrap_used, clippy::indexing_slicing))]
@@ -64,8 +63,8 @@ pub mod metal;
 pub mod tensor_ops;
 
 pub use bitcode::{decode, Decoded};
-pub use canon::{ConstValue, DynamicLinks, DynamicModule, Entry, LinkedCode, LinkedModule};
-pub use canon::{LinkedName, LinkedSamplerGroup, Lockstep, SpecRequest};
+pub use canon::{ConstValue, DynamicLinks, DynamicModule, Entry, LinkedModule};
+pub use canon::{LinkedName, LinkedSamplerGroup, SpecRequest};
 
 use crate::budget::Meter;
 use crate::error::Error;

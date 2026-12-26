@@ -2,7 +2,8 @@
 //!
 //! MPS's matrix kernels copy tiles from device to threadgroup memory with
 //! `air.simdgroup_async_copy_2d.p3i8.p1i8(size, align, dst, dst_epr, dst_stride, dst_tile, src,
-//! src_epr, src_stride, src_tile, offset, clamp)`, which returns an event, beside
+//! src_epr, src_stride, src_tile, offset, clamp)`, which returns an event (Metal 2.3 declares it
+//! without `align`: the same operands in the same order after `size`), beside
 //! `air.get_null_simdgroup_event`, `air.is_null_simdgroup_event`, and
 //! `air.wait_simdgroup_events(count, events)` ([`AsyncCopy`]). After inlining and before SCCP,
 //! [`expand`] makes each such call of a kernel a call of a function built here, and inlines it:
@@ -31,6 +32,8 @@
 //! test is unsigned), two simdgroups copying apart, simdgroups that copy nothing, and partial
 //! simdgroups of 8 lanes and of 1 lane (each copies the whole tile); and every event's `is_null`.
 //!
+//! The accesses of a copy without `align` claim none.
+//!
 //! Not expanded (lowering refuses each call left, typed): a copy outside a kernel, from
 //! threadgroup to device memory, of another element size, with a `clamp` operand other than 0
 //! (clamping to the source's edge is not modeled), or whose size, alignment, or clamp is not a
@@ -41,13 +44,13 @@ use crate::budget::Meter;
 use crate::error::Error;
 use crate::intrinsics::{AirIntrinsic, AsyncCopy};
 use crate::ir::{
-    AddrSpace, ArgIdx, BinOp, Body, Call, CallConv, Callee, CastOp, Const, FnAttrs, FuncId,
-    Function, InstId, InstKind, IntPredicate, Linkage, ModuleParts, Param, ParamAttrs, Type,
-    TypeId, UnnamedAddr, Value, Visibility,
+    AddrSpace, ArgIdx, BinOp, Body, Call, CastOp, Const, FuncId, InstKind, IntPredicate,
+    ModuleParts, Type, TypeId, Value,
 };
 
 use super::inline;
 use super::out::Out;
+use super::pieces::literal;
 use super::rewrite::invariant;
 
 /// What one call becomes.
@@ -64,43 +67,27 @@ enum Lowered {
     Wait,
 }
 
-/// The copy's operands: `(size, align, dst, dst_epr, dst_stride, dst_tile, src, src_epr,
-/// src_stride, src_tile, offset, clamp)`.
-const COPY_ARGS: usize = 12;
+/// The copy's operands after its size and alignment: `(dst, dst_epr, dst_stride, dst_tile, src,
+/// src_epr, src_stride, src_tile, offset, clamp)`.
+const COPY_ARGS: usize = 10;
 
-/// The literal integer `v`, when it is one.
-fn literal(parts: &ModuleParts, v: Value) -> Option<u64> {
-    let Value::Const(c) = v else {
+/// How the copy `call` of `op` is expanded, or `None` when it is not (module doc).
+fn copy(parts: &ModuleParts, op: AsyncCopy, call: &Call) -> Option<Lowered> {
+    let AsyncCopy::Copy2d {
+        dst: AddrSpace::Threadgroup,
+        src: AddrSpace::Device,
+        aligned,
+    } = op
+    else {
         return None;
     };
-    match parts.consts.get(c)?.value {
-        Const::Int(x) => Some(x),
-        _ => None,
-    }
-}
-
-/// The asynchronous-copy operation `kind` calls, with the call.
-fn site(kind: &InstKind) -> Option<(AsyncCopy, &Call)> {
-    let InstKind::Call(call) = kind else {
-        return None;
-    };
-    match call.callee {
-        Callee::Air {
-            op: AirIntrinsic::AsyncCopy(a),
-            ..
-        } => Some((a, call)),
-        _ => None,
-    }
-}
-
-/// How the copy `call` is expanded, or `None` when it is not (module doc).
-fn copy(parts: &ModuleParts, (dst, src): (AddrSpace, AddrSpace), call: &Call) -> Option<Lowered> {
-    if (dst, src) != (AddrSpace::Threadgroup, AddrSpace::Device) || call.args.len() != COPY_ARGS {
-        return None;
-    }
     let size = literal(parts, *call.args.first()?)?;
-    let align = literal(parts, *call.args.get(1)?)?;
-    let clamp = literal(parts, *call.args.get(11)?)?;
+    let align = if aligned {
+        literal(parts, *call.args.get(1)?)?
+    } else {
+        1
+    };
+    let clamp = literal(parts, *call.args.last()?)?;
     if !matches!(size, 1 | 2 | 4) || clamp != 0 {
         return None;
     }
@@ -116,24 +103,28 @@ fn copy(parts: &ModuleParts, (dst, src): (AddrSpace, AddrSpace), call: &Call) ->
     })
 }
 
-/// Whether `parts` declares an asynchronous-copy intrinsic. Every site calls one, so a module that
-/// declares none has none, and [`expand`] need not read its instructions.
-fn declares_sites(parts: &ModuleParts, m: &mut Meter) -> Result<bool, Error> {
-    for f in parts.funcs.values() {
-        m.tick(1)?;
-        if f.body.is_some() {
-            continue;
+/// What the asynchronous-copy operation `op` of `call`, a call of `body`, becomes, or `None` when it
+/// is not expanded (module doc).
+fn lowered(parts: &ModuleParts, body: &Body, op: AsyncCopy, call: &Call) -> Option<Lowered> {
+    match op {
+        AsyncCopy::Copy2d { .. } => copy(parts, op, call),
+        AsyncCopy::NullEvent => Some(Lowered::Event),
+        AsyncCopy::IsNullEvent => {
+            let Value::Inst(event) = *call.args.first()? else {
+                return None;
+            };
+            match body.insts.get(event)?.kind.air_call()? {
+                (_, AirIntrinsic::AsyncCopy(AsyncCopy::NullEvent), _) => {
+                    Some(Lowered::IsNull { null: true })
+                }
+                (_, AirIntrinsic::AsyncCopy(op), c) => {
+                    copy(parts, op, c).map(|_| Lowered::IsNull { null: false })
+                }
+                _ => None,
+            }
         }
-        let air = parts
-            .symbols
-            .get(f.name)
-            .and_then(|n| std::str::from_utf8(n).ok())
-            .and_then(AirIntrinsic::parse);
-        if matches!(air, Some(AirIntrinsic::AsyncCopy(_))) {
-            return Ok(true);
-        }
+        AsyncCopy::WaitEvents => Some(Lowered::Wait),
     }
-    Ok(false)
 }
 
 /// Make each asynchronous-copy call of kernel `ep`'s inlined `body` that the module doc lists a
@@ -144,84 +135,20 @@ pub(super) fn expand(
     ep: &EntryPoint,
     m: &mut Meter,
 ) -> Result<Body, Error> {
-    if !matches!(ep.stage, Stage::Kernel { .. }) || !declares_sites(parts, m)? {
+    if !matches!(ep.stage, Stage::Kernel { .. }) {
         return Ok(body);
     }
-    // Each call's lowering, in instruction order.
-    let mut plans: Vec<(InstId, Lowered)> = Vec::new();
-    for (id, inst) in body.insts.iter() {
-        m.tick(1)?;
-        let Some((op, call)) = site(&inst.kind) else {
-            continue;
-        };
-        let lowered = match op {
-            AsyncCopy::Copy2d { dst, src } => copy(parts, (dst, src), call),
-            AsyncCopy::NullEvent => Some(Lowered::Event),
-            AsyncCopy::IsNullEvent => {
-                let event = call.args.first().and_then(|v| match v {
-                    Value::Inst(e) => body.insts.get(*e).and_then(|e| site(&e.kind)),
-                    _ => None,
-                });
-                match event {
-                    Some((AsyncCopy::NullEvent, _)) => Some(Lowered::IsNull { null: true }),
-                    Some((AsyncCopy::Copy2d { dst, src }, c)) => {
-                        copy(parts, (dst, src), c).map(|_| Lowered::IsNull { null: false })
-                    }
-                    _ => None,
-                }
-            }
-            AsyncCopy::WaitEvents => Some(Lowered::Wait),
-        };
-        if let Some(l) = lowered {
-            m.reserve(&mut plans, 1)?;
-            plans.push((id, l));
+    // One function for each lowering and callee type.
+    let key = |parts: &ModuleParts, body: &Body, kind: &InstKind| match kind.air_call()? {
+        (decl, AirIntrinsic::AsyncCopy(op), call) => {
+            Some((lowered(parts, body, op, call)?, parts.funcs.get(decl)?.ty))
         }
-    }
-    if plans.is_empty() {
-        m.release(plans.capacity() * std::mem::size_of::<(InstId, Lowered)>());
-        return Ok(body);
-    }
-    // One function per lowering and callee type.
-    let mut made: Vec<((Lowered, TypeId), FuncId)> = Vec::new();
-    let mut calls = Vec::new();
-    m.reserve(&mut calls, plans.len())?;
-    for &(id, lowered) in &plans {
-        let Some((_, call)) = body.insts.get(id).and_then(|i| site(&i.kind)) else {
-            return Err(invariant("a planned asynchronous copy is not one"));
-        };
-        let Callee::Air { decl, .. } = call.callee else {
-            return Err(invariant("a planned asynchronous copy is not an intrinsic"));
-        };
-        let ty = parts
-            .funcs
-            .get(decl)
-            .map(|f| f.ty)
-            .ok_or_else(|| invariant("a declaration out of range"))?;
-        let f = match made.iter().find(|(k, _)| *k == (lowered, ty)) {
-            Some(&(_, f)) => f,
-            None => {
-                let f = function(parts, lowered, ty, m)?;
-                m.reserve(&mut made, 1)?;
-                made.push(((lowered, ty), f));
-                f
-            }
-        };
-        calls.push((id, f));
-    }
-    m.release(made.capacity() * std::mem::size_of::<((Lowered, TypeId), FuncId)>());
-    drop(made);
-    m.release(plans.capacity() * std::mem::size_of::<(InstId, Lowered)>());
-    drop(plans);
-
-    // The calls made calls of the functions built for them, then inlined.
-    inline::inline_calls(
-        body,
-        parts,
-        ep.func,
-        calls,
-        "an expanded asynchronous copy was not inlined",
-        m,
-    )
+        _ => None,
+    };
+    let build = |parts: &mut ModuleParts, (lowered, ty), _: &Call, m: &mut Meter| {
+        function(parts, lowered, ty, m)
+    };
+    inline::inline_built(body, parts, ep.func, key, build, m)
 }
 
 /// The function `lowered` of the callee type `ty`: its parameters are the call's operands.
@@ -245,15 +172,15 @@ fn function(
             .map_err(|_| invariant("parameters"))
     };
     let mut out = Out::new(parts);
-    out.open(None)?;
+    out.blocks.open(None)?;
     let result = match lowered {
         Lowered::Copy { size, align } => {
-            if n != COPY_ARGS {
-                return Err(invariant("an asynchronous copy's operands"));
-            }
+            let first = n
+                .checked_sub(COPY_ARGS)
+                .ok_or_else(|| invariant("an asynchronous copy's operands"))?;
             let mut args = [Value::Arg(ArgIdx::new(0)); COPY_ARGS];
             for (i, a) in args.iter_mut().enumerate() {
-                *a = arg(i)?;
+                *a = arg(first + i)?;
             }
             copy_body(&mut out, &args, (size, align), m)?;
             Some(out.constant(ret, Const::Null, m)?)
@@ -266,27 +193,7 @@ fn function(
         }
     };
     out.ret(result, m)?;
-    let Out { body, parts, .. } = out;
-    let name = format!("__m2v.async_copy.{}", parts.funcs.len());
-    let name = parts.symbols.intern(name.as_bytes(), m)?;
-    let mut ps = Vec::new();
-    m.reserve(&mut ps, n)?;
-    ps.resize(n, Param::default());
-    let f = Function {
-        name,
-        ty,
-        linkage: Linkage::Internal,
-        visibility: Visibility::Default,
-        unnamed_addr: UnnamedAddr::Significant,
-        cconv: CallConv::C,
-        attrs: FnAttrs::default(),
-        ret_attrs: ParamAttrs::default(),
-        params: ps.into_boxed_slice(),
-        body: Some(body),
-        section: None,
-        align: None,
-    };
-    parts.funcs.push(f, m)
+    out.define("async_copy", (ty, n), m)
 }
 
 /// `simdgroup_barrier(mem_flags::mem_threadgroup)`, in the form the module declares
@@ -295,14 +202,7 @@ fn simdgroup_barrier(out: &mut Out<'_>, m: &mut Meter) -> Result<(), Error> {
     const NAME: &str = "air.simdgroup.barrier";
     let void = out.ty(Type::Void, m)?;
     let i32t = out.int_ty(32, m)?;
-    let ordered = out.parts.funcs.values().any(|f| {
-        f.body.is_none()
-            && out.parts.symbols.get(f.name) == Some(NAME.as_bytes())
-            && matches!(
-                out.parts.types.get(f.ty),
-                Some(Type::Function { params, .. }) if params.len() == 3
-            )
-    });
+    let ordered = inline::declares(out.parts, NAME, 3);
     // `mem_flags::mem_threadgroup` (2), `memory_order_seq_cst` (5), simdgroup scope (4).
     let flags = out.k32(2, m)?;
     let scope = out.k32(4, m)?;
@@ -323,8 +223,7 @@ fn copy_body(
     (size, align): (u8, u8),
     m: &mut Meter,
 ) -> Result<(), Error> {
-    let [_, _, dst, dst_epr, dst_stride, dst_tile, src, src_epr, src_stride, src_tile, offset, _] =
-        *a;
+    let [dst, dst_epr, dst_stride, dst_tile, src, src_epr, src_stride, src_tile, offset, _] = *a;
     let i64t = out.int_ty(64, m)?;
     let i32t = out.int_ty(32, m)?;
     let bits = size.saturating_mul(8);

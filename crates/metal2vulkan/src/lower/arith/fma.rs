@@ -6,30 +6,30 @@
 //! ([`Route::Native`]) on every profile, within Vulkan's precision rather than rounded once
 //! (`PrecisionNote::NativeFma`).
 //!
-//! A `half` one takes [`Route::F16Native`] where the profile computes `half` under the 16-bit
-//! float controls
-//! ([`narrow::half_controls`]): the device's `Fma` on 16-bit floats between the same exact
+//! A `half` one takes [`Route::F16Native`] where the profile has `shaderFloat16`
+//! ([`narrow::half_in_16_bits`]): the device's `Fma` on 16-bit floats between the same exact
 //! conversions, which the module's 16-bit holding then removes (`spirv::half_hold`), so the
 //! operands and the result stay 16-bit floats. Its precision is Vulkan's for `Fma`, inherited from
-//! an `OpFMul` followed by an `OpFAdd`, each correctly rounded to `half` under the controls'
-//! `RoundingModeRTE`, where Metal's rounds once: noted `PrecisionNote::NativeFma`, as
-//! [`Route::Native`] is. Every other `half` one takes [`Route::Native`]: the device's `float`
-//! `Fma` of the operands held in `float`, whose product is exact there, rounded to `half`.
+//! an `OpFMul` followed by an `OpFAdd`, each correctly rounded to `half`, where Metal's rounds
+//! once: noted `PrecisionNote::NativeFma`, as [`Route::Native`] is. Vulkan also lets a device split
+//! an instruction without `NoContraction` into the two; this one carries no such decoration, which
+//! costs time on devices that round once without it. Every other `half` one takes
+//! [`Route::Native`]: the device's `float` `Fma` of the operands held in `float`, whose product is exact there, rounded to `half`.
 
 use crate::device::DeviceProfile;
 use crate::lower::arith::legal::{FloatFmt, Form};
 use crate::lower::arith::narrow;
+use crate::lower::arith::ops::float_ty;
 use crate::spirv::builder::FunctionBuilder;
 use crate::spirv::error::{BResult, BuildError, TypeRule};
 use crate::spirv::ids::Value;
-use crate::spirv::ir::{ConvOp, GlslOp, Type};
+use crate::spirv::ir::{ConvOp, GlslOp};
 
 /// How a fused multiply-add computes its result.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Route {
-    /// A `half` fused multiply-add by the device's `Fma` on 16-bit floats under the 16-bit float
-    /// controls: within Vulkan's precision rather than rounded once (`PrecisionNote::NativeFma`)
-    /// ([`half_route`]).
+    /// A `half` fused multiply-add by the device's `Fma` on 16-bit floats: within Vulkan's
+    /// precision rather than rounded once (`PrecisionNote::NativeFma`) ([`half_route`]).
     F16Native,
     /// The device's `GLSL.std.450 Fma` on the `float` lanes (a `half`'s held in `float`, its
     /// result rounded to `half`), within Vulkan's precision rather than rounded once
@@ -50,11 +50,11 @@ pub const F16_NATIVE: &str = "arith.fma.f16.native";
 /// See [`F16_NATIVE`].
 pub const NATIVE: &str = "arith.fma.native";
 
-/// The `half` route profile `p` offers: [`Route::F16Native`] where the profile computes under the
-/// 16-bit float controls (`narrow::half_controls`), else the device's `float` `Fma` rounded to
+/// The `half` route profile `p` offers: [`Route::F16Native`] where the profile has
+/// `shaderFloat16` (`narrow::half_in_16_bits`), else the device's `float` `Fma` rounded to
 /// `half` ([`Route::Native`]).
 pub fn half_route(p: &DeviceProfile) -> Route {
-    match narrow::half_controls(p) {
+    match narrow::half_in_16_bits(p) {
         true => Route::F16Native,
         false => Route::Native,
     }
@@ -136,14 +136,7 @@ pub fn emit(fb: &mut FunctionBuilder<'_>, fma: Fma, args: &[Value]) -> BResult<V
 /// converted to 16 bits, exactly since it is a `half`, the instruction, and its result widened,
 /// exactly, within Vulkan's precision for `Fma`, noted.
 fn f16(fb: &mut FunctionBuilder<'_>, lanes: u8, [a, b, c]: [Value; 3]) -> BResult<Value> {
-    let lanes_of = |fb: &mut FunctionBuilder<'_>, width: u8| -> BResult<_> {
-        let e = fb.module().ty(Type::Float { width })?;
-        match lanes {
-            1 => Ok(e),
-            len => fb.module().ty(Type::Vector { elem: e, len }),
-        }
-    };
-    let (h, w) = (lanes_of(fb, 16)?, lanes_of(fb, 32)?);
+    let (h, w) = (float_ty(fb, lanes, 16)?, float_ty(fb, lanes, 32)?);
     let narrow = |fb: &mut FunctionBuilder<'_>, x: Value| fb.convert(ConvOp::FConvert, x, h);
     let (a, b, c) = (narrow(fb, a)?, narrow(fb, b)?, narrow(fb, c)?);
     let r = fb.glsl(GlslOp::Fma, &[a, b, c])?;

@@ -1,0 +1,404 @@
+//! A take that no free range fits while the block-maker thread makes a unit of its class
+//! (`Pool::await_unit`), under a device cfg on every device of the cfg's kind: whole units taken
+//! one after another land each in a unit that thread made, and none allocates on the consumer's
+//! thread, a take in the middle of a pass of that thread's among them; the unit a take waits for
+//! waits for no submit call inside the driver; a take lands in a unit that joined the pool after
+//! the take found no range, the thread asleep again; and a take goes on with an allocation of its
+//! own before that thread's first pass, while it is inside a free or the cut of an idle recorder's
+//! command buffers, and where the consumer mapped no allocation of that thread's. That thread makes a
+//! unit that is due before it frees memory given back.
+
+use crate::memory::{GateAt, Loose, MakerTest, QUIET_NANOS};
+use crate::own_buffer::{OwnBuffer, OwnKind};
+use crate::tests::allocation_retries::{holds, idle, HeldFrees};
+use crate::tests::command::on_device::{
+    each_device, each_device_with, finished, stocked, within, Arena, Release, Stocked, PATIENCE,
+};
+use crate::tests::devices_of_the_cfgs_kind;
+use crate::tests::recorders::on_device::{deep, SEGMENTS};
+use crate::{
+    AllocationId, AllocationInfo, Block, BlockMappings, Device, DeviceOptions, MemoryClass, Metrics,
+};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::{mpsc, Arc, Barrier};
+use std::thread;
+use std::time::Instant;
+
+const UNIT: u64 = MemoryClass::Shared.block_len();
+
+/// A block of one whole unit of `class`.
+fn whole(name: &str, device: &Device, class: MemoryClass) -> Block {
+    (device.take_block(class, UNIT)).unwrap_or_else(|error| panic!("{name}: a {class:?}: {error}"))
+}
+
+/// The allocations made on the consumer's threads and the takes that waited for the block-maker
+/// thread's unit, from `before` to now.
+fn since(device: &Device, before: &Metrics) -> (u64, u64) {
+    let now = device.counters().metrics();
+    (
+        now.consumer_allocations - before.consumer_allocations,
+        now.take_unit_waits.count - before.take_unit_waits.count,
+    )
+}
+
+/// Four whole units of each class taken straight after one another: the first lands in the unit
+/// the class keeps, each later one begins as the block-maker thread was only just woken, and
+/// lands in the unit it makes, wherever in a pass it is. None allocates on this thread, and each
+/// block is the start of an allocation of its own.
+#[test]
+fn whole_units_taken_in_a_row_allocate_nothing_on_the_consumers_thread() {
+    each_device(|name, _, device| {
+        let core = device.core();
+        let clock = stocked(core).clock;
+        for class in [MemoryClass::Shared, MemoryClass::Private] {
+            within("a wholly free unit of each class", || {
+                core.pool.stocked(MemoryClass::Shared) && core.pool.stocked(MemoryClass::Private)
+            });
+            // The blocks of the round before are wholly free units again while the thread may still
+            // make the one its last take set off: once a pass finds nothing to do it makes neither
+            // class's as the takes begin.
+            core.pool.await_pass();
+            let before = device.counters().metrics();
+            let blocks: Vec<Block> = (0..4).map(|_| whole(name, &device, class)).collect();
+            let (allocated, waited) = since(&device, &before);
+            let mut allocations: Vec<AllocationId> = blocks.iter().map(|b| b.allocation).collect();
+            allocations.sort_unstable();
+            allocations.dedup();
+            println!(
+                "unit_waits: {name}: {class:?}: 4 whole units in a row: {allocated} allocated on \
+                 this thread, {waited} waited; the device's longest take so far {} ns",
+                device.counters().metrics().takes.longest_nanos
+            );
+            assert_eq!(allocated, 0, "{name}: {class:?}: allocated on this thread");
+            assert_eq!(allocations.len(), 4, "{name}: {class:?}: a unit a block");
+            assert!(blocks.iter().all(|block| block.offset == 0), "{name}");
+            for block in blocks {
+                device.release_block(block).expect("a release");
+            }
+        }
+        drop(clock);
+    });
+}
+
+/// With a submit call inside the driver that the block-maker thread's last allocation met, its
+/// next unit waits for that call; a take that needs the unit has it made at once, and lands in it
+/// with the submit call still inside.
+#[test]
+fn the_unit_a_take_waits_for_waits_for_no_submit_call() {
+    each_device(|name, _, device| {
+        let core = device.core();
+        let clock = stocked(core).clock;
+        within("a wholly free unit", || {
+            core.pool.stocked(MemoryClass::Shared)
+        });
+        let inside = core.submit_calls.enter();
+        let first = whole(name, &device, MemoryClass::Shared);
+        within("the next unit", || core.pool.stocked(MemoryClass::Shared));
+        let second = whole(name, &device, MemoryClass::Shared);
+        within("the block-maker thread to wait", || {
+            core.submit_calls.waiting() == 1
+        });
+        let before = device.counters().metrics();
+        let third = whole(name, &device, MemoryClass::Shared);
+        assert_eq!(
+            since(&device, &before),
+            (0, 1),
+            "{name}: (allocated on this thread, waited for the unit)"
+        );
+        drop(inside);
+        for block in [first, second, third] {
+            device.release_block(block).expect("a release");
+        }
+        drop(clock);
+    });
+}
+
+/// A take that needs the next unit while the block-maker thread's pass has the pool's lock let go
+/// of, past its look for such a take (held there by the test's gate, `GateAt::Window`), waits:
+/// the thread makes another pass, which makes the unit, and the take allocates nothing itself.
+#[test]
+fn a_take_in_the_window_of_a_pass_waits_for_the_next_one() {
+    each_device(|name, _, device| {
+        let core = device.core();
+        let clock = stocked(core).clock;
+        within("a wholly free unit", || {
+            core.pool.stocked(MemoryClass::Shared)
+        });
+        let (arrived, at_gate) = mpsc::channel();
+        let (go, gate) = mpsc::channel::<()>();
+        core.pool.gate(GateAt::Window, (arrived, gate));
+        core.pool.nudge();
+        thread::scope(|scope| {
+            (at_gate.recv_timeout(PATIENCE))
+                .unwrap_or_else(|_| panic!("{name}: a pass at the gate"));
+            let first = whole(name, &device, MemoryClass::Shared);
+            let before = device.counters().metrics();
+            let second = scope.spawn(|| whole(name, &device, MemoryClass::Shared));
+            within("the take to wait or go on", || {
+                core.pool.takes_waiting() == 1 || second.is_finished()
+            });
+            drop(go);
+            let second = second.join().expect("the take");
+            assert_eq!(
+                since(&device, &before),
+                (0, 1),
+                "{name}: (allocated on its own thread, waited for the unit)"
+            );
+            for block in [first, second] {
+                device.release_block(block).expect("a release");
+            }
+        });
+        drop(clock);
+    });
+}
+
+/// A take finds no free range, and before it asks for the unit (held there by the test's gate,
+/// `GateAt::Miss`) the block-maker thread makes one and sleeps again: the take lands in that
+/// unit, waits for nothing and allocates nothing.
+#[test]
+fn a_take_lands_in_the_unit_made_since_it_found_no_range() {
+    each_device(|name, _, device| {
+        let core = device.core();
+        for class in [MemoryClass::Shared, MemoryClass::Private] {
+            let Stocked { clock, ahead } = stocked(core);
+            let first = whole(name, &device, class);
+            assert!(!core.pool.stocked(class), "{name}: {class:?}: one unit");
+            let before = device.counters().metrics();
+            let (arrived, at_gate) = mpsc::channel();
+            let (go, gate) = mpsc::channel::<()>();
+            core.pool.gate(GateAt::Miss, (arrived, gate));
+            let second = thread::scope(|scope| {
+                let second = scope.spawn(|| whole(name, &device, class));
+                (at_gate.recv_timeout(PATIENCE))
+                    .unwrap_or_else(|_| panic!("{name}: {class:?}: the take at the gate"));
+                drop(ahead);
+                within("the unit", || core.pool.stocked(class));
+                // Answered by a pass that found nothing to do, the thread's last before it sleeps.
+                core.pool.await_pass();
+                drop(go);
+                second.join().expect("the take")
+            });
+            assert_eq!(
+                since(&device, &before),
+                (0, 0),
+                "{name}: {class:?}: (allocated on its own thread, waited for the unit)"
+            );
+            for block in [first, second] {
+                device.release_block(block).expect("a release");
+            }
+            drop(clock);
+        }
+    });
+}
+
+/// While the block-maker thread is held before its first pass, a take that no free range fits
+/// allocates on its own thread and waits for nothing: that thread makes no unit yet.
+#[test]
+fn a_take_before_the_block_maker_threads_first_pass_allocates_itself() {
+    let instance = crate::tests::validation::instance(&[]);
+    let devices = devices_of_the_cfgs_kind(&instance);
+    assert!(!devices.is_empty(), "no device of this cfg's kind");
+    for (name, physical) in &devices {
+        let park = Arc::new(Barrier::new(2));
+        let options = DeviceOptions {
+            maker: MakerTest::Park(Arc::clone(&park)),
+            ..DeviceOptions::default()
+        };
+        let device =
+            Device::new(physical, options).unwrap_or_else(|error| panic!("{name}: {error}"));
+        park.wait();
+        let release = Release::of(&park);
+        // The class's first unit, made in the device's making, and then one more.
+        let first = whole(name, &device, MemoryClass::Shared);
+        let before = device.counters().metrics();
+        let (taken, take) = mpsc::channel();
+        thread::scope(|scope| {
+            scope.spawn(|| taken.send(whole(name, &device, MemoryClass::Shared)));
+            let second = take.recv_timeout(PATIENCE);
+            let counted = since(&device, &before);
+            // The thread goes on before the check, so a take that waits ends the test in it.
+            drop(release);
+            assert_eq!(
+                (second.is_ok(), counted),
+                (true, (1, 0)),
+                "{name}: (returned, (allocated on its own thread, waited for the unit))"
+            );
+        });
+        drop(first);
+    }
+}
+
+/// While the block-maker thread is inside a free, a take that no free range fits allocates on its
+/// own thread and waits for nothing.
+#[test]
+fn a_take_beside_a_free_of_the_block_maker_thread_allocates_itself() {
+    each_device(|name, _, device| {
+        let core = device.core();
+        let clock = stocked(core).clock;
+        within("a wholly free unit", || {
+            core.pool.stocked(MemoryClass::Shared)
+        });
+        let long = idle(name, &device, MemoryClass::Shared, 2 * UNIT);
+        let frees = HeldFrees::new(&core.submit_calls);
+        thread::scope(|scope| {
+            let ask = scope.spawn(|| core.pool.free_idle_now(Instant::now() + PATIENCE));
+            within("the block-maker thread held inside its free", || {
+                core.submit_calls.freeing() && !holds(&device, MemoryClass::Shared, long)
+            });
+            let first = whole(name, &device, MemoryClass::Shared);
+            let before = device.counters().metrics();
+            let second = whole(name, &device, MemoryClass::Shared);
+            let counted = since(&device, &before);
+            drop(frees);
+            assert!(ask.join().expect("the ask"), "{name}: the free's answer");
+            assert_eq!(
+                counted,
+                (1, 0),
+                "{name}: (allocated on this thread, waited for the unit)"
+            );
+            for block in [first, second] {
+                device.release_block(block).expect("a release");
+            }
+        });
+        drop(clock);
+    });
+}
+
+/// Memory given back and a unit due meet the block-maker thread in one pass (held in the one before
+/// by the test's gate, `GateAt::Window`): it makes the unit before its first free begins, so a take
+/// that comes during the free lands in the unit, allocates nothing and waits for nothing.
+#[test]
+fn a_unit_that_is_due_is_made_before_memory_given_back_is_freed() {
+    each_device(|name, _, device| {
+        let core = device.core();
+        let clock = stocked(core).clock;
+        within("a wholly free unit", || {
+            core.pool.stocked(MemoryClass::Shared)
+        });
+        let own = OwnBuffer::make(core, OwnKind::Staging, 4096).expect("a buffer");
+        let (arrived, at_gate) = mpsc::channel();
+        let (go, gate) = mpsc::channel::<()>();
+        core.pool.gate(GateAt::Window, (arrived, gate));
+        core.pool.nudge();
+        (at_gate.recv_timeout(PATIENCE)).unwrap_or_else(|_| panic!("{name}: a pass at the gate"));
+        let frees = HeldFrees::new(&core.submit_calls);
+        // SAFETY: nothing used the buffer or its memory, and nothing will.
+        unsafe { core.pool.give_back_loose(Loose::Buffer(own, None)) };
+        let first = whole(name, &device, MemoryClass::Shared);
+        drop(go);
+        within("the block-maker thread held inside its free", || {
+            core.submit_calls.freeing()
+        });
+        let made = core.pool.stocked(MemoryClass::Shared);
+        let before = device.counters().metrics();
+        let second = whole(name, &device, MemoryClass::Shared);
+        let counted = since(&device, &before);
+        drop(frees);
+        assert_eq!(
+            (made, counted),
+            (true, (0, 0)),
+            "{name}: (the unit made before the free, (allocated on this thread, waited for the \
+             unit))"
+        );
+        for block in [first, second] {
+            device.release_block(block).expect("a release");
+        }
+        drop(clock);
+    });
+}
+
+/// While the block-maker thread's quiet pass is inside the driver with an idle recorder's command
+/// buffers (held before them by the test's gate, `GateAt::Cut`), a take that no free range fits
+/// allocates on its own thread, and returns before that cut does.
+#[test]
+fn a_take_beside_a_recorders_cut_allocates_itself() {
+    each_device(|name, _, device| {
+        let core = device.core();
+        let clock = stocked(core).clock;
+        let queue = device.new_command_queue(4).expect("a queue");
+        // Its Shared block has the class keep its reserve through the quiet.
+        let mut arena = Arena::new(&device);
+        let buffer = arena.buffer();
+        let deep = deep(&queue, &buffer, SEGMENTS);
+        deep.commit().expect("a commit");
+        finished(name, &deep);
+        within("a wholly free unit", || {
+            core.pool.stocked(MemoryClass::Shared)
+        });
+        // It comes back after its command buffer's wait returned.
+        within("a recorder to cut", || core.recorders.over_bound());
+        let (arrived, at_gate) = mpsc::channel();
+        let (go, gate) = mpsc::channel::<()>();
+        core.pool.gate(GateAt::Cut, (arrived, gate));
+        thread::scope(|scope| {
+            let quiet = scope.spawn(|| clock.advance(QUIET_NANOS));
+            (at_gate.recv_timeout(PATIENCE))
+                .unwrap_or_else(|_| panic!("{name}: the quiet pass at the gate"));
+            // In the class's reserve.
+            let first = whole(name, &device, MemoryClass::Shared);
+            let before = device.counters().metrics();
+            let second = scope.spawn(|| whole(name, &device, MemoryClass::Shared));
+            within("the take to wait or go on", || {
+                core.pool.takes_waiting() == 1 || second.is_finished()
+            });
+            let returned = second.is_finished();
+            drop(go);
+            let second = second.join().expect("the take");
+            quiet.join().expect("the quiet pass");
+            assert_eq!(
+                (returned, since(&device, &before)),
+                (true, (1, 0)),
+                "{name}: (returned inside the cut, (allocated on its own thread, waited for the \
+                 unit))"
+            );
+            for block in [first, second] {
+                device.release_block(block).expect("a release");
+            }
+        });
+        drop(clock);
+    });
+}
+
+/// The consumer's hooks, which while `refuse` map no allocation of the block-maker thread's.
+#[derive(Default)]
+struct Refusing(AtomicBool);
+
+impl BlockMappings for Refusing {
+    fn map(&self, _: &AllocationInfo) -> bool {
+        !(self.0.load(Relaxed) && crate::memory::on_block_maker())
+    }
+
+    fn unmap(&self, _: AllocationId) {}
+}
+
+/// Where the block-maker thread's unit is not made, as the consumer maps none of its
+/// allocations, each take that no free range fits allocates on its own thread, whether it waited
+/// for the unit or not.
+#[test]
+fn a_take_whose_unit_is_not_made_allocates_itself() {
+    let hook = Arc::new(Refusing::default());
+    let options = || DeviceOptions {
+        block_mappings: Some(Arc::clone(&hook) as Arc<dyn BlockMappings>),
+        ..DeviceOptions::default()
+    };
+    each_device_with(options, |name, _, device| {
+        let core = device.core();
+        let clock = stocked(core).clock;
+        within("a wholly free unit", || {
+            core.pool.stocked(MemoryClass::Shared)
+        });
+        hook.0.store(true, Relaxed);
+        let first = whole(name, &device, MemoryClass::Shared);
+        let before = device.counters().metrics();
+        let blocks = [(); 3].map(|()| whole(name, &device, MemoryClass::Shared));
+        let (allocated, waited) = since(&device, &before);
+        hook.0.store(false, Relaxed);
+        println!("unit_waits: {name}: units not made: {allocated} allocated, {waited} waited");
+        assert_eq!(allocated, 3, "{name}: each take's own allocation");
+        device.release_block(first).expect("a release");
+        for block in blocks {
+            device.release_block(block).expect("a release");
+        }
+        drop(clock);
+    });
+}

@@ -1,7 +1,7 @@
 //! A kernel's variants, its `VkPipeline`s by workgroup size, threadgroup memory lengths,
 //! imageblock size and tiles, under a device cfg on every device of the cfg's kind:
 //!
-//! - threadgroup memory lengths within one multiple of 16 bytes run one variant;
+//! - threadgroup memory lengths within one step of 512 bytes run one variant;
 //! - dispatched at 70 keys, each in a command buffer of its own that retires before the next, a
 //!   kernel keeps 64: the first 8 it made and the 56 dispatched last;
 //! - one command buffer dispatches 70 keys: it holds every variant past the first 8, each
@@ -13,10 +13,9 @@
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
-    use crate::tests::command::on_device::{each_device, finished, on_each_device, within, Arena};
+    use crate::tests::command::on_device::{each_device, on_each_device, ran, within, Arena};
     use crate::tests::compute::on_device::{step_with_length, words, WORDS};
     use crate::tests::devices_of_the_cfgs_kind;
-    use crate::tests::labels::Label;
     use crate::tests::validation::{bare, validation_tool};
     use crate::{
         Buffer, CommandBuffer, CommandQueue, ComputeCommandEncoder, ComputePipelineState, Counters,
@@ -24,12 +23,12 @@ mod on_device {
     };
 
     /// The keys the walks take: 35 threadgroup sizes, one row wide, at threadgroup memory lengths
-    /// of 0 and 16 bytes.
+    /// of 0 and 512 bytes.
     const KEYS: usize = 70;
 
     /// Key `k`'s threadgroup size and threadgroup memory length: 70 and past it a third length.
     fn key(k: usize) -> ([u32; 3], u32) {
-        ([(k % 35) as u32 + 1, 1, 1], 16 * (k / 35) as u32)
+        ([(k % 35) as u32 + 1, 1, 1], 512 * (k / 35) as u32)
     }
 
     /// Whether the pipeline of key `k`'s dispatch of `state` is made.
@@ -78,9 +77,7 @@ mod on_device {
     /// Commits `command_buffer`, which completes with no error, and waits for its retirement,
     /// past which it holds no variant (its queue's command buffer gauge falls after its holds go).
     fn retired(name: &str, counters: &Counters, command_buffer: CommandBuffer) {
-        command_buffer.commit().expect("a commit");
-        finished(name, &command_buffer);
-        assert_eq!(command_buffer.error(), None, "{name}");
+        ran(name, &command_buffer);
         drop(command_buffer);
         within("the command buffer's retirement", || {
             counters.gauges().command_buffers == 0
@@ -108,20 +105,22 @@ mod on_device {
         live
     }
 
-    /// Lengths rounded up to one multiple of 16 bytes run one variant, as Metal takes a length
-    /// only in multiples of 16: 17 and 32 one, 16 and 33 others.
+    /// Lengths within one step of 512 bytes run one variant, all 32 multiples of 16 of a step; 0
+    /// and 513 run others.
     #[test]
-    fn every_device_runs_lengths_of_one_multiple_of_16_as_one_variant() {
-        each_device(Label::KernelVariantLengths, |name, _, device| {
+    fn every_device_runs_lengths_of_one_step_as_one_variant() {
+        each_device(|name, _, device| {
             let state = step_with_length(&device);
             let groups = Dispatch::Threadgroups([1, 1, 1]);
             let variant = |length: u32| {
                 let answer = state.dispatch_variant(groups, [4, 1, 1], &[(0, length)], [1, 1]);
                 answer.expect("a key")
             };
-            assert_eq!(variant(17).0, variant(32).0, "{name}");
-            assert_ne!(variant(16).0, variant(32).0, "{name}");
-            assert_ne!(variant(33).0, variant(32).0, "{name}");
+            for length in (1..=32).map(|n| 16 * n).chain([1, 17]) {
+                assert_eq!(variant(length).0, variant(512).0, "{name}: {length}");
+            }
+            assert_ne!(variant(0).0, variant(512).0, "{name}");
+            assert_ne!(variant(513).0, variant(512).0, "{name}");
             let mut arena = Arena::new(&device);
             let buffer = arena.buffer();
             let queue = device.new_command_queue(1).expect("a queue");
@@ -134,9 +133,9 @@ mod on_device {
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             encoder.end_encoding();
             retired(name, &device.counters(), command_buffer);
-            assert!(variant(32).1, "{name}: 32 bytes run 17's variant");
+            assert!(variant(512).1, "{name}: 512 bytes run 17's variant");
             assert_eq!(device.counters().gauges().kernel_variants, 1, "{name}");
-            println!("kernel_variant_lengths: {name}: 17 and 32 bytes run one variant");
+            println!("kernel_variant_lengths: {name}: 17 to 512 bytes run one variant");
         });
     }
 
@@ -145,8 +144,7 @@ mod on_device {
     /// evicting the least recently dispatched one past the 8. The state's variants go with it.
     #[test]
     fn every_device_keeps_64_variants_of_a_kernel_dispatched_at_70_keys() {
-        let test = Label::KernelVariantsKept;
-        each_device(test, |name, _, device| {
+        each_device(|name, _, device| {
             let counters = device.counters();
             let state = step_with_length(&device);
             let mut arena = Arena::new(&device);
@@ -169,10 +167,6 @@ mod on_device {
             drop(state);
             assert_eq!(counters.gauges().kernel_variants, 0, "{name}");
             drop(device);
-            println!(
-                "M2V-MATRIX gauge {test}/kernel_variants@drop {}",
-                counters.gauges().kernel_variants
-            );
         });
     }
 
@@ -181,8 +175,7 @@ mod on_device {
     /// the idle variants past 64.
     #[test]
     fn every_device_runs_70_variants_of_a_kernel_in_one_command_buffer() {
-        let test = Label::KernelVariantsHeld;
-        each_device(test, |name, _, device| {
+        each_device(|name, _, device| {
             let counters = device.counters();
             let live = || counters.gauges().kernel_variants;
             let state = step_with_length(&device);
@@ -208,10 +201,6 @@ mod on_device {
             drop(state);
             assert_eq!(live(), 0, "{name}");
             drop(device);
-            println!(
-                "M2V-MATRIX gauge {test}/kernel_variants@drop {}",
-                counters.gauges().kernel_variants
-            );
         });
     }
 
@@ -221,8 +210,7 @@ mod on_device {
     /// iterations 100 and 200, 64, and zero once the device is gone.
     #[test]
     fn every_device_s_kernel_variants_hold_flat_across_a_dispatch_and_retire_loop() {
-        let test = Label::KernelVariantsLoop;
-        each_device(test, |name, _, device| {
+        each_device(|name, _, device| {
             let counters = device.counters();
             let state = step_with_length(&device);
             let mut arena = Arena::new(&device);
@@ -248,10 +236,6 @@ mod on_device {
             assert_eq!(read, [64, 64], "{name}");
             drop(state);
             drop(device);
-            println!(
-                "M2V-MATRIX gauge {test}/kernel_variants@drop {}",
-                counters.gauges().kernel_variants
-            );
         });
     }
 
@@ -266,7 +250,7 @@ mod on_device {
             let tool = validation_tool(&instance, &name, physical.raw());
             println!("kernel_variant_remade: {name}: validation tool {tool:?}");
         }
-        on_each_device(Label::KernelVariantRemade, &instance, |name, _, device| {
+        on_each_device(&instance, |name, _, device| {
             let counters = device.counters();
             let state = step_with_length(&device);
             let mut arena = Arena::new(&device);

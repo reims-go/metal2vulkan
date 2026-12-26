@@ -20,8 +20,8 @@ use std::collections::HashMap;
 
 use super::codes::*;
 use super::enum_attrs::{EnumAttrs, SiteEnums};
-use super::stream::{chars, Stream};
-use super::types::{grow, BitcodeTypes};
+use super::stream::Stream;
+use super::types::BitcodeTypes;
 use crate::budget::Meter;
 use crate::error::BitcodeError;
 use crate::error::{Error, Feature};
@@ -211,6 +211,15 @@ impl AttrList {
         m: &mut Meter,
     ) -> Result<Option<ResolvedAttrs>, Error> {
         let mut out = ResolvedAttrs::default();
+        // The positions are in order, the function's last: the last parameter's is the length.
+        let params = (self.positions.iter().rev())
+            .map(|&(idx, _)| idx)
+            .find(|&idx| idx != FUNCTION_INDEX)
+            .map_or(0, |last| usize::try_from(last).unwrap_or(usize::MAX));
+        if params > arity {
+            return Ok(None);
+        }
+        m.reserve_exact(&mut out.params, params)?;
         for (idx, d) in &self.positions {
             match *idx {
                 FUNCTION_INDEX => {
@@ -238,8 +247,6 @@ impl AttrList {
                     };
                     let attrs = attrs?;
                     if out.params.len() <= p {
-                        let more = p + 1 - out.params.len();
-                        m.reserve(&mut out.params, more)?;
                         out.params.resize(p + 1, ParamAttrs::default());
                     }
                     if let Some(slot) = out.params.get_mut(p) {
@@ -349,7 +356,7 @@ pub(crate) fn decode_lists(
         // read before this one ([`Groups`]).
         let ops = s.ops();
         let mut refs: Vec<(u64, &Decoded)> = Vec::new();
-        m.reserve(&mut refs, ops.len())?;
+        m.reserve_exact(&mut refs, ops.len())?;
         for &gid in ops {
             m.tick(1)?;
             let gid = u32_op(s, B, code, gid)?;
@@ -365,13 +372,13 @@ pub(crate) fn decode_lists(
             match positions.last_mut() {
                 Some((last, existing)) if *last == idx => existing.merge(d, m)?,
                 _ => {
-                    grow(m, &mut positions)?;
+                    m.grow(&mut positions, 1)?;
                     m.charge(std::mem::size_of::<(Sym, Sym)>().saturating_mul(d.strings.len()))?;
                     positions.push((idx, d.clone()));
                 }
             }
         }
-        grow(m, lists)?;
+        m.grow(lists, 1)?;
         lists.push(AttrList { positions });
         Ok(())
     })
@@ -435,14 +442,14 @@ fn decode_group(s: &Stream<'_>, symbols: &mut Symbols, m: &mut Meter) -> Result<
             }
             // String attribute: key NUL, or key NUL value NUL.
             3 | 4 => {
-                let key = cstr(s, ops, &mut i, m)?;
+                let key = cstr(s, ops, &mut i, symbols, m)?;
                 let value = if form == 4 {
-                    cstr(s, ops, &mut i, m)?
+                    cstr(s, ops, &mut i, symbols, m)?
                 } else {
-                    Vec::new()
+                    symbols.intern(b"", m)?
                 };
-                let pair = (symbols.intern(&key, m)?, symbols.intern(&value, m)?);
-                grow(m, &mut d.strings)?;
+                let pair = (key, value);
+                m.grow(&mut d.strings, 1)?;
                 d.strings.push(pair);
             }
             // Type attribute: [kind] or [kind, type].
@@ -495,14 +502,20 @@ fn known(s: &Stream<'_>, kind: u64) -> Result<u64, Error> {
     Ok(kind)
 }
 
-/// The NUL-terminated string starting at `ops[*i]`, as bytes.
-fn cstr(s: &Stream<'_>, ops: &[u64], i: &mut usize, m: &mut Meter) -> Result<Vec<u8>, Error> {
+/// The symbol of the NUL-terminated string starting at `ops[*i]`.
+fn cstr(
+    s: &Stream<'_>,
+    ops: &[u64],
+    i: &mut usize,
+    symbols: &mut Symbols,
+    m: &mut Meter,
+) -> Result<Sym, Error> {
     let bad = || s.malformed(PARAMATTR_GROUP_BLOCK, PARAMATTR_GRP_ENTRY);
     let rest = ops.get(*i..).unwrap_or(&[]);
     let len = rest.iter().position(|&c| c == 0).ok_or_else(bad)?;
-    let bytes = chars(rest.get(..len).unwrap_or(&[]), m)?.ok_or_else(bad)?;
+    let sym = symbols.intern_ops(rest.get(..len).unwrap_or(&[]), m)?;
     *i += len + 1;
-    Ok(bytes)
+    sym.ok_or_else(bad)
 }
 
 /// Skip one encoded constant range of `width` bits.
@@ -591,7 +604,7 @@ fn meet(prev: Option<ModRef>, new: ModRef) -> ModRef {
 
 fn boxed(v: &[(Sym, Sym)], m: &mut Meter) -> Result<Box<[(Sym, Sym)]>, Error> {
     let mut out = Vec::new();
-    m.reserve(&mut out, v.len())?;
+    m.reserve_exact(&mut out, v.len())?;
     out.extend_from_slice(v);
     Ok(out.into_boxed_slice())
 }

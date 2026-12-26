@@ -6,14 +6,23 @@
 //! `INSTRUCTIONS-NOT-MEASURED <device>: unoptimised build` and passes. The build is decided when
 //! the test compiles, by `debug_assertions`, which an optimised profile leaves off.
 //!
+//! Lavapipe's counts and bars are those of the profile `budgets` (`.cargo/config.toml`), release
+//! with this crate in one codegen unit: in the default units a small draw's count moved by 14 at a
+//! commit that changed no function of a draw.
+//!
 //! Having measured, a budget test prints `INSTRUCTIONS-MEASURED <test> <device>: optimised build`
-//! ([`measured`]). `scripts/instruction-budgets` runs the budget tests in a release build and fails
-//! unless every test it ran printed that line and none printed `INSTRUCTIONS-NOT-MEASURED`.
+//! ([`measured`]). Where the device lacks what the test runs, by the runtime's own typed refusal, it
+//! prints `INSTRUCTIONS-NOT-OFFERED <test> <device>: <what>` ([`not_offered`]).
+//! `scripts/instruction-budgets` runs the budget tests in a release build and fails unless every test
+//! it ran printed one of those two lines and none printed `INSTRUCTIONS-NOT-MEASURED`.
 //!
 //! A budget whose count moves from process to process, one process keeping one of a few values
 //! through its rounds, measures in child processes ([`counts_in_children`]) and holds the least of
 //! their counts to its bar.
 
+use crate::tests::validation::test_name;
+use crate::Device;
+use ash::vk;
 use metal2vulkan_devtools::instructions::{InstructionCounter, NOT_MEASURED};
 
 /// The word that opens a budget test's line saying it measured, with the test and the device.
@@ -44,9 +53,45 @@ pub(crate) fn open(name: &str) -> Option<InstructionCounter> {
         .ok()
 }
 
-/// Prints the line saying budget test `test` measured on device `name` in an optimised build.
-pub(crate) fn measured(test: &str, name: &str) {
-    println!("{MEASURED} {test} {name}: optimised build");
+/// Prints the line saying the budget test this thread runs measured on device `name` in an
+/// optimised build.
+pub(crate) fn measured(name: &str) {
+    println!("{MEASURED} {} {name}: optimised build", test_name());
+}
+
+/// Prints the line saying device `name` lacks `what`, which the budget test this thread runs needs,
+/// so there is nothing to count.
+pub(crate) fn not_offered(name: &str, what: &str) {
+    println!("INSTRUCTIONS-NOT-OFFERED {} {name}: {what}", test_name());
+}
+
+/// A bar for each driver measured, for a count most of which is the driver's own work: one bar for
+/// all would be the costliest driver's, under which the runtime's own work could grow to several
+/// times itself on the others unseen.
+#[derive(Clone, Copy)]
+pub(crate) struct DriverBars {
+    pub(crate) radv: u64,
+    pub(crate) anv: u64,
+    pub(crate) nvidia: u64,
+}
+
+impl DriverBars {
+    /// The bar of `device`'s driver; the highest of them on a driver with none of its own.
+    pub(crate) fn of(self, device: &Device) -> u64 {
+        let core = device.core();
+        let (_, instance) = core.instance.raw();
+        let mut driver = vk::PhysicalDeviceDriverProperties::default();
+        let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut driver);
+        // SAFETY: the physical device is the instance's, of Vulkan 1.3 or later, which defines the
+        // driver's properties; `driver` lives through the call.
+        unsafe { instance.get_physical_device_properties2(core.physical, &mut properties) };
+        match driver.driver_id {
+            vk::DriverId::MESA_RADV => self.radv,
+            vk::DriverId::INTEL_OPEN_SOURCE_MESA => self.anv,
+            vk::DriverId::NVIDIA_PROPRIETARY => self.nvidia,
+            _ => self.radv.max(self.anv).max(self.nvidia),
+        }
+    }
 }
 
 /// The processes a budget whose count moves from process to process measures in

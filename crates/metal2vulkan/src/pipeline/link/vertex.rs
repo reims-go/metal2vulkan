@@ -9,16 +9,16 @@
 //!    16-bit integer format read into a float attribute reads each component's integer value as a
 //!    float, as Metal does: fixed-function input fetches it in the format's `USCALED` or `SSCALED`
 //!    form (`metal::vertex::vk_scaled_vertex_format`), which converts exactly, and the pulled fetch
-//!    converts it in the shader. A 32-bit integer format read into a float attribute is
-//!    `InvalidDescriptor(VertexAttribute)`, as Metal refuses the pipeline. A float-class format
-//!    (float, half, normalized, packed) read into an integer attribute is refused
-//!    (`Unsupported{Lowering(StageIo), NotImplemented}`, `StageIoCause::AttributeClass`): Metal's
-//!    meaning for that conversion is not established, so neither fetch path guesses one. A
+//!    converts it in the shader. A 32-bit integer format read into a float attribute has no
+//!    such form, so it is **pulled** on every device and converted there. A float-class format
+//!    (float, half, normalized, packed) read into an integer attribute is
+//!    `InvalidDescriptor(VertexAttribute)`, as Metal refuses the pipeline. A
 //!    signed-integer format is fetched in fixed function into a variable declared `int`
 //!    (`VertexFetch::SignedFixedFunction`), the device's `SINT` fetch sign-extending each
 //!    component as Metal's does;
-//! 2. the per-attribute choice of `metal::vertex::attribute_fetch` (format, step, profile), in
-//!    item 1's Vulkan format, which fetches every attribute in fixed function or refuses it.
+//! 2. `metal::vertex::fetch_as` checks the step and item 1's Vulkan format on the profile. It
+//!    pulls an integer attribute read as float where the device lacks its scaled vertex format, and
+//!    a `FloatRGB9E5` one on every device.
 //!    A layout of Metal's **constant step** is answered there at vertex rate, and this module
 //!    emits its binding with a **stride of 0**
 //!    ([`binding_stride`]): a vertex-rate binding fetches element `vertexIndex`, Metal's constant
@@ -47,17 +47,15 @@
 //!    attribute the binding fetches (`VUID-vkCmdBindVertexBuffers2-pStrides-06209`): a
 //!    fixed-function attribute of a static layout that ends past the layout's nonzero stride is
 //!    refused;
-//! 7. the **de-indexed and private list forms** (`VariantKey::primitive_id_indices`,
-//!    `VariantKey::private_list`) and a pipeline made for indirect command buffers
-//!    (`supportIndirectCommandBuffers`) pull every remaining fixed-function attribute in the
-//!    projection their compile takes, and link resolves their vertex input the same way
-//!    (`RenderLinkInputs::pull_every`): the first two draw without indices, so fixed-function
-//!    input would fetch at the stream position, where the function reads the vertex its index
-//!    names, and a command binds its vertex buffers by address alone.
+//! 7. the **pulled variant** (`VariantKey::pulled_attributes`) and a pipeline made for indirect
+//!    command buffers (`supportIndirectCommandBuffers`), whose commands bind their vertex buffers
+//!    by address alone, pull every attribute in the projection their compile takes, and link
+//!    resolves their vertex input the same way (`RenderLinkInputs::pull_every`). They have no
+//!    fixed-function attribute, so the device's vertex formats, its divisor and items 5 and 6
+//!    refuse nothing there (`metal::vertex::pulled_as`).
 //!
-//! Items 2, 5 and 6 pull nothing: item 2's cases are `metal::vertex::attribute_fetch`'s refusals,
-//! and items 5 and 6 refuse as `Feature::VertexInputLayout`. What items 3, 4 and 7 pull is read through
-//! the source buffer's device address, as every slot is read, at the layout's pushed stride
+//! Items 5 and 6 refuse as `Feature::VertexInputLayout`. What items 2, 3, 4 and 7 pull is read
+//! through the source buffer's device address at the layout's pushed stride
 //! (`PushField::VertexBufferStride`).
 //!
 //! A fixed-function entry keeps nothing of the format (`VertexFetch::FixedFunction`): no
@@ -77,12 +75,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::device::requirements::{VkFeature, VkLimit};
 use crate::device::DeviceProfile;
-use crate::error::{
-    Capability, DescriptorError, Error, Feature, InternalError, InternalKind, Unsupported,
-};
+use crate::error::{DescriptorError, Error, Feature, Unsupported};
 use crate::lower::stage_io::fetch::{class_match, encoding, ClassMatch, Encoding};
 use crate::metal::vertex::{
-    fetch_as, vertex_alignment, vk_scaled_vertex_format, vk_vertex_format, AttributeFetch,
+    fetch_as, pulled_as, vertex_alignment, vk_scaled_vertex_format, vk_vertex_format,
+    AttributeFetch,
 };
 use crate::metal::{VertexFormat, VertexStepFunction};
 use crate::pipeline::artifact::PrecisionNote;
@@ -100,10 +97,10 @@ use crate::pipeline::vertex::{
 use crate::vk;
 
 /// How attribute `attribute` of `format` meets a variable of class `declared` (item 1 of the
-/// module docs): the Vulkan format fixed-function input would deliver it in, and whether that
-/// format is an unnormalized signed-integer one, which Vulkan's numeric-type match lets feed only
-/// a variable declared `int`, or the class refusals
-/// of `fetch::class_match`.
+/// module docs): the Vulkan format fixed-function input would deliver it in (`None`: no format
+/// delivers it, and the shader converts it), and whether that format is an unnormalized
+/// signed-integer one, which Vulkan's numeric-type match lets feed only a variable declared `int`,
+/// or the class refusal of `fetch::class_match`.
 ///
 /// A signed **normalized** format is not that case: it is a float-class format (`Encoding`'s
 /// `is_float`), so `fetch::class_match` admits it to a `float` variable alone and refuses it to
@@ -113,11 +110,11 @@ fn class_format(
     format: VertexFormat,
     declared: IoNumeric,
     attribute: u32,
-) -> Result<(vk::Format, bool), Error> {
+) -> Result<(Option<vk::Format>, bool), Error> {
     let e = encoding(format)?;
     match class_match(e, declared == IoNumeric::Float, attribute)? {
         ClassMatch::Same => Ok((
-            vk_vertex_format(format)?,
+            Some(vk_vertex_format(format)?),
             matches!(
                 e,
                 Encoding::Int {
@@ -127,19 +124,12 @@ fn class_format(
                 }
             ),
         )),
-        ClassMatch::IntToFloat => vk_scaled_vertex_format(format)
-            .map(|f| (f, false))
-            .ok_or_else(|| {
-                Error::Internal(InternalError::new(
-                    InternalKind::Invariant,
-                    format!("{format:?} converts to float but has no scaled format"),
-                ))
-            }),
+        ClassMatch::IntToFloat => Ok((vk_scaled_vertex_format(format), false)),
     }
 }
 
 /// The stride the Vulkan binding of `fetch` on `layout` is emitted with (`None`: set per bind, a
-/// runtime fact the binder owns): **0** for a fixed-function fetch of Metal's constant step, and
+/// runtime fact the consumer owns): **0** for a fixed-function fetch of Metal's constant step, and
 /// `layout`'s own otherwise.
 ///
 /// Metal's constant step fetches the layout's first element for every vertex and instance,
@@ -157,7 +147,7 @@ fn binding_stride(fetch: AttributeFetch, layout: &VertexBufferLayoutDescriptor) 
 }
 
 /// Whether Vulkan's fixed-function attribute address can be aligned for `format` at `offset` in
-/// a layout of static stride `stride` (`None`: set per bind, a runtime fact the binder owns).
+/// a layout of static stride `stride` (`None`: set per bind, a runtime fact the consumer owns).
 fn aligned(format: VertexFormat, offset: u32, stride: Option<u32>) -> Result<bool, Error> {
     let a = vertex_alignment(format)?;
     Ok(offset.is_multiple_of(a) && stride.is_none_or(|s| s.is_multiple_of(a)))
@@ -170,6 +160,45 @@ struct Resolved<'a> {
     fetch: AttributeFetch,
     /// The format is an unnormalized signed-integer one ([`class_format`]).
     signed: bool,
+}
+
+/// What `desc` states of attribute `a`, and the layout of the buffer it reads: an attribute or a
+/// layout it lacks is an invalid descriptor.
+pub(super) fn stated(
+    desc: Option<&VertexDescriptor>,
+    a: u32,
+) -> Result<(&VertexAttributeDescriptor, &VertexBufferLayoutDescriptor), Error> {
+    let attr = desc
+        .and_then(|d| d.attributes.get(&a))
+        .ok_or(Error::InvalidDescriptor(DescriptorError::VertexAttribute {
+            attribute: a,
+        }))?;
+    let layout =
+        desc.and_then(|d| d.layouts.get(&attr.buffer_index))
+            .ok_or(Error::InvalidDescriptor(DescriptorError::VertexLayout {
+                layout: attr.buffer_index,
+            }))?;
+    Ok((attr, layout))
+}
+
+/// Attribute `a`, which the function pulls, as `attr` and `layout` state it.
+pub(super) fn pulled(
+    a: u32,
+    attr: &VertexAttributeDescriptor,
+    layout: &VertexBufferLayoutDescriptor,
+) -> PulledAttribute {
+    PulledAttribute {
+        attribute: a,
+        buffer_index: attr.buffer_index,
+        format: attr.format,
+        offset: attr.offset,
+        step_function: layout.step_function,
+        step_rate: layout.step_rate,
+        stride: match layout.stride {
+            Some(s) => VertexStride::Static(s),
+            None => VertexStride::PerBind,
+        },
+    }
 }
 
 /// Every attribute of `attributes` resolved (items 1-7 of the module docs; item 7 when
@@ -187,18 +216,14 @@ fn resolve<'a>(
     }
     let mut out = BTreeMap::new();
     for (&a, &numeric) in attributes {
-        let attr = desc
-            .and_then(|d| d.attributes.get(&a))
-            .ok_or(Error::InvalidDescriptor(DescriptorError::VertexAttribute {
-                attribute: a,
-            }))?;
-        let layout = desc.and_then(|d| d.layouts.get(&attr.buffer_index)).ok_or(
-            Error::InvalidDescriptor(DescriptorError::VertexLayout {
-                layout: attr.buffer_index,
-            }),
-        )?;
+        let (attr, layout) = stated(desc, a)?;
         let (vk_format, signed) = class_format(attr.format, numeric, a)?;
-        let fetch = fetch_as(vk_format, layout.step_function, layout.step_rate, p)?;
+        // The pulled variant and a pipeline made for indirect command buffers (item 7), and a
+        // conversion no Vulkan format makes (item 1).
+        let fetch = match vk_format {
+            Some(f) if !pull_every => fetch_as(f, layout.step_function, layout.step_rate, p)?,
+            _ => pulled_as(layout.step_function, layout.step_rate)?,
+        };
         let emitted = binding_stride(fetch, layout);
         let beyond_stride = match (fetch, emitted) {
             (AttributeFetch::FixedFunction { format, .. }, Some(stride)) => {
@@ -234,28 +259,11 @@ fn resolve<'a>(
         .filter(|r| matches!(r.fetch, AttributeFetch::FixedFunction { .. }))
         .collect();
     let layouts: BTreeSet<u32> = fixed.iter().map(|r| r.attr.buffer_index).collect();
-    let counts = [
-        (
-            VkLimit::MaxVertexInputAttributes,
-            fixed.len(),
-            l.max_vertex_input_attributes,
-        ),
-        (
-            VkLimit::MaxVertexInputBindings,
-            layouts.len(),
-            l.max_vertex_input_bindings,
-        ),
-    ];
-    let over = counts
-        .into_iter()
-        .find(|&(_, count, max)| count as u64 > u64::from(max));
-    if let Some((limit, count, max)) = over {
-        let limit = Capability::Limit {
-            limit,
-            required: count as u64,
-            available: u64::from(max),
-        };
-        return Err(Unsupported::needs(Feature::VertexInputLayout, limit).into());
+    for (limit, count) in [
+        (VkLimit::MaxVertexInputAttributes, fixed.len()),
+        (VkLimit::MaxVertexInputBindings, layouts.len()),
+    ] {
+        p.within(Feature::VertexInputLayout, limit, count as u64)?;
     }
     // Static strides under dynamic stride state cover their attributes (item 6).
     let dynamic = strides_dynamic(
@@ -274,13 +282,6 @@ fn resolve<'a>(
                     return Err(Unsupported::not_implemented(Feature::VertexInputLayout).into());
                 }
             }
-        }
-    }
-    // The de-indexed and private list forms and a pipeline made for indirect command buffers
-    // (item 7).
-    if pull_every {
-        for r in out.values_mut() {
-            r.fetch = AttributeFetch::Pulled;
         }
     }
     Ok(out)
@@ -314,7 +315,7 @@ pub fn vertex_fetch_projection(
 }
 
 /// `vertex_fetch_projection` under a form that pulls every attribute where `pull_every` (the
-/// de-indexed and private list forms and a pipeline made for indirect command buffers, item 7).
+/// pulled variant and a pipeline made for indirect command buffers, item 7).
 pub fn vertex_fetch_projection_for(
     desc: Option<&VertexDescriptor>,
     attributes: &BTreeMap<u32, IoNumeric>,
@@ -368,11 +369,7 @@ pub(crate) fn fixed_function_notes(
         ) {
             continue;
         }
-        let attr = desc
-            .and_then(|d| d.attributes.get(&a))
-            .ok_or(Error::InvalidDescriptor(DescriptorError::VertexAttribute {
-                attribute: a,
-            }))?;
+        let (attr, _) = stated(desc, a)?;
         let e = encoding(attr.format)?;
         let f32_read = f32_reads.contains(&a);
         if e.is_normalized() {
@@ -386,8 +383,7 @@ pub(crate) fn fixed_function_notes(
 }
 
 /// The vertex input state of vertex stage `vs` for descriptor `desc`, every attribute pulled where
-/// `pull_every` (the de-indexed and private list forms; see the module docs), with each
-/// fixed-function attribute at the location link assigned its key. Fixed-function bindings are
+/// `pull_every` (item 7 of the module docs), with each fixed-function attribute at the location link assigned its key. Fixed-function bindings are
 /// numbered densely in Metal buffer-index order.
 pub fn vertex_input_state(
     vs: &StageInterface,
@@ -464,9 +460,8 @@ pub fn vertex_input_state(
                     .get(&VaryingKey::attribute(a))
                     .map(|l| l.0)
                     .ok_or_else(|| {
-                        Error::Internal(InternalError::new(
-                            InternalKind::Invariant,
-                            format!("fixed-function attribute {a} has no location"),
+                        crate::error::invariant(format!(
+                            "fixed-function attribute {a} has no location"
                         ))
                     })?;
                 state.attributes.push(VertexAttribute {
@@ -476,18 +471,7 @@ pub fn vertex_input_state(
                     offset: r.attr.offset,
                 })
             }
-            _ => state.pulled.push(PulledAttribute {
-                attribute: a,
-                buffer_index: r.attr.buffer_index,
-                format: r.attr.format,
-                offset: r.attr.offset,
-                step_function: r.layout.step_function,
-                step_rate: r.layout.step_rate,
-                stride: match r.layout.stride {
-                    Some(s) => VertexStride::Static(s),
-                    None => VertexStride::PerBind,
-                },
-            }),
+            _ => state.pulled.push(pulled(a, r.attr, r.layout)),
         }
     }
     Ok(state)

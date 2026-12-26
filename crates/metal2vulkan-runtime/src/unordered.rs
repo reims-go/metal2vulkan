@@ -1,0 +1,385 @@
+//! What a command buffer's commands wrote since its last barrier that ordered every command before
+//! it: what the next such barrier has to make available.
+//!
+//! Most passes write their attachments and nothing else. The barrier after one then names those
+//! images, in place of all memory: a driver whose shaders and attachments share a coherent cache
+//! need not write that cache back and drop it for an image it knows is coherent there, and does
+//! for a global barrier of writes it cannot tell apart (Mesa's `radv_src_access_flush`). The
+//! execution dependency is the same, every earlier command before every later one, so a write
+//! after a read is ordered as it was.
+//!
+//! An image barrier covers the accesses through its image alone ("limited to only memory accesses
+//! to image in the subresource range", vkspec 1.4.366, `VkImageMemoryBarrier2`). So an image is
+//! kept only where nothing else reaches its bytes (`TextureObject::memory_alone`); every other
+//! write is of memory.
+//!
+//! The barrier before a rendering has a lighter form where memory was not written: its later side is
+//! the fragment stages alone, so the rendering's vertex work runs beside the fragments of the
+//! passes before it. The images it names then wait: a stage before the fragments, a kernel or a
+//! copy reads them only behind a barrier of every stage, which names them again. A draw that
+//! needs one says so by its pipeline state (`crate::render::Draws`'s `early`), and [`Early`] says
+//! why. The visibility results a pass counted are such a copy at its end, which waits for the
+//! passes the pass ran ahead of; a pass that has a buffer for them and sets no mode copies none.
+//!
+//! A mesh draw needs one barrier more. By Vulkan's rules none: a barrier's first scope is every
+//! command earlier in submission order, across command buffers, and each command buffer and the
+//! uploads end with one of every stage, so a draw in the next sees all they wrote. But Mesa's RADV
+//! runs the task stage on the compute engine, which starts with the command buffer and waits for
+//! the graphics engine only at a barrier of that same command buffer (`radv_gang_barrier` and
+//! `radv_flush_gang_leader_semaphore`, 26.3.2). So the first mesh draw of a command buffer that
+//! holds no barrier of all memory yet has one there, of the task stage and the indirect read alone
+//! ([`Reach::Tasks`](crate::record::Reach::Tasks), [`Unordered::joined`]).
+
+use crate::counters::Metric;
+use crate::pass::layout_barrier;
+use crate::render_encoder::{InlineBarriers, INLINE_BARRIERS};
+use ash::vk;
+
+/// Every access of an image, but the host's and a presentation's.
+pub(crate) const IMAGE_ACCESSES: vk::AccessFlags2 = vk::AccessFlags2::from_raw(
+    vk::AccessFlags2::SHADER_SAMPLED_READ.as_raw()
+        | vk::AccessFlags2::SHADER_STORAGE_READ.as_raw()
+        | vk::AccessFlags2::SHADER_STORAGE_WRITE.as_raw()
+        | vk::AccessFlags2::INPUT_ATTACHMENT_READ.as_raw()
+        | vk::AccessFlags2::COLOR_ATTACHMENT_READ.as_raw()
+        | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE.as_raw()
+        | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_READ.as_raw()
+        | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE.as_raw()
+        | vk::AccessFlags2::TRANSFER_READ.as_raw()
+        | vk::AccessFlags2::TRANSFER_WRITE.as_raw(),
+);
+
+/// Of [`IMAGE_ACCESSES`], the writes.
+pub(crate) const IMAGE_WRITES: vk::AccessFlags2 = vk::AccessFlags2::from_raw(
+    vk::AccessFlags2::SHADER_STORAGE_WRITE.as_raw()
+        | vk::AccessFlags2::COLOR_ATTACHMENT_WRITE.as_raw()
+        | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE.as_raw()
+        | vk::AccessFlags2::TRANSFER_WRITE.as_raw(),
+);
+
+/// The stages of a rendering's fragments and attachments.
+const FRAGMENT_STAGES: vk::PipelineStageFlags2 = vk::PipelineStageFlags2::from_raw(
+    vk::PipelineStageFlags2::EARLY_FRAGMENT_TESTS.as_raw()
+        | vk::PipelineStageFlags2::LATE_FRAGMENT_TESTS.as_raw()
+        | vk::PipelineStageFlags2::FRAGMENT_SHADER.as_raw()
+        | vk::PipelineStageFlags2::COLOR_ATTACHMENT_OUTPUT.as_raw(),
+);
+
+/// [`IMAGE_ACCESSES`] of those stages.
+const FRAGMENT_ACCESSES: vk::AccessFlags2 = vk::AccessFlags2::from_raw(
+    IMAGE_ACCESSES.as_raw()
+        & !(vk::AccessFlags2::TRANSFER_READ.as_raw() | vk::AccessFlags2::TRANSFER_WRITE.as_raw()),
+);
+
+/// The writes of a rendering to an attachment of `aspects`: a depth or stencil attachment's
+/// resolve is a colour attachment's write (vkspec 1.4.366, 8.7, Render Pass Multisample Resolve
+/// Operations).
+fn attachment_writes(aspects: vk::ImageAspectFlags) -> vk::AccessFlags2 {
+    match aspects {
+        vk::ImageAspectFlags::COLOR => vk::AccessFlags2::COLOR_ATTACHMENT_WRITE,
+        _ => {
+            vk::AccessFlags2::COLOR_ATTACHMENT_WRITE
+                | vk::AccessFlags2::DEPTH_STENCIL_ATTACHMENT_WRITE
+        }
+    }
+}
+
+/// Why a pass waits for the passes before it with every stage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Early {
+    /// A stage before the fragments of a draw's state uses a texture slot.
+    VertexTexture,
+    /// One writes memory.
+    VertexWrite,
+    /// One reads through something other than its slots.
+    VertexAddress,
+    /// An execution of indirect commands, whose stages are not looked at.
+    Execution,
+    /// The state of the pass's first draw began an earlier pass that came to need it.
+    Remembered,
+    /// The pass's resolves are transfers, with no rendering.
+    Resolve,
+}
+
+impl Early {
+    /// What counts a pass that waits so from its start, `None` for one that begins no rendering
+    /// (`Metrics::renderings_not_begun` counts it).
+    pub(crate) fn metric(self) -> Option<Metric> {
+        Some(match self {
+            Early::VertexTexture => Metric::EarlyPassesVertexTexture,
+            Early::VertexWrite => Metric::EarlyPassesVertexWrite,
+            Early::VertexAddress => Metric::EarlyPassesVertexAddress,
+            Early::Execution => Metric::EarlyPassesExecution,
+            Early::Remembered => Metric::EarlyPassesRemembered,
+            Early::Resolve => return None,
+        })
+    }
+}
+
+/// The writes no barrier made available yet: none, those of renderings to the images it holds, or
+/// any write of memory.
+#[derive(Default)]
+pub(crate) struct Unordered {
+    memory: bool,
+    /// The first `len` are held.
+    images: [(vk::Image, vk::ImageSubresourceRange); INLINE_BARRIERS],
+    len: usize,
+    /// The images whose writes the fragment stages of later commands wait for and no other stage
+    /// does, the first `waiting_len`.
+    waiting: [(vk::Image, vk::ImageSubresourceRange); INLINE_BARRIERS],
+    waiting_len: usize,
+    /// A stage before the fragments may read what one of those waits for: an earlier rendering's
+    /// writes, or a move of an image to a layout a shader reads it in ([`readable`]).
+    behind: bool,
+    /// The command buffer holds a barrier a task stage waits at ([`joined`](Self::joined)).
+    joined: bool,
+}
+
+/// What an [`Unordered`] holds ([`Unordered::standing`]).
+#[cfg(m2v_draws_checked)]
+#[derive(PartialEq)]
+pub(crate) struct Standing {
+    /// Whether any memory, a stage before the fragments and a task stage wait.
+    waits: [bool; 3],
+    /// The images written, each with its range.
+    written: Vec<(vk::Image, [u32; 5])>,
+    /// Those the fragment stages alone wait for.
+    waiting: Vec<(vk::Image, [u32; 5])>,
+}
+
+impl Unordered {
+    /// What it holds, to compare, for a build that checks its draws
+    /// (`crate::render_encoder::checked`).
+    #[cfg(m2v_draws_checked)]
+    pub(crate) fn standing(&self) -> Standing {
+        let images = |held: &[(vk::Image, vk::ImageSubresourceRange)]| {
+            (held.iter())
+                .map(|&(image, r)| {
+                    let (levels, layers) = (r.level_count, r.layer_count);
+                    let first = [r.aspect_mask.as_raw(), r.base_mip_level, levels];
+                    (
+                        image,
+                        [first[0], first[1], first[2], r.base_array_layer, layers],
+                    )
+                })
+                .collect()
+        };
+        Standing {
+            waits: [self.memory, self.behind, self.joined],
+            written: images(&self.images[..self.len]),
+            waiting: images(&self.waiting[..self.waiting_len]),
+        }
+    }
+
+    /// A command may have written, or read, anything.
+    pub(crate) fn memory(&mut self) {
+        self.memory = true;
+    }
+
+    /// A command buffer begins, behind the barrier that ended the one before it.
+    pub(crate) fn begin(&mut self) {
+        self.clear();
+        self.joined = false;
+    }
+
+    /// Whether the command buffer holds a barrier of all memory that a task stage and an indirect
+    /// read wait at, which a mesh draw needs before it there (the module docs).
+    pub(crate) fn joined(&self) -> bool {
+        self.joined
+    }
+
+    /// Such a barrier was recorded ([`joined`](Self::joined)).
+    pub(crate) fn join(&mut self) {
+        self.joined = true;
+    }
+
+    /// Whether the next barrier has to order more than renderings' writes to the images held.
+    pub(crate) fn is_memory(&self) -> bool {
+        self.memory
+    }
+
+    /// Whether every earlier command runs before every later one already, every write visible to
+    /// it: a barrier that moves nothing has nothing to do.
+    pub(crate) fn is_ordered(&self) -> bool {
+        !self.memory && self.len == 0 && self.waiting_len == 0
+    }
+
+    /// A barrier ordered every earlier command before every later one, their writes available and
+    /// visible.
+    pub(crate) fn clear(&mut self) {
+        (self.memory, self.len, self.waiting_len) = (false, 0, 0);
+        self.behind = false;
+    }
+
+    /// Whether a stage before the fragments, a kernel or a copy still has to wait for a rendering
+    /// whose images the fragment stages wait for already, or for the move of an image to a layout a
+    /// shader reads it in, the feedback layout among them: a move is a write of the image. Not where
+    /// a barrier found nothing unordered and only moved the coming rendering's own images to the
+    /// attachment layout, or to the general one for its fragments' input attachments, or a resolve's
+    /// image from undefined: every earlier command runs before every stage already, no stage before
+    /// the fragments reads an image in either layout ([`readable`]), so one that reads it comes
+    /// behind another move, and what an image from undefined holds is written by the
+    /// rendering's end, which counts as its writes.
+    pub(crate) fn waits(&self) -> bool {
+        self.behind
+    }
+
+    /// A rendering wrote `range` of `image`, whose memory nothing else reaches. One more image than
+    /// it holds counts as memory.
+    pub(crate) fn image(&mut self, image: vk::Image, range: vk::ImageSubresourceRange) {
+        let held = &self.images[..self.len];
+        if held.iter().any(|(i, r)| *i == image && covers(r, &range)) {
+            return;
+        }
+        match self.images.get_mut(self.len) {
+            Some(slot) => {
+                *slot = (image, range);
+                self.len += 1;
+            }
+            None => self.memory = true,
+        }
+    }
+
+    /// Pushes onto `named`, empty until now, the image barriers that order every earlier command
+    /// before every later one and make `moves`: one for each image held that no move takes whole,
+    /// in the general layout on both sides, which moves nothing whatever layout it is in ("the
+    /// layout values are ignored", vkspec 1.4.366, `VkImageMemoryBarrier2`, of two equal layouts),
+    /// and the moves, each after renderings' writes alone where it named every write; one between
+    /// equal layouts of an image not held is left out. None at all where nothing is held and
+    /// nothing moves. False, and `named` is no use, where they are not enough: memory was written,
+    /// or a move takes a part of what a rendering wrote of its image. A move that takes an image
+    /// held is the only barrier of it, so it names every earlier write (`MEMORY_WRITE`, after every
+    /// command) even from the undefined layout.
+    pub(crate) fn barriers(
+        &self,
+        moves: &[vk::ImageMemoryBarrier2<'static>],
+        named: &mut InlineBarriers,
+    ) -> bool {
+        self.naming(&self.waiting[..self.waiting_len], moves, named)
+    }
+
+    /// [`barriers`](Self::barriers), of the images held and `waiting`.
+    fn naming(
+        &self,
+        waiting: &[(vk::Image, vk::ImageSubresourceRange)],
+        moves: &[vk::ImageMemoryBarrier2<'static>],
+        named: &mut InlineBarriers,
+    ) -> bool {
+        if self.memory {
+            return false;
+        }
+        let images = &self.images[..self.len];
+        let held = |image| images.iter().chain(waiting).any(|(i, _)| *i == image);
+        let waiting = (waiting.iter())
+            .filter(|(image, range)| !images.iter().any(|(i, r)| i == image && covers(r, range)));
+        for (image, range) in images.iter().chain(waiting) {
+            if moves.is_empty() {
+                named.push(rendered(*image, *range));
+                continue;
+            }
+            let mut same = moves.iter().filter(|m| m.image == *image).peekable();
+            debug_assert!(
+                (same.clone()).all(|m| {
+                    m.src_access_mask.contains(vk::AccessFlags2::MEMORY_WRITE)
+                        && m.src_stage_mask == vk::PipelineStageFlags2::ALL_COMMANDS
+                }),
+                "a move of an image a rendering wrote names no write before it"
+            );
+            if same.clone().any(|m| covers(&m.subresource_range, range)) {
+                continue;
+            }
+            if same.peek().is_some() {
+                return false;
+            }
+            named.push(rendered(*image, *range));
+        }
+        for m in moves {
+            // In its layout already, and nothing of it is unordered.
+            if m.old_layout != m.new_layout || held(m.image) {
+                named.push(narrowed(m));
+            }
+        }
+        true
+    }
+
+    /// Pushes onto `named` the image barriers that order every earlier command before the fragment
+    /// stages of every later one and make `moves`, as [`barriers`](Self::barriers) but for the
+    /// images that wait already, which the fragment stages need no more; all it names wait from
+    /// here on. False where a barrier of every stage has to go in its place, and nothing changes:
+    /// where `barriers` is, and where more images would wait than it holds.
+    pub(crate) fn fragment_barriers(
+        &mut self,
+        moves: &[vk::ImageMemoryBarrier2<'static>],
+        named: &mut InlineBarriers,
+    ) -> bool {
+        let waited = self.waiting_len;
+        if !self.naming(&[], moves, named) {
+            return false;
+        }
+        for barrier in named.as_mut_slice() {
+            let (image, range) = (barrier.image, barrier.subresource_range);
+            let waiting = &self.waiting[..self.waiting_len];
+            if !(waiting.iter()).any(|(i, r)| *i == image && covers(r, &range)) {
+                let Some(slot) = self.waiting.get_mut(self.waiting_len) else {
+                    self.waiting_len = waited;
+                    return false;
+                };
+                *slot = (image, range);
+                self.waiting_len += 1;
+            }
+            barrier.dst_stage_mask = FRAGMENT_STAGES;
+            barrier.dst_access_mask = FRAGMENT_ACCESSES;
+        }
+        self.behind |= self.len > 0 || named.as_slice().iter().any(readable);
+        self.len = 0;
+        true
+    }
+}
+
+/// The barrier of a rendering's writes to `range` of `image`, which moves nothing, before an image's
+/// accesses.
+fn rendered(
+    image: vk::Image,
+    range: vk::ImageSubresourceRange,
+) -> vk::ImageMemoryBarrier2<'static> {
+    let general = vk::ImageLayout::GENERAL;
+    layout_barrier(image, range, general, general)
+        .src_access_mask(attachment_writes(range.aspect_mask))
+        .dst_access_mask(IMAGE_ACCESSES)
+}
+
+/// `barrier`, whose writes before it are renderings' alone, naming those in place of every write,
+/// and an image's accesses after it in place of every access.
+fn narrowed(barrier: &vk::ImageMemoryBarrier2<'static>) -> vk::ImageMemoryBarrier2<'static> {
+    let mut narrow = *barrier;
+    if (narrow.src_access_mask).contains(vk::AccessFlags2::MEMORY_WRITE) {
+        narrow.src_access_mask = attachment_writes(barrier.subresource_range.aspect_mask);
+    }
+    if (narrow.dst_access_mask).contains(vk::AccessFlags2::MEMORY_READ) {
+        narrow.dst_access_mask = IMAGE_ACCESSES;
+    }
+    narrow
+}
+
+/// Whether a stage before the fragments may read its image where `barrier` leaves it, with no
+/// other barrier of the image first: neither in the attachment layout nor in the general one, to
+/// which a rendering moves its colour attachments where its fragments read them as input
+/// attachments (`Pass::input_layouts`; every other shader reads the image's shadow, behind the
+/// barriers of its copy), nor with its contents discarded.
+fn readable(barrier: &vk::ImageMemoryBarrier2<'static>) -> bool {
+    use vk::ImageLayout as L;
+    barrier.old_layout != L::UNDEFINED
+        && ![L::ATTACHMENT_OPTIMAL, L::GENERAL].contains(&barrier.new_layout)
+}
+
+/// Whether `whole` holds every subresource of `part`.
+fn covers(whole: &vk::ImageSubresourceRange, part: &vk::ImageSubresourceRange) -> bool {
+    let end = |first: u32, count: u32| first.saturating_add(count);
+    whole.aspect_mask.contains(part.aspect_mask)
+        && whole.base_mip_level <= part.base_mip_level
+        && end(whole.base_mip_level, whole.level_count)
+            >= end(part.base_mip_level, part.level_count)
+        && whole.base_array_layer <= part.base_array_layer
+        && end(whole.base_array_layer, whole.layer_count)
+            >= end(part.base_array_layer, part.layer_count)
+}

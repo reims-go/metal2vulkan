@@ -81,12 +81,12 @@
 //! can hang, fault or trip a watchdog.
 
 use crate::case::{
-    call, made, probe, Abort, Bindings, Case, Failure, Input, MetalSource, Side, StageInAttribute,
+    call, made, probe, Abort, Bindings, Case, Input, MetalSource, Side, StageInAttribute,
     StageInLayout, StageInRegion, StageInput,
 };
-use crate::fixture::{Fixture, METAL_TEXT, RUNTIME_TEXT};
+use crate::fixture::Fixture;
 use crate::recording::ShaderRef;
-use crate::transcript::{ByteLayout, Digest, Element, Gaps, Node, Observed, Region, Sites, Value};
+use crate::transcript::{ByteLayout, Element, Gaps, Node, Observed, Region, Sites, Value};
 use metal2vulkan::metal::{AttributeFormat, IndexType, StepFunction};
 
 /// The fixture the entry point lives in.
@@ -821,39 +821,14 @@ impl Case for StageInUnread {
         MetalSource::Run
     }
 
-    fn allowances(&self) -> Vec<crate::allowance::Allowance> {
-        // One declaration, which loosens no value: `stage_in_fetch_wide` stores at an index of the
-        // grid's width, which the translator does not find disjoint between two threads of one
-        // SIMD-group, so the runtime's pipelines note SIMD-group access pairs on every device
-        // (`crate::replay::simdgroup_access_order_notice`).
-        vec![crate::replay::simdgroup_access_order_notice()]
-    }
-
     fn shaders(&self) -> Result<Vec<ShaderRef>, String> {
         let fixture = Self::fixture();
-        let mut shaders = Vec::new();
-        for extension in [RUNTIME_TEXT, METAL_TEXT] {
-            shaders.push(ShaderRef {
-                fixture: format!("{FIXTURE}{extension}"),
-                entry: ENTRY.to_owned(),
-                source_sha256: crate::sha256_hex(fixture.text(extension)?.as_bytes()),
-            });
-        }
-        Ok(shaders)
+        fixture.shaders(&[ENTRY])
     }
 
     fn inputs(&self) -> Result<Vec<Input>, String> {
         let fixture = Self::fixture();
-        let mut inputs = vec![
-            Input {
-                name: "air".to_owned(),
-                digest: Digest::sha256(fixture.text(RUNTIME_TEXT)?.as_bytes()),
-            },
-            Input {
-                name: "air-typed".to_owned(),
-                digest: Digest::sha256(fixture.text(METAL_TEXT)?.as_bytes()),
-            },
-        ];
+        let mut inputs = fixture.inputs()?;
         for (at, bytes) in buffers().into_iter().enumerate() {
             inputs.push(Input::bytes(format!("buffer:{at}"), &bytes));
         }
@@ -864,11 +839,7 @@ impl Case for StageInUnread {
     }
 
     fn run(&self, side: &mut dyn Side, sites: &mut Sites) -> Result<(), Abort> {
-        let loaded = Self::fixture().loaded().map_err(|why| Abort {
-            at: "library".to_owned(),
-            failure: Failure::named("FixtureNotRead", why),
-        })?;
-        let library = made(sites, "library", side.library(&loaded.source()))?;
+        let library = Self::fixture().library(side, sites, "library")?;
         // The output is made again for each row; the source is made once and bound by every row,
         // so what a row answers cannot depend on which row ran before it.
         let source = made(sites, "buffer/source", side.buffer(&source()))?;

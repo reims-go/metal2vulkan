@@ -153,21 +153,6 @@ fn named(parts: &ModuleParts, src_ty: TypeId, indices: &[Value]) -> Option<TypeI
     Some(t)
 }
 
-/// The type of `v` in the entry `func`'s `body`.
-fn value_ty(body: &Body, parts: &ModuleParts, func: FuncId, v: Value) -> Option<TypeId> {
-    match v {
-        Value::Inst(i) => body.insts.get(i).map(|i| i.ty),
-        Value::Const(c) => parts.consts.ty(c),
-        Value::Arg(a) => {
-            let f = parts.funcs.get(func)?;
-            match parts.types.get(f.ty)? {
-                Type::Function { params, .. } => params.get(a.index()).copied(),
-                _ => None,
-            }
-        }
-    }
-}
-
 /// The edits of `body`: each alloca that qualifies and its addresses, with the type it narrows to.
 fn plan(
     body: &Body,
@@ -195,8 +180,7 @@ fn plan(
             *slot = k;
         }
         let entry = 2 * lens.len() * std::mem::size_of::<u64>() + std::mem::size_of::<Array>();
-        m.charge(entry)?;
-        *held = held.saturating_add(entry);
+        m.hold::<u8>(held, entry)?;
         arrays.push(Array {
             inst: i,
             ty: *ty,
@@ -271,7 +255,9 @@ fn plan(
                     volatile: false,
                     atomic: None,
                     ..
-                } if *ptr == v && *val != v => value_ty(body, parts, func, *val),
+                } if *ptr == v && *val != v => {
+                    body.value_ty(&parts.consts, parts.params(func).unwrap_or_default(), *val)
+                }
                 _ => None,
             };
             let allowed = if r & ADDRESS == 0 {
@@ -318,11 +304,7 @@ fn plan(
             let (types, consts, globals) = (&parts.types, &mut parts.consts, &parts.globals);
             let mut bounds = Bounds {
                 cx: &cx,
-                folder: Folder {
-                    types,
-                    consts,
-                    held: 0,
-                },
+                folder: Folder::new((types, &parts.data_layout), consts),
                 globals,
                 state: filled(m, held, n, Range::Unseen)?,
                 counted: filled(m, held, forest.len(), false)?,

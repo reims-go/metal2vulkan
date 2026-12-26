@@ -45,7 +45,7 @@ use std::path::Path;
 /// holds resident.
 pub const SPECIALIZATION_AUDIT_VERSION: u32 = 7;
 
-const PRODUCT_FINGERPRINT: &str = env!("METAL2VULKAN_PRODUCT_FINGERPRINT");
+const PRODUCT_FINGERPRINT: &str = built!(product);
 
 fn field(bytes: &mut Vec<u8>, value: &[u8]) {
     bytes.extend_from_slice(&(value.len() as u64).to_le_bytes());
@@ -285,20 +285,6 @@ pub struct PendingSet {
     pub id: String,
     pub kinds: BTreeSet<SpecKind>,
     pub constants: BTreeMap<u32, FunctionConstantValue>,
-}
-
-/// The set of id `spec_id` a row was attempted under: the `inputs` set, or a set of the row's
-/// plan; `None` when neither has that id (the plan changed since).
-pub fn recorded_set(plan: Option<&RowPlan>, spec_id: &str) -> Option<PendingSet> {
-    let inputs = PendingSet::inputs();
-    if inputs.id == spec_id {
-        return Some(inputs);
-    }
-    plan?
-        .specializations
-        .iter()
-        .map(pending_set)
-        .find(|set| set.id == spec_id)
 }
 
 /// `set` as a set to attempt.

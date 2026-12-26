@@ -21,22 +21,19 @@
 //! A cube's and a cube array's storage element is the 2D array of its faces, which a kernel's
 //! storage cube writes by face: the owned fixture `cube_face_writes` writes every face of a cube
 //! and of a cube array's second cube, and each face holds exactly its writes.
-//!
-//! `llvm-as` assembles the fixtures; without it the sampling and writing tests skip visibly.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
-    use crate::tests::command::on_device::{each_device, finished};
-    use crate::tests::draw::on_device::{floats, Buffers};
-    use crate::tests::labels::Label;
+    use crate::tests::command::on_device::{each_device, ran};
+    use crate::tests::draw::on_device::{floats, put, texels_of, Buffers};
     use crate::{
         ComputePipelineDescriptor, DispatchType, Error, FunctionDescriptor, Gap, IndexClass,
-        Library, NumberedSampler, PixelFormat, Region, StageSource, StorageMode, TextureDescriptor,
+        Library, NumberedSampler, PixelFormat, StageSource, StorageMode, TextureDescriptor,
         TextureType, TextureUsage, TextureViewKind,
     };
     use ash::vk;
     use metal2vulkan::device::VkFeature;
-    use metal2vulkan_devtools::{engine_dir, llvm_assemble, AssembleError};
+    use metal2vulkan_devtools::{engine_dir, llvm_assemble};
 
     /// The array's side, and its slices.
     const SIDE: u32 = 4;
@@ -46,16 +43,9 @@ mod on_device {
     /// The constexpr sampler's index the test gives `tvc_cube`.
     const CONSTEXPR: u32 = 1;
 
-    /// The engine fixture `file`'s library, or None where `llvm-as` is missing.
-    fn library(file: &str) -> Option<Library> {
-        match llvm_assemble(&engine_dir().join(file)) {
-            Ok(bitcode) => Some(Library::from_air(&bitcode).expect("the library")),
-            Err(AssembleError::Missing(why)) => {
-                eprintln!("SKIPPED: {why}");
-                None
-            }
-            Err(error) => panic!("{file}: {error:?}"),
-        }
+    /// The engine fixture `file`'s library.
+    fn library(file: &str) -> Library {
+        Library::from_air(&llvm_assemble(&engine_dir().join(file))).expect("the library")
     }
 
     /// The array's texel `(x, y)` of slice `slice`: each channel names it.
@@ -70,10 +60,8 @@ mod on_device {
 
     #[test]
     fn every_device_samples_a_cube_view_of_six_slices_of_a_2d_array_as_its_faces() {
-        let Some(library) = library("tvc_samples.ll") else {
-            return;
-        };
-        each_device(Label::CubeViewOfA2dArray, |name, _, device| {
+        let library = library("tvc_samples.ll");
+        each_device(|name, _, device| {
             let function = library.function("tvc_cube").expect("the kernel");
             let descriptor = ComputePipelineDescriptor::new(StageSource::Function(
                 FunctionDescriptor::new(function),
@@ -106,20 +94,7 @@ mod on_device {
                     .flat_map(|y| (0..SIDE).flat_map(move |x| texel(slice, x, y)))
                     .collect();
                 let bytes = floats(&texels);
-                let region = Region {
-                    origin: [0; 3],
-                    size: [SIDE, SIDE, 1],
-                };
-                let row = u64::from(SIDE * 16);
-                (array.replace_region(
-                    region,
-                    0,
-                    slice,
-                    crate::HostBytes::from(&bytes[..]),
-                    row,
-                    row * u64::from(SIDE),
-                ))
-                .unwrap_or_else(|error| panic!("{name}: slice {slice}: {error}"));
+                put(&array, 0, slice, &bytes);
             }
             let cube = (array.new_texture_view(
                 PixelFormat::RGBA32Float,
@@ -166,9 +141,7 @@ mod on_device {
             (encoder.dispatch_threadgroups([groups, 1, 1], [32, 1, 1]))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             encoder.end_encoding();
-            command_buffer.commit().expect("a commit");
-            finished(name, &command_buffer);
-            assert_eq!(command_buffer.error(), None, "{name}");
+            ran(name, &command_buffer);
             let contents = out.contents().expect("a Shared buffer");
             // SAFETY: the dispatch that wrote the buffer completed, and its writes reach the host.
             let samples = unsafe {
@@ -235,10 +208,8 @@ mod on_device {
 
     #[test]
     fn every_device_samples_a_cube_array_and_a_cube_view_of_its_first_cube() {
-        let Some(library) = library("unk_cube_grad_lod.ll") else {
-            return;
-        };
-        each_device(Label::CubeArray, |name, _, device| {
+        let library = library("unk_cube_grad_lod.ll");
+        each_device(|name, _, device| {
             let enabled = &device.core().translator.profile().enabled().features;
             assert!(
                 enabled.contains(&VkFeature::ImageCubeArray),
@@ -271,25 +242,12 @@ mod on_device {
             d.storage_mode = StorageMode::Shared;
             let cubes = (device.new_texture(&d, Some(1)))
                 .unwrap_or_else(|error| panic!("{name}: the cube array: {error}"));
-            let region = Region {
-                origin: [0; 3],
-                size: [SIDE, SIDE, 1],
-            };
-            let row = u64::from(SIDE * 16);
             for slice in 0..12 {
                 let texels: Vec<f32> = (0..SIDE * SIDE)
                     .flat_map(|_| [slice as f32, 0.0, 0.0, 1.0])
                     .collect();
                 let bytes = floats(&texels);
-                (cubes.replace_region(
-                    region,
-                    0,
-                    slice,
-                    crate::HostBytes::from(&bytes[..]),
-                    row,
-                    row * u64::from(SIDE),
-                ))
-                .unwrap_or_else(|error| panic!("{name}: slice {slice}: {error}"));
+                put(&cubes, 0, slice, &bytes);
             }
             let cube = (cubes.new_texture_view(
                 PixelFormat::RGBA32Float,
@@ -338,9 +296,7 @@ mod on_device {
             (encoder.dispatch_threadgroups([3, 1, 1], [24, 1, 1]))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             encoder.end_encoding();
-            command_buffer.commit().expect("a commit");
-            finished(name, &command_buffer);
-            assert_eq!(command_buffer.error(), None, "{name}");
+            ran(name, &command_buffer);
             let contents = out.contents().expect("a Shared buffer");
             // SAFETY: the dispatch that wrote the buffer completed, and its writes reach the host.
             let samples =
@@ -370,11 +326,9 @@ mod on_device {
     /// cube holds its writes, the first cube keeps its fill, and the sizes are 2, 2 and 2.
     #[test]
     fn every_device_writes_a_storage_cube_and_a_cube_array_by_face() {
-        let Some(library) = library("cube_face_writes.ll") else {
-            return;
-        };
+        let library = library("cube_face_writes.ll");
         const W: u32 = 2;
-        each_device(Label::StorageCubes, |name, _, device| {
+        each_device(|name, _, device| {
             let function = library.function("cube_face_writes").expect("the kernel");
             let descriptor = ComputePipelineDescriptor::new(StageSource::Function(
                 FunctionDescriptor::new(function),
@@ -384,11 +338,6 @@ mod on_device {
             let state = (device
                 .new_compute_pipeline_state(&descriptor, |samplers| Ok(vec![0; samplers.len()])))
             .unwrap_or_else(|error| panic!("{name}: {error}"));
-            let region = Region {
-                origin: [0; 3],
-                size: [W, W, 1],
-            };
-            let row = u64::from(W * 16);
             let fill = floats(&[-1.0; (W * W * 4) as usize]);
             let mut textures = Vec::new();
             for (index, texture_type, cubes) in
@@ -401,15 +350,7 @@ mod on_device {
                 let texture = (device.new_texture(&d, Some(index)))
                     .unwrap_or_else(|error| panic!("{name}: {texture_type:?}: {error}"));
                 for slice in 0..6 * cubes {
-                    (texture.replace_region(
-                        region,
-                        0,
-                        slice,
-                        crate::HostBytes::from(&fill[..]),
-                        row,
-                        row * u64::from(W),
-                    ))
-                    .unwrap_or_else(|error| panic!("{name}: slice {slice}: {error}"));
+                    put(&texture, 0, slice, &fill);
                 }
                 textures.push(texture);
             }
@@ -432,14 +373,9 @@ mod on_device {
             (encoder.dispatch_threadgroups([1, 1, 6], [W, W, 1]))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             encoder.end_encoding();
-            command_buffer.commit().expect("a commit");
-            finished(name, &command_buffer);
-            assert_eq!(command_buffer.error(), None, "{name}");
+            ran(name, &command_buffer);
             let face = |texture: &crate::Texture, slice: u32| {
-                let mut bytes = vec![0u8; (W * W * 16) as usize];
-                (texture.get_bytes(&mut bytes, row, row * u64::from(W), region, 0, slice))
-                    .unwrap_or_else(|error| panic!("{name}: slice {slice}: {error}"));
-                bytes
+                texels_of(texture, 0, slice, (W * W * 16) as usize)
             };
             let written = |f: u32| {
                 let texels: Vec<f32> = (0..W)
@@ -516,7 +452,7 @@ mod on_device {
 
     #[test]
     fn every_device_gives_a_square_2d_array_the_same_memory_with_or_without_cube_compatibility() {
-        each_device(Label::CubeCompatibleMemory, |name, _, device| {
+        each_device(|name, _, device| {
             let core = device.core();
             let (mut compared, mut skipped) = (0, Vec::new());
             for (kind, format, usage, list) in kinds() {

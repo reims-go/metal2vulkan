@@ -40,13 +40,14 @@
 //! declaration attachments and LLVM writes them for any module whose globals carry metadata (e.g.
 //! debug info, which the spec already tolerates). The check requires `[value id, (kind id, node
 //! id)+]`, the value to be a module global or function, and each attached id to name a metadata
-//! node once the block ends. Kind ids are not checked: the IR keeps no attachment kinds on globals.
+//! node once the block ends: a tuple, or the debug-info record that describes the global or the
+//! declared function. Kind ids are not checked: the IR keeps no attachment kinds on globals.
 
 use std::collections::{HashMap, HashSet};
 
 use super::codes::*;
-use super::stream::Stream;
-use super::types::grow;
+use super::stream::{spells, Stream};
+use crate::bitstream::Cursor;
 use crate::budget::Meter;
 use crate::error::BitcodeError;
 use crate::error::{Error, Feature, Limit};
@@ -169,8 +170,7 @@ pub(crate) fn decode(
         match code {
             METADATA_STRINGS => strings(s, cx, blob, m),
             METADATA_STRING_OLD => {
-                let chars = s.chars(m, B, code, 0)?;
-                let sym = cx.symbols.intern(&chars, m)?;
+                let sym = s.symbol(cx.symbols, m, B, code, 0)?;
                 push(s, cx, Md::String(sym), m)
             }
             METADATA_KIND => match cx.kinds.as_deref_mut() {
@@ -193,7 +193,7 @@ pub(crate) fn decode(
                         .ok_or_else(|| s.malformed(B, code))?,
                 );
                 let mut refs = Vec::new();
-                m.reserve(&mut refs, ops.len() / 2)?;
+                m.reserve_exact(&mut refs, ops.len() / 2)?;
                 for (pos, &[ty, v]) in ops.as_chunks::<2>().0.iter().enumerate() {
                     m.tick(1)?;
                     refs.push(
@@ -217,7 +217,7 @@ pub(crate) fn decode(
                                         s.unsupported(Feature::BitcodeRecord { block: B, code })
                                     );
                                 }
-                                grow(m, &mut old_values)?;
+                                m.grow(&mut old_values, 1)?;
                                 old_values.push((node, pos, c));
                                 None
                             }
@@ -235,19 +235,18 @@ pub(crate) fn decode(
                 )
             }
             METADATA_NAME => {
-                let name = s.chars(m, B, code, 0)?;
-                pending_name = Some(cx.symbols.intern(&name, m)?);
+                pending_name = Some(s.symbol(cx.symbols, m, B, code, 0)?);
                 Ok(())
             }
             METADATA_NAMED_NODE => {
                 let name = pending_name.take().ok_or_else(|| s.malformed(B, code))?;
                 let ops = s.ops();
                 let mut nodes = Vec::new();
-                m.reserve(&mut nodes, ops.len())?;
+                m.reserve_exact(&mut nodes, ops.len())?;
                 for &op in ops {
                     nodes.push(md_id(s, code, op)?);
                 }
-                grow(m, cx.named)?;
+                m.grow(cx.named, 1)?;
                 cx.named.push(NamedMd {
                     name,
                     ops: nodes.into_boxed_slice(),
@@ -257,7 +256,7 @@ pub(crate) fn decode(
             METADATA_NODE | METADATA_DISTINCT_NODE => {
                 let ops = s.ops();
                 let mut refs = Vec::new();
-                m.reserve(&mut refs, ops.len())?;
+                m.reserve_exact(&mut refs, ops.len())?;
                 for &op in ops {
                     // Operand ids are `id + 1`; 0 is null.
                     refs.push(match op.checked_sub(1) {
@@ -286,7 +285,7 @@ pub(crate) fn decode(
                             .ahead
                             .as_deref_mut()
                             .ok_or_else(|| s.err(BitcodeError::BadValueRef))?;
-                        grow(m, ahead)?;
+                        m.grow(ahead, 1)?;
                         ahead.push((id, want));
                         push(s, cx, Md::Local, m)
                     }
@@ -341,7 +340,7 @@ pub(crate) fn decode(
     }
     for &id in &attached {
         m.tick(1)?;
-        if !matches!(cx.metadata.get(id), Some(Md::Node { .. })) {
+        if !matches!(cx.metadata.get(id), Some(Md::Node { .. } | Md::Debug)) {
             return Err(s.err(BitcodeError::BadMetadata));
         }
     }
@@ -399,16 +398,16 @@ fn kind(s: &Stream<'_>, block: u32, table: &mut KindTable, m: &mut Meter) -> Res
         return Err(s.malformed(block, code));
     }
     let id = s.op(block, code, 0)?;
-    let name = s.chars(m, block, code, 1)?;
+    let name = s.text(block, code, 1)?;
     m.charge(std::mem::size_of::<u64>().saturating_mul(2))?;
     if !table.seen.insert(id) {
         return Err(s.malformed(block, code));
     }
     // Stable LLVM attachment-kind names (ABI, not guest identifiers).
-    match name.as_slice() {
-        b"llvm.loop" => table.kinds.loop_hints = Some(id),
-        b"range" => table.kinds.range = Some(id),
-        _ => {}
+    if spells(name, b"llvm.loop") {
+        table.kinds.loop_hints = Some(id);
+    } else if spells(name, b"range") {
+        table.kinds.range = Some(id);
     }
     Ok(())
 }
@@ -447,13 +446,10 @@ fn strings(
         Limit::MetadataNodes,
         (u64::from(cx.base) + cx.metadata.len() as u64).saturating_add(count),
     )?;
-    let mut bits = Vbr6 {
-        bytes: lengths,
-        pos: 0,
-    };
+    let mut bits = Cursor::new(lengths);
     for _ in 0..count {
         m.tick(1)?;
-        let len = bits.next().ok_or_else(bad)?;
+        let len = bits.vbr(6).map_err(|_| bad())?;
         let len = usize::try_from(len).map_err(|_| bad())?;
         if len > chars.len() {
             return Err(bad());
@@ -464,47 +460,6 @@ fn strings(
         push(s, cx, Md::String(sym), m)?;
     }
     Ok(())
-}
-
-/// A VBR6 reader over a little-endian, LSB-first bit sequence.
-struct Vbr6<'b> {
-    bytes: &'b [u8],
-    pos: u64,
-}
-
-impl Vbr6<'_> {
-    fn bit(&mut self) -> Option<u64> {
-        let byte = self.bytes.get(usize::try_from(self.pos / 8).ok()?)?;
-        let b = (byte >> (self.pos % 8)) & 1;
-        self.pos += 1;
-        Some(u64::from(b))
-    }
-
-    fn chunk(&mut self) -> Option<u64> {
-        let mut v = 0;
-        for i in 0..6 {
-            v |= self.bit()? << i;
-        }
-        Some(v)
-    }
-
-    fn next(&mut self) -> Option<u64> {
-        let mut value = 0u64;
-        let mut shift = 0u32;
-        loop {
-            let chunk = self.chunk()?;
-            let payload = chunk & 0x1F;
-            let part = payload.checked_shl(shift)?;
-            if part >> shift != payload {
-                return None;
-            }
-            value |= part;
-            if chunk & 0x20 == 0 {
-                return Some(value);
-            }
-            shift += 5;
-        }
-    }
 }
 
 /// Decode a `METADATA_KIND` block that was just entered.

@@ -59,22 +59,24 @@
 //! declaration no flat table names is no import: a call to it is still `Linking`, not implemented.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::sync::Arc;
 
-use crate::abi::{AirAbi, SamplerState, StaticSampler, VisibleSymbol};
+use crate::abi::{AirAbi, GlobalBinding, SamplerState, StaticSampler, VisibleSymbol};
+use crate::bitcode::Decoded;
 use crate::budget::{vec_bytes, Meter};
 use crate::error::{DiagName, Limit, Location};
 use crate::error::{Error, Feature, LinkProblem, MissingInput, RequestError, Unsupported};
-use crate::ir::{Arena, Callee, Const, ConstId, ConstTable, DataLayout, FuncId, Function, Global};
-use crate::ir::{GlobalId, Idx, InstKind, Linkage, Module, ModuleParts, Section, Sym, Symbols};
+use crate::ir::{Arena, Call, Callee, Const, ConstId, DataLayout, FuncId, Function, Global};
+use crate::ir::{GlobalId, Idx, Linkage, Module, ModuleParts, Section, Sym};
 use crate::ir::{Type, TypeId, TypeTable, Visibility};
 
 use super::adapt;
 use super::fc;
 use super::fold::Folder;
-use super::renumber::{bodies, inst_refs, isomorphism, Bodies, Renumber, Syms};
-use super::rewrite::{filled, invariant, scoped};
+use super::renumber::{bodies, isomorphism, reached, Bodies, Renumber, Syms};
+use super::rewrite::{copied, filled, hold, invariant, retarget, scoped};
 use super::sccp::{self, FcState, Undefined};
-use super::static_init::{self, Unevaluable};
+use super::static_init;
 use super::ConstValue;
 
 /// One module the pipeline links functions from, as canonicalization takes it: the functions
@@ -85,7 +87,7 @@ pub struct LinkedModule {
     pub functions: Vec<LinkedName>,
     /// The decoded module, or why its bitcode does not decode: refused only at a surviving call
     /// to one of `functions` (a module nothing calls may be anything).
-    pub code: Result<LinkedCode, Error>,
+    pub code: Result<Arc<Decoded>, Error>,
 }
 
 /// One function the pipeline links: the name it links it under (its Metal function name, which a
@@ -105,9 +107,8 @@ pub struct LinkedName {
     /// a constant of its module without a value is then undefined rather than unresolved. A
     /// function with constant values is specialized whatever this says.
     pub specialized: bool,
-    /// The function-constant values it was specialized with, by index, or why they do not apply
-    /// to its module.
-    pub constants: Result<BTreeMap<u32, ConstValue>, Error>,
+    /// The function-constant values it was specialized with, by index.
+    pub constants: BTreeMap<u32, ConstValue>,
     /// The word of a table entry holding this function
     /// (the translator's `FunctionHandle`), when the pipeline can place it in
     /// a visible-function table (it is in `functions` or `binary_functions`).
@@ -140,15 +141,6 @@ pub(super) struct Unimported {
     pub ty: Option<(usize, TypeId)>,
 }
 
-/// A decoded linked module and its ABI.
-#[derive(Clone, Debug)]
-pub struct LinkedCode {
-    /// The decoded, verified module.
-    pub module: Module,
-    /// Its metadata ABI, cross-checked against `module`.
-    pub abi: AirAbi,
-}
-
 /// One dynamic library a pipeline stage links (`MTLDynamicLibrary`): its install name and its
 /// decoded module.
 #[derive(Clone, Debug)]
@@ -157,7 +149,7 @@ pub struct DynamicModule {
     pub install_name: Box<[u8]>,
     /// The decoded module, or why its bitcode does not decode: refused at a surviving use of an
     /// import whose search reaches it (whether it exports the symbol is unknown).
-    pub code: Result<LinkedCode, Error>,
+    pub code: Result<Arc<Decoded>, Error>,
 }
 
 /// The dynamic libraries a pipeline stage's imports resolve against.
@@ -296,19 +288,6 @@ pub(super) fn not_implemented(name: &[u8], key: &'static str) -> Error {
         .into()
 }
 
-/// The linked function `name`, whose module carries program-scope bindings: what they read is the
-/// calling stage's argument table, which the import does not reach.
-fn bound(name: &[u8]) -> Error {
-    Unsupported::not_implemented(Feature::ProgramScopeLinked)
-        .naming(diag(name))
-        .at(Location::metadata(
-            Some(diag(name)),
-            None,
-            Some("air.global_bindings"),
-        ))
-        .into()
-}
-
 /// The name of the global listing a module's dynamic-library imports: AIR linker ABI.
 const FLAT_TABLE: &[u8] = b"air.dyld_flat_table";
 
@@ -376,8 +355,16 @@ fn imports(parts: &ModuleParts, m: &mut Meter) -> Result<Vec<Item>, Error> {
 }
 
 /// What linking made of a module: its parts, the state of each stub, the constexpr samplers of
-/// the imported globals, and the candidates of its calls through visible-function tables.
-pub(super) type Linked = (ModuleParts, Stubs, LinkedSamplers, Vec<Candidate>);
+/// the imported globals, the candidates of its calls through visible-function tables, and the
+/// program-scope bindings of the imported globals, in the order of the imports: what one reads is
+/// the calling stage's argument table (MSL 4.1 §5.9), as the module's own do.
+pub(super) type Linked = (
+    ModuleParts,
+    Stubs,
+    LinkedSamplers,
+    Vec<Candidate>,
+    Vec<GlobalBinding>,
+);
 
 /// The constexpr samplers linking brought: one group per import that brought any, in the order of
 /// the imports, each in its module's order (`!air.sampler_states`), with where it came from; then
@@ -445,7 +432,7 @@ pub(super) fn link(
             unimported,
             unknown,
         };
-        return Ok((parts, stubs, samplers, Vec::new()));
+        return Ok((parts, stubs, samplers, Vec::new(), Vec::new()));
     }
     scoped(m, |m, held| {
         link_in(
@@ -459,81 +446,51 @@ pub(super) fn link(
     })
 }
 
-/// The destination tables an import moves through.
-struct Tables {
-    symbols: Symbols,
-    types: TypeTable,
-    consts: ConstTable,
-    /// The destination's identified structs by body, built at the first import.
-    bodies: Option<Bodies>,
-}
-
 fn link_in(
-    parts: ModuleParts,
-    mut queue: VecDeque<(FuncId, VisibleSymbol)>,
+    mut parts: ModuleParts,
+    queue: VecDeque<(FuncId, VisibleSymbol)>,
     (linked, dynamic): (&[LinkedModule], &DynamicLinks),
     (mut candidates_left, client): (bool, Vec<Item>),
     m: &mut Meter,
     held: &mut usize,
 ) -> Result<Linked, Error> {
-    let ModuleParts {
-        symbols,
-        types,
-        consts,
-        mut globals,
-        mut funcs,
-        metadata,
-        named_md,
-        triple,
-        source_filename,
-        data_layout,
-    } = parts;
-    let mut tables = Tables {
-        symbols,
-        types,
-        consts,
+    let mut brought = Brought {
+        samplers: Vec::new(),
+        bindings: Vec::new(),
+        queue,
+        libs: Libraries::new(dynamic, m, held)?,
+        stubs: Stubs {
+            unloaded: dynamic.unloaded.clone(),
+            ..Stubs::default()
+        },
         bodies: None,
     };
-    let mut stubs = Stubs {
-        unloaded: dynamic.unloaded.clone(),
-        ..Stubs::default()
-    };
-    let mut libs = Libraries::new(dynamic, m, held)?;
     for item in client {
         let sym = match item {
-            Item::Func(f) => funcs.get(f).map(|f| f.name),
-            Item::Global(g) => globals.get(g).map(|g| g.name),
+            Item::Func(f) => parts.funcs.get(f).map(|f| f.name),
+            Item::Global(g) => parts.globals.get(g).map(|g| g.name),
         };
         let name = sym
-            .and_then(|s| tables.symbols.get(s))
+            .and_then(|s| parts.symbols.get(s))
             .ok_or_else(|| invariant("an import without its name"))?;
-        libs.declare(item, name, &mut stubs, m, held)?;
+        let Brought { libs, stubs, .. } = &mut brought;
+        libs.declare(item, name, stubs, m, held)?;
     }
-    // The constexpr samplers of the imported globals, in the module's ids, one group per import.
-    let mut samplers = Vec::new();
     // Per linked function (module, function): its imported definition, or why it cannot be
     // imported.
     let mut imported: BTreeMap<(usize, usize), Result<FuncId, Error>> = BTreeMap::new();
     let mut candidates = Vec::new();
     loop {
-        let Some((stub, symbol)) = queue.pop_front() else {
+        let Some((stub, symbol)) = brought.queue.pop_front() else {
             // The stubs are resolved: import the table candidates (once, after the stubs, so a
             // function a stub also names is imported at the stub's type), then resolve the stubs
             // they bring. Then search the dynamic libraries for each import, which can bring
             // stubs and imports in turn.
             if !candidates_left {
-                let Some(item) = libs.queue.pop_front() else {
+                let Some(item) = brought.libs.queue.pop_front() else {
                     break;
                 };
-                let brought = Brought {
-                    layout: &data_layout,
-                    samplers: &mut samplers,
-                    queue: &mut queue,
-                    libs: &mut libs,
-                    stubs: &mut stubs,
-                    table: false,
-                };
-                tables = resolve(item, tables, (&mut globals, &mut funcs), brought, m, held)?;
+                resolve(item, &mut parts, &mut brought, m, held)?;
                 continue;
             }
             candidates_left = false;
@@ -546,23 +503,8 @@ fn link_in(
                     let def = match imported.get(&(i, j)).cloned() {
                         Some(done) => done,
                         None => {
-                            let brought = Brought {
-                                layout: &data_layout,
-                                samplers: &mut samplers,
-                                queue: &mut queue,
-                                libs: &mut libs,
-                                stubs: &mut stubs,
-                                table: true,
-                            };
-                            let (done, t) = import_linked(
-                                (l, f, None),
-                                tables,
-                                (&mut globals, &mut funcs),
-                                brought,
-                                m,
-                                held,
-                            )?;
-                            tables = t;
+                            let from = (l, f, None, SamplerOrigin::Table);
+                            let done = import_linked(from, &mut parts, &mut brought, m, held)?;
                             m.charge(
                                 std::mem::size_of::<((usize, usize), Result<FuncId, Error>)>(),
                             )?;
@@ -588,7 +530,7 @@ fn link_in(
             continue;
         };
         m.tick(1)?;
-        if stubs.of.contains_key(&stub) {
+        if brought.stubs.of.contains_key(&stub) {
             continue;
         }
         let mut named = linked.iter().enumerate().flat_map(|(i, l)| {
@@ -605,27 +547,17 @@ fn link_in(
                 let def = match imported.get(&at).cloned() {
                     Some(done) => done,
                     None => {
-                        let want = funcs
+                        let want = parts
+                            .funcs
                             .get(stub)
                             .map(|f| f.ty)
                             .ok_or_else(|| invariant("a stub out of range"))?;
-                        let brought = Brought {
-                            layout: &data_layout,
-                            samplers: &mut samplers,
-                            queue: &mut queue,
-                            libs: &mut libs,
-                            stubs: &mut stubs,
-                            table: f.handle.is_some(),
+                        let origin = match f.handle {
+                            Some(_) => SamplerOrigin::Table,
+                            None => SamplerOrigin::Private,
                         };
-                        let (done, t) = import_linked(
-                            (l, f, Some(want)),
-                            tables,
-                            (&mut globals, &mut funcs),
-                            brought,
-                            m,
-                            held,
-                        )?;
-                        tables = t;
+                        let from = (l, f, Some(want), origin);
+                        let done = import_linked(from, &mut parts, &mut brought, m, held)?;
                         m.charge(std::mem::size_of::<((usize, usize), Result<FuncId, Error>)>())?;
                         imported.insert(at, done.clone());
                         done
@@ -635,7 +567,8 @@ fn link_in(
                     Err(refusal) => Stub::Refused(refusal),
                     Ok(def) => {
                         let decl = |f: FuncId| {
-                            funcs
+                            parts
+                                .funcs
                                 .get(f)
                                 .map(|f| (f.name, f.ty))
                                 .ok_or_else(|| invariant("a linked function out of range"))
@@ -648,11 +581,11 @@ fn link_in(
                             // A difference no adapter passes (a pointer for a value, another
                             // address space, an aggregate of another type, two identified
                             // structs of one body) is not implemented.
-                            let interned = (&mut tables.types, &mut tables.consts);
+                            let interned = (&mut parts.types, &mut parts.consts);
                             match adapt::adapter((name, want), (def, got), interned, m)? {
                                 Some(adapter) => Stub::Resolved {
                                     def,
-                                    call: funcs.push(adapter, m)?,
+                                    call: parts.funcs.push(adapter, m)?,
                                 },
                                 None => Stub::Refused(not_implemented(&symbol.0, "type")),
                             }
@@ -662,35 +595,24 @@ fn link_in(
             }
         };
         m.charge(std::mem::size_of::<(FuncId, Stub)>())?;
-        stubs.of.insert(stub, state);
+        brought.stubs.of.insert(stub, state);
     }
-    redirect(&mut funcs, &stubs, m)?;
+    let Brought {
+        samplers,
+        bindings,
+        stubs,
+        ..
+    } = brought;
+    redirect(&mut parts, &stubs, m)?;
     let (unimported, unknown) = unimported_samplers(
         linked,
         |at| imported.contains_key(&at),
-        &data_layout,
+        &parts.data_layout,
         m,
         held,
     )?;
-    let Tables {
-        symbols,
-        types,
-        consts,
-        ..
-    } = tables;
     Ok((
-        ModuleParts {
-            symbols,
-            types,
-            consts,
-            globals,
-            funcs,
-            metadata,
-            named_md,
-            triple,
-            source_filename,
-            data_layout,
-        },
+        parts,
         stubs,
         LinkedSamplers {
             groups: samplers,
@@ -698,6 +620,7 @@ fn link_in(
             unknown,
         },
         candidates,
+        bindings,
     ))
 }
 
@@ -748,8 +671,7 @@ fn unimported_samplers(
             for s in &code.abi.static_samplers {
                 m.tick(1)?;
                 if plan.keep_g.get(s.global.index()).copied().unwrap_or(false) {
-                    m.charge(std::mem::size_of::<SamplerState>())?;
-                    *held += std::mem::size_of::<SamplerState>();
+                    hold(m, held, std::mem::size_of::<SamplerState>())?;
                     states.push(s.state);
                 }
             }
@@ -775,56 +697,48 @@ fn source_type(l: &LinkedModule, name: &[u8], m: &mut Meter) -> Result<Option<Ty
     Ok(None)
 }
 
-/// Where an import records what it brings besides the definition.
-struct Brought<'s, 'a> {
-    /// The destination's data layout, which a linked module must share.
-    layout: &'s DataLayout,
-    /// The constexpr samplers of the imported globals, one group per import that brought any
-    /// (and what brought it).
-    samplers: &'s mut Vec<(Vec<StaticSampler>, SamplerOrigin)>,
+/// What the imports bring besides the definitions.
+struct Brought<'a> {
+    /// The constexpr samplers of the imported globals, in the module's ids, one group per import
+    /// that brought any (and what brought it).
+    samplers: Vec<(Vec<StaticSampler>, SamplerOrigin)>,
+    /// The program-scope bindings of the imported globals, in the module's ids.
+    bindings: Vec<GlobalBinding>,
     /// The stubs still to resolve.
-    queue: &'s mut VecDeque<(FuncId, VisibleSymbol)>,
+    queue: VecDeque<(FuncId, VisibleSymbol)>,
     /// The dynamic libraries' search, and the imports still to search for.
-    libs: &'s mut Libraries<'a>,
+    libs: Libraries<'a>,
     /// The stubs' and the imports' states.
-    stubs: &'s mut Stubs,
-    /// The import is of a linked function the pipeline can place in a table.
-    table: bool,
+    stubs: Stubs,
+    /// The destination's identified structs by body, built at the first import.
+    bodies: Option<Bodies>,
 }
 
 /// Import the linked function `f` of `l` (at the type `want` a stub references it with, if any)
-/// with what it reaches, queueing its own stubs and imports: its definition, or why it cannot be
-/// imported.
+/// into `into` with what it reaches, queueing its own stubs and imports: its definition, or why it
+/// cannot be imported. Its samplers are of `origin`.
 fn import_linked(
-    (l, f, want): (&LinkedModule, &LinkedName, Option<TypeId>),
-    tables: Tables,
-    dest: (&mut Arena<GlobalId, Global>, &mut Arena<FuncId, Function>),
-    brought: Brought<'_, '_>,
+    (l, f, want, origin): (&LinkedModule, &LinkedName, Option<TypeId>, SamplerOrigin),
+    into: &mut ModuleParts,
+    brought: &mut Brought<'_>,
     m: &mut Meter,
     held: &mut usize,
-) -> Result<(Result<FuncId, Error>, Tables), Error> {
+) -> Result<Result<FuncId, Error>, Error> {
     let code = match &l.code {
-        Err(e) => return Ok((Err(e.clone()), tables)),
+        Err(e) => return Ok(Err(e.clone())),
         Ok(code) => code,
     };
     let src_imports = imports(code.module.parts(), m)?;
     *held += src_imports.len() * std::mem::size_of::<Item>();
-    let (source, plan) = match plan(code, f, &src_imports, brought.layout, m, held)? {
-        Err(refusal) => return Ok((Err(refusal), tables)),
+    let (source, plan) = match plan(code, f, &src_imports, &into.data_layout, m, held)? {
+        Err(refusal) => return Ok(Err(refusal)),
         Ok(planned) => planned,
     };
-    let brought = bring(
-        (source.code(), &plan, want, None, &src_imports),
-        tables,
-        dest,
-        brought,
-        m,
-        held,
-    );
+    let from = (source.code(), &plan, want, &*src_imports);
+    let root = bring(from, (None, origin), into, brought, m, held);
     source.release(m);
-    let (root, t) = brought?;
-    match root {
-        Item::Func(def) => Ok((Ok(def), t)),
+    match root? {
+        Item::Func(def) => Ok(Ok(def)),
         Item::Global(_) => Err(invariant("a linked function imported as a variable")),
     }
 }
@@ -840,12 +754,12 @@ struct Plan {
 /// The code an import of a linked function reads: its module as decoded, or a copy of it
 /// specialized with the function's values ([`specialize`]), with the ledger bytes the copy holds.
 enum Source<'c> {
-    Module(&'c LinkedCode),
-    Specialized(Box<LinkedCode>, usize),
+    Module(&'c Decoded),
+    Specialized(Box<Decoded>, usize),
 }
 
 impl Source<'_> {
-    fn code(&self) -> &LinkedCode {
+    fn code(&self) -> &Decoded {
         match self {
             Source::Module(code) => code,
             Source::Specialized(code, _) => code,
@@ -881,7 +795,7 @@ fn refusal<T>(e: Error) -> Result<Result<T, Error>, Error> {
 /// initializer is specialized for `f` first ([`specialize`]). The destination ids are assigned by
 /// [`import`].
 fn plan<'c>(
-    l: &'c LinkedCode,
+    l: &'c Decoded,
     f: &LinkedName,
     imports: &[Item],
     layout: &DataLayout,
@@ -892,13 +806,6 @@ fn plan<'c>(
     if super::unread_signature(&l.abi) {
         return Ok(Err(not_implemented(name, "air.signature")));
     }
-    if !l.abi.global_bindings.is_empty() {
-        return Ok(Err(bound(name)));
-    }
-    let constants = match &f.constants {
-        Ok(c) => c,
-        Err(e) => return Ok(Err(e.clone())),
-    };
     if l.module.data_layout() != layout {
         return Ok(Err(link_problem(name, LinkProblem::DataLayout)));
     }
@@ -915,20 +822,21 @@ fn plan<'c>(
         return Ok(Err(link_problem(name, LinkProblem::NotVisible)));
     }
     if l.abi.function_constants.is_empty() && !static_initializer(l) {
-        if let Some(&index) = constants.keys().next() {
+        if let Some(&index) = f.constants.keys().next() {
             // The module declares no constant, so no index is declared.
             return Ok(Err(Error::InvalidRequest(
                 RequestError::FunctionConstantIndex { index },
             )));
         }
-        let plan = reach(l.module.parts(), Item::Func(func), imports, m, held)?;
+        let plan = reach(l.module.parts(), Item::Func(func), imports, m, held)?
+            .and_then(|plan| known(&l.abi, name, plan));
         return Ok(plan.map(|plan| (Source::Module(l), plan)));
     }
-    specialize((l, f, constants, func), imports, m, held)
+    specialize((l, f, func), imports, m, held)
 }
 
 /// Whether `l` defines a static initializer.
-fn static_initializer(l: &LinkedCode) -> bool {
+fn static_initializer(l: &Decoded) -> bool {
     l.module
         .parts()
         .funcs
@@ -937,7 +845,7 @@ fn static_initializer(l: &LinkedCode) -> bool {
 }
 
 /// The import of `f`, the visible function `func` of `l`, from a copy of `l` specialized as Metal
-/// specializes an `MTLFunction` before it links it: `constants` bound to the module's function
+/// specializes an `MTLFunction` before it links it: its constants bound to the module's function
 /// constants and its static initializer run over them, which is where the compiler copies each
 /// constant into the global its functions read. Measured on an Apple M3 Max under macOS 27.0.1
 /// (`linked_function_specialized_name.m`), a visible function reading `[[function_constant(0)]]`
@@ -958,12 +866,12 @@ fn static_initializer(l: &LinkedCode) -> bool {
 /// ([`LinkProblem::UnresolvedConstant`], the lowest index). The copy's ids are the module's, so
 /// the plan's marks name the module's globals and functions too.
 fn specialize<'c>(
-    (l, f, constants, func): (&LinkedCode, &LinkedName, &BTreeMap<u32, ConstValue>, FuncId),
+    (l, f, func): (&Decoded, &LinkedName, FuncId),
     imports: &[Item],
     m: &mut Meter,
     held: &mut usize,
 ) -> Result<Result<(Source<'c>, Plan), Error>, Error> {
-    let (pending, mut fcs) = match fc::check(&l.module, &l.abi, constants, m) {
+    let (pending, mut fcs) = match fc::check(&l.module, &l.abi, &f.constants, m) {
         Ok(checked) => checked,
         Err(e) => return refusal(e),
     };
@@ -995,7 +903,7 @@ fn specialize<'c>(
 /// added to `charged`.
 fn specialized_copy(
     (l, f, pending, fcs): (
-        &LinkedCode,
+        &Decoded,
         &LinkedName,
         &[fc::Pending<'_>],
         &mut HashMap<GlobalId, FcState>,
@@ -1005,7 +913,7 @@ fn specialized_copy(
     charged: &mut usize,
     m: &mut Meter,
     held: &mut usize,
-) -> Result<Result<(LinkedCode, Plan), Error>, Error> {
+) -> Result<Result<(Decoded, Plan), Error>, Error> {
     let mut parts = l.module.parts().clone();
     if let Err(e) = fc::bind(
         &parts.types,
@@ -1016,21 +924,11 @@ fn specialized_copy(
     ) {
         return refusal(e);
     }
-    let evaluated = match static_init::evaluate(&mut parts, fcs, Unevaluable::Refuse, m) {
+    let mut evaluated = match static_init::evaluate(&mut parts, fcs, m) {
         Ok(evaluated) => evaluated,
         Err(e) => return refusal(e),
     };
-    for (g, index) in evaluated.derived {
-        m.charge(std::mem::size_of::<(GlobalId, FcState)>() * 2)?;
-        fcs.insert(
-            g,
-            FcState {
-                index,
-                supplied: false,
-                decl: false,
-            },
-        );
-    }
+    evaluated.derive(fcs, m)?;
     let root = Item::Func(func);
     let plan = match reach(&parts, root, imports, m, held)? {
         Ok(plan) => plan,
@@ -1046,32 +944,28 @@ fn specialized_copy(
             let id = FuncId::from_index(k).ok_or_else(|| invariant("ids"))?;
             let ModuleParts {
                 types,
+                data_layout,
                 consts,
                 globals,
                 funcs,
                 ..
             } = &mut parts;
-            let Some(body) = funcs.get(id).and_then(|f| f.body.as_ref()) else {
+            let Some(body) = funcs.get_mut(id).and_then(|f| f.body.as_mut()) else {
                 continue;
             };
             let mut cx = sccp::Context {
-                folder: Folder {
-                    types,
-                    consts,
-                    held: 0,
-                },
+                folder: Folder::new((types, data_layout), consts),
                 globals,
                 fcs,
                 name: diag(&f.name),
             };
-            let solved = match sccp::run(body, &mut cx, m) {
-                Ok(solved) => solved,
-                Err(e) => return refusal(e),
-            };
-            *charged += solved.body.footprint();
-            if let Some(func) = funcs.get_mut(id) {
-                func.body = Some(solved.body);
+            // The library's own body is shared with its decode: this one is a copy.
+            let body = Arc::make_mut(body);
+            m.charge(body.footprint())?;
+            if let Err(e) = sccp::run(body, &mut cx, m) {
+                return refusal(e);
             }
+            *charged += body.footprint();
         }
         match reach(&parts, root, imports, m, held)? {
             Ok(plan) => plan,
@@ -1098,12 +992,19 @@ fn specialized_copy(
         }
         plan
     };
+    let kept = |g: GlobalId| plan.keep_g.get(g.index()).copied().unwrap_or(false);
+    if let Err(e) = evaluated.known(kept) {
+        return refusal(e);
+    }
+    let plan = match known(&l.abi, &f.name, plan) {
+        Ok(plan) => plan,
+        Err(refused) => return Ok(Err(refused)),
+    };
     let module = match Module::new(parts, m) {
         Ok(module) => module,
         Err(e) => return refusal(e),
     };
-    let abi = l.abi.clone();
-    Ok(Ok((LinkedCode { module, abi }, plan)))
+    Ok(Ok((Decoded::of(module, l.abi.clone()), plan)))
 }
 
 /// The ledger bytes a copy of `parts` holds: its function bodies
@@ -1139,8 +1040,8 @@ fn copy_bytes(parts: &ModuleParts) -> usize {
 
 /// Mark what `root` of the module `parts` reaches: the functions it calls or takes the address of,
 /// transitively, and the constants and globals their bodies and initializers name. A global the
-/// module only declares and does not import (`imports`) is refused (`Ok(Err)`): it is defined
-/// nowhere linking reads.
+/// module only declares and does not import (`imports`) is refused (`Ok(Err)`), the first of them in
+/// the module's order: it is defined nowhere linking reads.
 fn reach(
     parts: &ModuleParts,
     root: Item,
@@ -1148,105 +1049,34 @@ fn reach(
     m: &mut Meter,
     held: &mut usize,
 ) -> Result<Result<Plan, Error>, Error> {
-    let mut keep_f = filled(m, held, parts.funcs.len(), false)?;
-    let mut keep_g = filled(m, held, parts.globals.len(), false)?;
-    let mut keep_c = filled(m, held, parts.consts.len(), false)?;
-    let mut fstack = Vec::new();
-    let mut cstack: Vec<ConstId> = Vec::new();
-    match root {
-        Item::Func(f) => {
-            let k = keep_f
-                .get_mut(f.index())
-                .ok_or_else(|| invariant("the root out of range"))?;
-            *k = true;
-            fstack.push(f);
-        }
-        Item::Global(g) => {
-            let k = keep_g
-                .get_mut(g.index())
-                .ok_or_else(|| invariant("the root out of range"))?;
-            *k = true;
-            cstack.extend(parts.globals.get(g).and_then(|g| g.init));
-        }
-    }
-    loop {
-        while let Some(c) = cstack.pop() {
-            m.tick(1)?;
-            let slot = keep_c
-                .get_mut(c.index())
-                .ok_or_else(|| invariant("constant out of range"))?;
-            if *slot {
-                continue;
-            }
-            *slot = true;
-            let k = parts
-                .consts
-                .get(c)
-                .ok_or_else(|| invariant("constant out of range"))?;
-            let bytes = std::mem::size_of_val(k.value.children());
-            m.charge(bytes)?;
-            *held += bytes;
-            cstack.extend_from_slice(k.value.children());
-            match k.value {
-                Const::GlobalAddr(g) => {
-                    let kg = keep_g
-                        .get_mut(g.index())
-                        .ok_or_else(|| invariant("global out of range"))?;
-                    if !*kg {
-                        *kg = true;
-                        match parts.globals.get(g).map(|g| (g.init, g.name)) {
-                            Some((Some(init), _)) => cstack.push(init),
-                            // A dynamic-library import: the search resolves it.
-                            Some((None, _)) if imports.binary_search(&Item::Global(g)).is_ok() => {}
-                            // Any other global the module only declares is defined nowhere
-                            // linking reads.
-                            Some((None, gname)) => {
-                                let gname = parts.symbols.get(gname).unwrap_or(b"?");
-                                return Ok(Err(not_implemented(gname, "global")));
-                            }
-                            None => return Err(invariant("global out of range")),
-                        }
-                    }
-                }
-                Const::FuncAddr(g) => {
-                    if let Some(k) = keep_f.get_mut(g.index()) {
-                        if !*k {
-                            *k = true;
-                            fstack.push(g);
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        let Some(f) = fstack.pop() else {
-            break;
-        };
-        m.tick(1)?;
-        let body = parts.funcs.get(f).and_then(|f| f.body.as_ref());
-        for inst in body.into_iter().flat_map(|b| b.insts.values()) {
-            m.tick(1)?;
-            inst_refs(
-                &inst.kind,
-                inst.ty,
-                |c| cstack.push(c),
-                |g| {
-                    if let Some(k) = keep_f.get_mut(g.index()) {
-                        if !*k {
-                            *k = true;
-                            fstack.push(g);
-                        }
-                    }
-                },
-                |_| {},
-            );
+    let module = (&parts.funcs, &parts.globals, &parts.consts);
+    let (funcs, globals) = reached(module, root, true, m, held)?;
+    // In the module's order, so of two that are refused the first it declares is named.
+    for ((g, global), _) in (parts.globals.iter().zip(&globals.keep)).filter(|(_, kept)| **kept) {
+        // A dynamic-library import is the search's to resolve. Any other global the module only
+        // declares is defined nowhere linking reads.
+        let declared = global.init.is_none() && root != Item::Global(g);
+        if declared && imports.binary_search(&Item::Global(g)).is_err() {
+            let name = parts.symbols.get(global.name).unwrap_or(b"?");
+            return Ok(Err(not_implemented(name, "global")));
         }
     }
     Ok(Ok(Plan {
         root,
-        keep_g,
-        keep_f,
+        keep_g: globals.keep,
+        keep_f: funcs.keep,
     }))
+}
+
+/// `plan`, the import of the linked item `name` from a module `abi` describes, or its refusal
+/// where it reaches a constant that takes its value from outside that module.
+fn known(abi: &AirAbi, name: &[u8], plan: Plan) -> Result<Plan, Error> {
+    let kept = |g: GlobalId| plan.keep_g.get(g.index()).copied().unwrap_or(false);
+    let Some(refused) = super::external(abi, kept) else {
+        return Ok(plan);
+    };
+    let at = Location::metadata(Some(diag(name)), None, Some(super::EXTERNAL));
+    Err(refused.at(at).into())
 }
 
 /// Where an import puts one item it keeps.
@@ -1275,7 +1105,7 @@ struct Places {
 /// destination global (it replaces the symbol's declaration), so the library's own references and
 /// every import of the symbol are one object.
 fn places(
-    (code, plan, library, imports): (&LinkedCode, &Plan, Option<usize>, &[Item]),
+    (code, plan, library, imports): (&Decoded, &Plan, Option<usize>, &[Item]),
     (globals, types): (&Arena<GlobalId, Global>, &TypeTable),
     libs: &mut Libraries<'_>,
     layout: &DataLayout,
@@ -1361,8 +1191,11 @@ fn places(
         }
         match libs.vars.get(name) {
             None => {
-                m.charge(std::mem::size_of::<(GlobalId, Box<[u8]>)>() + name.len())?;
-                *held += std::mem::size_of::<(GlobalId, Box<[u8]>)>() + name.len();
+                hold(
+                    m,
+                    held,
+                    std::mem::size_of::<(GlobalId, Box<[u8]>)>() + name.len(),
+                )?;
                 found.push((g, name.into()));
             }
             Some(&v) => match globals.get(v) {
@@ -1391,36 +1224,31 @@ fn places(
     })
 }
 
-/// Import `plan` of `code` (from the dynamic library `library`, when it is one, whose imports are
-/// `imports`), its root at the type `want` a reference has: the root's copy. The imports it
-/// brings are recorded and searched for in turn, and a linked function's stubs are queued.
+/// Import `plan` of `code` (from the dynamic library `library`, when it is one), whose imports are
+/// `imports`, into `into`, its root at the type `want` a reference has: the root's copy. The
+/// imports it brings are recorded and searched for in turn, and a linked function's stubs are
+/// queued. Its samplers are of `origin`.
 fn bring(
-    (code, plan, want, library, imports): (
-        &LinkedCode,
-        &Plan,
-        Option<TypeId>,
-        Option<usize>,
-        &[Item],
-    ),
-    tables: Tables,
-    (globals, funcs): (&mut Arena<GlobalId, Global>, &mut Arena<FuncId, Function>),
-    brought: Brought<'_, '_>,
+    (code, plan, want, imports): (&Decoded, &Plan, Option<TypeId>, &[Item]),
+    (library, origin): (Option<usize>, SamplerOrigin),
+    into: &mut ModuleParts,
+    brought: &mut Brought<'_>,
     m: &mut Meter,
     held: &mut usize,
-) -> Result<(Item, Tables), Error> {
+) -> Result<Item, Error> {
     let Brought {
-        layout,
         samplers,
+        bindings,
         queue,
         libs,
         stubs,
-        table,
+        bodies,
     } = brought;
     let places = places(
         (code, plan, library, imports),
-        (globals, &tables.types),
+        (&into.globals, &into.types),
         libs,
-        layout,
+        &into.data_layout,
         m,
         held,
     )?;
@@ -1437,7 +1265,7 @@ fn bring(
             Item::Global(g) => parts.globals.get(g).map(|g| g.value_ty),
         };
         let root = root.ok_or_else(|| invariant("the root out of range"))?;
-        match (parts.types.get(root), tables.types.get(want)) {
+        match (parts.types.get(root), into.types.get(want)) {
             (
                 Some(Type::Function { ret, params, .. }),
                 Some(Type::Function {
@@ -1447,8 +1275,7 @@ fn bring(
                 }),
             ) => {
                 let n = 1 + params.len().min(want_params.len());
-                m.charge(n * std::mem::size_of::<(TypeId, TypeId)>())?;
-                *held += n * std::mem::size_of::<(TypeId, TypeId)>();
+                hold(m, held, n * std::mem::size_of::<(TypeId, TypeId)>())?;
                 pairs.push((*ret, *want_ret));
                 pairs.extend(params.iter().copied().zip(want_params.iter().copied()));
             }
@@ -1459,30 +1286,18 @@ fn bring(
         if let Place::Into(d) = place {
             let g = GlobalId::from_index(k).ok_or_else(|| invariant("ids"))?;
             let src = parts.globals.get(g).map(|g| g.value_ty);
-            let dst = globals.get(*d).map(|g| g.value_ty);
+            let dst = into.globals.get(*d).map(|g| g.value_ty);
             let (Some(src), Some(dst)) = (src, dst) else {
                 return Err(invariant("a placed variable out of range"));
             };
-            m.charge(std::mem::size_of::<(TypeId, TypeId)>())?;
-            *held += std::mem::size_of::<(TypeId, TypeId)>();
+            hold(m, held, std::mem::size_of::<(TypeId, TypeId)>())?;
             pairs.push((src, dst));
         }
     }
-    let (t, gmap, fmap, imported_samplers) = import(
-        (code, plan, &pairs),
-        &places,
-        tables,
-        (globals, funcs),
-        m,
-        held,
-    )?;
-    if !imported_samplers.is_empty() {
-        let origin = match (library, table) {
-            (Some(_), _) => SamplerOrigin::Library,
-            (None, true) => SamplerOrigin::Table,
-            (None, false) => SamplerOrigin::Private,
-        };
-        samplers.push((imported_samplers, origin));
+    let from = (code, plan, &*pairs);
+    let (gmap, fmap, imported) = import(from, &places, into, bindings, bodies, m, held)?;
+    if !imported.is_empty() {
+        samplers.push((imported, origin));
     }
     let is_new = |place: Option<&Place<GlobalId>>| !matches!(place, Some(Place::Existing(_)));
     if let Some(i) = library {
@@ -1493,8 +1308,7 @@ fn bring(
                 continue;
             };
             let g = GlobalId::from_index(k).ok_or_else(|| invariant("ids"))?;
-            m.charge(copied)?;
-            *held += copied;
+            hold(m, held, copied)?;
             libs.copies.insert((i, Item::Global(g)), Item::Global(*d));
         }
         for (k, d) in fmap.iter().enumerate() {
@@ -1503,15 +1317,13 @@ fn bring(
                 continue;
             };
             let f = FuncId::from_index(k).ok_or_else(|| invariant("ids"))?;
-            m.charge(copied)?;
-            *held += copied;
+            hold(m, held, copied)?;
             libs.copies.insert((i, Item::Func(f)), Item::Func(*d));
         }
     }
     for (g, name) in places.found {
         if let Some(Some(d)) = gmap.get(g.index()) {
-            m.charge(std::mem::size_of::<(Box<[u8]>, GlobalId)>() * 2)?;
-            *held += std::mem::size_of::<(Box<[u8]>, GlobalId)>() * 2;
+            hold(m, held, std::mem::size_of::<(Box<[u8]>, GlobalId)>() * 2)?;
             libs.vars.insert(name, *d);
         }
     }
@@ -1557,10 +1369,7 @@ fn bring(
         Item::Func(f) => fmap.get(f.index()).copied().flatten().map(Item::Func),
         Item::Global(g) => gmap.get(g.index()).copied().flatten().map(Item::Global),
     };
-    Ok((
-        root.ok_or_else(|| invariant("the root was not imported"))?,
-        t,
-    ))
+    root.ok_or_else(|| invariant("the root was not imported"))
 }
 
 /// Dense ids from `base` for the kept entries of `keep` that `places` appends, in order; the
@@ -1592,45 +1401,55 @@ type Maps = (Vec<Option<GlobalId>>, Vec<Option<FuncId>>);
 /// Import what `plan` marks of `l` into the destination, each item where `places` puts it: the
 /// appended globals and functions in their linked-module order. `pairs` maps source types to the
 /// destination types they take (a reference's, a declaration's) before anything is renumbered.
-/// Returns the tables, the destination id of each global and function of `l` that the import
-/// kept, and the constexpr samplers of the globals it brought.
+/// `known` is the destination's identified structs by body, built at the first import. Returns the
+/// destination id of each global and function of `l` that the import kept, and the constexpr
+/// samplers of the globals it brought; the program-scope bindings of those globals go to
+/// `bindings`.
 fn import(
-    (l, plan, pairs): (&LinkedCode, &Plan, &[(TypeId, TypeId)]),
+    (l, plan, pairs): (&Decoded, &Plan, &[(TypeId, TypeId)]),
     places: &Places,
-    tables: Tables,
-    (globals, funcs): (&mut Arena<GlobalId, Global>, &mut Arena<FuncId, Function>),
+    into: &mut ModuleParts,
+    bindings: &mut Vec<GlobalBinding>,
+    known: &mut Option<Bodies>,
     m: &mut Meter,
     held: &mut usize,
 ) -> Result<
     (
-        Tables,
         Vec<Option<GlobalId>>,
         Vec<Option<FuncId>>,
         Vec<StaticSampler>,
     ),
     Error,
 > {
-    let bytes = plan.keep_g.len() * std::mem::size_of::<Option<GlobalId>>()
-        + plan.keep_f.len() * std::mem::size_of::<Option<FuncId>>();
-    m.charge(bytes)?;
-    *held += bytes;
+    let ModuleParts {
+        symbols,
+        types,
+        consts,
+        globals,
+        funcs,
+        ..
+    } = into;
+    hold(
+        m,
+        held,
+        plan.keep_g.len() * std::mem::size_of::<Option<GlobalId>>()
+            + plan.keep_f.len() * std::mem::size_of::<Option<FuncId>>(),
+    )?;
     let (gmap, fmap): Maps = (
         number(&plan.keep_g, &places.globals, globals.len())?,
         number(&plan.keep_f, &places.funcs, funcs.len())?,
     );
     // The module's facts about the globals it brings: its constexpr samplers, which the memory
-    // analysis recognizes by global. Its other per-global facts are refused by `plan` (function
+    // analysis recognizes by global, and its program-scope bindings. Its other per-global facts are refused by `plan` (function
     // constants) or name no global a function reaches (entry predicates).
+    let brought = |g: GlobalId| match places.globals.get(g.index()) {
+        Some(Place::Existing(_)) => None,
+        _ => gmap.get(g.index()).copied().flatten(),
+    };
     let mut samplers = Vec::new();
     for s in &l.abi.static_samplers {
         m.tick(1)?;
-        if matches!(
-            places.globals.get(s.global.index()),
-            Some(Place::Existing(_))
-        ) {
-            continue;
-        }
-        if let Some(global) = gmap.get(s.global.index()).copied().flatten() {
+        if let Some(global) = brought(s.global) {
             m.charge(std::mem::size_of::<StaticSampler>())?;
             samplers.push(StaticSampler {
                 global,
@@ -1638,16 +1457,20 @@ fn import(
             });
         }
     }
+    for b in &l.abi.global_bindings {
+        m.tick(1)?;
+        if let Some(global) = brought(b.global) {
+            m.charge(std::mem::size_of::<GlobalBinding>())?;
+            bindings.push(GlobalBinding {
+                global,
+                ..b.clone()
+            });
+        }
+    }
     let parts = l.module.parts();
-    let Tables {
-        symbols,
-        types,
-        consts,
-        bodies: known,
-    } = tables;
     let known = match known {
         Some(known) => known,
-        None => bodies(&types, m, held)?,
+        None => known.insert(bodies(types, m, held)?),
     };
     let syms = Syms::import(&parts.symbols, symbols, m, held)?;
     let mut r = Renumber::new(
@@ -1695,6 +1518,11 @@ fn import(
             Some(Place::Existing(_)) => {}
             Some(Place::Into(_)) => return Err(invariant("a function placed into another")),
             _ => {
+                let body = func.body.as_deref().map(|b| copied(b, m)).transpose()?;
+                let func = Function {
+                    body: body.map(Arc::new),
+                    ..func.clone()
+                };
                 let out = r.function(func, m)?;
                 if funcs.push(out, m)? != want {
                     return Err(invariant("an imported function's id"));
@@ -1702,27 +1530,7 @@ fn import(
             }
         }
     }
-    let Renumber {
-        types,
-        consts,
-        syms,
-        bodies,
-        ..
-    } = r;
-    let Syms::Import { into: symbols, .. } = syms else {
-        return Err(invariant("an import without its symbol table"));
-    };
-    Ok((
-        Tables {
-            symbols,
-            types,
-            consts,
-            bodies,
-        },
-        gmap,
-        fmap,
-        samplers,
-    ))
+    Ok((gmap, fmap, samplers))
 }
 
 /// Whether a definition of linkage `linkage` is exported: a library supplies it to an import.
@@ -1770,8 +1578,7 @@ impl<'a> Libraries<'a> {
     fn new(links: &'a DynamicLinks, m: &mut Meter, held: &mut usize) -> Result<Self, Error> {
         let n = links.libraries.len();
         let bytes = n * std::mem::size_of::<Option<Exports<'a>>>();
-        m.charge(bytes)?;
-        *held += bytes;
+        hold(m, held, bytes)?;
         Ok(Libraries {
             links,
             exports: (0..n).map(|_| None).collect(),
@@ -1782,12 +1589,12 @@ impl<'a> Libraries<'a> {
     }
 
     /// The decoded module of library `i`, which a search found a definition in.
-    fn code(&self, i: usize) -> Result<&'a LinkedCode, Error> {
+    fn code(&self, i: usize) -> Result<&'a Decoded, Error> {
         let links: &'a DynamicLinks = self.links;
         links
             .libraries
             .get(i)
-            .and_then(|l| l.code.as_ref().ok())
+            .and_then(|l| l.code.as_deref().ok())
             .ok_or_else(|| invariant("a found library without its module"))
     }
 
@@ -1805,15 +1612,16 @@ impl<'a> Libraries<'a> {
         m.charge(std::mem::size_of::<Item>() * 2)?;
         stubs.imports.insert(item);
         if self.links.searchable() {
-            m.charge(std::mem::size_of::<Item>())?;
-            *held += std::mem::size_of::<Item>();
+            hold(m, held, std::mem::size_of::<Item>())?;
             self.queue.push_back(item);
         }
         if let Item::Global(g) = item {
             if !self.vars.contains_key(name) {
-                let bytes = std::mem::size_of::<(Box<[u8]>, GlobalId)>() * 2 + name.len();
-                m.charge(bytes)?;
-                *held += bytes;
+                hold(
+                    m,
+                    held,
+                    std::mem::size_of::<(Box<[u8]>, GlobalId)>() * 2 + name.len(),
+                )?;
                 self.vars.insert(name.into(), g);
             }
         }
@@ -1849,7 +1657,6 @@ impl<'a> Libraries<'a> {
             return Ok(match (visibility, exports.blocked) {
                 (Visibility::Hidden, _) => Found::Refused(not_implemented(name, "visibility")),
                 (_, Some(key)) => Found::Refused(not_implemented(name, key)),
-                _ if !code.abi.global_bindings.is_empty() => Found::Refused(bound(name)),
                 _ => Found::At(i, item),
             });
         }
@@ -1860,7 +1667,7 @@ impl<'a> Libraries<'a> {
 /// Index what `code` exports, and whether its definitions can be imported into a module of
 /// data layout `layout`.
 fn exports<'a>(
-    code: &'a LinkedCode,
+    code: &'a Decoded,
     layout: &DataLayout,
     m: &mut Meter,
     held: &mut usize,
@@ -1874,8 +1681,7 @@ fn exports<'a>(
             continue;
         }
         if let Some(name) = parts.symbols.get(f.name) {
-            m.charge(entry)?;
-            *held += entry;
+            hold(m, held, entry)?;
             by_name.insert(name, (Item::Func(id), f.visibility));
         }
     }
@@ -1885,8 +1691,7 @@ fn exports<'a>(
             continue;
         }
         if let Some(name) = parts.symbols.get(g.name) {
-            m.charge(entry)?;
-            *held += entry;
+            hold(m, held, entry)?;
             by_name.insert(name, (Item::Global(id), g.visibility));
         }
     }
@@ -1919,175 +1724,119 @@ fn exports<'a>(
 /// nothing leaves no state.
 fn resolve(
     item: Item,
-    tables: Tables,
-    (globals, funcs): (&mut Arena<GlobalId, Global>, &mut Arena<FuncId, Function>),
-    brought: Brought<'_, '_>,
+    into: &mut ModuleParts,
+    brought: &mut Brought<'_>,
     m: &mut Meter,
     held: &mut usize,
-) -> Result<Tables, Error> {
-    let Brought {
-        layout,
-        samplers,
-        queue,
-        libs,
-        stubs,
-        ..
-    } = brought;
+) -> Result<(), Error> {
     // The declaration's symbol and type; a variable its definition already replaced is done.
     let declared = match item {
-        Item::Func(d) => funcs.get(d).map(|f| (f.name, f.ty)),
-        Item::Global(d) => match globals.get(d) {
-            Some(g) if g.init.is_some() => return Ok(tables),
+        Item::Func(d) => into.funcs.get(d).map(|f| (f.name, f.ty)),
+        Item::Global(d) => match into.globals.get(d) {
+            Some(g) if g.init.is_some() => return Ok(()),
             g => g.map(|g| (g.name, g.value_ty)),
         },
     };
     let (sym, ty) = declared.ok_or_else(|| invariant("an import out of range"))?;
-    let name: Box<[u8]> = tables
+    let name: Box<[u8]> = into
         .symbols
         .get(sym)
         .ok_or_else(|| invariant("an import without its name"))?
         .into();
-    m.charge(name.len())?;
-    *held += name.len();
-    let (i, def) = match libs.search(&name, layout, m, held)? {
-        Found::Nowhere => return Ok(tables),
-        Found::Refused(e) => return refuse_import(stubs, item, e, tables, m),
+    hold(m, held, name.len())?;
+    let (i, def) = match brought.libs.search(&name, &into.data_layout, m, held)? {
+        Found::Nowhere => return Ok(()),
+        Found::Refused(e) => return refuse_import(&mut brought.stubs, item, e, m),
         Found::At(i, def) => (i, def),
     };
-    let copied = libs.copies.get(&(i, def)).copied();
-    match (item, def) {
-        (Item::Func(d), Item::Func(_)) => {
-            let (copy, tables) = match copied {
-                Some(Item::Func(copy)) => (copy, tables),
-                Some(Item::Global(_)) => return Err(invariant("a function's copy is a variable")),
-                None => {
-                    let code = libs.code(i)?;
-                    let src_imports = imports(code.module.parts(), m)?;
-                    *held += src_imports.len() * std::mem::size_of::<Item>();
-                    let plan = match reach(code.module.parts(), def, &src_imports, m, held)? {
-                        Ok(plan) => plan,
-                        Err(e) => return refuse_import(stubs, item, e, tables, m),
-                    };
-                    let brought = Brought {
-                        layout,
-                        samplers: &mut *samplers,
-                        queue: &mut *queue,
-                        libs: &mut *libs,
-                        stubs: &mut *stubs,
-                        table: false,
-                    };
-                    let (root, t) = bring(
-                        (code, &plan, Some(ty), Some(i), &src_imports),
-                        tables,
-                        (&mut *globals, &mut *funcs),
-                        brought,
-                        m,
-                        held,
-                    )?;
-                    match root {
-                        Item::Func(copy) => (copy, t),
-                        Item::Global(_) => {
-                            return Err(invariant("a function imported as a variable"))
-                        }
+    let mistyped = || not_implemented(&name, "type");
+    let copied = brought.libs.copies.get(&(i, def)).copied();
+    match (item, def, copied) {
+        (Item::Func(_), Item::Func(_), _) | (Item::Global(_), Item::Global(_), None) => {}
+        // A definition of another kind, or one imported already for a declaration of another type
+        // (`places`).
+        _ => return refuse_import(&mut brought.stubs, item, mistyped(), m),
+    }
+    let copy = match copied {
+        Some(copy) => copy,
+        None => {
+            let code = brought.libs.code(i)?;
+            let parts = code.module.parts();
+            // A function is imported at its reference's type, which its own is compared with
+            // after. A variable takes its declaration's, so the two are compared before.
+            let want = match def {
+                Item::Func(_) => Some(ty),
+                Item::Global(g) => {
+                    let def_ty = parts
+                        .globals
+                        .get(g)
+                        .map(|g| g.value_ty)
+                        .ok_or_else(|| invariant("a found variable out of range"))?;
+                    let types = (&parts.types, &into.types);
+                    if isomorphism(types, (def_ty, ty), |_| None, m)?.is_none() {
+                        return refuse_import(&mut brought.stubs, item, mistyped(), m);
                     }
+                    None
                 }
             };
-            let got = funcs
+            let src_imports = imports(parts, m)?;
+            *held += src_imports.len() * std::mem::size_of::<Item>();
+            let symbol = match def {
+                Item::Func(f) => parts.funcs.get(f).map(|f| f.name),
+                Item::Global(g) => parts.globals.get(g).map(|g| g.name),
+            };
+            let symbol = symbol.and_then(|s| parts.symbols.get(s)).unwrap_or(b"?");
+            let plan = reach(parts, def, &src_imports, m, held)?
+                .and_then(|plan| known(&code.abi, symbol, plan));
+            let plan = match plan {
+                Ok(plan) => plan,
+                Err(e) => return refuse_import(&mut brought.stubs, item, e, m),
+            };
+            let from = (code, &plan, want, &*src_imports);
+            let library = (Some(i), SamplerOrigin::Library);
+            bring(from, library, into, brought, m, held)?
+        }
+    };
+    match (item, copy) {
+        (Item::Func(d), Item::Func(copy)) => {
+            let got = into
+                .funcs
                 .get(copy)
                 .map(|f| f.ty)
                 .ok_or_else(|| invariant("an imported function out of range"))?;
             if got != ty {
-                return refuse_import(stubs, item, not_implemented(&name, "type"), tables, m);
+                return refuse_import(&mut brought.stubs, item, mistyped(), m);
             }
             m.charge(std::mem::size_of::<(FuncId, FuncId)>() * 2)?;
-            stubs.dynamic.insert(d, copy);
-            Ok(tables)
+            brought.stubs.dynamic.insert(d, copy);
+            Ok(())
         }
-        (Item::Global(d), Item::Global(g)) => {
-            // Imported already for a declaration of another type (`places`).
-            if copied.is_some() {
-                return refuse_import(stubs, item, not_implemented(&name, "type"), tables, m);
-            }
-            let code = libs.code(i)?;
-            let parts = code.module.parts();
-            let def_ty = parts
-                .globals
-                .get(g)
-                .map(|g| g.value_ty)
-                .ok_or_else(|| invariant("a found variable out of range"))?;
-            let types = (&parts.types, &tables.types);
-            if isomorphism(types, (def_ty, ty), |_| None, m)?.is_none() {
-                return refuse_import(stubs, item, not_implemented(&name, "type"), tables, m);
-            }
-            let src_imports = imports(parts, m)?;
-            *held += src_imports.len() * std::mem::size_of::<Item>();
-            let plan = match reach(code.module.parts(), def, &src_imports, m, held)? {
-                Ok(plan) => plan,
-                Err(e) => return refuse_import(stubs, item, e, tables, m),
-            };
-            let brought = Brought {
-                layout,
-                samplers,
-                queue,
-                libs,
-                stubs,
-                table: false,
-            };
-            let (root, t) = bring(
-                (code, &plan, None, Some(i), &src_imports),
-                tables,
-                (globals, funcs),
-                brought,
-                m,
-                held,
-            )?;
-            if root != Item::Global(d) {
-                return Err(invariant(
-                    "a variable's definition did not replace its declaration",
-                ));
-            }
-            Ok(t)
-        }
-        _ => refuse_import(stubs, item, not_implemented(&name, "type"), tables, m),
+        // A variable's definition replaces its declaration.
+        (Item::Global(d), Item::Global(copy)) if d == copy => Ok(()),
+        _ => Err(invariant("an import resolved to another item")),
     }
 }
 
 /// Record `e` as the refusal of a surviving use of the import `item`.
-fn refuse_import(
-    stubs: &mut Stubs,
-    item: Item,
-    e: Error,
-    tables: Tables,
-    m: &mut Meter,
-) -> Result<Tables, Error> {
+fn refuse_import(stubs: &mut Stubs, item: Item, e: Error, m: &mut Meter) -> Result<(), Error> {
     m.charge(std::mem::size_of::<(Item, Error)>())?;
     stubs.refused.insert(item, e);
-    Ok(tables)
+    Ok(())
 }
 
 /// Redirect every direct call to a resolved stub or function import to its definition.
-fn redirect(
-    funcs: &mut Arena<FuncId, Function>,
-    stubs: &Stubs,
-    m: &mut Meter,
-) -> Result<(), Error> {
+fn redirect(parts: &mut ModuleParts, stubs: &Stubs, m: &mut Meter) -> Result<(), Error> {
     let resolves = |s: &Stub| matches!(s, Stub::Resolved { .. });
     if !stubs.of.values().any(resolves) && stubs.dynamic.is_empty() {
         return Ok(());
     }
-    for func in funcs.values_mut() {
-        let Some(body) = func.body.as_mut() else {
-            continue;
+    for f in 0..parts.funcs.len() {
+        let f = FuncId::from_index(f).ok_or_else(|| invariant("ids"))?;
+        let definition = |_: &ModuleParts, call: &Call| match call.callee {
+            Callee::Direct(s) => Some(stubs.target(s)).filter(|&target| target != s),
+            _ => None,
         };
-        for inst in body.insts.values_mut() {
-            m.tick(1)?;
-            let InstKind::Call(call) = &mut inst.kind else {
-                continue;
-            };
-            if let Callee::Direct(s) = call.callee {
-                call.callee = Callee::Direct(stubs.target(s));
-            }
-        }
+        retarget(parts, f, definition, m)?;
     }
     Ok(())
 }

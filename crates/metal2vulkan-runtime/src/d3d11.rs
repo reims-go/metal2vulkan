@@ -7,16 +7,16 @@
 //! Vulkan (section 12.5.2, below), so no upload moves it and every acquire, the first included,
 //! takes it from the general layout. Each `vkQueueSubmit2` that uses a plane takes it from
 //! `VK_QUEUE_FAMILY_EXTERNAL` at its start and gives it back at its end, before its signals
-//! (`crate::submit::parts`).
+//! (`crate::submit::Part`).
 
-use crate::counters::Gauge;
 use crate::device::{Core, Device};
 use crate::error::{Error, Gap, Limit, Refusal};
+use crate::facts::ImageQuery;
 use crate::hazard::HeapId;
 use crate::import::ImportHandle;
 use crate::memory;
-use crate::surface::{Surface, MAX_PLANES};
-use crate::texture::{plane_within, Backing, SurfaceImage, Texture, TextureDescriptor};
+use crate::surface::{OwnedImage, OwnedMemory, Surface, MAX_PLANES};
+use crate::texture::{plane_within, SurfaceImage, Texture, TextureDescriptor};
 use crate::PixelFormat;
 use ash::vk;
 use metal2vulkan::metal::format as formats;
@@ -86,82 +86,27 @@ impl Device {
     /// image's. Each import counts in [`Gauges::surface_imports`](crate::Gauges::surface_imports)
     /// while its texture lives.
     ///
-    /// **The image is the texture Direct3D 11 made.** Its usage is what the texture's
-    /// [`bind_flags`](D3d11Plane::bind_flags) give, and nothing more, on every device: copied from
-    /// and into, as Direct3D 11 copies any texture of default usage; sampled for
-    /// `D3D11_BIND_SHADER_RESOURCE`, rendered for `D3D11_BIND_RENDER_TARGET` and storage for
-    /// `D3D11_BIND_UNORDERED_ACCESS`; each where the descriptor's format holds it and the import
-    /// query (`vkGetPhysicalDeviceImageFormatProperties2`) offers it, the handle importable and
-    /// among the image's compatible handle types. Vulkan's import of memory
-    /// another API made states no rule for an image of other usage or flags than the texture's;
-    /// its rules for an import of Vulkan's own export ask the same image
-    /// (`VUID-VkMemoryDedicatedAllocateInfo-image-01876`). So the image never takes the attachment
-    /// feedback loop's usage, which the description has no counterpart for: a draw that reads a
-    /// plane as an attachment of its own pass reads it through a copy into the plane's shadow, on
-    /// a device with the loop as on one without it, a copy Metal does not make
-    /// ([`Metrics::attachment_read_copies`](crate::Metrics::attachment_read_copies)).
+    /// Each image takes the usage the texture's [`bind_flags`](D3d11Plane::bind_flags) give, and
+    /// nothing more, on every device, so a draw that reads a plane as an attachment of its own pass
+    /// reads it through a copy into the plane's shadow, a copy Metal does not make
+    /// ([`Metrics::attachment_read_copies`](crate::Metrics::attachment_read_copies)). It lists its
+    /// own format, the descriptor's and that one's sRGB sibling for its views; a view of any other
+    /// ([`Texture::new_texture_view`](crate::Texture::new_texture_view)) is [`Gap::TextureView`] of
+    /// [`TextureViewKind::SurfacePixelFormat`](crate::TextureViewKind::SurfacePixelFormat).
     ///
-    /// **Views of another format.** The image is mutable where it lists more than its own
-    /// format, and lists at most two more, the two places it asks beyond the texture Direct3D 11
-    /// made: the descriptor's format where it differs from the texture's (a chroma plane of
-    /// `R16Uint` under an `RG8Unorm` texture), and the descriptor's sRGB sibling, which a guest
-    /// may view the plane through (`R8Unorm_sRGB` of an 8-bit luma), where the device holds it as
-    /// a view of the texture and the import query takes the list with the image's usage. A
-    /// 10-bit luma (`R16Unorm`) lists none and is not mutable. A view of any other format
-    /// ([`Texture::new_texture_view`](crate::Texture::new_texture_view)) is [`Gap::TextureView`]
-    /// of [`TextureViewKind::SurfacePixelFormat`](crate::TextureViewKind::SurfacePixelFormat).
-    ///
-    /// **Layout.** The call makes no submission and waits for nothing, and no upload moves a
-    /// plane. Each plane's image is made in the undefined layout
-    /// (`VUID-VkImageCreateInfo-pNext-01443`). Vulkan 1.4, section 12.5.2 (Image Layout Rules
-    /// with External Memory): "When images created with external memory handle types listed in
-    /// the external image implied layouts table are accessed outside of Vulkan, they must be in
-    /// the layout specified in the table, and can be assumed to be in that layout when they are
-    /// accessed in Vulkan after external access", and its Table 17 gives
-    /// `VK_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_TEXTURE_BIT` the layout `VK_IMAGE_LAYOUT_GENERAL`.
-    /// Section 12.10.1 (External Resource Sharing) says of an image bound to memory another
-    /// API owns: "Such an image is not usable until it acquires ownership of its memory from the
-    /// existing owner. Therefore, the layout specified as part of this transition will be the
-    /// true initial layout of the image. The undefined layout specified when creating it is a
-    /// placeholder to simplify valid usage requirements." Direct3D 11 made the texture, so it is
-    /// that owner, and every acquire of a plane, the first included, names the general layout
-    /// as its old layout, whether or not the consumer called [`Surface::external_writes_done`]
-    /// before the commit: a move from the undefined layout would not preserve what Direct3D 11
-    /// wrote (section 12.5.1). The Khronos validation layer does not track this import's layout:
-    /// on the UHD 630 its 1.4.363.0 reported neither a first acquire from the general layout nor
-    /// one from the undefined layout, so its silence is no evidence of either.
-    ///
-    /// **Ownership.** Each `vkQueueSubmit2` whose command buffers or uploads use a plane acquires
-    /// it from `VK_QUEUE_FAMILY_EXTERNAL` in a command buffer of rt's own ahead of everything in
-    /// it, from and to the general layout (`VUID-VkImageMemoryBarrier-srcQueueFamilyIndex-12332`),
-    /// and releases it to that family in another after everything in it, in the general layout
-    /// (`...-dstQueueFamilyIndex-12331`), which takes that call's last signals, its progress value
-    /// among them, so it adds no submit info and a command buffer that uses a plane is seen
-    /// complete only once the plane's release has run: Direct3D 11 owns the planes' memory
-    /// between rt's submissions, each counted in
-    /// [`Metrics::d3d11_plane_submissions`](crate::Metrics::d3d11_plane_submissions). A group of
-    /// command buffers rt sends member by member, one `vkQueueSubmit2` a member, hands each
-    /// member's planes over in that member's call
-    /// ([`Metrics::d3d11_plane_parts`](crate::Metrics::d3d11_plane_parts)); uploads the host
-    /// waits for that go ahead of a group's command buffers hand their planes over in a part of
-    /// their own at the head of the group's first call. The acquire follows
-    /// a global barrier from and to every stage, so an earlier submission's release on rt's one
-    /// queue happens before it (Vulkan 1.4, section 7.7.6).
-    /// [`Surface::external_writes_done`] records nothing for such a surface and changes nothing.
-    /// No keyed mutex is used, by rt or on
-    /// the textures: each is made with
-    /// `D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE`, not
-    /// `D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX`, whose mutex the device that makes the texture and
-    /// each device that opens it must acquire before rendering to it; the consumer orders the two
-    /// APIs' work by its waits.
+    /// The call makes no submission and waits for nothing. Direct3D 11 owns the planes' memory
+    /// between rt's submissions: each that uses a plane acquires it ahead of everything in it and
+    /// releases it after everything in it, both in the general layout
+    /// ([`Metrics::d3d11_plane_submissions`](crate::Metrics::d3d11_plane_submissions),
+    /// [`Metrics::d3d11_plane_parts`](crate::Metrics::d3d11_plane_parts)). So
+    /// [`Surface::external_writes_done`] changes nothing for such a surface, and no keyed mutex is
+    /// used, by rt or on the textures. The crate's README ("Exported surfaces") has the usage, the
+    /// views, the layouts and the hand-over, with Vulkan's words for them.
     ///
     /// **The consumer's precondition.** Direct3D 11's work that accesses a plane has completed
     /// before the consumer commits the command buffers that use it, and rt's command buffers that
     /// use a plane have completed before Direct3D 11 accesses it again. A plane nothing wrote has
     /// undefined contents, as a Metal texture nothing wrote does.
-    ///
-    /// The surface has no buffer: [`Surface::buffer`] is [`Gap::D3d11SurfaceBuffer`], as its
-    /// planes lie in memories of their own.
     ///
     /// Err: [`Refusal::SurfacePlanes`] for no plane or more than four; what
     /// [`Buffer::new_texture`](crate::Buffer::new_texture) refuses of a plane's descriptor, and of
@@ -258,20 +203,14 @@ impl Device {
             }
             siblings
         });
-        let (instance, physical) = (core.instance.vk(), core.physical);
-        let mut view_features = vk::FormatProperties2::default();
-        // SAFETY: `physical` is `instance`'s.
-        unsafe {
-            instance.get_physical_device_format_properties2(physical, view, &mut view_features)
-        };
-        let held = view_features.format_properties.optimal_tiling_features;
+        let (_, held) = core.format_features(view);
         let holds = |bit: vk::ImageUsageFlags| {
             let feature = match bit {
-                vk::ImageUsageFlags::SAMPLED => vk::FormatFeatureFlags::SAMPLED_IMAGE,
-                vk::ImageUsageFlags::COLOR_ATTACHMENT => vk::FormatFeatureFlags::COLOR_ATTACHMENT,
-                vk::ImageUsageFlags::TRANSFER_SRC => vk::FormatFeatureFlags::TRANSFER_SRC,
-                vk::ImageUsageFlags::TRANSFER_DST => vk::FormatFeatureFlags::TRANSFER_DST,
-                vk::ImageUsageFlags::STORAGE => vk::FormatFeatureFlags::STORAGE_IMAGE,
+                vk::ImageUsageFlags::SAMPLED => vk::FormatFeatureFlags2::SAMPLED_IMAGE,
+                vk::ImageUsageFlags::COLOR_ATTACHMENT => vk::FormatFeatureFlags2::COLOR_ATTACHMENT,
+                vk::ImageUsageFlags::TRANSFER_SRC => vk::FormatFeatureFlags2::TRANSFER_SRC,
+                vk::ImageUsageFlags::TRANSFER_DST => vk::FormatFeatureFlags2::TRANSFER_DST,
+                vk::ImageUsageFlags::STORAGE => vk::FormatFeatureFlags2::STORAGE_IMAGE,
                 _ => return false,
             };
             held.contains(feature)
@@ -371,35 +310,25 @@ impl Device {
         // SAFETY: the query accepted such an image for the handle; the extension is enabled.
         let image =
             unsafe { device.create_image(&info, None) }.map_err(Error::vulkan("vkCreateImage"))?;
-        let destroy = || {
-            // SAFETY: nothing uses the image, bound to nothing that outlives it.
-            unsafe { device.destroy_image(image, None) };
-        };
+        // SAFETY: made just above, for the plane's texture alone.
+        let owned = unsafe { OwnedImage::new(device, image) };
         // SAFETY: the image is the device's.
         let needs = unsafe { device.get_image_memory_requirements(image) };
         let raw = plane.handle.as_raw_handle() as vk::HANDLE;
         let mut properties = vk::MemoryWin32HandlePropertiesKHR::default();
         // SAFETY: the extension is enabled; the handle is the consumer's live NT handle of a
         // Direct3D 11 texture, borrowed for the call.
-        let types =
-            unsafe { win32.get_memory_win32_handle_properties(HANDLE, raw, &mut properties) };
-        if let Err(result) = types {
-            destroy();
-            return Err(Error::vulkan("vkGetMemoryWin32HandlePropertiesKHR")(result));
-        }
+        unsafe { win32.get_memory_win32_handle_properties(HANDLE, raw, &mut properties) }
+            .map_err(Error::vulkan("vkGetMemoryWin32HandlePropertiesKHR"))?;
         let bits = properties.memory_type_bits & needs.memory_type_bits;
-        let index = match (bits, bits & core.device_local) {
-            (0, _) => {
-                destroy();
-                return Err(Error::Limit(Limit::ImportType {
-                    handle,
-                    offered: properties.memory_type_bits,
-                    listed: needs.memory_type_bits,
-                }));
-            }
-            (bits, 0) => bits.trailing_zeros(),
-            (_, local) => local.trailing_zeros(),
-        };
+        if bits == 0 {
+            return Err(Error::Limit(Limit::ImportType {
+                handle,
+                offered: properties.memory_type_bits,
+                listed: needs.memory_type_bits,
+            }));
+        }
+        let index = memory::local_first(bits, core.device_local);
         let mut import = vk::ImportMemoryWin32HandleInfoKHR::default()
             .handle_type(HANDLE)
             .handle(raw);
@@ -411,35 +340,13 @@ impl Device {
             .memory_type_index(index)
             .push_next(&mut import)
             .push_next(&mut dedicated);
+        let max = core.max_allocations;
         // SAFETY: an import of the handle, dedicated to the image, of a type both list.
-        let memory = match unsafe {
-            memory::allocate(
-                device,
-                &core.counters,
-                core.max_allocations,
-                &allocate,
-                None,
-            )
-        } {
-            Ok(memory) => memory,
-            Err(error) => {
-                destroy();
-                return Err(error);
-            }
-        };
-        core.counters.surface_imported(needs.size);
-        // SAFETY: the memory is the image's dedicated import, of a type its requirements list.
-        if let Err(result) = unsafe { device.bind_image_memory(image, memory, 0) } {
-            destroy();
-            // SAFETY: the image bound to nothing is destroyed.
-            unsafe { device.free_memory(memory, None) };
-            core.counters.fall(Gauge::Blocks);
-            core.counters.surface_import_freed(needs.size);
-            return Err(Error::vulkan("vkBindImageMemory")(result));
-        }
+        let memory = unsafe { memory::allocate(device, &core.counters, max, &allocate, None) }?;
         let made = SurfaceImage {
-            image,
-            backing: Backing::Import(memory, needs.size),
+            image: owned,
+            // SAFETY: imported just above for the image, which alone is bound to it.
+            import: Some(unsafe { OwnedMemory::import(core, memory, needs.size) }),
             bytes: needs.size,
             usage,
             format,
@@ -448,8 +355,10 @@ impl Device {
             d3d11: true,
             family: vk::QUEUE_FAMILY_EXTERNAL,
             linear_attachment: false,
-            laid: None,
         };
+        // SAFETY: the memory is the image's dedicated import, of a type its requirements list.
+        unsafe { device.bind_image_memory(image, memory, 0) }
+            .map_err(Error::vulkan("vkBindImageMemory"))?;
         self.surface_texture(d, plane.index, made, unit, None)
     }
 }
@@ -474,25 +383,18 @@ pub(crate) fn import_query(
     usage: vk::ImageUsageFlags,
     list: &[vk::Format],
 ) -> Result<(vk::ExternalMemoryProperties, vk::ImageFormatProperties), vk::Result> {
-    let (instance, physical) = (core.instance.vk(), core.physical);
-    let mut external = vk::PhysicalDeviceExternalImageFormatInfo::default().handle_type(HANDLE);
-    let mut listed = vk::ImageFormatListCreateInfo::default().view_formats(list);
-    let mut info = vk::PhysicalDeviceImageFormatInfo2::default()
-        .format(format)
-        .ty(vk::ImageType::TYPE_2D)
-        .tiling(vk::ImageTiling::OPTIMAL)
-        .usage(usage)
-        .push_next(&mut external);
-    if !list.is_empty() {
-        info = info
-            .flags(vk::ImageCreateFlags::MUTABLE_FORMAT)
-            .push_next(&mut listed);
+    let flags = match list.is_empty() {
+        true => vk::ImageCreateFlags::empty(),
+        false => vk::ImageCreateFlags::MUTABLE_FORMAT,
+    };
+    // The caller holds the device's `VK_KHR_external_memory_win32`.
+    ImageQuery {
+        format,
+        ty: vk::ImageType::TYPE_2D,
+        tiling: vk::ImageTiling::OPTIMAL,
+        usage,
+        flags,
+        view_formats: list.to_vec(),
     }
-    let mut external_out = vk::ExternalImageFormatProperties::default();
-    let mut out = vk::ImageFormatProperties2::default().push_next(&mut external_out);
-    // SAFETY: `physical` is `instance`'s, and the handle's extension is enabled (the caller holds
-    // the device's `VK_KHR_external_memory_win32`).
-    unsafe { instance.get_physical_device_image_format_properties2(physical, &info, &mut out) }?;
-    let properties = out.image_format_properties;
-    Ok((external_out.external_memory_properties, properties))
+    .external(core, HANDLE, 0)
 }

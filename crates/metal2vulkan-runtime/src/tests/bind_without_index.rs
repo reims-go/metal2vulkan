@@ -8,18 +8,18 @@
 //! and the command buffer completes with no error.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
-mod on_device {
+pub(crate) mod on_device {
     use crate::error::{Error, Refusal};
     use crate::tests::command::on_device::each_device;
-    use crate::tests::draw::on_device::{pass, run, target};
-    use crate::tests::labels::Label;
+    use crate::tests::command::on_device::ran;
+    use crate::tests::draw::on_device::{pass, target};
     use crate::{
         DispatchType, IndexClass, PixelFormat, StorageMode, TextureDescriptor, TextureType,
         TextureUsage,
     };
 
     /// What a bind answered: `None` where it bound, the refusal where it refused.
-    fn answer(result: Result<(), Error>) -> Option<Refusal> {
+    pub(crate) fn answer(result: Result<(), Error>) -> Option<Refusal> {
         match result {
             Ok(()) => None,
             Err(Error::Refused(refusal)) => Some(refusal),
@@ -29,7 +29,7 @@ mod on_device {
 
     #[test]
     fn a_texture_reached_through_its_views_alone_binds_to_no_texture_slot() {
-        each_device(Label::BindWithoutIndex, |name, _, device| {
+        each_device(|name, _, device| {
             (device.grant_indices(IndexClass::Texture, 4096, 2))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             let mut d = TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA8Unorm, 4, 4);
@@ -94,7 +94,7 @@ mod on_device {
                 "{name}: render"
             );
             render.end_encoding();
-            run(name, &command_buffer);
+            ran(name, &command_buffer);
             println!(
                 "{name}: each bind of a texture reached through its views refused with its slot"
             );

@@ -4,13 +4,14 @@ use std::collections::BTreeMap;
 
 use super::*;
 use crate::abi::{
-    AbiInt, Access, AirAbi, ArgTypeInfo, BufferArg, CompileOptions, EntryPoint,
-    FunctionConstantDecl, ModuleLimits, ParamBinding, ParamRole, Predicate, Slot, Stage,
+    AbiInt, AccelerationStructureKind, Access, AirAbi, ArgTypeInfo, BufferArg, CompileOptions,
+    EntryPoint, FunctionConstantDecl, ModuleLimits, ObjectArg, ParamBinding, ParamRole, Predicate,
+    Slot, Stage, TextureArg, VisibleFunction,
 };
-use crate::budget::{Budget, Meter};
+use crate::budget::tests::meter;
 use crate::error::Limit;
 use crate::error::{CanonError, InputErrorKind};
-use crate::intrinsics::{AbsentAccess, AirIntrinsic, Elem, FunctionConstant, NumTy, TexOp};
+use crate::intrinsics::{AirIntrinsic, Elem, FunctionConstant, NumTy, TexOp};
 use crate::ir::build::{FunctionBuilder, ModuleBuilder};
 use crate::ir::print::print;
 use crate::ir::{
@@ -20,34 +21,42 @@ use crate::ir::{
 
 mod aggregates;
 mod command_buffers;
+mod constant_choices;
 mod constant_fields;
 mod constant_hoist;
 mod constant_sets;
 mod conversions;
+mod expansions;
+mod external_initializations;
 mod float_compares;
 mod float_folds;
 mod forwarding;
+mod gated_calls;
 mod generic_pointers;
 mod global_bindings;
 mod global_builtins;
+mod interpolant_choice;
+mod live_blocks;
+mod merged_calls;
 mod opencl;
 mod private_memory;
 mod private_reach;
+mod promoted_fields;
 mod sampler_tables;
+mod shared_calls;
 mod static_divisions;
+mod static_memory;
+mod static_unknown;
 mod static_vectors;
 mod table_copies;
 mod texture_writes;
 mod unbound_immediates;
+mod undefined_parts;
 mod unobserved;
 mod unrolling;
 mod vector_data;
 
-fn meter() -> Meter {
-    Meter::new(&Budget::default())
-}
-
-fn abi(entries: Vec<EntryPoint>, fcs: Vec<FunctionConstantDecl>) -> AirAbi {
+pub(super) fn abi(entries: Vec<EntryPoint>, fcs: Vec<FunctionConstantDecl>) -> AirAbi {
     AirAbi {
         air_version: None,
         language: None,
@@ -57,8 +66,10 @@ fn abi(entries: Vec<EntryPoint>, fcs: Vec<FunctionConstantDecl>) -> AirAbi {
         function_constants: fcs,
         static_samplers: Vec::new(),
         global_bindings: Vec::new(),
+        external_initializations: Vec::new(),
         visible_function_refs: Vec::new(),
         visible_functions: Vec::new(),
+        intersection_functions: Vec::new(),
         core_image_kernels: Vec::new(),
         linkage_signature: None,
         structs: Vec::new(),
@@ -66,20 +77,17 @@ fn abi(entries: Vec<EntryPoint>, fcs: Vec<FunctionConstantDecl>) -> AirAbi {
     }
 }
 
-fn buffer(param: u32, index: u32) -> ParamBinding {
+pub(super) fn slot(index: u32) -> Slot {
+    Slot {
+        index: AbiInt::Const(index),
+        count: AbiInt::Const(1),
+    }
+}
+
+pub(super) fn binding(param: u32, role: ParamRole) -> ParamBinding {
     ParamBinding {
         param,
-        role: ParamRole::Buffer(BufferArg {
-            location: Slot {
-                index: AbiInt::Const(index),
-                count: AbiInt::Const(1),
-            },
-            access: Access::ReadWrite,
-            space: AddrSpace::Device,
-            buffer_size: None,
-            layout: None,
-            raster_order_group: None,
-        }),
+        role,
         unused: false,
         predicate: None,
         ty: ArgTypeInfo::default(),
@@ -87,7 +95,61 @@ fn buffer(param: u32, index: u32) -> ParamBinding {
     }
 }
 
-fn kernel(func: FuncId, params: Vec<ParamBinding>) -> EntryPoint {
+/// An argument of `space` at `location` that is read and written.
+fn buffer_arg(location: Slot, space: AddrSpace) -> BufferArg {
+    BufferArg {
+        location,
+        access: Access::ReadWrite,
+        space,
+        buffer_size: None,
+        layout: None,
+        raster_order_group: None,
+    }
+}
+
+pub(super) fn buffer(param: u32, index: u32) -> ParamBinding {
+    binding(
+        param,
+        ParamRole::Buffer(buffer_arg(slot(index), AddrSpace::Device)),
+    )
+}
+
+/// `binding` behind the predicate `name`, the value of `global`.
+fn gated(global: GlobalId, name: &str, binding: ParamBinding) -> ParamBinding {
+    ParamBinding {
+        predicate: Some(Predicate {
+            global,
+            name: DiagName::new(name),
+        }),
+        ..binding
+    }
+}
+
+pub(super) fn visible(func: FuncId, name: &str) -> VisibleFunction {
+    VisibleFunction {
+        func,
+        params: Vec::new(),
+        outputs: Vec::new(),
+        stitching: None,
+        user_annotation: None,
+        name: DiagName::new(name),
+    }
+}
+
+/// The function `function` of its linked module, linked as `name`, with no constants, under the
+/// table word `handle` where it has one.
+pub(super) fn linked_name(name: &str, function: &str, handle: Option<u32>) -> LinkedName {
+    LinkedName {
+        name: name.as_bytes().into(),
+        function: function.as_bytes().into(),
+        specialized: false,
+        constants: BTreeMap::new(),
+        handle,
+        resolves_references: true,
+    }
+}
+
+pub(super) fn kernel(func: FuncId, params: Vec<ParamBinding>) -> EntryPoint {
     EntryPoint {
         func,
         stage: Stage::Kernel {
@@ -134,45 +196,38 @@ pub(super) fn fc_decl(index: u32, global: GlobalId, ty: TypeId) -> FunctionConst
     }
 }
 
-fn call(f: &mut FunctionBuilder<'_>, ty: TypeId, callee: Callee, args: &[Value]) -> Value {
-    f.push(
-        ty,
-        InstKind::Call(Box::new(Call {
-            callee,
-            args: args.into(),
-            fmf: FastMath::NONE,
-            tail: TailKind::None,
-            attrs: None,
-            range: None,
-        })),
-    )
+pub(super) fn call(
+    f: &mut FunctionBuilder<'_>,
+    ty: TypeId,
+    callee: Callee,
+    args: &[Value],
+) -> Value {
+    f.push(ty, InstKind::call(callee, args))
 }
 
-fn store(f: &mut FunctionBuilder<'_>, val: Value, ptr: Value) {
-    f.push_void(InstKind::Store {
-        val,
-        ptr,
-        align: Align::from_bytes(4),
-        volatile: false,
-        atomic: None,
-    });
+/// A call of the `air.*` intrinsic `name` of type `ret(params)`.
+pub(super) fn air_call(
+    f: &mut FunctionBuilder<'_>,
+    name: &str,
+    ret: TypeId,
+    params: &[TypeId],
+    args: &[Value],
+) -> Value {
+    let ty = f.module().fn_ty(ret, params);
+    let decl = f.module().declare(name, ty);
+    let op = AirIntrinsic::parse(name).unwrap_or_else(|| panic!("{name}"));
+    call(f, ret, Callee::Air { decl, op }, args)
+}
+
+pub(super) fn store(f: &mut FunctionBuilder<'_>, val: Value, ptr: Value) {
+    f.push_void(InstKind::store(val, ptr, Align::from_bytes(4)));
 }
 
 fn load(f: &mut FunctionBuilder<'_>, ty: TypeId, ptr: Value) -> Value {
-    f.push(
-        ty,
-        InstKind::Load {
-            ptr,
-            align: Align::from_bytes(4),
-            volatile: false,
-            atomic: None,
-            range: None,
-            speculative: false,
-        },
-    )
+    f.push(ty, InstKind::load(ptr, Align::from_bytes(4)))
 }
 
-fn arg(i: u32) -> Value {
+pub(super) fn arg(i: u32) -> Value {
     Value::Arg(crate::ir::ArgIdx::new(i))
 }
 
@@ -183,7 +238,7 @@ fn int(v: u32) -> ConstValue {
     }
 }
 
-fn request(constants: &[(u32, ConstValue)]) -> SpecRequest {
+pub(super) fn request(constants: &[(u32, ConstValue)]) -> SpecRequest {
     SpecRequest {
         call_stack_depth: 1,
         open_cl_mode: false,
@@ -425,22 +480,8 @@ fn a_value_the_run_computes_keeps_its_way_past_an_unsupplied_constant() {
         let i1 = f.module().int(1);
         let seven = f.module().const_int(i32t, 7);
         let r = load(f, i32t, arg(0));
-        let c = f.push(
-            i1,
-            InstKind::Cast {
-                op: CastOp::Trunc,
-                v: r,
-            },
-        );
-        let s = f.push(
-            i32t,
-            InstKind::Select {
-                c,
-                t: v,
-                f: seven,
-                fmf: FastMath::NONE,
-            },
-        );
+        let c = f.push(i1, InstKind::cast(CastOp::Trunc, r));
+        let s = f.push(i32t, InstKind::select(c, v, seven));
         store(f, s, arg(0));
         let (a, b, join) = (f.block(), f.block(), f.block());
         f.cond_br(c, a, b);
@@ -479,13 +520,7 @@ fn a_value_the_run_computes_keeps_its_way_past_an_unsupplied_constant() {
             },
         );
         let r = load(f, i32t, arg(0));
-        let c = f.push(
-            i1,
-            InstKind::Cast {
-                op: CastOp::Trunc,
-                v: r,
-            },
-        );
+        let c = f.push(i1, InstKind::cast(CastOp::Trunc, r));
         f.cond_br(c, body, exit);
         f.switch_to(body);
         let n = f.bin(BinOp::Add, i, one);
@@ -506,14 +541,7 @@ fn a_branch_on_an_unsupplied_constant_takes_its_false_way() {
         let zero = f.module().const_int(i32t, 0);
         let (seven, nine) = (f.module().const_int(i32t, 7), f.module().const_int(i32t, 9));
         let i1 = f.module().int(1);
-        let c = f.push(
-            i1,
-            InstKind::ICmp {
-                pred: IntPredicate::Eq,
-                a: v,
-                b: zero,
-            },
-        );
+        let c = f.push(i1, InstKind::icmp(IntPredicate::Eq, v, zero));
         let (t, e) = (f.block(), f.block());
         f.cond_br(c, t, e);
         f.switch_to(t);
@@ -606,14 +634,7 @@ fn sccp_folds_integers_phis_and_switches_and_deletes_dead_blocks() {
             fmf: FastMath::NONE,
         },
     );
-    let c = f.push(
-        i1,
-        InstKind::ICmp {
-            pred: IntPredicate::Ult,
-            a: p,
-            b: twenty,
-        },
-    );
+    let c = f.push(i1, InstKind::icmp(IntPredicate::Ult, p, twenty));
     f.cond_br(c, b4, b5);
     f.switch_to(b4);
     let q = f.bin(BinOp::Add, p, one);
@@ -692,20 +713,8 @@ fn no_op_pointer_casts_are_erased() {
     let fty = m.fn_ty(void, &[dev]);
     let one = m.const_int(i32t, 1);
     let mut f = m.define("k", fty);
-    let p = f.push(
-        dev,
-        InstKind::Cast {
-            op: CastOp::Bitcast,
-            v: f.arg(0),
-        },
-    );
-    let q = f.push(
-        dev,
-        InstKind::Cast {
-            op: CastOp::Bitcast,
-            v: p,
-        },
-    );
+    let p = f.push(dev, InstKind::cast(CastOp::Bitcast, f.arg(0)));
+    let q = f.push(dev, InstKind::cast(CastOp::Bitcast, p));
     store(&mut f, one, q);
     f.ret(None);
     let k = f.finish();
@@ -778,14 +787,7 @@ fn two_return_helper(m: &mut ModuleBuilder) -> FuncId {
     let mut h = m.define("helper", hty);
     let (t, e) = (h.block(), h.block());
     let x = h.arg(0);
-    let big = h.push(
-        i1,
-        InstKind::ICmp {
-            pred: IntPredicate::Ugt,
-            a: x,
-            b: four,
-        },
-    );
+    let big = h.push(i1, InstKind::icmp(IntPredicate::Ugt, x, four));
     h.cond_br(big, t, e);
     h.switch_to(t);
     let y = h.bin(BinOp::Mul, x, four);
@@ -888,7 +890,7 @@ fn an_inlined_body_is_charged_exactly_its_footprint() {
             && b.blocks.capacity_bytes() == b.blocks.len() * std::mem::size_of::<crate::ir::Block>()
     };
     assert!(exact(&body));
-    // So does a rewrite's body, which counts its survivors before it builds them.
+    // A rebuilt body's arenas hold exactly what the rewrite keeps, and the ledger what they hold.
     let store = body
         .insts
         .iter()
@@ -897,7 +899,7 @@ fn an_inlined_body_is_charged_exactly_its_footprint() {
     let rebuilt = rewrite::scoped(&mut ledger, |m, held| {
         let mut edit = rewrite::BodyEdit::keep_all(&body, m, held)?;
         edit.delete(store);
-        rewrite::apply(&body, &edit, &|c| c, m)
+        rewrite::rebuilt(&body, &edit, &|c| c, m)
     })
     .unwrap();
     assert_eq!(rebuilt.insts.len() + 1, body.insts.len());
@@ -921,13 +923,7 @@ fn an_inlined_body_of_erased_functions_is_not_copied_to_erase_it() {
     // `helper(p)`: *(p as the same pointer type) = 7, a no-op cast to erase.
     let hty = m.fn_ty(void, &[dev]);
     let mut h = m.define("helper", hty);
-    let q = h.push(
-        dev,
-        InstKind::Cast {
-            op: CastOp::Bitcast,
-            v: h.arg(0),
-        },
-    );
+    let q = h.push(dev, InstKind::cast(CastOp::Bitcast, h.arg(0)));
     store(&mut h, seven, q);
     h.ret(None);
     let helper = h.finish();
@@ -940,7 +936,7 @@ fn an_inlined_body_of_erased_functions_is_not_copied_to_erase_it() {
     let mut parts = m.finish().unwrap().into_parts();
     let mut ledger = meter();
     let emap = erase::erase_consts(&mut parts.consts, &mut ledger).unwrap();
-    erase_functions(&mut parts, &emap, &mut ledger).unwrap();
+    erase_functions(&mut parts, None, &emap, &mut ledger).unwrap();
     let inlined = inline::inline(
         &parts.funcs,
         (&parts.types, &parts.symbols),
@@ -1046,10 +1042,7 @@ fn recursion_runs_on_a_call_stack_and_through_the_entry_is_refused() {
         let abi = abi(vec![kernel(k, Vec::new())], Vec::new());
         let result = specialize(module, &abi, &request(&[]), &mut meter());
         if through_entry {
-            let Err(Error::Unsupported(u)) = result else {
-                panic!("{result:?}");
-            };
-            assert_eq!(u.feature, Feature::Recursion);
+            assert_eq!(refusal(result).feature, Feature::Recursion);
         } else {
             let e = result.unwrap_or_else(|e| panic!("{e}"));
             let text = body_text(&e);
@@ -1083,7 +1076,10 @@ fn the_inline_cap_is_hit_before_the_body_is_built() {
     f.ret(None);
     let k = f.finish();
     let module = m.finish().unwrap();
-    let abi = abi(vec![kernel(k, Vec::new())], Vec::new());
+    // A kernel keeps its functions as one body each instead; no other stage does.
+    let mut entry = kernel(k, Vec::new());
+    entry.stage = Stage::Vertex { patch: None };
+    let abi = abi(vec![entry], Vec::new());
     let mut meter = meter();
     let err = specialize(module, &abi, &request(&[]), &mut meter).unwrap_err();
     assert_eq!(err, Error::LimitExceeded(Limit::InlinedInstructions));
@@ -1107,14 +1103,7 @@ fn byval_module(space: AddrSpace) -> (Module, AirAbi) {
     let null = Value::Const(m.constant(ptr, Const::Null));
     let mut f = m.define("k", fty);
     let arg = if space == AddrSpace::Thread {
-        f.push(
-            ptr,
-            InstKind::Alloca {
-                ty: i32t,
-                count: one,
-                align: None,
-            },
-        )
+        f.push(ptr, InstKind::alloca(i32t, one, None))
     } else {
         null
     };
@@ -1223,13 +1212,7 @@ fn predicate_gated_parameters_resolve_from_their_globals() {
     f.ret(None);
     let k = f.finish();
     let module = m.finish().unwrap();
-    let gated = |param, index, global| ParamBinding {
-        predicate: Some(Predicate {
-            global,
-            name: DiagName::new("p"),
-        }),
-        ..buffer(param, index)
-    };
+    let gated = |param, index, global| gated(global, "p", buffer(param, index));
     let mut params = vec![buffer(0, 0), gated(1, 1, p_off), gated(2, 2, p_on)];
     if let ParamRole::Buffer(b) = &mut params[0].role {
         b.location.count = AbiInt::Global(p_on);
@@ -1243,6 +1226,38 @@ fn predicate_gated_parameters_resolve_from_their_globals() {
         panic!();
     };
     assert_eq!(b.location.count, AbiInt::Const(1));
+}
+
+/// A predicate that names a function constant's own global, as a compile for Metal 1.2 writes it,
+/// gates by the value the request gives: the argument stays where that is not zero, and goes where
+/// it is zero or none is given.
+#[test]
+fn a_predicate_that_is_a_function_constant_gates_by_its_value() {
+    for (given, kept) in [
+        (Some(int(1)), &[0, 1][..]),
+        (Some(int(0)), &[0]),
+        (None, &[0]),
+    ] {
+        let mut m = ModuleBuilder::new();
+        let void = m.void();
+        let i32t = m.int(32);
+        let dev = m.ptr(AddrSpace::Device);
+        let gate = fc_global(&mut m, "gate", i32t);
+        let fty = m.fn_ty(void, &[dev, dev]);
+        let mut f = m.define("k", fty);
+        f.ret(None);
+        let k = f.finish();
+        let module = m.finish().unwrap();
+        let gated = gated(gate, "gate", buffer(1, 1));
+        let abi = abi(
+            vec![kernel(k, vec![buffer(0, 0), gated])],
+            vec![fc_decl(0, gate, i32t)],
+        );
+        let constants: Vec<_> = given.clone().map(|value| (0, value)).into_iter().collect();
+        let e = specialize(module, &abi, &request(&constants), &mut meter()).unwrap();
+        let params: Vec<u32> = e.ep.params.iter().map(|p| p.param).collect();
+        assert_eq!(params, kept, "{given:?}");
+    }
 }
 
 #[test]
@@ -1351,14 +1366,7 @@ fn copied_flag() -> (Module, AirAbi) {
     let mut f = m.define("k", fty);
     let (then, exit) = (f.block(), f.block());
     let c = load(&mut f, i8t, copy_addr);
-    let set = f.push(
-        i1,
-        InstKind::ICmp {
-            pred: IntPredicate::Ne,
-            a: c,
-            b: zero8,
-        },
-    );
+    let set = f.push(i1, InstKind::icmp(IntPredicate::Ne, c, zero8));
     f.cond_br(set, then, exit);
     f.switch_to(then);
     store(&mut f, seven, arg(0));
@@ -1367,13 +1375,7 @@ fn copied_flag() -> (Module, AirAbi) {
     f.ret(None);
     let k = f.finish();
     let module = m.finish().unwrap();
-    let gated = ParamBinding {
-        predicate: Some(Predicate {
-            global: pred,
-            name: DiagName::new("pred"),
-        }),
-        ..buffer(1, 1)
-    };
+    let gated = gated(pred, "pred", buffer(1, 1));
     let abi = abi(
         vec![kernel(k, vec![buffer(0, 0), gated])],
         vec![fc_decl(0, flag, i8t)],
@@ -1446,13 +1448,7 @@ fn float_predicate(half: bool, normalized: bool) -> (Module, AirAbi) {
     f.ret(None);
     let k = f.finish();
     let module = m.finish().unwrap();
-    let gated = ParamBinding {
-        predicate: Some(Predicate {
-            global: pred,
-            name: DiagName::new("pred"),
-        }),
-        ..buffer(1, 1)
-    };
+    let gated = gated(pred, "pred", buffer(1, 1));
     let abi = abi(
         vec![kernel(k, vec![buffer(0, 0), gated])],
         vec![fc_decl(0, size, ft)],
@@ -1460,67 +1456,36 @@ fn float_predicate(half: bool, normalized: bool) -> (Module, AirAbi) {
     (module, abi)
 }
 
-#[test]
-fn a_float_function_constant_gates_a_parameter_where_it_is_supplied_and_non_zero() {
-    for normalized in [true, false] {
-        let kept = |constants: &[(u32, ConstValue)]| -> Vec<u32> {
-            let (module, abi) = float_predicate(false, normalized);
-            let e = specialize(module, &abi, &request(constants), &mut meter()).unwrap();
-            e.ep.params.iter().map(|p| p.param).collect()
-        };
-        let at = format!("normalized {normalized}");
-        assert_eq!(
-            kept(&[(0, float_constant(1.5))]),
-            [0, 1],
-            "non-zero is on, {at}"
-        );
-        assert_eq!(kept(&[(0, float_constant(0.0))]), [0], "zero is off, {at}");
-        // By its bits, as Metal reads it (an authored case's gated sample mask on the Apple M3
-        // Max, job m3-max-75714): -0.0 keeps the argument.
-        assert_eq!(
-            kept(&[(0, float_constant(-0.0))]),
-            [0, 1],
-            "-0.0 is on, {at}"
-        );
-        assert_eq!(
-            kept(&[(0, float_constant(f32::NAN))]),
-            [0, 1],
-            "NaN is on, {at}"
-        );
-        assert_eq!(kept(&[]), [0], "unsupplied is off, {at}");
-    }
+/// Values of function constant 0, a `float` (or, with `half`, a `half`), and whether each turns a
+/// predicate on: by its bits, as Metal reads it (an authored case's gated sample mask on the Apple
+/// M3 Max), so -0.0 does. Unsupplied is off.
+fn float_predicate_values(half: bool) -> [(&'static str, Option<ConstValue>, bool); 5] {
+    let c = |f: f32, h: u16| {
+        Some(match half {
+            true => half_constant(h),
+            false => float_constant(f),
+        })
+    };
+    [
+        ("1.5", c(1.5, 0x3e00), true),
+        ("0.0", c(0.0, 0x0000), false),
+        ("-0.0", c(-0.0, 0x8000), true),
+        ("NaN", c(f32::NAN, 0x7e00), true),
+        ("unsupplied", None, false),
+    ]
 }
 
 #[test]
-fn a_half_function_constant_gates_a_parameter_where_it_is_supplied_and_non_zero() {
-    for normalized in [true, false] {
-        let kept = |constants: &[(u32, ConstValue)]| -> Vec<u32> {
-            let (module, abi) = float_predicate(true, normalized);
-            let e = specialize(module, &abi, &request(constants), &mut meter()).unwrap();
-            e.ep.params.iter().map(|p| p.param).collect()
-        };
-        let at = format!("normalized {normalized}");
-        assert_eq!(
-            kept(&[(0, half_constant(0x3e00))]),
-            [0, 1],
-            "1.5 is on, {at}"
-        );
-        assert_eq!(
-            kept(&[(0, half_constant(0x0000))]),
-            [0],
-            "zero is off, {at}"
-        );
-        assert_eq!(
-            kept(&[(0, half_constant(0x8000))]),
-            [0, 1],
-            "-0.0 is on, {at}"
-        );
-        assert_eq!(
-            kept(&[(0, half_constant(0x7e00))]),
-            [0, 1],
-            "NaN is on, {at}"
-        );
-        assert_eq!(kept(&[]), [0], "unsupplied is off, {at}");
+fn a_float_function_constant_gates_a_parameter_where_it_is_supplied_and_non_zero() {
+    for (half, normalized) in [(false, true), (false, false), (true, true), (true, false)] {
+        for (what, constant, on) in float_predicate_values(half) {
+            let (module, abi) = float_predicate(half, normalized);
+            let constants: Vec<_> = constant.map(|c| (0, c)).into_iter().collect();
+            let e = specialize(module, &abi, &request(&constants), &mut meter()).unwrap();
+            let kept: Vec<u32> = e.ep.params.iter().map(|p| p.param).collect();
+            let want: &[u32] = if on { &[0, 1] } else { &[0] };
+            assert_eq!(kept, want, "{what}, half {half}, normalized {normalized}");
+        }
     }
 }
 
@@ -1615,34 +1580,11 @@ fn static_values_answer_a_float_predicate_by_its_bits() {
     for half in [false, true] {
         let (module, abi) = float_predicate(half, true);
         let pred = abi.entries[0].params[1].predicate.as_ref().unwrap().global;
-        let value = |constants: BTreeMap<u32, ConstValue>| {
-            static_values(module.clone(), &abi, &constants, &[pred], &mut meter()).unwrap()
-        };
-        let c = |f: f32, h: u16| match half {
-            true => half_constant(h),
-            false => float_constant(f),
-        };
-        assert_eq!(
-            value([(0, c(1.5, 0x3e00))].into()),
-            [Ok(1)],
-            "1.5, half {half}"
-        );
-        assert_eq!(
-            value([(0, c(0.0, 0x0000))].into()),
-            [Ok(0)],
-            "0.0, half {half}"
-        );
-        assert_eq!(
-            value([(0, c(-0.0, 0x8000))].into()),
-            [Ok(1)],
-            "-0.0, half {half}"
-        );
-        assert_eq!(
-            value([(0, c(f32::NAN, 0x7e00))].into()),
-            [Ok(1)],
-            "NaN, half {half}"
-        );
-        assert_eq!(value(BTreeMap::new()), [Ok(0)], "unsupplied, half {half}");
+        for (what, constant, on) in float_predicate_values(half) {
+            let constants = constant.map(|c| (0, c)).into_iter().collect();
+            let value = static_values(module.clone(), &abi, &constants, &[pred], &mut meter());
+            assert_eq!(value.unwrap(), [Ok(u64::from(on))], "{what}, half {half}");
+        }
     }
 }
 
@@ -1672,25 +1614,12 @@ fn float_beside_flag(branch: bool) -> (Module, AirAbi, GlobalId, GlobalId) {
         let p = normalize(f, i8t, v);
         store(f, p, pred_addr);
         let sum = f.bin(BinOp::FRem, Value::Const(one), Value::Const(one));
-        let as_int = f.push(
-            i32t,
-            InstKind::Cast {
-                op: CastOp::Bitcast,
-                v: sum,
-            },
-        );
+        let as_int = f.push(i32t, InstKind::cast(CastOp::Bitcast, sum));
         store(f, as_int, bits_addr);
         if branch {
             let i1 = f.module().int(1);
             let zero = f.module().const_int(i32t, 0);
-            let nonzero = f.push(
-                i1,
-                InstKind::ICmp {
-                    pred: IntPredicate::Ne,
-                    a: as_int,
-                    b: zero,
-                },
-            );
+            let nonzero = f.push(i1, InstKind::icmp(IntPredicate::Ne, as_int, zero));
             let (then, exit) = (f.block(), f.block());
             f.cond_br(nonzero, then, exit);
             f.switch_to(then);
@@ -1703,13 +1632,7 @@ fn float_beside_flag(branch: bool) -> (Module, AirAbi, GlobalId, GlobalId) {
     f.ret(None);
     let k = f.finish();
     let module = m.finish().unwrap();
-    let gated = ParamBinding {
-        predicate: Some(Predicate {
-            global: pred,
-            name: DiagName::new("pred"),
-        }),
-        ..buffer(1, 1)
-    };
+    let gated = gated(pred, "pred", buffer(1, 1));
     let abi = abi(
         vec![kernel(k, vec![buffer(0, 0), gated])],
         vec![fc_decl(0, flag, i8t)],
@@ -1732,22 +1655,22 @@ fn an_unevaluated_float_operation_leaves_only_the_globals_it_reaches_unknown() {
     // The predicate is a pure function of the constant; the float result taints only `bits`.
     assert_eq!(values[0], Ok(1));
     assert!(static_init_unsupported(&values[1]), "{values:?}");
-    // Specialization still refuses the module: it must bake every stored global.
-    let err = specialize(module, &abi, &request(&[(0, boolean(1))]), &mut meter()).unwrap_err();
-    assert!(
-        matches!(&err, Error::Unsupported(u) if u.feature == Feature::StaticInitializer),
-        "{err:?}"
-    );
-    // A branch on the float result leaves the path unknown: the whole evaluation refuses.
+    // An entry that reads neither the float result nor what it taints is made.
+    let on = request(&[(0, boolean(1))]);
+    specialize(module, &abi, &on, &mut meter()).unwrap();
+    // A branch on the float result leaves the path unknown, so every global the initializer
+    // stores to is, and the entry `pred` gates is refused.
     let (module, abi, pred, _) = float_beside_flag(true);
-    let err = static_values(
-        module,
+    let values = static_values(
+        module.clone(),
         &abi,
         &[(0, boolean(1))].into(),
         &[pred],
         &mut meter(),
     )
-    .unwrap_err();
+    .unwrap();
+    assert!(static_init_unsupported(&values[0]), "{values:?}");
+    let err = specialize(module, &abi, &on, &mut meter()).unwrap_err();
     assert!(
         matches!(&err, Error::Unsupported(u) if u.feature == Feature::StaticInitializer),
         "{err:?}"
@@ -1786,13 +1709,7 @@ fn an_unsupplied_constant_normalizes_to_a_false_predicate() {
     f.ret(None);
     let k = f.finish();
     let module = m.finish().unwrap();
-    let gated = ParamBinding {
-        predicate: Some(Predicate {
-            global: pred,
-            name: DiagName::new("pred"),
-        }),
-        ..buffer(0, 0)
-    };
+    let gated = gated(pred, "pred", buffer(0, 0));
     let abi = abi(vec![kernel(k, vec![gated])], vec![fc_decl(0, flag, i8t)]);
     let e = specialize(module.clone(), &abi, &request(&[]), &mut meter()).unwrap();
     assert!(e.ep.params.is_empty(), "!undefined is still off");
@@ -1801,24 +1718,37 @@ fn an_unsupplied_constant_normalizes_to_a_false_predicate() {
 }
 
 /// A kernel storing the `i32` global `g` to its buffer, after `init` ran.
-fn stores_global(init: impl FnOnce(&mut ModuleBuilder, GlobalId)) -> Result<Entry, Error> {
-    let mut m = ModuleBuilder::new();
-    let void = m.void();
-    let i32t = m.int(32);
-    let dev = m.ptr(AddrSpace::Device);
-    let zero = m.constant(i32t, Const::Int(0));
-    let g = m.simple_global("g", i32t, AddrSpace::Constant, Some(zero));
-    init(&mut m, g);
-    let gaddr = m.global_addr(g);
+/// `kernel k(device T* out)`: `*out = g`, of a module whose static initializers write its
+/// global `g` of type `ty`. `constant` is function constant 0, where the module has one: its
+/// global, its type and its value, where it is supplied.
+fn stores(
+    mut m: ModuleBuilder,
+    g: GlobalId,
+    ty: TypeId,
+    constant: Option<(GlobalId, TypeId, Option<ConstValue>)>,
+) -> Result<Entry, Error> {
+    let (void, dev, gaddr) = (m.void(), m.ptr(AddrSpace::Device), m.global_addr(g));
     let fty = m.fn_ty(void, &[dev]);
     let mut f = m.define("k", fty);
-    let v = load(&mut f, i32t, gaddr);
+    let v = load(&mut f, ty, gaddr);
     store(&mut f, v, arg(0));
     f.ret(None);
     let k = f.finish();
     let module = m.finish().unwrap();
-    let abi = abi(vec![kernel(k, vec![buffer(0, 0)])], Vec::new());
-    specialize(module, &abi, &request(&[]), &mut meter())
+    let decls = constant.iter().map(|(c, ty, _)| fc_decl(0, *c, *ty));
+    let abi = abi(vec![kernel(k, vec![buffer(0, 0)])], decls.collect());
+    let value = constant.and_then(|(_, _, value)| value);
+    let constants: Vec<_> = value.map(|v| (0, v)).into_iter().collect();
+    specialize(module, &abi, &request(&constants), &mut meter())
+}
+
+fn stores_global(init: impl FnOnce(&mut ModuleBuilder, GlobalId)) -> Result<Entry, Error> {
+    let mut m = ModuleBuilder::new();
+    let i32t = m.int(32);
+    let zero = m.constant(i32t, Const::Int(0));
+    let g = m.simple_global("g", i32t, AddrSpace::Constant, Some(zero));
+    init(&mut m, g);
+    stores(m, g, i32t, None)
 }
 
 fn stored(e: &Entry) -> String {
@@ -1839,35 +1769,69 @@ fn static_initializers_run_in_global_ctors_order() {
         static_init(m, "first_defined", |f| store(f, two, gaddr));
         static_init(m, "second_defined", |f| store(f, three, gaddr));
         // Priority 2 runs `first_defined` after `second_defined` (priority 1).
-        let ptr0 = m.ptr(AddrSpace::Thread);
-        let entry_ty = m.struct_ty(&[i32t, ptr0, ptr0]);
-        let list_ty = m.array(entry_ty, 2);
-        let null = m.constant(ptr0, Const::Null);
-        let mut entries = Vec::new();
-        for (prio, f) in [(2, 0u32), (1, 1)] {
-            let p = m.constant(i32t, Const::Int(prio));
-            let fa = m.constant(ptr0, Const::FuncAddr(FuncId::new(f)));
-            entries.push(m.constant(entry_ty, Const::Aggregate(vec![p, fa, null].into())));
-        }
-        let list = m.constant(list_ty, Const::Aggregate(entries.into()));
-        let name = m.sym("llvm.global_ctors");
-        m.global(Global {
-            name,
-            value_ty: list_ty,
-            space: AddrSpace::Thread,
-            constant: false,
-            init: Some(list),
-            externally_initialized: false,
-            thread_local: false,
-            visibility: Default::default(),
-            unnamed_addr: Default::default(),
-            linkage: Linkage::Appending,
-            align: None,
-            section: None,
-        });
+        list_ctors(m, &[(2, 0), (1, 1)]);
     })
     .unwrap();
     assert_eq!(stored(&e), "store i32 2, %a0, align 4");
+}
+
+/// The `llvm.global_ctors` global of `m` listing `functions`, each with its priority.
+fn list_ctors(m: &mut ModuleBuilder, functions: &[(u64, u32)]) {
+    let i32t = m.int(32);
+    let ptr0 = m.ptr(AddrSpace::Thread);
+    let entry_ty = m.struct_ty(&[i32t, ptr0, ptr0]);
+    let list_ty = m.array(entry_ty, functions.len() as u64);
+    let null = m.constant(ptr0, Const::Null);
+    let mut entries = Vec::new();
+    for &(priority, f) in functions {
+        let p = m.constant(i32t, Const::Int(priority));
+        let fa = m.constant(ptr0, Const::FuncAddr(FuncId::new(f)));
+        entries.push(m.constant(entry_ty, Const::Aggregate(vec![p, fa, null].into())));
+    }
+    let list = m.constant(list_ty, Const::Aggregate(entries.into()));
+    let name = m.sym("llvm.global_ctors");
+    m.global(Global {
+        name,
+        value_ty: list_ty,
+        space: AddrSpace::Thread,
+        constant: false,
+        init: Some(list),
+        externally_initialized: false,
+        thread_local: false,
+        visibility: Default::default(),
+        unnamed_addr: Default::default(),
+        linkage: Linkage::Appending,
+        align: None,
+        section: None,
+    });
+}
+
+/// Unoptimized, Apple's compiler lists one initializer, which calls a function for each constant
+/// in order. An initializer nothing listed calls has no stated run.
+#[test]
+fn a_listed_static_initializer_runs_the_others_it_calls() {
+    let run = |called: usize| {
+        stores_global(|m, g| {
+            let (void, i32t) = (m.void(), m.int(32));
+            let gaddr = m.global_addr(g);
+            let (two, three) = (m.const_int(i32t, 2), m.const_int(i32t, 3));
+            static_init(m, "first", |f| store(f, two, gaddr));
+            static_init(m, "second", |f| store(f, three, gaddr));
+            static_init(m, "all", |f| {
+                for n in 0..called {
+                    let callee = Callee::Direct(FuncId::new(n as u32));
+                    call(f, void, callee, &[]);
+                }
+            });
+            list_ctors(m, &[(65535, 2)]);
+        })
+    };
+    assert_eq!(stored(&run(2).unwrap()), "store i32 3, %a0, align 4");
+    assert_eq!(
+        refusal(run(1)).feature,
+        Feature::StaticInitializer,
+        "`second` is not called"
+    );
 }
 
 /// A kernel storing `g + h` to its buffer, where `inits` defines the static initializers (no
@@ -1955,8 +1919,9 @@ fn unlisted_static_initializers_whose_order_could_matter_refuse() {
 #[test]
 fn unlisted_static_initializers_refuse_what_they_cannot_follow() {
     // Commuting is judged per named module global, so an unlisted initializer that writes through
-    // a pointer naming no global, calls a function without a body, or touches memory other than a
-    // constant-space module global must refuse, beside one that commutes with it.
+    // a pointer naming no global, calls a function without a body, or touches a global of another
+    // space than the constant one must refuse, beside one that commutes with it. Memory of its own is
+    // no other initializer's.
     let with = |second: &dyn Fn(&mut ModuleBuilder, Value)| {
         stores_sum(|m, g, h| {
             let i32t = m.int(32);
@@ -1990,14 +1955,7 @@ fn unlisted_static_initializers_refuse_what_they_cannot_follow() {
         let thread = m.ptr(AddrSpace::Thread);
         let (one, three) = (m.const_int(i32t, 1), m.const_int(i32t, 3));
         static_init(m, "writes_its_stack", |f| {
-            let slot = f.push(
-                thread,
-                InstKind::Alloca {
-                    ty: i32t,
-                    count: one,
-                    align: None,
-                },
-            );
+            let slot = f.push(thread, InstKind::alloca(i32t, one, None));
             store(f, three, slot);
         });
     });
@@ -2012,16 +1970,11 @@ fn unlisted_static_initializers_refuse_what_they_cannot_follow() {
     for (what, e) in [
         ("an address naming no global", unnamed),
         ("a call without a body", opaque),
-        ("a stack slot", private),
         ("a device global", device),
     ] {
-        match e {
-            Err(Error::Unsupported(u)) => {
-                assert_eq!(u.feature, Feature::StaticInitializer, "{what}")
-            }
-            other => panic!("{what}: {other:?}"),
-        }
+        assert_eq!(refusal(e).feature, Feature::StaticInitializer, "{what}");
     }
+    private.expect("a variable of its own");
 }
 
 #[test]
@@ -2104,14 +2057,7 @@ fn static_initializers_call_helpers_and_branch_on_constants() {
         let (t, e) = (h.block(), h.block());
         let x = h.arg(0);
         let four = h.module().const_int(i32t, 4);
-        let big = h.push(
-            i1,
-            InstKind::ICmp {
-                pred: IntPredicate::Ugt,
-                a: x,
-                b: four,
-            },
-        );
+        let big = h.push(i1, InstKind::icmp(IntPredicate::Ugt, x, four));
         h.cond_br(big, t, e);
         h.switch_to(t);
         let y = h.bin(BinOp::Mul, x, four);
@@ -2135,10 +2081,8 @@ fn static_initializers_call_helpers_and_branch_on_constants() {
 /// the error.
 fn float_static_init(ty: Type, op: BinOp, k: u64, swap: bool, n: u32) -> Result<String, Error> {
     let mut m = ModuleBuilder::new();
-    let void = m.void();
     let i32t = m.int(32);
     let fty_ = m.ty(ty);
-    let dev = m.ptr(AddrSpace::Device);
     let c = fc_global(&mut m, "c", i32t);
     let zero = m.constant(fty_, Const::Float(0));
     let g = m.simple_global("g", fty_, AddrSpace::Constant, Some(zero));
@@ -2146,13 +2090,7 @@ fn float_static_init(ty: Type, op: BinOp, k: u64, swap: bool, n: u32) -> Result<
     let (caddr, gaddr) = (m.global_addr(c), m.global_addr(g));
     static_init(&mut m, "init", |f| {
         let v = load(f, i32t, caddr);
-        let x = f.push(
-            fty_,
-            InstKind::Cast {
-                op: CastOp::UIToFP,
-                v,
-            },
-        );
+        let x = f.push(fty_, InstKind::cast(CastOp::UIToFP, v));
         let (a, b) = match swap {
             false => (x, Value::Const(k)),
             true => (Value::Const(k), x),
@@ -2160,23 +2098,12 @@ fn float_static_init(ty: Type, op: BinOp, k: u64, swap: bool, n: u32) -> Result<
         let r = f.bin(op, a, b);
         store(f, r, gaddr);
     });
-    let fty = m.fn_ty(void, &[dev]);
-    let mut f = m.define("k", fty);
-    let v = load(&mut f, fty_, gaddr);
-    store(&mut f, v, arg(0));
-    f.ret(None);
-    let kfn = f.finish();
-    let module = m.finish().unwrap();
-    let abi = abi(
-        vec![kernel(kfn, vec![buffer(0, 0)])],
-        vec![fc_decl(0, c, i32t)],
-    );
-    let e = specialize(module, &abi, &request(&[(0, int(n))]), &mut meter())?;
+    let e = stores(m, g, fty_, Some((c, i32t, Some(int(n)))))?;
     Ok(stored(&e))
 }
 
 #[test]
-fn static_initializer_float_arithmetic_folds_where_every_ieee_evaluation_agrees() {
+fn static_initializer_float_arithmetic_folds_as_ieee_754_answers_it() {
     // MPSHistogram's `kMaxBinIndex = float(kNumBins) - 1`: 2^2 - 1, and the exact cancellation 1 -
     // 1, which is +0 under round to nearest even.
     let minus_one = u64::from(f32::to_bits(-1.0));
@@ -2224,21 +2151,128 @@ fn static_initializer_float_arithmetic_folds_where_every_ieee_evaluation_agrees(
         "store float 0x40200000, %a0, align 4"
     );
 
-    // Where evaluations can disagree, the initializer stays refused: a zero operand (the sign
-    // of the result under `nsz`), an infinite operand (`half(65535)` overflows), a subnormal
-    // result (flushed or not), an overflowing result, and `frem`.
-    let refused = |ty, op, k, swap, n| {
-        let err = float_static_init(ty, op, k, swap, n).unwrap_err();
-        assert!(
-            matches!(&err, Error::Unsupported(u) if u.feature == Feature::StaticInitializer),
-            "{err:?}"
+    // A zero operand: 0 - 1.
+    assert_eq!(
+        fold(Type::Float, BinOp::FAdd, minus_one, false, 0),
+        "store float 0xBF800000, %a0, align 4"
+    );
+
+    // `1 / half(2^n - 1)`: the least normal half, a subnormal one, and past the half range, whose
+    // conversion is an infinity, zero.
+    for (n, want) in [
+        (16383, "0x400"),
+        (32767, "0x200"),
+        (65535, "0x0"),
+        (0, "0x7C00"),
+    ] {
+        assert_eq!(
+            fold(Type::Half, BinOp::FDiv, 0x3c00, true, n),
+            format!("store half {want}, %a0, align 4"),
+            "{n}"
         );
-    };
-    refused(Type::Float, BinOp::FAdd, minus_one, false, 0);
-    refused(Type::Half, BinOp::FDiv, 0x3c00, true, 65535);
-    refused(Type::Half, BinOp::FDiv, 0x3c00, true, 32768);
-    refused(Type::Float, BinOp::FMul, 0x7f00_0000, false, 4);
-    refused(Type::Float, BinOp::FRem, minus_one, false, 4);
+    }
+    // A product past the range.
+    assert_eq!(
+        fold(Type::Float, BinOp::FMul, 0x7f00_0000, false, 4),
+        "store float 0x7F800000, %a0, align 4"
+    );
+    // `frem` has no evaluation here.
+    let err = float_static_init(Type::Float, BinOp::FRem, minus_one, false, 4).unwrap_err();
+    assert!(
+        matches!(&err, Error::Unsupported(u) if u.feature == Feature::StaticInitializer),
+        "{err:?}"
+    );
+}
+
+/// A zero operand beside a zero or a normal one has one IEEE 754 answer: the other operand, its
+/// negation, or a zero of the sign IEEE 754 gives it. A division by zero is an infinity, and of a
+/// zero the canonical NaN.
+#[test]
+fn static_initializer_float_arithmetic_folds_a_zero_operand() {
+    let bits = |v: f32| u64::from(v.to_bits());
+    let float = |op, k: f32, swap| float_static_init(Type::Float, op, bits(k), swap, 0);
+    // `op(0, k)`, and `op(k, 0)` where the operand order matters: the bits stored.
+    for (op, k, swap, want) in [
+        (BinOp::FAdd, -1.0, false, -1.0f32),
+        (BinOp::FAdd, 0.5, true, 0.5),
+        (BinOp::FAdd, 0.0, false, 0.0),
+        (BinOp::FAdd, -0.0, false, 0.0),
+        (BinOp::FAdd, f32::MIN_POSITIVE, false, f32::MIN_POSITIVE),
+        (BinOp::FSub, 0.5, false, -0.5),
+        (BinOp::FSub, 0.5, true, 0.5),
+        (BinOp::FSub, 0.0, false, 0.0),
+        (BinOp::FSub, -0.0, true, -0.0),
+        (BinOp::FMul, 2.0, false, 0.0),
+        (BinOp::FMul, -2.0, false, -0.0),
+        (BinOp::FMul, -0.0, true, -0.0),
+        (BinOp::FDiv, 255.0, false, 0.0),
+        (BinOp::FDiv, -255.0, false, -0.0),
+        // By zero, and beside a subnormal operand or an infinite one.
+        (BinOp::FDiv, 1.0, true, f32::INFINITY),
+        (BinOp::FDiv, -1.0, true, f32::NEG_INFINITY),
+        (BinOp::FDiv, 0.0, true, f32::from_bits(0x7fc0_0000)),
+        (BinOp::FDiv, 0.0, false, f32::from_bits(0x7fc0_0000)),
+        (BinOp::FAdd, f32::from_bits(1), false, f32::from_bits(1)),
+        (BinOp::FAdd, f32::INFINITY, false, f32::INFINITY),
+        (
+            BinOp::FMul,
+            f32::INFINITY,
+            false,
+            f32::from_bits(0x7fc0_0000),
+        ),
+    ] {
+        assert_eq!(
+            float(op, k, swap),
+            Ok(format!("store float 0x{:X}, %a0, align 4", want.to_bits())),
+            "{op:?} {k:?} swapped {swap}"
+        );
+    }
+    let half = float_static_init(Type::Half, BinOp::FAdd, 0x0400, false, 0);
+    assert_eq!(half.unwrap(), "store half 0x400, %a0, align 4");
+    let double = float_static_init(Type::Double, BinOp::FSub, f64::to_bits(1.5), false, 0);
+    assert_eq!(
+        double.unwrap(),
+        format!("store double 0x{:X}, %a0, align 4", (-1.5f64).to_bits())
+    );
+    let nan = |ty| float_static_init(ty, BinOp::FDiv, 0, false, 0).unwrap();
+    assert_eq!(nan(Type::Half), "store half 0x7E00, %a0, align 4");
+    assert_eq!(
+        nan(Type::Double),
+        "store double 0x7FF8000000000000, %a0, align 4"
+    );
+}
+
+/// A static initializer's `fneg` flips the sign of whatever it negates.
+#[test]
+fn a_static_initializers_negation_flips_the_sign() {
+    for (x, want) in [
+        (0.0f32, -0.0f32),
+        (-0.0, 0.0),
+        (1.5, -1.5),
+        (f32::INFINITY, f32::NEG_INFINITY),
+        (f32::from_bits(1), f32::from_bits(0x8000_0001)),
+    ] {
+        let mut m = ModuleBuilder::new();
+        let f32t = m.float();
+        let c = fc_global(&mut m, "c", f32t);
+        let zero = m.constant(f32t, Const::Float(0));
+        let g = m.simple_global("g", f32t, AddrSpace::Constant, Some(zero));
+        let (caddr, gaddr) = (m.global_addr(c), m.global_addr(g));
+        static_init(&mut m, "init", |f| {
+            let v = load(f, f32t, caddr);
+            let r = f.push(
+                f32t,
+                InstKind::FNeg {
+                    v,
+                    fmf: FastMath::NONE,
+                },
+            );
+            store(f, r, gaddr);
+        });
+        let e = stores(m, g, f32t, Some((c, f32t, Some(float_constant(x))))).unwrap();
+        let want = format!("store float 0x{:X}, %a0, align 4", want.to_bits());
+        assert_eq!(stored(&e), want, "{x:?}");
+    }
 }
 
 /// The value a kernel stores after a static initializer stores the `i64` `first` (if any) at
@@ -2252,11 +2286,9 @@ fn table_load(
     at: u64,
 ) -> Result<String, Error> {
     let mut m = ModuleBuilder::new();
-    let void = m.void();
     let i8t = m.int(8);
     let i64t = m.int(64);
     let wt = m.int(width);
-    let dev = m.ptr(AddrSpace::Device);
     let cptr = m.ptr(AddrSpace::Constant);
     let (ty, init) = table(&mut m);
     let t = m.simple_global("t", ty, AddrSpace::Constant, Some(init));
@@ -2281,16 +2313,7 @@ fn table_load(
         let v = load(f, wt, p);
         store(f, v, gaddr);
     });
-    let fty = m.fn_ty(void, &[dev]);
-    let mut f = m.define("k", fty);
-    let v = load(&mut f, wt, gaddr);
-    store(&mut f, v, arg(0));
-    f.ret(None);
-    let kfn = f.finish();
-    let module = m.finish().unwrap();
-    let abi = abi(vec![kernel(kfn, vec![buffer(0, 0)])], Vec::new());
-    let e = specialize(module, &abi, &request(&[]), &mut meter())?;
-    Ok(stored(&e))
+    Ok(stored(&stores(m, g, wt, None)?))
 }
 
 /// MPS's kernel-info table: the union `{ i64, [8 x i8] }`, its bytes 8..16 `0xa1..=0xa8`.
@@ -2429,8 +2452,6 @@ fn punned_copy(
     value: Option<(DataType, &[u8])>,
 ) -> Result<Entry, Error> {
     let mut m = ModuleBuilder::new();
-    let void = m.void();
-    let dev = m.ptr(AddrSpace::Device);
     let ty = ty(&mut m);
     let wt = m.int(width);
     let c = fc_global(&mut m, "c", ty);
@@ -2441,30 +2462,11 @@ fn punned_copy(
         let v = load(f, wt, caddr);
         store(f, v, gaddr);
     });
-    let fty = m.fn_ty(void, &[dev]);
-    let mut f = m.define("k", fty);
-    let v = load(&mut f, ty, gaddr);
-    store(&mut f, v, arg(0));
-    f.ret(None);
-    let kfn = f.finish();
-    let module = m.finish().unwrap();
-    let abi = abi(
-        vec![kernel(kfn, vec![buffer(0, 0)])],
-        vec![fc_decl(0, c, ty)],
-    );
-    let constants: Vec<(u32, ConstValue)> = value
-        .map(|(ty, bytes)| {
-            (
-                0,
-                ConstValue {
-                    ty,
-                    bytes: bytes.into(),
-                },
-            )
-        })
-        .into_iter()
-        .collect();
-    specialize(module, &abi, &request(&constants), &mut meter())
+    let value = value.map(|(ty, bytes)| ConstValue {
+        ty,
+        bytes: bytes.into(),
+    });
+    stores(m, g, ty, Some((c, ty, value)))
 }
 
 #[test]
@@ -2507,12 +2509,10 @@ fn store_over(
     at: u64,
 ) -> Result<Entry, Error> {
     let mut m = ModuleBuilder::new();
-    let void = m.void();
     let i8t = m.int(8);
     let i16t = m.int(16);
     let i64t = m.int(64);
     let v4 = m.vector(i16t, 4);
-    let dev = m.ptr(AddrSpace::Device);
     let cptr = m.ptr(AddrSpace::Constant);
     let (ty, init) = table(&mut m);
     let t = m.simple_global("t", ty, AddrSpace::Constant, Some(init));
@@ -2535,15 +2535,7 @@ fn store_over(
         let v = load(f, v4, taddr);
         store(f, v, gaddr);
     });
-    let fty = m.fn_ty(void, &[dev]);
-    let mut f = m.define("k", fty);
-    let v = load(&mut f, v4, gaddr);
-    store(&mut f, v, arg(0));
-    f.ret(None);
-    let kfn = f.finish();
-    let module = m.finish().unwrap();
-    let abi = abi(vec![kernel(kfn, vec![buffer(0, 0)])], Vec::new());
-    specialize(module, &abi, &request(&[]), &mut meter())
+    stores(m, g, v4, None)
 }
 
 #[test]
@@ -2562,16 +2554,22 @@ fn a_static_initializer_stores_bytes_over_leaves_of_other_types() {
     };
     let e = store_over(lanes, word, 2).unwrap();
     assert_eq!(stored_lanes(&e), [1, 0xbbbb, 0xaaaa, 4]);
-    // Over two `i32` fields of a struct, the second covered in part.
-    let pair = |m: &mut ModuleBuilder| {
-        let i32t = m.int(32);
-        let ty = m.struct_ty(&[i32t, i32t]);
-        let (a, b) = (
-            m.constant(i32t, Const::Int(0x1111_2222)),
-            m.constant(i32t, Const::Int(0x3333_4444)),
-        );
-        (ty, m.constant(ty, Const::Aggregate(Box::new([a, b]))))
+    // Over two `i32` lanes, the second covered in part.
+    let of_two = |fields: bool| {
+        move |m: &mut ModuleBuilder| {
+            let i32t = m.int(32);
+            let ty = match fields {
+                true => m.struct_ty(&[i32t, i32t]),
+                false => m.vector(i32t, 2),
+            };
+            let (a, b) = (
+                m.constant(i32t, Const::Int(0x1111_2222)),
+                m.constant(i32t, Const::Int(0x3333_4444)),
+            );
+            (ty, m.constant(ty, Const::Aggregate(Box::new([a, b]))))
+        }
     };
+    let pair = of_two(false);
     let e = store_over(pair, word, 2).unwrap();
     assert_eq!(stored_lanes(&e), [0x2222, 0xbbbb, 0xaaaa, 0x3333]);
     // A float stored over an integer leaf leaves its encoding.
@@ -2583,7 +2581,7 @@ fn a_static_initializer_stores_bytes_over_leaves_of_other_types() {
     assert_eq!(stored_lanes(&e), [0, 0x3f80, 0x4444, 0x3333]);
 
     // A stored byte no leaf holds (padding), a byte beside an `undef` leaf's, and a leaf of a
-    // pointer stay refused.
+    // pointer stay refused, and so does one value read of two fields, one of them written.
     let refused = |r: Result<Entry, Error>| {
         let err = r.unwrap_err();
         assert!(
@@ -2604,6 +2602,7 @@ fn a_static_initializer_stores_bytes_over_leaves_of_other_types() {
         (ty, m.constant(ty, Const::Aggregate(Box::new([a, b, c]))))
     };
     refused(store_over(padded, word, 0));
+    refused(store_over(of_two(true), word, 0));
     let undefined = |m: &mut ModuleBuilder| {
         let i16t = m.int(16);
         let v4 = m.vector(i16t, 4);
@@ -2682,21 +2681,10 @@ fn picked_field(flag: Option<u8>, how: u8) -> Result<Entry, Error> {
     let fty = m.fn_ty(void, &[dev]);
     let mut f = m.define("k", fty);
     let b = load(&mut f, i8t, flag_addr);
-    let c = f.push(
-        i1,
-        InstKind::Cast {
-            op: CastOp::Trunc,
-            v: b,
-        },
-    );
+    let c = f.push(i1, InstKind::cast(CastOp::Trunc, b));
     let p = f.push(
         tptr,
-        InstKind::Select {
-            c,
-            t: Value::Const(picks[0]),
-            f: Value::Const(picks[1]),
-            fmf: FastMath::NONE,
-        },
+        InstKind::select(c, Value::Const(picks[0]), Value::Const(picks[1])),
     );
     let at = f.push(
         tptr,
@@ -2715,13 +2703,7 @@ fn picked_field(flag: Option<u8>, how: u8) -> Result<Entry, Error> {
         1 => load(&mut f, i64t, at),
         _ => {
             let bits = load(&mut f, i64t, if how == 3 { p } else { at });
-            let s = f.push(
-                cptr,
-                InstKind::Cast {
-                    op: CastOp::IntToPtr,
-                    v: bits,
-                },
-            );
+            let s = f.push(cptr, InstKind::cast(CastOp::IntToPtr, bits));
             load(&mut f, i64t, s)
         }
     };
@@ -2755,9 +2737,10 @@ fn a_pointer_loaded_from_a_constant_globals_field_is_the_fields_constant() {
             assert!(text.contains(kept) && !text.contains(gone), "{text}");
         }
     }
-    // A field of any other type is left to the memory plan: its load stays.
+    // An integer field is its constant, as the pointer is.
     let text = body_text(&picked_field(Some(1), 1).unwrap());
-    assert!(text.contains("getelementptr"), "{text}");
+    assert!(text.contains("333") && !text.contains("444"), "{text}");
+    assert!(!text.contains("getelementptr"), "{text}");
     // Unsupplied, the select on the undefined constant takes its false arm, as with it false.
     let text = body_text(&picked_field(None, 0).unwrap());
     assert!(text.contains("222") && !text.contains("111"), "{text}");
@@ -2833,13 +2816,7 @@ fn a_static_initializer_branch_on_an_unsupplied_constant_takes_its_false_way() {
     let mut init = m.define("init", fty);
     let (t, e) = (init.block(), init.block());
     let v = load(&mut init, i8t, faddr);
-    let c = init.push(
-        i1,
-        InstKind::Cast {
-            op: CastOp::Trunc,
-            v,
-        },
-    );
+    let c = init.push(i1, InstKind::cast(CastOp::Trunc, v));
     init.cond_br(c, t, e);
     init.switch_to(t);
     store(&mut init, v, gaddr);
@@ -2889,26 +2866,13 @@ fn derived_or() -> (Module, AirAbi, GlobalId) {
     static_init(&mut m, "init", |f| {
         let [generic, layout, count] = addrs.map(|a| load(f, i8t, a));
         let z = Value::Const(zero);
-        let cmp =
-            |f: &mut FunctionBuilder<'_>, pred, a| f.push(i1, InstKind::ICmp { pred, a, b: z });
+        let cmp = |f: &mut FunctionBuilder<'_>, pred, a| f.push(i1, InstKind::icmp(pred, a, z));
         let flat = cmp(f, IntPredicate::Eq, layout);
         let counted = cmp(f, IntPredicate::Ne, count);
         let both = f.bin(BinOp::And, flat, counted);
-        let g = f.push(
-            i1,
-            InstKind::Cast {
-                op: CastOp::Trunc,
-                v: generic,
-            },
-        );
+        let g = f.push(i1, InstKind::cast(CastOp::Trunc, generic));
         let either = f.bin(BinOp::Or, g, both);
-        let w = f.push(
-            i8t,
-            InstKind::Cast {
-                op: CastOp::ZExt,
-                v: either,
-            },
-        );
+        let w = f.push(i8t, InstKind::cast(CastOp::ZExt, either));
         store(f, w, has_addr);
     });
     let fty = m.fn_ty(void, &[dev]);
@@ -3156,8 +3120,8 @@ fn a_branch_on_a_constant_expression_keeps_every_successor() {
 
 #[test]
 fn a_predicate_global_without_an_integer_value_is_an_unevaluated_static_initializer() {
-    // No `air.static_init`, and the predicate's global holds `undef`: the single error mapping
-    // classes `StaticInitNotEvaluable` as `Unsupported{StaticInitializer}`, not `InvalidInput`.
+    // No `air.static_init`, and the predicate's global holds `undef`: `Unsupported{
+    // StaticInitializer}`, not `InvalidInput`.
     let mut m = ModuleBuilder::new();
     let void = m.void();
     let i8t = m.int(8);
@@ -3169,13 +3133,7 @@ fn a_predicate_global_without_an_integer_value_is_an_unevaluated_static_initiali
     f.ret(None);
     let k = f.finish();
     let module = m.finish().unwrap();
-    let param = ParamBinding {
-        predicate: Some(Predicate {
-            global: p,
-            name: DiagName::new("p"),
-        }),
-        ..buffer(0, 0)
-    };
+    let param = gated(p, "p", buffer(0, 0));
     let abi = abi(vec![kernel(k, vec![param])], Vec::new());
     let err = specialize(module, &abi, &request(&[]), &mut meter()).unwrap_err();
     let Error::Unsupported(u) = err else {
@@ -3218,13 +3176,7 @@ fn switch_on_derived(call_first: bool) -> (Module, AirAbi) {
     let (mode_addr, unroll_addr) = (m.global_addr(mode), m.global_addr(unroll));
     static_init(&mut m, "init", |f| {
         let v = load(f, i32t, mode_addr);
-        let t = f.push(
-            i16t,
-            InstKind::Cast {
-                op: CastOp::Trunc,
-                v,
-            },
-        );
+        let t = f.push(i16t, InstKind::cast(CastOp::Trunc, v));
         store(f, t, unroll_addr);
     });
     let wide = wide_helper(&mut m, WIDE);
@@ -3399,15 +3351,7 @@ fn an_undefined_value_in_an_inlined_entry_is_zero_and_other_refusals_stand() {
             let i32t = f.module().int(32);
             let yes = f.module().const_int(i1, 1);
             let seven = f.module().const_int(i32t, 7);
-            let s = f.push(
-                i32t,
-                InstKind::Select {
-                    c: yes,
-                    t: seven,
-                    f: v,
-                    fmf: FastMath::NONE,
-                },
-            );
+            let s = f.push(i32t, InstKind::select(yes, seven, v));
             store(f, s, arg(0));
         },
     )
@@ -3437,7 +3381,7 @@ fn specialize_call(
     specialize(module, &abi, &request(&[]), &mut meter())
 }
 
-fn refusal(r: Result<Entry, Error>) -> Unsupported {
+pub(super) fn refusal(r: Result<Entry, Error>) -> Unsupported {
     match r {
         Err(Error::Unsupported(u)) => u,
         Err(other) => panic!("{other}"),
@@ -3855,14 +3799,7 @@ fn a_control_point_fetch_of_another_pointer_is_tessellation() {
         let ptr = f.module().ptr(AddrSpace::Thread);
         let i32t = f.module().int(32);
         let one = f.module().const_int(i32t, 1);
-        let local = f.push(
-            ptr,
-            InstKind::Alloca {
-                ty: i32t,
-                count: one,
-                align: None,
-            },
-        );
+        let local = f.push(ptr, InstKind::alloca(i32t, one, None));
         call(f, point, Callee::Direct(cp), &[arg(1), local]);
     });
     let u = refusal(specialize(module, &abi, &request(&[]), &mut meter()));
@@ -3870,39 +3807,27 @@ fn a_control_point_fetch_of_another_pointer_is_tessellation() {
     assert_eq!(u.symbol, Some(DiagName::new("k.MTL_CONTROL_POINT_FN")));
 }
 
-/// A control-point input the body reads directly is tessellation at the entry's argument also when
-/// the body calls its function, which then survives pruning.
-#[test]
-fn a_control_point_input_read_beside_its_fetch_is_tessellation_at_its_argument() {
-    let (module, abi) = post_tessellation(|f, cp, point| {
-        call(f, point, Callee::Direct(cp), &[arg(1), arg(0)]);
-        let i32t = f.module().int(32);
-        let x = load(f, i32t, arg(0));
-        store(f, x, arg(0));
-    });
-    let u = refusal(specialize(module, &abi, &request(&[]), &mut meter()));
-    assert_eq!(u.feature, Feature::Tessellation);
-    assert_eq!(
-        u.location,
-        Some(Location::metadata(Some(DiagName::new("k")), Some(0), None))
-    );
-}
-
-/// A control-point input the body reads other than through its function (which it never calls) is
-/// tessellation, at the entry's argument.
+/// A control-point input the body reads directly is tessellation at the entry's argument, where the
+/// body never calls the input's function and where it does (the function then survives pruning).
 #[test]
 fn a_control_point_input_read_directly_is_tessellation_at_its_argument() {
-    let (module, abi) = post_tessellation(|f, _, _| {
-        let i32t = f.module().int(32);
-        let x = load(f, i32t, arg(0));
-        store(f, x, arg(0));
-    });
-    let u = refusal(specialize(module, &abi, &request(&[]), &mut meter()));
-    assert_eq!(u.feature, Feature::Tessellation);
-    assert_eq!(
-        u.location,
-        Some(Location::metadata(Some(DiagName::new("k")), Some(0), None))
-    );
+    for fetched in [false, true] {
+        let (module, abi) = post_tessellation(|f, cp, point| {
+            if fetched {
+                call(f, point, Callee::Direct(cp), &[arg(1), arg(0)]);
+            }
+            let i32t = f.module().int(32);
+            let x = load(f, i32t, arg(0));
+            store(f, x, arg(0));
+        });
+        let u = refusal(specialize(module, &abi, &request(&[]), &mut meter()));
+        assert_eq!(u.feature, Feature::Tessellation, "fetched {fetched}");
+        assert_eq!(
+            u.location,
+            Some(Location::metadata(Some(DiagName::new("k")), Some(0), None)),
+            "fetched {fetched}"
+        );
+    }
 }
 
 /// A predicate global holding `v`, as a static initializer leaves one.
@@ -4055,32 +3980,12 @@ fn absent_threadgroup(how: TgUse) -> Result<Entry, Error> {
             call(&mut f, void, put, &[third, two, relaxed, scope, no]);
         }
         TgUse::Compared => {
-            let is_null = f.push(
-                i1,
-                InstKind::ICmp {
-                    pred: IntPredicate::Eq,
-                    a: arg(0),
-                    b: null,
-                },
-            );
-            let wide = f.push(
-                i32t,
-                InstKind::Cast {
-                    op: CastOp::ZExt,
-                    v: is_null,
-                },
-            );
+            let is_null = f.push(i1, InstKind::icmp(IntPredicate::Eq, arg(0), null));
+            let wide = f.push(i32t, InstKind::cast(CastOp::ZExt, is_null));
             store(&mut f, wide, arg(1));
         }
         TgUse::Exchanged => {
-            let expected = f.push(
-                thread,
-                InstKind::Alloca {
-                    ty: i32t,
-                    count: one,
-                    align: None,
-                },
-            );
+            let expected = f.push(thread, InstKind::alloca(i32t, one, None));
             store(&mut f, zero, expected);
             let won = call(
                 &mut f,
@@ -4094,18 +3999,8 @@ fn absent_threadgroup(how: TgUse) -> Result<Entry, Error> {
     f.ret(None);
     let k = f.finish();
     let module = m.finish().unwrap();
-    let ParamBinding {
-        role: ParamRole::Buffer(b),
-        ..
-    } = buffer(0, 0)
-    else {
-        unreachable!("buffer() binds a buffer")
-    };
     let gone = ParamBinding {
-        role: ParamRole::Threadgroup(BufferArg {
-            space: AddrSpace::Threadgroup,
-            ..b
-        }),
+        role: threadgroup_role(slot(0)),
         predicate: Some(off),
         name: Some(DiagName::new("tg")),
         ..buffer(0, 0)
@@ -4114,66 +4009,21 @@ fn absent_threadgroup(how: TgUse) -> Result<Entry, Error> {
     specialize(module, &abi, &request(&[]), &mut meter())
 }
 
-/// The absent threadgroup accesses in `e`'s entry, in body order.
-fn absent_memory_ops(e: &Entry) -> Vec<AbsentAccess> {
-    let body = e
-        .module
-        .func(e.ep.func)
-        .and_then(|f| f.body.as_ref())
-        .expect("the entry has a body");
-    body.insts
-        .values()
-        .filter_map(|i| match &i.kind {
-            InstKind::Call(c) => match c.callee {
-                Callee::Air {
-                    op: AirIntrinsic::FunctionConstant(FunctionConstant::AbsentMemory(a)),
-                    ..
-                } => {
-                    assert!(c.args.is_empty(), "an absent read takes no operand");
-                    Some(a)
-                }
-                _ => None,
-            },
-            _ => None,
-        })
-        .collect()
-}
-
 /// Threadgroup memory a function constant removed has no contents Metal defines (measured: it
-/// varies with the validation layer). A load through it, at its own address or one
-/// derived from it in one or more steps, and an atomic on it are the absent read of their type (an
-/// atomic's stays though nothing observes it); a store into it, a plain one or an atomic one, is
-/// dropped. The argument leaves the entry point, and no address derived from it stays.
+/// varies with the validation layer). A load through it, at its own address or one derived from it
+/// in one or more steps, and an atomic on it read zero of their type; a store into it, a plain one
+/// or an atomic one, is dropped. The argument leaves the entry point, and no address derived from
+/// it stays.
 #[test]
-fn an_access_through_absent_threadgroup_memory_is_an_absent_read_or_dropped() {
-    let i32 = NumTy::scalar(Elem::I32);
-    for (how, want) in [
-        (
-            TgUse::Read,
-            vec![AbsentAccess {
-                ty: i32,
-                atomic: false,
-            }],
-        ),
-        (
-            TgUse::Accesses,
-            vec![
-                AbsentAccess {
-                    ty: i32,
-                    atomic: false,
-                },
-                AbsentAccess {
-                    ty: i32,
-                    atomic: true,
-                },
-            ],
-        ),
-    ] {
+fn an_access_through_absent_threadgroup_memory_reads_zero_or_is_dropped() {
+    for (how, zeros) in [(TgUse::Read, 1), (TgUse::Accesses, 2)] {
         let e = absent_threadgroup(how).unwrap();
         let params: Vec<u32> = e.ep.params.iter().map(|p| p.param).collect();
         assert_eq!(params, [1], "{how:?}");
-        assert_eq!(absent_memory_ops(&e), want, "{how:?}");
         let text = body_text(&e);
+        let stored = text.matches("store i32 zeroinitializer, ").count();
+        assert_eq!(stored, zeros, "{how:?}: {text}");
+        assert_eq!(text.matches("store ").count(), zeros, "{how:?}: {text}");
         assert!(!text.contains("%a0"), "{how:?}: {text}");
         // Only `out[1]`'s address stays.
         let geps = text.matches("getelementptr").count();
@@ -4220,7 +4070,6 @@ enum SampleUse {
 /// `kernel k(texture2d tex, sampler smp, device float4* out)` sampling `tex` through `smp` and
 /// using the result as `how` says; `gone` (0, the texture, or 1, the sampler) is gated off.
 fn absent_sample(gone: u32, how: SampleUse) -> Result<Entry, Error> {
-    use crate::abi::TextureArg;
     let mut m = ModuleBuilder::new();
     let void = m.void();
     let (i1, i8t, i32t, f32t) = (m.int(1), m.int(8), m.int(32), m.float());
@@ -4245,14 +4094,7 @@ fn absent_sample(gone: u32, how: SampleUse) -> Result<Entry, Error> {
     let mut f = m.define("k", fty);
     let tex = match how {
         SampleUse::Parked | SampleUse::ParkedOnce => {
-            let slot = f.push(
-                thread,
-                InstKind::Alloca {
-                    ty: dev,
-                    count: one,
-                    align: None,
-                },
-            );
+            let slot = f.push(thread, InstKind::alloca(dev, one, None));
             store(&mut f, arg(0), slot);
             if how == SampleUse::Parked {
                 store(&mut f, arg(0), slot);
@@ -4281,35 +4123,18 @@ fn absent_sample(gone: u32, how: SampleUse) -> Result<Entry, Error> {
         SampleUse::Dropped => {}
         SampleUse::Compared => {
             let null = Value::Const(f.module().constant(dev, Const::Null));
-            let is_null = f.push(
-                i1,
-                InstKind::ICmp {
-                    pred: IntPredicate::Eq,
-                    a: arg(0),
-                    b: null,
-                },
-            );
-            let wide = f.push(
-                i32t,
-                InstKind::Cast {
-                    op: CastOp::ZExt,
-                    v: is_null,
-                },
-            );
+            let is_null = f.push(i1, InstKind::icmp(IntPredicate::Eq, arg(0), null));
+            let wide = f.push(i32t, InstKind::cast(CastOp::ZExt, is_null));
             store(&mut f, wide, arg(2));
         }
     }
     f.ret(None);
     let k = f.finish();
     let module = m.finish().unwrap();
-    let at = |index: u32| Slot {
-        index: AbiInt::Const(index),
-        count: AbiInt::Const(1),
-    };
     let gate = |p: u32| (p == gone).then(|| off.clone());
     let tex = ParamBinding {
         role: ParamRole::Texture(TextureArg {
-            location: at(0),
+            location: slot(0),
             access: Access::Sample,
             raster_order_group: None,
         }),
@@ -4318,7 +4143,7 @@ fn absent_sample(gone: u32, how: SampleUse) -> Result<Entry, Error> {
         ..buffer(0, 0)
     };
     let smp = ParamBinding {
-        role: ParamRole::Sampler { location: at(0) },
+        role: ParamRole::Sampler { location: slot(0) },
         predicate: gate(1),
         name: Some(DiagName::new("smp")),
         ..buffer(1, 0)
@@ -4327,64 +4152,34 @@ fn absent_sample(gone: u32, how: SampleUse) -> Result<Entry, Error> {
     specialize(module, &abi, &request(&[]), &mut meter())
 }
 
-/// The operations of the absent reads in `e`'s entry, in body order.
-fn absent_read_ops(e: &Entry) -> Vec<TexOp> {
-    let body = e
-        .module
-        .func(e.ep.func)
-        .and_then(|f| f.body.as_ref())
-        .expect("the entry has a body");
-    body.insts
-        .values()
-        .filter_map(|i| match &i.kind {
-            InstKind::Call(c) => match c.callee {
-                Callee::Air {
-                    op: AirIntrinsic::FunctionConstant(FunctionConstant::AbsentRead(t)),
-                    ..
-                } => {
-                    assert!(c.args.is_empty(), "an absent read takes no operand");
-                    Some(t.op)
-                }
-                _ => None,
-            },
-            _ => None,
-        })
-        .collect()
-}
-
-/// An observed sample of a gated-off texture, or through a gated-off sampler, is an absent read of
-/// the sample: no operand, the sample's result type, and the gated-off argument leaves the entry
-/// point. Metal gives the read no value; lowering marks the command buffer.
+/// An observed sample of a gated-off texture, or through a gated-off sampler, reads zero of the
+/// sample's result type, and the gated-off argument leaves the entry point. Metal gives the read no
+/// value.
 #[test]
-fn an_observed_sample_of_an_absent_texture_or_through_an_absent_sampler_is_an_absent_read() {
+fn an_observed_sample_of_an_absent_texture_or_through_an_absent_sampler_reads_zero() {
     for (gone, kept) in [(0, [1, 2]), (1, [0, 2])] {
         let e = absent_sample(gone, SampleUse::Stored).unwrap();
         let params: Vec<u32> = e.ep.params.iter().map(|p| p.param).collect();
         assert_eq!(params, kept, "gone {gone}");
-        let ops = absent_read_ops(&e);
-        assert_eq!(ops.len(), 1, "gone {gone}");
-        assert!(matches!(ops[0], TexOp::Sample { .. }), "gone {gone}");
+        assert!(e.absent_handles.is_empty(), "gone {gone}");
         let text = body_text(&e);
         assert!(!text.contains("air.sample_texture_2d"), "{text}");
-        assert!(text.contains("absent argument read"), "{text}");
+        assert!(text.contains(" zeroinitializer, 0"), "{text}");
         assert!(!text.contains(&format!("%a{gone}")), "{text}");
     }
 }
 
-/// A sample of an absent texture whose result nothing observes goes with the rest of what nothing
-/// observes, so it marks nothing.
+/// A sample of an absent texture whose result nothing observes goes.
 #[test]
 fn an_unobserved_sample_of_an_absent_texture_goes() {
     let e = absent_sample(0, SampleUse::Dropped).unwrap();
-    assert!(absent_read_ops(&e).is_empty());
     let text = body_text(&e);
-    assert!(!text.contains("absent argument read"), "{text}");
     assert!(!text.contains("air.sample_texture_2d"), "{text}");
 }
 
 /// An absent texture read other than as a texture call's own operand (compared with null, or stored
 /// into a stack slot and sampled as loaded back) stays in the body, and the entry lists it for
-/// lowering, which follows its handle to the calls it reaches; its call is not rewritten here.
+/// lowering, which follows its handle to the calls it reaches; its call stays too.
 #[test]
 fn an_absent_texture_read_beyond_texture_calls_stays_for_lowering() {
     for how in [SampleUse::Compared, SampleUse::Parked] {
@@ -4394,18 +4189,16 @@ fn an_absent_texture_read_beyond_texture_calls_stays_for_lowering() {
         let kept: Vec<u32> = e.absent_handles.iter().map(|p| p.param).collect();
         assert_eq!(kept, [0]);
         assert_eq!(e.absent_handles[0].name, Some(DiagName::new("tex")));
-        assert!(absent_read_ops(&e).is_empty());
         let text = body_text(&e);
         assert!(text.contains("air.sample_texture_2d"), "{text}");
         assert!(text.contains("%a0"), "{text}");
     }
-    // Read only by its call, it is rewritten as before and not listed; so is one a stack slot held
-    // that one store wrote, read as the texture itself.
-    for how in [SampleUse::Stored, SampleUse::ParkedOnce] {
-        let e = absent_sample(0, how).unwrap();
-        assert!(e.absent_handles.is_empty(), "{how:?}");
-        assert_eq!(absent_read_ops(&e).len(), 1, "{how:?}");
-    }
+    // One a stack slot held that one store wrote is read as the texture itself: its call goes, and
+    // the entry does not list it.
+    let e = absent_sample(0, SampleUse::ParkedOnce).unwrap();
+    assert!(e.absent_handles.is_empty());
+    let text = body_text(&e);
+    assert!(!text.contains("air.sample_texture_2d"), "{text}");
 }
 
 /// An output gated off leaves the entry point; the outputs that stay name their field of the
@@ -4588,16 +4381,15 @@ fn a_returned_value_whose_output_is_gated_off_observes_nothing() {
     assert!(text.contains("ret float zeroinitializer"), "{text}");
 }
 
-/// A body a pass rebuilds is on the ledger with what its instructions hold outside their slots:
-/// `rewrite::apply` appends through `Body::push_inst`, so once the rebuild's own tables are
-/// returned the ledger holds exactly the arenas' capacity, reserved at the survivors' count with no
-/// doubling slack (`Body::with_capacity`), and every instruction's boxed payload: each call's box,
+/// A copy of a body a pass rewrites is on the ledger with what its instructions hold outside their
+/// slots: once the rewrite's own tables are returned the ledger holds exactly the arenas' capacity,
+/// with no doubling slack, and every instruction's boxed payload: each call's box,
 /// arguments, attributes with their string and per-argument lists, and the PHI's incoming edges.
 /// Freeing it with `Body::release` returns exactly that charge.
 #[test]
 fn a_rebuilt_body_is_charged_its_calls_payloads() {
+    use crate::ir::ParamAttrs;
     use crate::ir::{Block, CallAttrs, FloatPredicate, FnAttrs, Inst};
-    use crate::ir::{Opcode, ParamAttrs};
     let mut m = ModuleBuilder::new();
     let f32t = m.float();
     let i1 = m.int(1);
@@ -4659,13 +4451,13 @@ fn a_rebuilt_body_is_charged_its_calls_payloads() {
     f.ret(Some(merged));
     let k = f.finish();
     let module = m.finish().unwrap();
-    let body = module.func(k).and_then(|f| f.body.as_ref()).unwrap();
+    let body = module.func(k).and_then(|f| f.body.as_deref()).unwrap();
 
     let payload: usize = body.insts.values().map(|i| i.kind.heap_bytes()).sum();
     let calls = body
         .insts
         .values()
-        .filter(|i| i.kind.opcode() == Opcode::Call)
+        .filter(|i| matches!(i.kind, InstKind::Call(_)))
         .count();
     let per_call = std::mem::size_of::<Call>()
         + 2 * std::mem::size_of::<Value>()
@@ -4680,7 +4472,7 @@ fn a_rebuilt_body_is_charged_its_calls_payloads() {
         + body.blocks.len() * std::mem::size_of::<Block>();
     let edit = rewrite::BodyEdit::keep_all(body, &mut meter(), &mut 0).unwrap();
     let mut ledger = meter();
-    let rebuilt = rewrite::apply(body, &edit, &|c| c, &mut ledger).unwrap();
+    let rebuilt = rewrite::rebuilt(body, &edit, &|c| c, &mut ledger).unwrap();
     assert_eq!(rebuilt, *body);
     assert_eq!(ledger.ledger(), (slots + payload) as u64);
 
@@ -4690,27 +4482,75 @@ fn a_rebuilt_body_is_charged_its_calls_payloads() {
     assert_eq!(ledger.ledger(), 0);
 }
 
-/// The specialization of a kernel `k(p)` whose one parameter, of address space `space`, has role
-/// `role`; its slot count may be function constant 0 (`n`, supplied as `n`).
-fn slot_spec(
-    role: impl FnOnce(GlobalId) -> ParamRole,
-    space: AddrSpace,
+/// The specialization of a kernel whose parameters, one of each address space of `spaces`, have
+/// `roles`, given the global of function constant 0 (`n`, supplied as `n`); `gated_off` puts
+/// parameter 0 behind a predicate that is false.
+fn roles_spec(
+    roles: impl FnOnce(GlobalId) -> Vec<ParamRole>,
+    spaces: &[AddrSpace],
     n: u32,
+    gated_off: bool,
 ) -> Result<(), Error> {
     let mut m = ModuleBuilder::new();
-    let void = m.void();
-    let i32t = m.int(32);
+    let (void, i32t) = (m.void(), m.int(32));
+    let off = predicate(&mut m, "off", 0);
     let count = fc_global(&mut m, "n", i32t);
-    let p = m.ptr(space);
-    let fty = m.fn_ty(void, &[p]);
+    let params: Vec<TypeId> = spaces.iter().map(|&space| m.ptr(space)).collect();
+    let fty = m.fn_ty(void, &params);
     let mut f = m.define("k", fty);
     f.ret(None);
     let k = f.finish();
     let module = m.finish().unwrap();
-    let mut b = buffer(0, 0);
-    b.role = role(count);
-    let abi = abi(vec![kernel(k, vec![b])], vec![fc_decl(0, count, i32t)]);
+    let mut params: Vec<ParamBinding> = (0..)
+        .zip(roles(count))
+        .map(|(i, r)| binding(i, r))
+        .collect();
+    if gated_off {
+        params[0].predicate = Some(off);
+    }
+    let abi = abi(vec![kernel(k, params)], vec![fc_decl(0, count, i32t)]);
     specialize(module, &abi, &request(&[(0, int(n))]), &mut meter()).map(|_| ())
+}
+
+/// `count` slots from `index` on.
+fn slots(index: u32, count: u32) -> Slot {
+    Slot {
+        index: AbiInt::Const(index),
+        count: AbiInt::Const(count),
+    }
+}
+
+fn buffer_role(location: Slot, space: AddrSpace) -> ParamRole {
+    ParamRole::Buffer(buffer_arg(location, space))
+}
+
+fn threadgroup_role(location: Slot) -> ParamRole {
+    ParamRole::Threadgroup(buffer_arg(location, AddrSpace::Threadgroup))
+}
+
+fn texture_role(location: Slot, access: Access) -> ParamRole {
+    ParamRole::Texture(TextureArg {
+        location,
+        access,
+        raster_order_group: None,
+    })
+}
+
+fn acceleration_role(location: Slot) -> ParamRole {
+    ParamRole::AccelerationStructure {
+        kind: AccelerationStructureKind::Primitive,
+        arg: ObjectArg {
+            location,
+            access: None,
+        },
+    }
+}
+
+fn intersection_table_role(location: Slot) -> ParamRole {
+    ParamRole::IntersectionTable(ObjectArg {
+        location,
+        access: None,
+    })
 }
 
 /// An entry parameter's argument-table slots lie in Metal's table for its kind (31 buffer, 31
@@ -4720,55 +4560,9 @@ fn slot_spec(
 /// constant gives, is invalid input at the parameter's `air.location_index`.
 #[test]
 fn argument_table_slots_past_metal_s_tables_are_invalid_input() {
-    use crate::abi::{AccelerationStructureKind, ObjectArg, TextureArg};
     use crate::error::{AbiError, Location};
-    let konst = |index: u32, count: u32| Slot {
-        index: AbiInt::Const(index),
-        count: AbiInt::Const(count),
-    };
-    let buffer_at = |location: Slot| {
-        move |_| match buffer(0, 0).role {
-            ParamRole::Buffer(b) => ParamRole::Buffer(BufferArg { location, ..b }),
-            other => other,
-        }
-    };
-    let texture_at = |location: Slot| {
-        move |_| {
-            ParamRole::Texture(TextureArg {
-                location,
-                access: Access::Read,
-                raster_order_group: None,
-            })
-        }
-    };
-    let sampler_at = |location: Slot| move |_| ParamRole::Sampler { location };
-    let object_at = |location: Slot| {
-        move |_| ParamRole::AccelerationStructure {
-            kind: AccelerationStructureKind::Primitive,
-            arg: ObjectArg {
-                location,
-                access: None,
-            },
-        }
-    };
-    let table_at = |location: Slot| {
-        move |_| {
-            ParamRole::IntersectionTable(ObjectArg {
-                location,
-                access: None,
-            })
-        }
-    };
-    let threadgroup_at = |location: Slot| {
-        move |_| match buffer(0, 0).role {
-            ParamRole::Buffer(b) => ParamRole::Threadgroup(BufferArg {
-                location,
-                space: AddrSpace::Threadgroup,
-                ..b
-            }),
-            other => other,
-        }
-    };
+    let slot_spec =
+        |role: ParamRole, space: AddrSpace| roles_spec(|_| vec![role], &[space], 0, false);
     let past = |r: Result<(), Error>| match r {
         Err(Error::InvalidInput(e)) => {
             e.kind == InputErrorKind::Abi(AbiError::SlotPastTable)
@@ -4781,99 +4575,45 @@ fn argument_table_slots_past_metal_s_tables_are_invalid_input() {
         }
         _ => false,
     };
+    let holds = |role: ParamRole, space| assert_eq!(slot_spec(role, space), Ok(()));
+    let refuses =
+        |role: ParamRole, space| assert!(past(slot_spec(role.clone(), space)), "{role:?}");
     let (dev, cst) = (AddrSpace::Device, AddrSpace::Constant);
+    let (thr, tg) = (AddrSpace::Thread, AddrSpace::Threadgroup);
     // Buffers: slots 0..=30.
-    assert_eq!(slot_spec(buffer_at(konst(30, 1)), dev, 0), Ok(()));
-    assert_eq!(
-        slot_spec(buffer_at(konst(0, 31)), AddrSpace::Thread, 0),
-        Ok(())
-    );
-    assert!(past(slot_spec(buffer_at(konst(31, 1)), dev, 0)));
-    assert!(past(slot_spec(
-        buffer_at(konst(1, 31)),
-        AddrSpace::Thread,
-        0
-    )));
+    holds(buffer_role(slots(30, 1), dev), dev);
+    holds(buffer_role(slots(0, 31), dev), thr);
+    refuses(buffer_role(slots(31, 1), dev), dev);
+    refuses(buffer_role(slots(1, 31), dev), thr);
     // A buffer table whose count a function constant gives.
-    let fc_count = |index: u32| {
-        move |g| match buffer(0, 0).role {
-            ParamRole::Buffer(b) => ParamRole::Buffer(BufferArg {
-                location: Slot {
-                    index: AbiInt::Const(index),
-                    count: AbiInt::Global(g),
-                },
-                ..b
-            }),
-            other => other,
-        }
+    let counted = |n: u32| {
+        let location = |g| Slot {
+            index: AbiInt::Const(1),
+            count: AbiInt::Global(g),
+        };
+        roles_spec(|g| vec![buffer_role(location(g), dev)], &[thr], n, false)
     };
-    assert_eq!(slot_spec(fc_count(1), AddrSpace::Thread, 30), Ok(()));
-    assert!(past(slot_spec(fc_count(1), AddrSpace::Thread, 31)));
+    assert_eq!(counted(30), Ok(()));
+    assert!(past(counted(31)));
     // Textures: slots 0..=127.
-    assert_eq!(slot_spec(texture_at(konst(127, 1)), dev, 0), Ok(()));
-    assert_eq!(
-        slot_spec(texture_at(konst(0, 128)), AddrSpace::Thread, 0),
-        Ok(())
-    );
-    assert!(past(slot_spec(texture_at(konst(128, 1)), dev, 0)));
-    assert!(past(slot_spec(
-        texture_at(konst(1, 128)),
-        AddrSpace::Thread,
-        0
-    )));
+    let texture = |location| texture_role(location, Access::Read);
+    holds(texture(slots(127, 1)), dev);
+    holds(texture(slots(0, 128)), thr);
+    refuses(texture(slots(128, 1)), dev);
+    refuses(texture(slots(1, 128)), thr);
     // Acceleration structures and function tables bind at a buffer index: slots 0..=30.
-    assert_eq!(slot_spec(object_at(konst(30, 1)), dev, 0), Ok(()));
-    assert!(past(slot_spec(object_at(konst(31, 1)), dev, 0)));
-    assert_eq!(slot_spec(table_at(konst(30, 1)), dev, 0), Ok(()));
-    assert!(past(slot_spec(table_at(konst(31, 1)), dev, 0)));
+    holds(acceleration_role(slots(30, 1)), dev);
+    refuses(acceleration_role(slots(31, 1)), dev);
+    holds(intersection_table_role(slots(30, 1)), dev);
+    refuses(intersection_table_role(slots(31, 1)), dev);
     // Threadgroup memory: slots 0..=30 of its own table.
-    let tg = AddrSpace::Threadgroup;
-    assert_eq!(slot_spec(threadgroup_at(konst(30, 1)), tg, 0), Ok(()));
-    assert!(past(slot_spec(threadgroup_at(konst(31, 1)), tg, 0)));
+    holds(threadgroup_role(slots(30, 1)), tg);
+    refuses(threadgroup_role(slots(31, 1)), tg);
     // Samplers: slots 0..=15.
-    assert_eq!(slot_spec(sampler_at(konst(15, 1)), cst, 0), Ok(()));
-    assert!(past(slot_spec(sampler_at(konst(16, 1)), cst, 0)));
-    assert!(past(slot_spec(
-        sampler_at(konst(0, 17)),
-        AddrSpace::Thread,
-        0
-    )));
-}
-
-/// The specialization of a kernel `k(p0, p1)` of address spaces `spaces` whose parameters have
-/// roles `first` and `second`, each given the global of function constant 0 (`n`, supplied as
-/// `n`); `gated` puts parameter 0 behind a predicate that is false.
-fn pair_spec(
-    first: impl FnOnce(GlobalId) -> ParamRole,
-    second: impl FnOnce(GlobalId) -> ParamRole,
-    spaces: [AddrSpace; 2],
-    n: u32,
-    gated: bool,
-) -> Result<(), Error> {
-    let mut m = ModuleBuilder::new();
-    let void = m.void();
-    let i8t = m.int(8);
-    let i32t = m.int(32);
-    let off = m.constant(i8t, Const::Int(0));
-    let p_off = m.simple_global("p_off", i8t, AddrSpace::Constant, Some(off));
-    let at = fc_global(&mut m, "n", i32t);
-    let (p0, p1) = (m.ptr(spaces[0]), m.ptr(spaces[1]));
-    let fty = m.fn_ty(void, &[p0, p1]);
-    let mut f = m.define("k", fty);
-    f.ret(None);
-    let k = f.finish();
-    let module = m.finish().unwrap();
-    let (mut a, mut b) = (buffer(0, 0), buffer(1, 0));
-    a.role = first(at);
-    b.role = second(at);
-    if gated {
-        a.predicate = Some(Predicate {
-            global: p_off,
-            name: DiagName::new("p"),
-        });
-    }
-    let abi = abi(vec![kernel(k, vec![a, b])], vec![fc_decl(0, at, i32t)]);
-    specialize(module, &abi, &request(&[(0, int(n))]), &mut meter()).map(|_| ())
+    let sampler = |location| ParamRole::Sampler { location };
+    holds(sampler(slots(15, 1)), cst);
+    refuses(sampler(slots(16, 1)), cst);
+    refuses(sampler(slots(0, 17)), thr);
 }
 
 /// Two parameters that remain in one argument table at overlapping slots, one slot a function
@@ -4886,39 +4626,7 @@ fn pair_spec(
 /// parameter gated off overlap nothing.
 #[test]
 fn arguments_at_overlapping_slots_of_one_table_are_an_invalid_request() {
-    use crate::abi::{AccelerationStructureKind, ObjectArg, TextureArg};
     use crate::error::RequestError;
-    let fixed = |index: u32, count: u32| Slot {
-        index: AbiInt::Const(index),
-        count: AbiInt::Const(count),
-    };
-    let set = |g: GlobalId, count: u32| Slot {
-        index: AbiInt::Global(g),
-        count: AbiInt::Const(count),
-    };
-    let buf = |location: Slot, space: AddrSpace| match buffer(0, 0).role {
-        ParamRole::Buffer(b) => ParamRole::Buffer(BufferArg {
-            location,
-            space,
-            ..b
-        }),
-        other => other,
-    };
-    let tg = |location: Slot| match buffer(0, 0).role {
-        ParamRole::Buffer(b) => ParamRole::Threadgroup(BufferArg {
-            location,
-            space: AddrSpace::Threadgroup,
-            ..b
-        }),
-        other => other,
-    };
-    let tex = |location: Slot, access: Access| {
-        ParamRole::Texture(TextureArg {
-            location,
-            access,
-            raster_order_group: None,
-        })
-    };
     let refused = |r: Result<(), Error>, index: u32, count: u32| {
         r == Err(Error::InvalidRequest(RequestError::OverlappingArgument {
             param: 1,
@@ -4926,56 +4634,54 @@ fn arguments_at_overlapping_slots_of_one_table_are_an_invalid_request() {
             count,
         }))
     };
+    // The one slot function constant 0 names.
+    let set = |g: GlobalId| Slot {
+        index: AbiInt::Global(g),
+        count: AbiInt::Const(1),
+    };
+    let sampler = |location| ParamRole::Sampler { location };
     let (dev, cst, thr) = (AddrSpace::Device, AddrSpace::Constant, AddrSpace::Thread);
     let tgs = AddrSpace::Threadgroup;
     // Two buffers: buffer(0) and buffer(n).
     let buffers = |n: u32| {
-        pair_spec(
-            |_| buf(fixed(0, 1), dev),
-            |g| buf(set(g, 1), cst),
-            [dev, cst],
-            n,
-            false,
-        )
+        let roles = |g| vec![buffer_role(slot(0), dev), buffer_role(set(g), cst)];
+        roles_spec(roles, &[dev, cst], n, false)
     };
     assert!(refused(buffers(0), 0, 1));
     assert_eq!(buffers(1), Ok(()));
     // A buffer and threadgroup memory at one index: two tables.
-    assert_eq!(
-        pair_spec(
-            |_| buf(fixed(0, 1), dev),
-            |g| tg(set(g, 1)),
-            [dev, tgs],
-            0,
-            false
-        ),
-        Ok(())
-    );
+    let roles = |g| vec![buffer_role(slot(0), dev), threadgroup_role(set(g))];
+    assert_eq!(roles_spec(roles, &[dev, tgs], 0, false), Ok(()));
     // Two threadgroup memory arguments.
-    let tgmem = |n: u32| pair_spec(|_| tg(fixed(0, 1)), |g| tg(set(g, 1)), [tgs, tgs], n, false);
+    let tgmem = |n: u32| {
+        let roles = |g| vec![threadgroup_role(slot(0)), threadgroup_role(set(g))];
+        roles_spec(roles, &[tgs, tgs], n, false)
+    };
     assert!(refused(tgmem(0), 0, 1));
     assert_eq!(tgmem(1), Ok(()));
-    // A write texture at texture(0) and a sampled one at texture(n).
-    let textures = |n: u32| {
-        pair_spec(
-            |_| tex(fixed(0, 1), Access::Write),
-            |g| tex(set(g, 1), Access::Sample),
-            [dev, dev],
-            n,
-            false,
-        )
+    // A write texture at texture(0), gated off or not, and a sampled one at texture(n).
+    let textures = |n: u32, gated_off: bool| {
+        let roles = |g| {
+            vec![
+                texture_role(slot(0), Access::Write),
+                texture_role(set(g), Access::Sample),
+            ]
+        };
+        roles_spec(roles, &[dev, dev], n, gated_off)
     };
-    assert!(refused(textures(0), 0, 1));
-    assert_eq!(textures(1), Ok(()));
+    assert!(refused(textures(0, false), 0, 1));
+    assert_eq!(textures(1, false), Ok(()));
+    // Gated off, it binds no slot.
+    assert_eq!(textures(0, true), Ok(()));
     // A texture at texture(n) and an array of two at texture(1): the array is the later.
     let arrays = |n: u32| {
-        pair_spec(
-            |g| tex(set(g, 1), Access::Write),
-            |_| tex(fixed(1, 2), Access::Sample),
-            [dev, thr],
-            n,
-            false,
-        )
+        let roles = |g| {
+            vec![
+                texture_role(set(g), Access::Write),
+                texture_role(slots(1, 2), Access::Sample),
+            ]
+        };
+        roles_spec(roles, &[dev, thr], n, false)
     };
     assert_eq!(arrays(0), Ok(()));
     assert!(refused(arrays(1), 1, 2));
@@ -4983,65 +4689,73 @@ fn arguments_at_overlapping_slots_of_one_table_are_an_invalid_request() {
     assert_eq!(arrays(3), Ok(()));
     // Two samplers.
     let samplers = |n: u32| {
-        pair_spec(
-            |_| ParamRole::Sampler {
-                location: fixed(0, 1),
-            },
-            |g| ParamRole::Sampler {
-                location: set(g, 1),
-            },
-            [cst, cst],
-            n,
-            false,
-        )
+        let roles = |g| vec![sampler(slot(0)), sampler(set(g))];
+        roles_spec(roles, &[cst, cst], n, false)
     };
     assert!(refused(samplers(0), 0, 1));
     assert_eq!(samplers(1), Ok(()));
     // An acceleration structure at buffer(1) and an intersection function table at buffer(n).
     let objects = |n: u32| {
-        pair_spec(
-            |_| ParamRole::AccelerationStructure {
-                kind: AccelerationStructureKind::Primitive,
-                arg: ObjectArg {
-                    location: fixed(1, 1),
-                    access: None,
-                },
-            },
-            |g| {
-                ParamRole::IntersectionTable(ObjectArg {
-                    location: set(g, 1),
-                    access: None,
-                })
-            },
-            [dev, dev],
-            n,
-            false,
-        )
+        let roles = |g| vec![acceleration_role(slot(1)), intersection_table_role(set(g))];
+        roles_spec(roles, &[dev, dev], n, false)
     };
     assert!(refused(objects(1), 1, 1));
     assert_eq!(objects(2), Ok(()));
     // A buffer table of count 0 binds no slot.
-    assert_eq!(
-        pair_spec(
-            |_| buf(fixed(0, 0), thr),
-            |g| buf(set(g, 1), dev),
-            [thr, dev],
-            0,
-            false
-        ),
-        Ok(())
-    );
-    // A texture gated off at texture(0) binds no slot.
-    assert_eq!(
-        pair_spec(
-            |_| tex(fixed(0, 1), Access::Write),
-            |g| tex(set(g, 1), Access::Sample),
-            [dev, dev],
-            0,
-            true
-        ),
-        Ok(())
-    );
+    let roles = |g| vec![buffer_role(slots(0, 0), thr), buffer_role(set(g), dev)];
+    assert_eq!(roles_spec(roles, &[thr, dev], 0, false), Ok(()));
+}
+
+/// An argument that decides a tensor operation's lowering is read once SCCP has solved the entry, so
+/// any operation SCCP folds may compute it: the size of a tensor object of rank `4 / 2` (a signed
+/// division), indexed by `i32`, is the constant 24.
+#[test]
+fn a_tensor_operations_argument_may_be_any_constant_expression() {
+    let mut m = ModuleBuilder::new();
+    let void = m.void();
+    let i16t = m.int(16);
+    let dev = m.ptr(AddrSpace::Device);
+    let name = "air.get_descriptor_size_tensor";
+    let size_ty = m.fn_ty(i16t, &[i16t, i16t]);
+    let decl = m.declare(name, size_ty);
+    let op = AirIntrinsic::parse(name).unwrap();
+    let (two, four) = (m.const_int(i16t, 2), m.const_int(i16t, 4));
+    let fty = m.fn_ty(void, &[dev]);
+    let mut f = m.define("k", fty);
+    let rank = f.bin(BinOp::SDiv, four, two);
+    let size = call(&mut f, i16t, Callee::Air { decl, op }, &[rank, four]);
+    store(&mut f, size, arg(0));
+    f.ret(None);
+    let k = f.finish();
+    let module = m.finish().unwrap();
+    let abi = abi(vec![kernel(k, vec![buffer(0, 0)])], Vec::new());
+    let e = specialize(module, &abi, &request(&[]), &mut meter()).unwrap();
+    let text = body_text(&e);
+    assert!(text.contains("store i16 24"), "{text}");
+}
+
+/// Whether a module declares a function of a family of calls that has a pass of its own is read
+/// once: one more declaration, which nothing calls, costs a specialization one look for all of
+/// them.
+#[test]
+fn a_declaration_is_looked_at_once_for_every_family() {
+    let work = |declared: usize| -> u64 {
+        let mut m = ModuleBuilder::new();
+        let void = m.void();
+        let fty = m.fn_ty(void, &[]);
+        for i in 0..declared {
+            m.declare(&format!("other{i}"), fty);
+        }
+        let mut f = m.define("k", fty);
+        f.ret(None);
+        let k = f.finish();
+        let abi = abi(vec![kernel(k, Vec::new())], Vec::new());
+        let mut meter = meter();
+        specialize(m.finish().unwrap(), &abi, &request(&[]), &mut meter).unwrap();
+        meter.work()
+    };
+    let each = (work(40) - work(8)) / 32;
+    assert_eq!(each, 2, "6 where each family's pass looks for itself");
 }
 
 /// A site of the `matmul2d` lowering calls a `matmul2d` ABI declaration or a tensor intrinsic, so
@@ -5068,17 +4782,23 @@ fn the_matmul2d_passes_skip_a_module_without_their_declarations() {
         f.ret(None);
         let k = f.finish();
         let mut parts = m.finish().unwrap().into_parts();
-        let body = parts.funcs.get(k).and_then(|f| f.body.clone()).unwrap();
+        let body = parts
+            .funcs
+            .get(k)
+            .and_then(|f| f.body.as_deref().cloned())
+            .unwrap();
         let ep = kernel(k, Vec::new());
         let mut meter = meter();
-        let (body, lanes) = matmul2d::expand(body, &mut parts, &ep, &mut meter).unwrap();
-        assert!(lanes.is_none());
-        matmul2d::refuse_left(&body, &parts, &ep.stage, &ep.name, &mut meter).unwrap();
+        if inline::Families::of(&parts, &mut meter).unwrap().matmul2d {
+            let (body, lanes) = matmul2d::expand(body, &mut parts, &ep, &mut meter).unwrap();
+            assert!(lanes.is_none());
+            matmul2d::refuse_left(&body, &parts, &ep.stage, &ep.name, &mut meter).unwrap();
+        }
         meter.work()
     };
     let functions = 2;
-    assert_eq!(work(10, Some("other")), functions * 2);
-    assert_eq!(work(1000, Some("other")), functions * 2);
+    assert_eq!(work(10, Some("other")), functions);
+    assert_eq!(work(1000, Some("other")), functions);
     for name in [
         "__tensorops_impl_matmul2d_op_cooperative_tensor_init",
         "air.get_extent_private_tensor.i32",

@@ -19,9 +19,9 @@ use crate::air::abi::{Member, ParamBinding, StructInfo, StructRef};
 use crate::air::ir::Type;
 use crate::air::Entry;
 use crate::budget::{tree_bytes, Meter, LAYOUT_NESTING};
-use crate::error::{Error, InternalError, InternalKind};
+use crate::error::{invariant, Error};
 
-use super::provenance::{buffer_table_of, handle_array_of, BufferTable, HandleClass};
+use super::provenance::{buffer_table_of, handle_array_of, BufferTable, HandleClass, Root};
 
 /// No binding, or no member.
 const NONE: u32 = u32::MAX;
@@ -73,7 +73,7 @@ impl AbiIndex {
             _ => 0,
         };
         let mut params = Vec::new();
-        m.reserve(&mut params, count)?;
+        m.reserve_exact(&mut params, count)?;
         params.resize(count, ParamFact::NONE);
         for (i, b) in e.ep.params.iter().enumerate() {
             m.tick(1)?;
@@ -112,14 +112,14 @@ impl AbiIndex {
     /// Index the layouts `structs` alone (no parameter has a binding).
     pub(crate) fn layouts(structs: &[StructInfo], m: &mut Meter) -> Result<AbiIndex, Error> {
         let mut starts = Vec::new();
-        m.reserve(&mut starts, structs.len().saturating_add(1))?;
+        m.reserve_exact(&mut starts, structs.len().saturating_add(1))?;
         starts.push(0);
         let members = structs
             .iter()
             .map(|s| s.members.len())
             .fold(0usize, usize::saturating_add);
         let mut pieces = Vec::new();
-        m.reserve(&mut pieces, members.saturating_mul(2))?;
+        m.reserve_exact(&mut pieces, members.saturating_mul(2))?;
         for info in structs {
             cut(&info.members, &mut pieces, m)?;
             starts.push(u32::try_from(pieces.len()).map_err(|_| invariant("pieces past u32"))?);
@@ -148,6 +148,17 @@ impl AbiIndex {
     /// ([`handle_array_of`]).
     pub fn handle_array(&self, p: u32) -> Option<HandleClass> {
         self.params.get(p as usize)?.handle_array
+    }
+
+    /// The class of the handle arrays `roots` are, when each root is a parameter that is one and
+    /// all are of one class: a pointer with such roots points into one of them.
+    pub fn handle_arrays(&self, roots: &[Root]) -> Option<HandleClass> {
+        let mut classes = roots.iter().map(|r| match r {
+            Root::Param(p) => self.handle_array(*p),
+            _ => None,
+        });
+        let class = classes.next()??;
+        classes.all(|c| c == Some(class)).then_some(class)
     }
 
     /// The buffer table parameter `p` is, if it is one ([`buffer_table_of`]).
@@ -281,10 +292,6 @@ fn cut(members: &[Member], out: &mut Vec<(u64, u32)>, m: &mut Meter) -> Result<(
     })();
     m.release(charged);
     result
-}
-
-fn invariant(detail: &str) -> Error {
-    Error::Internal(InternalError::new(InternalKind::Invariant, detail))
 }
 
 #[cfg(test)]

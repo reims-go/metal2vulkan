@@ -10,7 +10,7 @@
 //! - through the select and a threadgroup `half4` array, read back by another thread after a
 //!   barrier (move 2);
 //! - into an `RGBA16Float` storage texture, as loaded and through the select, through the class the
-//!   binder chooses for the profile (`storage_image_choice`): the module hands the device the
+//!   consumer chooses for the profile (`storage_image_choice`): the module hands the device the
 //!   widened half, whose store is the device's conversion (a NaN's encoding is the device's there,
 //!   recorded as `PrecisionNote::DeviceNanEncoding`), so the texel must be the exact widening of
 //!   each value that is not a NaN, and a NaN for each NaN.
@@ -27,15 +27,14 @@
 //! The profiles compile to a few distinct modules: each runs once, all at once on
 //! threads of their own.
 //!
-//! The moves the module makes itself are moves too, and keep the bits with no note: four kernels
-//! move the 2048 patterns whose exponent is all ones (both infinities and every NaN) through one
-//! each, straight to a device buffer, on every committed profile under the identity domains:
-//! a contained load of the private arena, a contained load of the constant blob, and the switch
-//! over a pointer's candidate buffers (two device buffers, eight lanes a thread, so the value is
-//! chunked; and a `constant` buffer or the blob, four lanes). Every pattern must come back as its
-//! bits.
-//!
-//! `llvm-as` assembles the kernel; without it the test skips visibly.
+//! The moves the module makes itself are moves too, and keep the bits with no note: kernels move
+//! the 2048 patterns whose exponent is all ones (both infinities and every NaN) through one each,
+//! straight to a device buffer, on every committed profile under the identity domains: a contained
+//! load of the private arena, a contained load of the constant blob, and the switch over a pointer's
+//! candidate buffers (two device buffers, eight lanes a thread, so the value is chunked; and a
+//! `constant` buffer or the blob, four lanes). The blob of every pattern, 4 KiB, is the pipeline's;
+//! the module's is read by two kernels of half the patterns each. Every pattern must come back as
+//! its bits.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -44,9 +43,8 @@ use crate::device::profile::DeviceProfile;
 use crate::lower::select::{LowerInputs, Plan};
 use crate::metal::format::storage_image_choice;
 use crate::metal::PixelFormat;
-use crate::pipeline::interface::PushLoc;
 use crate::pipeline::sym::{PushField, ResourceKind, ResourceSlot, SlotClass, SlotRef, Stage};
-use crate::pipeline::testing::{compile_with, llvm_assemble, typed_module_with, AssembleError};
+use crate::pipeline::testing::{compile_with, llvm_assemble_text, typed_module_with, HEADER};
 use crate::spirv::interp::{run, run_with_images, Buffer, Config, Image, Order, Resources};
 use crate::spirv::ir::TypedModule;
 use crate::spirv::testing::committed_profiles;
@@ -115,24 +113,6 @@ declare void @air.write_texture_2d.i16.v4f16(ptr addrspace(1), <2 x i16>, <4 x h
 !8 = !{i32 5, !"air.thread_index_in_threadgroup", !"air.arg_type_name", !"uint", !"air.arg_name", !"t"}
 "#;
 
-/// Kernel `name`'s text assembled in a scratch directory of its own, removed once `llvm-as` is done.
-fn assemble(name: &str, text: &str) -> Option<Vec<u8>> {
-    let dir = std::env::temp_dir().join(format!("m2v-half-moves-{}-{name}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("scratch");
-    let ll = dir.join("k.ll");
-    std::fs::write(&ll, text).expect("write");
-    let r = llvm_assemble(&ll);
-    let _ = std::fs::remove_dir_all(&dir);
-    match r {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected {name}: {why}"),
-    }
-}
-
 fn slot(kind: ResourceKind, index: u32) -> ResourceSlot {
     ResourceSlot {
         stage: Stage::Kernel,
@@ -146,15 +126,7 @@ fn slot(kind: ResourceKind, index: u32) -> ResourceSlot {
 fn resources(plan: &Plan, ids: &BTreeMap<SlotRef, u64>) -> Resources {
     let mut spec = BTreeMap::new();
     spec.extend(crate::pipeline::threadgroup_constants([LOCAL, 1, 1]));
-    let push = vec![0u8; plan.push.push_range.map_or(0, |(_, end)| end as usize)];
-    for f in &plan.push.fields {
-        match (f.field, f.loc) {
-            (PushField::SlotBindOffset(_) | PushField::DispatchRegion, PushLoc::Push { .. }) => {}
-            // Filled for the images placed (`identity_harness::bind`).
-            (field, _) if identity_harness::fills(field) => {}
-            other => panic!("unexpected push field {other:?}"),
-        }
-    }
+    let push = super::identity_harness::push_block(plan, super::identity_harness::no_region);
     let src: Vec<u8> = (0..N).flat_map(|h| (h as u16).to_le_bytes()).collect();
     let buffer = |index: u32, bytes: Vec<u8>| Buffer {
         slot: Some(slot(ResourceKind::Buffer, index)),
@@ -310,9 +282,7 @@ fn run_once(c: &Compiled, what: &str) -> Found {
 /// docs).
 #[test]
 fn every_half_pattern_moves_as_its_bits() {
-    let Some(bc) = assemble("half_moves", KERNEL) else {
-        return;
-    };
+    let bc = llvm_assemble_text(KERNEL);
     // Each profile and the module it compiles to; each distinct module runs once.
     let mut runs: Vec<(String, Arc<[u32]>)> = Vec::new();
     let mut modules: BTreeMap<Arc<[u32]>, Compiled> = BTreeMap::new();
@@ -376,9 +346,6 @@ fn every_half_pattern_moves_as_its_bits() {
     assert!(report.is_empty(), "{report:#?}");
 }
 
-/// The datalayout and triple of the kernels of our own moves.
-const MOVE_HEADER: &str = "target datalayout = \"e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32\"\ntarget triple = \"air64_v28-apple-macosx26.0.0\"\n";
-
 /// The threads per threadgroup of our own moves.
 const MOVE_LOCAL: u32 = 64;
 
@@ -415,37 +382,40 @@ fn move_metadata(name: &str) -> String {
     md
 }
 
-/// A program-scope constant table of the patterns, read as `half` vectors: punned, so it lives in
+/// A program-scope constant table of `patterns`, read as `half` vectors: punned, so it lives in
 /// the constant blob.
-fn pattern_table() -> String {
-    let lanes: Vec<String> = all_ones_exponent()
+fn pattern_table(patterns: &[u16]) -> String {
+    let lanes: Vec<String> = patterns
         .iter()
         .map(|&h| format!("i16 {}", h as i16))
         .collect();
     format!(
-        "@tbl = internal addrspace(2) constant [2048 x i16] [{}], align 16\n",
+        "@tbl = internal addrspace(2) constant [{} x i16] [{}], align 16\n",
+        lanes.len(),
         lanes.join(", ")
     )
 }
 
-/// One move the module makes itself: the kernel `name` moving `lanes`-lane `half` vectors (thread
-/// `g` the patterns from `lanes · g` on) through it straight to `out`, and what shows its module
-/// makes that move.
+/// One move the module makes itself: the kernel `name` moving `patterns` as `lanes`-lane `half`
+/// vectors (thread `g` those from `lanes · g` on) through it straight to `out`, and what shows its
+/// module makes that move.
 struct OurMove {
     name: &'static str,
     lanes: u32,
+    patterns: Vec<u16>,
     text: String,
     reached: fn(&Plan, &TypedModule) -> bool,
 }
 
 /// The moves: a contained private-arena load (the alloca is punned by a byte load, its `half`
-/// load at a run-time offset), a contained constant-blob load at a run-time offset, the switch
-/// over two device buffers (an eight-lane chunked value), and the switch over a `constant`
-/// buffer and the blob (half the threads read each).
+/// load at a run-time offset), a contained constant-blob load at a run-time offset (of the
+/// pipeline's blob, and of the module's), the switch over two device buffers (an eight-lane chunked
+/// value), and the switch over a `constant` buffer and the module's blob (half the threads read
+/// each).
 fn our_moves() -> Vec<OurMove> {
     let kernel = |name: &str, globals: &str, body: &str| {
         format!(
-            "{MOVE_HEADER}\n{globals}\ndefine void @{name}({MOVE_ARGS}) {{\n{body}  ret void\n}}\n\n{}",
+            "{HEADER}\n{globals}\ndefine void @{name}({MOVE_ARGS}) {{\n{body}  ret void\n}}\n\n{}",
             move_metadata(name)
         )
     };
@@ -480,61 +450,82 @@ fn our_moves() -> Vec<OurMove> {
   %o = getelementptr inbounds <8 x half>, ptr addrspace(1) %out, i32 %g
   store <8 x half> %y, ptr addrspace(1) %o, align 16
 "#;
-    let mixed = r#"  %c = icmp ult i32 %g, 256
+    let mixed = r#"  %c = icmp ult i32 %g, 128
   %b = select i1 %c, ptr addrspace(2) %csrc, ptr addrspace(2) @tbl
   %p = getelementptr inbounds <4 x half>, ptr addrspace(2) %b, i32 %g
   %y = load <4 x half>, ptr addrspace(2) %p, align 8
   %o = getelementptr inbounds <4 x half>, ptr addrspace(1) %out, i32 %g
   store <4 x half> %y, ptr addrspace(1) %o, align 8
 "#;
-    let table = pattern_table();
-    vec![
+    let all = all_ones_exponent();
+    let mut moves = vec![
         OurMove {
             name: "arena",
             lanes: 4,
+            patterns: all.clone(),
             text: kernel("arena", "", arena),
             reached: |plan, _| plan.census().contains_key("access.private.load.checked"),
         },
         OurMove {
             name: "blob",
             lanes: 4,
-            text: kernel("blob", &table, blob),
-            reached: |plan, _| plan.census().contains_key("access.blob.load.checked"),
+            patterns: all.clone(),
+            text: kernel("blob", &pattern_table(&all), blob),
+            reached: |plan, _| blob_load(plan, true),
         },
         OurMove {
             name: "roots",
             lanes: 8,
+            patterns: all.clone(),
             text: kernel("roots", "", roots),
             reached: |_, m| !m.switches_at_use().is_empty(),
         },
-        OurMove {
-            name: "mixed",
+    ];
+    let (lower, upper) = all.split_at(all.len() / 2);
+    for (patterns, load, switch) in [
+        (lower, "blob_lower", "mixed_lower"),
+        (upper, "blob_upper", "mixed_upper"),
+    ] {
+        let table = pattern_table(patterns);
+        moves.push(OurMove {
+            name: load,
             lanes: 4,
-            text: kernel("mixed", &table, mixed),
+            patterns: patterns.to_vec(),
+            text: kernel(load, &table, blob),
+            reached: |plan, _| blob_load(plan, false),
+        });
+        moves.push(OurMove {
+            name: switch,
+            lanes: 4,
+            patterns: patterns.to_vec(),
+            text: kernel(switch, &table, mixed),
             reached: |plan, m| {
                 plan.families.access.blob.is_some() && !m.switches_at_use().is_empty()
             },
-        },
-    ]
+        });
+    }
+    moves
 }
 
-/// The resources of one run of a move over `threads` threads: the buffers [`MOVE_ARGS`] names, the
-/// constant blob where the plan has one, and the local size.
-fn move_resources(plan: &Plan, threads: u32) -> Resources {
+/// Whether `plan` loads from a constant blob, the pipeline's (`device`) or the module's.
+fn blob_load(plan: &Plan, device: bool) -> bool {
+    let blob = plan.families.access.blob.as_ref();
+    blob.is_some_and(|b| b.device == device)
+        && plan.census().contains_key("access.blob.load.checked")
+}
+
+/// The resources of one run of a move of `patterns` over `threads` threads: the buffers
+/// [`MOVE_ARGS`] names, the pipeline's constant blob where the plan has one, and the local size.
+fn move_resources(plan: &Plan, patterns: &[u16], threads: u32) -> Resources {
     let mut spec = BTreeMap::new();
     spec.extend(crate::pipeline::threadgroup_constants([MOVE_LOCAL, 1, 1]));
-    let push = vec![0u8; plan.push.push_range.map_or(0, |(_, end)| end as usize)];
-    for f in &plan.push.fields {
-        match (f.field, f.loc) {
-            (PushField::SlotBindOffset(_) | PushField::DispatchRegion, PushLoc::Push { .. }) => {}
-            (field, _) if super::identity_harness::fills(field) => {}
-            other => panic!("unexpected push field {other:?}"),
-        }
-    }
-    let patterns: Vec<u8> = all_ones_exponent()
-        .iter()
-        .flat_map(|h| h.to_le_bytes())
-        .collect();
+    // The constant data's address is `with_constants`' to write.
+    let push = identity_harness::push_block(plan, |field| {
+        (field == PushField::ConstantDataAddress)
+            .then(|| vec![0; 8])
+            .or_else(|| identity_harness::no_region(field))
+    });
+    let patterns: Vec<u8> = patterns.iter().flat_map(|h| h.to_le_bytes()).collect();
     let buffer = |kind: ResourceKind, index: u32, bytes: Vec<u8>| Buffer {
         slot: Some(ResourceSlot {
             stage: Stage::Kernel,
@@ -551,14 +542,14 @@ fn move_resources(plan: &Plan, threads: u32) -> Resources {
         buffer(ResourceKind::Buffer, 3, patterns.clone()),
         buffer(ResourceKind::Buffer, 4, patterns),
     ];
-    super::identity_harness::bind_plan(
+    let res = Resources {
+        buffers,
+        push,
+        spec,
+    };
+    identity_harness::with_constants(
         plan,
-        Resources {
-            buffers,
-            push,
-            spec,
-        },
-        &BTreeMap::new(),
+        identity_harness::bind_plan(plan, res, &BTreeMap::new()),
     )
 }
 
@@ -567,12 +558,10 @@ fn move_resources(plan: &Plan, threads: u32) -> Resources {
 /// kernel, with no note excusing a change: a move is not arithmetic.
 #[test]
 fn our_own_moves_keep_every_half_patterns_bits() {
-    let patterns = all_ones_exponent();
     let mut report = Vec::new();
     for mv in our_moves() {
-        let Some(bc) = assemble(mv.name, &mv.text) else {
-            return;
-        };
+        let patterns = &mv.patterns;
+        let bc = llvm_assemble_text(&mv.text);
         let inputs = LowerInputs::new();
         // Each distinct module, its plan, and the profiles that compile to it.
         let mut modules: BTreeMap<Arc<[u32]>, (Plan, TypedModule, Vec<String>)> = BTreeMap::new();
@@ -611,7 +600,7 @@ fn our_own_moves_keep_every_half_patterns_bits() {
                             step_limit: 1 << 30,
                             ..Config::default()
                         };
-                        let o = run(m, &cfg, move_resources(plan, threads))
+                        let o = run(m, &cfg, move_resources(plan, patterns, threads))
                             .unwrap_or_else(|e| panic!("{}: run: {e:?}", mv.name));
                         o.buffers[1].clone()
                     })

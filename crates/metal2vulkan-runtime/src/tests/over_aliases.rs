@@ -26,23 +26,23 @@
 //!   after it.
 //!
 //! Over (a)'s surface, a window at twice the pitch (wider than its row, as a stream's windows are)
-//! is copied, its copies counted, and its blit leaves the same sentinels. `llvm-as` assembles the
-//! draw's and the kernel's library; without it those two writes are skipped, visibly.
+//! is copied, its copies counted, and its blit leaves the same sentinels.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
-    use crate::tests::command::on_device::{each_device, finished};
-    use crate::tests::labels::Label;
+    use crate::tests::command::on_device::each_device;
+    use crate::tests::copy_over::on_device::run;
+    use crate::tests::draw::on_device::{bytes_of, write};
+    use crate::tests::skips::skipped;
     use crate::texture::TextureObject;
     use crate::{
-        Buffer, ClearColor, ColorAttachmentDescriptor, CommandBuffer, CommandQueue,
-        ComputePipelineDescriptor, ComputePipelineState, Device, DispatchType, FunctionDescriptor,
-        IndexClass, Library, LoadAction, MemoryClass, PixelFormat, PrimitiveType, Region,
-        RenderPassDescriptor, RenderPipelineDescriptor, RenderPipelineState, StageSource,
-        StorageMode, StoreAction, Texture, TextureDescriptor, TexturePlace, TextureType,
-        TextureUsage,
+        Buffer, ClearColor, ColorAttachmentDescriptor, ComputePipelineDescriptor,
+        ComputePipelineState, Device, DispatchType, FunctionDescriptor, IndexClass, Library,
+        LoadAction, MemoryClass, PixelFormat, PrimitiveType, Region, RenderPassDescriptor,
+        RenderPipelineDescriptor, RenderPipelineState, StageSource, StorageMode, StoreAction,
+        Texture, TextureDescriptor, TexturePlace, TextureType, TextureUsage,
     };
-    use metal2vulkan_devtools::{fixtures_dir, llvm_assemble, AssembleError};
+    use metal2vulkan_devtools::{fixtures_dir, llvm_assemble};
 
     const WIDTH: u32 = 1000;
     const HEIGHT: u32 = 3;
@@ -54,17 +54,10 @@ mod on_device {
     /// The next buffer's length, in place (b).
     const NEXT: u64 = 16_384;
 
-    /// The examples' library, or None where `llvm-as` is missing.
-    fn examples() -> Option<Library> {
+    /// The examples' library.
+    fn examples() -> Library {
         let ll = fixtures_dir().join("examples/runtime_examples.ll");
-        match llvm_assemble(&ll) {
-            Ok(bitcode) => Some(Library::from_air(&bitcode).expect("the library")),
-            Err(AssembleError::Missing(why)) => {
-                eprintln!("SKIPPED: the draw and the kernel: {why}");
-                None
-            }
-            Err(error) => panic!("{}: {error:?}", ll.display()),
-        }
+        Library::from_air(&llvm_assemble(&ll)).expect("the library")
     }
 
     /// The draw's state (`colored_vertex`, `colored_fragment` into one `BGRA8Unorm` attachment) and
@@ -90,33 +83,6 @@ mod on_device {
             .new_compute_pipeline_state(&kernel, crate::tests::no_constexpr_samplers))
         .unwrap_or_else(|error| panic!("{name}: {error}"));
         Pipelines { draw, invert }
-    }
-
-    /// The bytes of `buffer`, read by the host.
-    fn held(buffer: &Buffer) -> Vec<u8> {
-        let contents = buffer.contents().expect("Shared");
-        // SAFETY: the buffer's bytes, which no command writes while the test reads them.
-        unsafe { std::slice::from_raw_parts(contents.as_ptr(), buffer.length() as usize) }.to_vec()
-    }
-
-    /// Writes `bytes` over `buffer`'s from its start.
-    fn write(buffer: &Buffer, bytes: &[u8]) {
-        let contents = buffer.contents().expect("Shared");
-        // SAFETY: the buffer holds `bytes.len()` bytes, and no command reads them meanwhile.
-        unsafe {
-            contents
-                .as_ptr()
-                .copy_from_nonoverlapping(bytes.as_ptr(), bytes.len())
-        };
-    }
-
-    /// `record`'s commands in a command buffer of `queue`, committed and complete with no error.
-    fn run(name: &str, queue: &CommandQueue, record: impl FnOnce(&CommandBuffer)) {
-        let command_buffer = queue.command_buffer().expect("a command buffer");
-        record(&command_buffer);
-        command_buffer.commit().expect("a commit");
-        finished(name, &command_buffer);
-        assert_eq!(command_buffer.error(), None, "{name}");
     }
 
     fn whole() -> Region {
@@ -161,7 +127,7 @@ mod on_device {
 
         /// The span holds what it should after `what`: every sentinel, and the texels.
         fn check(&self, name: &str, what: &str, span: &Buffer) {
-            let now = held(span);
+            let now = bytes_of(span);
             if let Some(i) = (0..now.len()).find(|&i| now[i] != self.bytes[i]) {
                 let differ = (0..now.len()).filter(|&i| now[i] != self.bytes[i]);
                 let sentinels = differ.clone().filter(|&i| !self.is_texel(i)).count();
@@ -215,7 +181,7 @@ mod on_device {
     }
 
     /// The writes on one place, checked after each; the textures stay in place, no copy counted.
-    fn writes(name: &str, device: &Device, pipelines: Option<&Pipelines>, place: &Place<'_>) {
+    fn writes(name: &str, device: &Device, pipelines: &Pipelines, place: &Place<'_>) {
         let label = place.label;
         let first = IndexClass::Texture.range().start;
         let mut d =
@@ -233,10 +199,10 @@ mod on_device {
             drop(texture);
             d.usage = TextureUsage::SHADER_READ;
             texture = made(&d, first);
-            println!(
-                "over aliases: {name}: {label}: no render target over a buffer in place (the \
-                 linear tiling's answer, or a subresource past its rows or its buffer): the \
-                 clear and the draw are not run"
+            // The linear tiling's answer, or a subresource past its rows or its buffer.
+            skipped(
+                name,
+                format_args!("{label}: no render target over a buffer in place"),
             );
         }
         assert!(texture.copied_over().is_none(), "{name}: {label}: in place");
@@ -308,7 +274,7 @@ mod on_device {
             expected.texels(|_, _| [255, 0, 0, 255]);
             expected.check(name, "a clear by the load action", place.span);
         }
-        if let (true, Some(pipelines)) = (renders, pipelines) {
+        if renders {
             // A triangle covering the target, in green (BGRA bytes 0, 255, 0, 255).
             let block = (device.take_block(MemoryClass::Shared, 4096)).expect("a block");
             let positions = (device.new_buffer(block.id, 0, 24, None)).expect("a buffer");
@@ -406,45 +372,43 @@ mod on_device {
         }
 
         // A kernel's writes, through a texture of a format with storage over the same bytes.
-        if let Some(pipelines) = pipelines {
-            let mut w =
-                TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA8Unorm, WIDTH, HEIGHT);
-            w.usage = TextureUsage::SHADER_READ | TextureUsage::SHADER_WRITE;
-            let written = made(&w, first + 2);
-            assert!(
-                written.copied_over().is_none(),
-                "{name}: {label}: the kernel's texture in place"
-            );
-            let read = plain(name, device, PixelFormat::RGBA8Unorm, first + 3, &source);
-            run(name, &queue, |cb| {
-                let mut encoder =
-                    (cb.compute_command_encoder(DispatchType::Serial)).expect("an encoder");
-                let done = |result: Result<(), crate::Error>| {
-                    result.unwrap_or_else(|error| panic!("{name}: {label}: {error}"))
-                };
-                done(encoder.set_compute_pipeline_state(&pipelines.invert));
-                done(encoder.set_texture(Some(&read), 0));
-                done(encoder.set_texture(Some(&written), 1));
-                done(encoder.dispatch_threads([WIDTH, HEIGHT, 1], [8, 1, 1]));
-                encoder.end_encoding();
-            });
-            expected.texels(|x, y| {
-                let at = y * ROW + x * 4;
-                let inverted = |c: u8| 255 - c;
-                [
-                    inverted(source[at]),
-                    inverted(source[at + 1]),
-                    inverted(source[at + 2]),
-                    source[at + 3],
-                ]
-            });
-            expected.check(name, "a kernel's writes", place.span);
-            assert!(
-                written.copied_over().is_none(),
-                "{name}: {label}: the kernel's texture still in place"
-            );
-            drop((written, read));
-        }
+        let mut w =
+            TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA8Unorm, WIDTH, HEIGHT);
+        w.usage = TextureUsage::SHADER_READ | TextureUsage::SHADER_WRITE;
+        let written = made(&w, first + 2);
+        assert!(
+            written.copied_over().is_none(),
+            "{name}: {label}: the kernel's texture in place"
+        );
+        let read = plain(name, device, PixelFormat::RGBA8Unorm, first + 3, &source);
+        run(name, &queue, |cb| {
+            let mut encoder =
+                (cb.compute_command_encoder(DispatchType::Serial)).expect("an encoder");
+            let done = |result: Result<(), crate::Error>| {
+                result.unwrap_or_else(|error| panic!("{name}: {label}: {error}"))
+            };
+            done(encoder.set_compute_pipeline_state(&pipelines.invert));
+            done(encoder.set_texture(Some(&read), 0));
+            done(encoder.set_texture(Some(&written), 1));
+            done(encoder.dispatch_threads([WIDTH, HEIGHT, 1], [8, 1, 1]));
+            encoder.end_encoding();
+        });
+        expected.texels(|x, y| {
+            let at = y * ROW + x * 4;
+            let inverted = |c: u8| 255 - c;
+            [
+                inverted(source[at]),
+                inverted(source[at + 1]),
+                inverted(source[at + 2]),
+                source[at + 3],
+            ]
+        });
+        expected.check(name, "a kernel's writes", place.span);
+        assert!(
+            written.copied_over().is_none(),
+            "{name}: {label}: the kernel's texture still in place"
+        );
+        drop((written, read));
         assert!(
             texture.copied_over().is_none(),
             "{name}: {label}: still in place"
@@ -491,8 +455,8 @@ mod on_device {
     #[test]
     fn a_texture_over_a_buffer_in_place_writes_only_its_texels() {
         let library = examples();
-        each_device(Label::OverAliases, |name, _, device| {
-            let pipelines = library.as_ref().map(|l| pipelines(name, &device, l));
+        each_device(|name, _, device| {
+            let pipelines = pipelines(name, &device, &library);
             let first = IndexClass::Texture.range().start;
             (device.grant_indices(IndexClass::Texture, first, 4)).expect("a grant");
             let answer = (device.minimum_linear_texture_alignment(PixelFormat::BGRA8Unorm))
@@ -518,7 +482,7 @@ mod on_device {
                 at: (skip * pitch) as usize,
                 pitch,
             };
-            writes(name, &device, pipelines.as_ref(), &place);
+            writes(name, &device, &pipelines, &place);
 
             // Over the surface, a window at twice the pitch: copied, counted, the same sentinels.
             let mut d =
@@ -531,7 +495,7 @@ mod on_device {
                 "{name}: the window is copied"
             );
             let mut expected = Expected {
-                bytes: held(&span),
+                bytes: bytes_of(&span),
                 at: place.at,
                 pitch: 2 * pitch as usize,
             };
@@ -590,7 +554,7 @@ mod on_device {
                 at: 0,
                 pitch,
             };
-            writes(name, &device, pipelines.as_ref(), &place);
+            writes(name, &device, &pipelines, &place);
             drop((next, ending, span, pipelines));
             (device.release_block(block)).unwrap_or_else(|error| panic!("{name}: {error}"));
         });

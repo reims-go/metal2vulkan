@@ -1,55 +1,32 @@
 //! The texture tail: status words carried by copies, the residency their bit 0 reports, the texture
 //! atomic, and the refusals that stay typed.
 //!
-//! Every compiled module passes `spirv-val` under its profile (`G-val`); texels are checked on the
-//! CPU interpreter's image model where it models the instructions (reads and writes; the texel
-//! pointer of an image atomic is not modelled, so the atomic is checked structurally).
-//!
-//! `llvm-as` assembles the synthetic kernels; without it the tests skip visibly.
+//! Every compiled module passes `spirv-val` under its profile ; texels are checked on the CPU
+//! interpreter's image model where it models the instructions (reads and writes; the texel pointer
+//! of an image atomic is not modelled, so the atomic is checked structurally).
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::device::profile::DeviceProfile;
 use crate::error::{Error, Feature, LowerFamily, Unsupported};
 use crate::library::FunctionArtifact;
 use crate::lower::select::Plan;
 use crate::metal::PixelFormat;
-use crate::pipeline::interface::PushLoc;
-use crate::pipeline::sym::{PushField, ResourceKind, ResourceSlot, Stage};
+use crate::pipeline::sym::{ResourceKind, ResourceSlot, Stage};
 use crate::pipeline::testing::{
-    compile, link_and_validate, llvm_assemble, profile, typed_module, AssembleError,
+    compile, le_words, link_and_validate, llvm_assemble_text, profile, spirv_insts, texture_slot,
+    typed_module, uses, DATALAYOUT,
 };
 use crate::spirv::interp::{run_with_images, Buffer, Config, Image, Order, Resources};
 use crate::spirv::ir::TypedModule;
 use crate::spirv::testing::committed_profiles;
 use crate::tests::identity_harness;
 
-const DATALAYOUT: &str = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32";
-
-fn assemble(name: &str, body: &str) -> Option<Vec<u8>> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
+fn assemble(body: &str) -> Vec<u8> {
     let text = format!(
         "target datalayout = \"{DATALAYOUT}\"\ntarget triple = \"air64_v28-apple-macosx26.0.0\"\n\n{body}"
     );
-    let dir = std::env::temp_dir().join(format!(
-        "m2v-texture-tail-{}-{}-{name}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&dir).expect("scratch");
-    let ll = dir.join("k.ll");
-    std::fs::write(&ll, &text).expect("write");
-    let r = llvm_assemble(&ll);
-    let _ = std::fs::remove_dir_all(&dir);
-    match r {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected {name}: {why}\n{text}"),
-    }
+    llvm_assemble_text(&text)
 }
 
 fn ok(
@@ -60,10 +37,6 @@ fn ok(
     let a = a.unwrap_or_else(|e| panic!("{what}: compile: {e}"));
     link_and_validate(&a, p).unwrap_or_else(|e| panic!("{what}: L3: {e}"));
     a
-}
-
-fn uses(a: &FunctionArtifact, name: &str) -> u32 {
-    a.strategies.entries.get(name).map_or(0, |u| u.uses)
 }
 
 fn texture_not_implemented() -> Unsupported {
@@ -87,15 +60,7 @@ fn refused_texture(r: Result<std::sync::Arc<FunctionArtifact>, Error>, what: &st
 fn resources(plan: &Plan, init: &[Vec<u8>]) -> Resources {
     let mut spec = BTreeMap::new();
     spec.extend(crate::pipeline::threadgroup_constants([1, 1, 1]));
-    let push = vec![0u8; plan.push.push_range.map_or(0, |(_, end)| end as usize)];
-    for f in &plan.push.fields {
-        match (f.field, f.loc) {
-            (PushField::SlotBindOffset(_) | PushField::DispatchRegion, PushLoc::Push { .. }) => {}
-            // Filled for the images placed (`identity_harness::bind`).
-            (field, _) if identity_harness::fills(field) => {}
-            other => panic!("unexpected push field {other:?}"),
-        }
-    }
+    let push = super::identity_harness::push_block(plan, super::identity_harness::no_region);
     let buffers: Vec<Buffer> = init
         .iter()
         .enumerate()
@@ -113,14 +78,6 @@ fn resources(plan: &Plan, init: &[Vec<u8>]) -> Resources {
         buffers,
         push,
         spec,
-    }
-}
-
-fn texture(index: u32) -> ResourceSlot {
-    ResourceSlot {
-        stage: Stage::Kernel,
-        kind: crate::spirv::testing::heap_image(),
-        index,
     }
 }
 
@@ -154,15 +111,6 @@ fn run_both(
 
 fn fl(x: f32) -> u32 {
     x.to_bits()
-}
-
-fn words(bytes: &[u8]) -> Vec<u32> {
-    bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect()
 }
 
 // ---- Status words carried by copies ----
@@ -292,9 +240,7 @@ fn texel_only_merges() -> Vec<(&'static str, String)> {
 fn status_words_carried_by_copies_are_not_observed() {
     let mut ran = 0;
     for (name, merge) in texel_only_merges() {
-        let Some(bc) = assemble(name, &merged_reads(&merge, "")) else {
-            return;
-        };
+        let bc = assemble(&merged_reads(&merge, ""));
         for (stem, p) in committed_profiles().expect("profiles") {
             let what = format!("{stem} {name}");
             let a = ok(compile(&bc, "k", &p), &p, &what);
@@ -304,8 +250,8 @@ fn status_words_carried_by_copies_are_not_observed() {
                 "{what}"
             );
             let (plan, m) = typed_module(&bc, "k", &p).unwrap_or_else(|e| panic!("{what}: {e}"));
-            let mut ta = Image::new(texture(0), [2, 2, 1], 1, 1, 1);
-            let mut tb = Image::new(texture(1), [2, 2, 1], 1, 1, 1);
+            let mut ta = Image::new(texture_slot(0), [2, 2, 1], 1, 1, 1);
+            let mut tb = Image::new(texture_slot(1), [2, 2, 1], 1, 1, 1);
             for (i, (a, b)) in ta.texels.iter_mut().zip(tb.texels.iter_mut()).enumerate() {
                 let x = i as f32;
                 *a = [fl(x), fl(1.0), fl(2.0), fl(3.0)];
@@ -313,7 +259,7 @@ fn status_words_carried_by_copies_are_not_observed() {
             }
             let res = resources(&plan, &[vec![0; 64]]);
             let (bufs, _) = run_both(&plan, &m, &res, &[ta, tb], [2, 2, 1]);
-            let out = words(&bufs[0]);
+            let out = le_words(&bufs[0]);
             for i in 0..4usize {
                 let x = i as f32;
                 let want = if i % 2 == 0 {
@@ -419,9 +365,7 @@ fn status_words_with_another_bit_observed_are_refused() {
     for stem in ["moltenvk-m3", "lavapipe"] {
         let p = profile(stem).expect("profile");
         for (name, merge) in &observing {
-            let Some(bc) = assemble(name, &merged_reads(merge, "")) else {
-                return;
-            };
+            let bc = assemble(&merged_reads(merge, ""));
             refused_texture(compile(&bc, "k", &p), &format!("{stem} {name}"));
         }
     }
@@ -429,21 +373,18 @@ fn status_words_with_another_bit_observed_are_refused() {
 
 // ---- Texture atomics ----
 
-const OP_IMAGE_TEXEL_POINTER: u16 = 60;
-const OP_ATOMIC_SMAX: u16 = 238;
-const OP_ATOMIC_UMAX: u16 = 239;
-const OP_TYPE_IMAGE: u16 = 25;
+const OP_IMAGE_TEXEL_POINTER: u16 = crate::spv::Op::ImageTexelPointer as u16;
+const OP_ATOMIC_SMAX: u16 = crate::spv::Op::AtomicSMax as u16;
+const OP_ATOMIC_UMAX: u16 = crate::spv::Op::AtomicUMax as u16;
+const OP_TYPE_IMAGE: u16 = crate::spv::Op::TypeImage as u16;
 const FORMAT_R32I: u32 = 24;
 const FORMAT_R32UI: u32 = 33;
 
 /// The opcodes of a SPIR-V module, in order.
 fn opcodes(words: &[u32]) -> Vec<u16> {
     let mut out = Vec::new();
-    let mut i = 5;
-    while i < words.len() {
-        let n = (words[i] >> 16) as usize;
-        out.push((words[i] & 0xFFFF) as u16);
-        i += n.max(1);
+    for inst in spirv_insts(words) {
+        out.push((inst[0] & 0xFFFF) as u16);
     }
     out
 }
@@ -451,13 +392,10 @@ fn opcodes(words: &[u32]) -> Vec<u16> {
 /// The `Image Format` operands of a module's `OpTypeImage`s.
 fn image_formats(words: &[u32]) -> Vec<u32> {
     let mut out = Vec::new();
-    let mut i = 5;
-    while i < words.len() {
-        let n = (words[i] >> 16) as usize;
-        if (words[i] & 0xFFFF) as u16 == OP_TYPE_IMAGE {
-            out.extend(words.get(i + 8).copied());
+    for inst in spirv_insts(words) {
+        if (inst[0] & 0xFFFF) as u16 == OP_TYPE_IMAGE {
+            out.extend(inst.get(8).copied());
         }
-        i += n.max(1);
     }
     out
 }
@@ -536,9 +474,7 @@ fn texture_atomic_max_is_an_image_atomic() {
         (true, true, ""),
     ] {
         let text = atomic_kernel(signed, short, "zeroinitializer", "0", tail);
-        let Some(bc) = assemble("atomic", &text) else {
-            return;
-        };
+        let bc = assemble(&text);
         for (stem, p) in &profiles {
             let what = format!("{stem} signed={signed} short={short}");
             let format = if signed {
@@ -627,9 +563,7 @@ fn texture_atomic_lanes_lower_and_unestablished_operands_are_refused() {
             atomic_kernel(false, false, "zeroinitializer", "0", whole),
         ),
     ] {
-        let Some(bc) = assemble(name, &text) else {
-            return;
-        };
+        let bc = assemble(&text);
         ok(compile(&bc, "k", &p), &p, name);
     }
     for (name, text) in [
@@ -642,17 +576,10 @@ fn texture_atomic_lanes_lower_and_unestablished_operands_are_refused() {
             atomic_kernel(false, false, "zeroinitializer", "5", LANE0),
         ),
     ] {
-        let Some(bc) = assemble(name, &text) else {
-            return;
-        };
+        let bc = assemble(&text);
         refused_texture(compile(&bc, "k", &p), name);
     }
-    let Some(bc) = assemble(
-        "choice",
-        &atomic_kernel(false, false, "zeroinitializer", "0", LANE0),
-    ) else {
-        return;
-    };
+    let bc = assemble(&atomic_kernel(false, false, "zeroinitializer", "0", LANE0));
     use crate::pipeline::lower_inputs::{StorageImageChoice, StorageImageClass};
     let slot = crate::pipeline::sym::SlotRef {
         stage: Stage::Kernel,
@@ -720,23 +647,21 @@ declare i32 @air.get_width_texture_cube_array(ptr addrspace(1), i32)
 "#;
 
 /// A cube-array write names the face before the array index (MSL `write(color, coord, face,
-/// array)`), and writes layer `face + 6 * cube` of the binder's 2D-array view; its width query
+/// array)`), and writes layer `face + 6 * cube` of the consumer's 2D-array view; its width query
 /// reads the view's width.
 #[test]
 fn cube_array_writes_address_face_then_cube() {
-    let Some(bc) = assemble("cube_array_write", CUBE_ARRAY_WRITE) else {
-        return;
-    };
+    let bc = assemble(CUBE_ARRAY_WRITE);
     let mut ran = 0;
     for (stem, p) in committed_profiles().expect("profiles") {
         let Some((plan, m)) = module(&bc, "k", &stem, &p) else {
             continue;
         };
         ok(compile(&bc, "k", &p), &p, &stem);
-        let img = Image::new(texture(0), [2, 2, 1], 12, 1, 1);
+        let img = Image::new(texture_slot(0), [2, 2, 1], 12, 1, 1);
         let res = resources(&plan, &[vec![0; 4]]);
         let (bufs, imgs) = run_both(&plan, &m, &res, &[img], [2, 2, 1]);
-        assert_eq!(words(&bufs[0]), [2], "{stem}");
+        assert_eq!(le_words(&bufs[0]), [2], "{stem}");
         let img = &imgs[0];
         for layer in 0..12 {
             for (x, y) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
@@ -823,12 +748,8 @@ fn metal_extent(e: u32, l: u32) -> u32 {
 /// constant level 0 is a plain query.
 #[test]
 fn size_queries_answer_metal_s_extent_at_every_level() {
-    let Some(sampled) = assemble("size_at_level", SIZE_AT_LEVEL) else {
-        return;
-    };
-    let Some(storage) = assemble("size_at_level_3d", SIZE_AT_LEVEL_3D) else {
-        return;
-    };
+    let sampled = assemble(SIZE_AT_LEVEL);
+    let storage = assemble(SIZE_AT_LEVEL_3D);
     let levels = [
         0,
         1,
@@ -861,7 +782,7 @@ fn size_queries_answer_metal_s_extent_at_every_level() {
                 "{what}"
             );
             let (plan, m) = typed_module(bc, "k", &p).unwrap_or_else(|e| panic!("{what}: {e}"));
-            let img = Image::new(texture(0), extent, 1, image_levels, 1);
+            let img = Image::new(texture_slot(0), extent, 1, image_levels, 1);
             let placed = identity_harness::place(&plan, &[img]);
             for l in levels {
                 let res = resources(&plan, &[l.to_le_bytes().to_vec(), vec![0; 12]]);
@@ -879,7 +800,7 @@ fn size_queries_answer_metal_s_extent_at_every_level() {
                     3 => [metal_extent(w, l), metal_extent(h, l), w],
                     _ => [metal_extent(w, l), metal_extent(h, l), metal_extent(d, l)],
                 };
-                assert_eq!(words(&o.buffers[1]), want, "{what}, level {l}");
+                assert_eq!(le_words(&o.buffers[1]), want, "{what}, level {l}");
             }
             ran += 1;
         }

@@ -17,7 +17,7 @@
 //! built here, and inlines it: the same operation of a 2D texture, or a 2D array texture for a 1D
 //! array, its coordinate `(x, 0)`, a sampled coordinate `(x, 0.5)` (the row's centre in
 //! normalized and unnormalized coordinates alike), its offset `(o, 0)` or, where the 1D form has
-//! none, `(0, 0)`. Lowering then declares the slot, and the binder binds it, as the 2D texture
+//! none, `(0, 0)`. Lowering then declares the slot, and the consumer binds it, as the 2D texture
 //! Metal's OpenCL binds; a 1D texture bound there, which Apple's OpenCL never binds, is the
 //! consumer's to refuse. Not rewritten: `get_num_mip_levels`, whose 1D answer (0) a 2D texture's is
 //! not, and the image format queries, which read a hidden buffer whatever the shape
@@ -28,8 +28,7 @@ use crate::budget::Meter;
 use crate::error::Error;
 use crate::intrinsics::{AirIntrinsic, ImageDim, ImageShape, Query, TexOp, TexRole, Texture};
 use crate::ir::{
-    ArgIdx, Body, Call, CallConv, Callee, Const, FnAttrs, FuncId, Function, InstId, InstKind,
-    Linkage, ModuleParts, Param, ParamAttrs, Type, TypeId, UnnamedAddr, Value, Visibility,
+    ArgIdx, Body, Call, Callee, Const, FuncId, InstKind, ModuleParts, Type, TypeId, Value,
 };
 
 use super::inline;
@@ -38,7 +37,7 @@ use super::rewrite::invariant;
 
 /// The 2D operation that reads 1D operation `t`'s texture as Metal's OpenCL binds it, where `t`
 /// is one [`expand`] rewrites.
-fn widened(t: Texture) -> Option<Texture> {
+pub(super) fn widened(t: Texture) -> Option<Texture> {
     if t.image.dim != ImageDim::D1 {
         return None;
     }
@@ -57,40 +56,6 @@ fn widened(t: Texture) -> Option<Texture> {
     }
 }
 
-/// The 1D texture operation `kind` calls that [`expand`] rewrites, with its declaration and call.
-fn site(kind: &InstKind) -> Option<(Texture, FuncId, &Call)> {
-    let InstKind::Call(call) = kind else {
-        return None;
-    };
-    match call.callee {
-        Callee::Air {
-            decl,
-            op: AirIntrinsic::Texture(t),
-        } if widened(t).is_some() => Some((t, decl, call)),
-        _ => None,
-    }
-}
-
-/// Whether `parts` declares a 1D texture operation [`expand`] rewrites. Every site calls one, so
-/// a module that declares none has none, and [`expand`] need not read its instructions.
-fn declares_sites(parts: &ModuleParts, m: &mut Meter) -> Result<bool, Error> {
-    for f in parts.funcs.values() {
-        m.tick(1)?;
-        if f.body.is_some() {
-            continue;
-        }
-        let air = parts
-            .symbols
-            .get(f.name)
-            .and_then(|n| std::str::from_utf8(n).ok())
-            .and_then(AirIntrinsic::parse);
-        if matches!(air, Some(AirIntrinsic::Texture(t)) if widened(t).is_some()) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
 /// Make each 1D texture operation of the entry `ep`'s inlined `body` that the module doc lists a
 /// call of a function built for it, and inline the result.
 pub(super) fn expand(
@@ -99,44 +64,15 @@ pub(super) fn expand(
     ep: &EntryPoint,
     m: &mut Meter,
 ) -> Result<Body, Error> {
-    if !declares_sites(parts, m)? {
-        return Ok(body);
-    }
-    let func = ep.func;
-    // One function per operation and declaration, and each call's.
-    let mut made: Vec<((Texture, FuncId), FuncId)> = Vec::new();
-    let mut calls: Vec<(InstId, FuncId)> = Vec::new();
-    for (id, inst) in body.insts.iter() {
-        m.tick(1)?;
-        let Some((t, decl, call)) = site(&inst.kind) else {
-            continue;
-        };
-        let f = match made.iter().find(|(k, _)| *k == (t, decl)) {
-            Some(&(_, f)) => f,
-            None => {
-                let f = function(parts, (t, decl), &call.args, m)?;
-                m.reserve(&mut made, 1)?;
-                made.push(((t, decl), f));
-                f
-            }
-        };
-        m.reserve(&mut calls, 1)?;
-        calls.push((id, f));
-    }
-    m.release(made.capacity() * std::mem::size_of::<((Texture, FuncId), FuncId)>());
-    drop(made);
-    if calls.is_empty() {
-        m.release(calls.capacity() * std::mem::size_of::<(InstId, FuncId)>());
-        return Ok(body);
-    }
-    inline::inline_calls(
-        body,
-        parts,
-        func,
-        calls,
-        "a widened 1D texture operation was not inlined",
-        m,
-    )
+    // One function for each operation and declaration.
+    let key = |_: &ModuleParts, _: &Body, kind: &InstKind| match kind.air_call()? {
+        (decl, AirIntrinsic::Texture(t), _) if widened(t).is_some() => Some((t, decl)),
+        _ => None,
+    };
+    let build = |parts: &mut ModuleParts, key, call: &Call, m: &mut Meter| {
+        function(parts, key, &call.args, m)
+    };
+    inline::inline_built(body, parts, ep.func, key, build, m)
 }
 
 /// The function of 1D operation `t` declared by `decl`, whose parameters are the call's operands:
@@ -148,28 +84,11 @@ fn function(
     args: &[Value],
     m: &mut Meter,
 ) -> Result<FuncId, Error> {
-    let (ty, name) = parts
-        .funcs
-        .get(decl)
-        .map(|f| (f.ty, f.name))
-        .ok_or_else(|| invariant("a declaration out of range"))?;
-    let name = parts
-        .symbols
-        .get(name)
-        .and_then(|n| std::str::from_utf8(n).ok())
-        .ok_or_else(|| invariant("a 1D texture operation's name"))?;
+    let (name, ty, ret, params) = inline::declared(parts, decl)?;
     // The dimension token of the name: `texture_1d[_array]` to `texture_2d[_array]`.
     let wide_name = match name.split_once("_texture_1d") {
         Some((head, tail)) => format!("{head}_texture_2d{tail}"),
         None => return Err(invariant("a 1D texture operation's name")),
-    };
-    let (ret, params): (TypeId, Vec<TypeId>) = match parts.types.get(ty) {
-        Some(Type::Function {
-            ret,
-            params,
-            vararg: false,
-        }) => (*ret, params.to_vec()),
-        _ => return Err(invariant("a 1D texture operation is not a function")),
     };
     let wide = widened(t).ok_or_else(|| invariant("a 1D texture operation's 2D form"))?;
     let narrow = t.layout();
@@ -188,7 +107,7 @@ fn function(
     };
     let void = matches!(parts.types.get(ret), Some(Type::Void));
     let mut out = Out::new(parts);
-    out.open(None)?;
+    out.blocks.open(None)?;
     let mut tys = Vec::new();
     let mut wide_args = Vec::new();
     for (role, _) in wide.layout().positions() {
@@ -233,7 +152,7 @@ fn function(
     let result = out.intrinsic(&wide_name, ret, &tys, &wide_args, m)?;
     // The declaration decodes as the 2D operation meant, its immediates bound alike.
     let bound = match result {
-        Value::Inst(id) => out.body.insts.get(id).map(|i| &i.kind),
+        Value::Inst(id) => out.blocks.body.insts.get(id).map(|i| &i.kind),
         _ => None,
     };
     let meant =
@@ -242,27 +161,7 @@ fn function(
         return Err(invariant("a 1D texture operation's 2D form"));
     }
     out.ret((!void).then_some(result), m)?;
-    let Out { body, parts, .. } = out;
-    let name = format!("__m2v.opencl_1d.{}", parts.funcs.len());
-    let name = parts.symbols.intern(name.as_bytes(), m)?;
-    let mut ps = Vec::new();
-    m.reserve(&mut ps, params.len())?;
-    ps.resize(params.len(), Param::default());
-    let f = Function {
-        name,
-        ty,
-        linkage: Linkage::Internal,
-        visibility: Visibility::Default,
-        unnamed_addr: UnnamedAddr::Significant,
-        cconv: CallConv::C,
-        attrs: FnAttrs::default(),
-        ret_attrs: ParamAttrs::default(),
-        params: ps.into_boxed_slice(),
-        body: Some(body),
-        section: None,
-        align: None,
-    };
-    parts.funcs.push(f, m)
+    out.define("opencl_1d", (ty, params.len()), m)
 }
 
 /// `v`, a lane of type `ty`, as lane 0 of a pair whose lane 1 is the `float` `y` where `Some`,

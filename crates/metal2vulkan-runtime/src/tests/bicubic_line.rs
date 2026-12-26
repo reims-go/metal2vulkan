@@ -12,21 +12,18 @@
 //! The pipeline pushes the slot's `BicubicTexels` word. The float formats' samples equal Metal's
 //! (their sums are exact on every device); an `RGBA8Unorm` sample lies within a sixteenth of a
 //! code of Metal's, `PrecisionNote::BicubicFilterArithmetic`'s bound at 8 bits.
-//!
-//! `llvm-as` assembles the kernel; without it the test skips visibly.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
     use crate::pipeline::FieldValue;
-    use crate::tests::command::on_device::{each_device, finished};
-    use crate::tests::draw::on_device::{floats, Buffers};
-    use crate::tests::labels::Label;
+    use crate::tests::command::on_device::{each_device, ran};
+    use crate::tests::draw::on_device::{floats, half_bits, Buffers};
     use crate::{
         ComputePipelineDescriptor, Device, DispatchType, FunctionDescriptor, HostBytes, IndexClass,
         Library, NumberedSampler, PixelFormat, PrecisionNote, Region, StageSource, StorageMode,
         Texture, TextureDescriptor, TextureType, TextureUsage,
     };
-    use metal2vulkan_devtools::{engine_dir, llvm_assemble, AssembleError};
+    use metal2vulkan_devtools::{engine_dir, llvm_assemble};
 
     /// The 1D texture's width.
     const WIDTH: u32 = 8;
@@ -126,17 +123,6 @@ mod on_device {
         ),
     ];
 
-    /// `x`'s `half` bits, for a value a `half` holds exactly: zero, or a normal one.
-    fn half(x: f32) -> u16 {
-        if x == 0.0 {
-            return 0;
-        }
-        let bits = x.to_bits();
-        let exponent = ((bits >> 23) & 0xff) as i32 - 127 + 15;
-        assert!((1..31).contains(&exponent) && bits & 0x1fff == 0, "{x}");
-        ((bits >> 16) & 0x8000) as u16 | ((exponent as u16) << 10) | ((bits >> 13) & 0x3ff) as u16
-    }
-
     /// The 1D texture's texel `j` in `format`, as its bytes.
     fn texel(format: PixelFormat, j: u32) -> Vec<u8> {
         let f = j as f32;
@@ -144,7 +130,7 @@ mod on_device {
             PixelFormat::RGBA32Float => floats(&[f * f, f, 8.0 - f, -0.5 * f]),
             PixelFormat::RGBA16Float => [f * 0.25, 1.0 - f * 0.125, 0.5, -f * 0.5]
                 .iter()
-                .flat_map(|&v| half(v).to_le_bytes())
+                .flat_map(|&v| half_bits(v).to_le_bytes())
                 .collect(),
             _ => vec![(32 * j) as u8, (255 - 32 * j) as u8, 128, (16 * j) as u8],
         }
@@ -179,19 +165,13 @@ mod on_device {
 
     #[test]
     fn every_device_samples_a_1d_texture_through_a_bicubic_sampler_as_metal_does() {
-        let library = match llvm_assemble(&engine_dir().join("bcu_forms.ll")) {
-            Ok(bitcode) => Library::from_air(&bitcode).expect("the library"),
-            Err(AssembleError::Missing(why)) => {
-                eprintln!("SKIPPED: {why}");
-                return;
-            }
-            Err(error) => panic!("bcu_forms.ll: {error:?}"),
-        };
+        let library = Library::from_air(&llvm_assemble(&engine_dir().join("bcu_forms.ll")))
+            .expect("the library");
         let function = library.function("bcu_forms").expect("the kernel");
         let descriptor = ComputePipelineDescriptor::new(StageSource::Function(
             FunctionDescriptor::new(function),
         ));
-        each_device(Label::BicubicLine, |name, _, device| {
+        each_device(|name, _, device| {
             let _grants = [
                 (IndexClass::Texture, 1, 2 + METAL.len() as u32),
                 (IndexClass::Sampler, CONSTEXPR, 1),
@@ -258,9 +238,7 @@ mod on_device {
                 call(encoder.dispatch_threads([threads, 1, 1], [threads, 1, 1]));
             }
             encoder.end_encoding();
-            command_buffer.commit().expect("a commit");
-            finished("bicubic line", &command_buffer);
-            assert_eq!(command_buffer.error(), None, "{name}");
+            ran(name, &command_buffer);
 
             for ((format, metal), out) in METAL.iter().zip(&outs) {
                 let contents = out.contents().expect("a Shared buffer");

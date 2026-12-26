@@ -104,7 +104,7 @@ use metal2vulkan::metal::{
 };
 
 use super::extended_range_targets::{
-    fixture, fixture_inputs, not_read, program, shader_refs, shape, FILLS, FILL_FLOAT, VERTEX,
+    fixture, fixture_inputs, program, shader_refs, shape, FILLS, FILL_FLOAT, VERTEX,
 };
 
 // ---- The two subjects --------------------------------------------------------------------------
@@ -869,10 +869,7 @@ impl Case for BlendInteraction {
     }
 
     fn run(&self, side: &mut dyn Side, sites: &mut Sites) -> Result<(), Abort> {
-        let loaded = fixture(FILLS, VERTEX)
-            .loaded()
-            .map_err(|why| not_read("library", why))?;
-        let library = made(sites, "library", side.library(&loaded.source()))?;
+        let library = fixture(FILLS, VERTEX).library(side, sites, "library")?;
         let sources = made(sites, "buffer/source", side.buffer(&self.source_bytes()))?;
         let extent = made(sites, "buffer/shape", side.buffer(&shape(self.side(), 1)))?;
         let destination = self.destination_bytes();
@@ -1529,9 +1526,7 @@ mod tests {
     #[test]
     fn metals_srgb_alpha_channel_is_the_normalized_model() {
         let srgb = case_of(Subject::Format(PixelFormat::RGBA8UnormSRGB));
-        let Some(blended) = recorded(&srgb) else {
-            return;
-        };
+        let blended = recorded(&srgb).expect("Metal's recording");
         let unorm = case_of(Subject::Format(PixelFormat::RGBA8Unorm));
         let held = srgb.layout();
         let mut checked = 0usize;

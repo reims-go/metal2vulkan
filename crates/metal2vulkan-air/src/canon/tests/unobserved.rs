@@ -3,7 +3,6 @@
 //! although nothing uses its result.
 
 use super::*;
-use crate::abi::TextureArg;
 use crate::ir::{Atomic, AtomicRmwOp, Ordering, SyncScope};
 
 /// `kernel k(device i32* out [[buffer(0)]], uint tid, texture2d<float, write> t [[texture(0)]])`,
@@ -29,10 +28,7 @@ fn entry(body: impl FnOnce(&mut FunctionBuilder<'_>)) -> Entry {
     };
     let texture = ParamBinding {
         role: ParamRole::Texture(TextureArg {
-            location: Slot {
-                index: AbiInt::Const(0),
-                count: AbiInt::Const(1),
-            },
+            location: slot(0),
             access: Access::Write,
             raster_order_group: None,
         }),
@@ -43,20 +39,6 @@ fn entry(body: impl FnOnce(&mut FunctionBuilder<'_>)) -> Entry {
         Vec::new(),
     );
     specialize(module, &abi, &request(&[]), &mut meter()).unwrap()
-}
-
-/// A call of the `air.*` intrinsic `name` of type `ret(params)`.
-fn air_call(
-    f: &mut FunctionBuilder<'_>,
-    name: &str,
-    ret: TypeId,
-    params: &[TypeId],
-    args: &[Value],
-) -> Value {
-    let ty = f.module().fn_ty(ret, params);
-    let decl = f.module().declare(name, ty);
-    let op = AirIntrinsic::parse(name).unwrap_or_else(|| panic!("{name}"));
-    call(f, ret, Callee::Air { decl, op }, args)
 }
 
 /// Arithmetic, an element address, and a plain load whose results nothing observes go, with what
@@ -198,14 +180,7 @@ fn a_private_write_goes_only_when_no_load_reaches_it() {
             let i64t = f.module().int(64);
             let thread = f.module().ptr(AddrSpace::Thread);
             let one = f.module().const_int(i32t, 1);
-            let s = f.push(
-                thread,
-                InstKind::Alloca {
-                    ty: i32t,
-                    count: one,
-                    align: None,
-                },
-            );
+            let s = f.push(thread, InstKind::alloca(i32t, one, None));
             let sum = f.bin(BinOp::Add, arg(1), one);
             store(f, sum, s);
             if read {
@@ -213,20 +188,8 @@ fn a_private_write_goes_only_when_no_load_reaches_it() {
                 store(f, x, arg(0));
             }
             if escape {
-                let a = f.push(
-                    i64t,
-                    InstKind::Cast {
-                        op: CastOp::PtrToInt,
-                        v: s,
-                    },
-                );
-                let p = f.push(
-                    thread,
-                    InstKind::Cast {
-                        op: CastOp::IntToPtr,
-                        v: a,
-                    },
-                );
+                let a = f.push(i64t, InstKind::cast(CastOp::PtrToInt, s));
+                let p = f.push(thread, InstKind::cast(CastOp::IntToPtr, a));
                 let x = load(f, i32t, p);
                 store(f, x, arg(0));
             }

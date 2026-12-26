@@ -5,12 +5,10 @@
 //! pointer cast to its own type beside it. The kernel below is that shape, written for this test:
 //! the rows of a `constant` struct's `float4x4` are loaded whole through a byte offset and a
 //! same-type cast, passed by value to a function that adds the struct's `float4` to one of them,
-//! and stored whole into the output buffer after that sum. It translates on the tested profiles
-//! and runs on the CPU interpreter, which computes what Metal does. `llvm-as` assembles it;
-//! without it the test skips visibly.
-use crate::pipeline::sym::{ResourceKind, ResourceSlot, Stage};
-use crate::pipeline::testing::{compile_kept, llvm_assemble, profile, AssembleError, Scratch};
-use crate::spirv::interp::{run, Buffer, Config, Resources};
+//! and stored whole into the output buffer after that sum. It translates on the tested profiles and
+//! runs on the CPU interpreter, which computes what Metal does. `llvm-as` assembles it.
+use crate::pipeline::testing::{compile_kept, interp_buffer, llvm_assemble_text, profile};
+use crate::spirv::interp::{run, Config, Resources};
 
 /// `struct P { float4 rect; float4x4 m; }`, `kernel k(constant P &p [[buffer(0)]], device float4
 /// *out [[buffer(1)]])`: `out[0] = row(p.m, 1) + p.rect`, then `p.m`'s rows into `out[1..5]`.
@@ -53,18 +51,6 @@ attributes #0 = { nounwind }
 !9 = !{i32 0, i32 16, i32 0, !"float4", !"rect", i32 16, i32 64, i32 0, !"float4x4", !"m"}
 "#;
 
-fn buffer(index: u32, bytes: Vec<u8>) -> Buffer {
-    Buffer {
-        slot: Some(ResourceSlot {
-            stage: Stage::Kernel,
-            kind: ResourceKind::Buffer,
-            index,
-        }),
-        address: None,
-        bytes,
-    }
-}
-
 fn floats(v: &[f32]) -> Vec<u8> {
     v.iter().flat_map(|x| x.to_le_bytes()).collect()
 }
@@ -73,17 +59,7 @@ fn floats(v: &[f32]) -> Vec<u8> {
 /// on each profile.
 #[test]
 fn an_aggregate_buffer_access_moves_every_member() {
-    let scratch = Scratch::new("m2v-aggregate-access");
-    let path = scratch.path().join("k.ll");
-    std::fs::write(&path, KERNEL).expect("write");
-    let bitcode = match llvm_assemble(&path) {
-        Ok(b) => b,
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            return;
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected the kernel: {why}"),
-    };
+    let bitcode = llvm_assemble_text(KERNEL);
     // `rect`, then the 16 floats of `m`, row by row.
     let rect = [100.0f32, 200.0, 300.0, 400.0];
     let m: Vec<f32> = (1..=16).map(|i| i as f32).collect();
@@ -96,7 +72,7 @@ fn an_aggregate_buffer_access_moves_every_member() {
         let (_, _, module) =
             compile_kept(&bitcode, "k", &profile).unwrap_or_else(|e| panic!("{stem}: {e}"));
         let res = Resources {
-            buffers: vec![buffer(0, floats(&p)), buffer(1, vec![0; 80])],
+            buffers: vec![interp_buffer(0, floats(&p)), interp_buffer(1, vec![0; 80])],
             push: vec![0; 128],
             spec: Default::default(),
         };

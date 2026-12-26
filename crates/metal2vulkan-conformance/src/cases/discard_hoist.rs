@@ -39,19 +39,17 @@
 
 use crate::allowance::Allowance;
 use crate::case::{
-    call, drawn_or_refused, made, Abort, Case, Failure, Handle, Input, MetalSource, SamplerSpec,
-    Side, TextureRole, TextureSpec,
+    call, drawn_or_refused, made, Abort, Case, Handle, Input, MetalSource, SamplerSpec, Side,
+    TextureRole, TextureSpec,
 };
 use crate::degradation::Degradation;
-use crate::fixture::{Fixture, METAL_TEXT, RUNTIME_TEXT};
+use crate::fixture::Fixture;
 use crate::recording::ShaderRef;
 use crate::render::{
     ColorState, PassColor, Plane, ReadAt, RenderPass, RenderPipelineSpec, RenderStep, RenderWork,
     StageFunction, TargetSpec,
 };
-use crate::transcript::{
-    Aspect, ByteLayout, Digest, Element, Gaps, Node, Observed, Region, Sites, Value,
-};
+use crate::transcript::{Aspect, ByteLayout, Element, Gaps, Node, Observed, Sites, Value};
 use metal2vulkan::metal::PixelFormat;
 
 /// The fixture every function of the case lives in.
@@ -81,6 +79,18 @@ const CLEAR: i32 = -7;
 /// The quads the draw keeps: bit `(y / 2) * 4 + x / 2`, which is the quad of pixels
 /// `(0..2, 0..2)` alone.
 const KEPT_QUADS: u32 = 1;
+
+/// Whether the quad of pixel `(x, y)` is kept.
+fn kept(x: u32, y: u32) -> bool {
+    (KEPT_QUADS >> ((y / 2) * 4 + x / 2)) & 1 != 0
+}
+
+/// The texels of the kept quads.
+fn kept_texels() -> impl Iterator<Item = (u32, u32)> {
+    (0..HEIGHT)
+        .flat_map(|y| (0..WIDTH).map(move |x| (x, y)))
+        .filter(|&(x, y)| kept(x, y))
+}
 
 /// The thirteen fragment functions, in order.
 const SHAPES: [&str; 13] = [
@@ -142,24 +152,14 @@ fn pipeline_spec(shape: &str) -> RenderPipelineSpec<'_> {
 /// The layout a row's target is read under: one row of the layout per row of texels, one element
 /// per channel, so a diff names the pixel and the channel.
 fn layout() -> ByteLayout {
-    ByteLayout {
-        region: Region::Texture {
-            level: 0,
-            slice: 0,
-            aspect: Aspect::Color,
-            sample: 0,
-            origin: [0, 0, 0],
-            size: [WIDTH, HEIGHT, 1],
-        },
-        element: Element::I32,
-        row_offset: 0,
-        row_elements: WIDTH * 4,
-        row_pitch: ROW_PITCH,
-        rows: HEIGHT,
-        image_pitch: HEIGHT * ROW_PITCH,
-        images: 1,
-        gaps: Gaps::Compared,
-    }
+    ByteLayout::image(
+        Aspect::Color,
+        [WIDTH, HEIGHT],
+        Element::I32,
+        WIDTH * 4,
+        ROW_PITCH,
+        Gaps::Compared,
+    )
 }
 
 /// The case.
@@ -191,18 +191,23 @@ impl Case for DiscardHoist {
 
     fn allowances(&self) -> Vec<Allowance> {
         // The two shapes whose placement by Metal's compiler is not known are the ones where the
-        // module keeps the sum ahead of the discard and says so. The allowance loosens the targets
-        // of those two rows and nothing else, and it fails if the notice did not fire, so a row
-        // that stops needing it drops its line.
+        // module keeps the sum ahead of the discard and says so. The allowance lets the first word
+        // of those two rows' kept texels, whether the sum counted a dropped quad, be either answer
+        // and nothing else, and it fails if the notice did not fire, so a row that stops needing it
+        // drops its line.
         SHAPES
             .iter()
             .filter(|shape| NOTED.contains(shape))
-            .map(|shape| {
-                Allowance::new(
-                    format!("case/{shape}/*"),
-                    crate::allowance::Loosening::Unchecked,
-                    crate::allowance::Justification::notice(Degradation::QuadsCountedBeforeDiscard),
-                )
+            .flat_map(|shape| {
+                kept_texels().map(move |(x, y)| {
+                    Allowance::new(
+                        format!("case/{shape}/texels/{}", layout().at(0, y, 4 * x)),
+                        crate::allowance::Loosening::AnyOf(vec![Value::Int(0), Value::Int(1)]),
+                        crate::allowance::Justification::notice(
+                            Degradation::QuadsCountedBeforeDiscard,
+                        ),
+                    )
+                })
             })
             // Two more kinds our side announces, declared so the notices site stays readable: a
             // device may split a fragment quad at a clipped edge where Metal keeps it whole
@@ -230,30 +235,15 @@ impl Case for DiscardHoist {
     fn shaders(&self) -> Result<Vec<ShaderRef>, String> {
         let mut shaders = Vec::new();
         for entry in std::iter::once(VERTEX).chain(SHAPES) {
-            for extension in [RUNTIME_TEXT, METAL_TEXT] {
-                shaders.push(ShaderRef {
-                    fixture: format!("{FIXTURE}{extension}"),
-                    entry: entry.to_owned(),
-                    source_sha256: crate::sha256_hex(
-                        Self::fixture(VERTEX).text(extension)?.as_bytes(),
-                    ),
-                });
-            }
+            shaders.extend(Self::fixture(VERTEX).shaders(&[entry])?);
         }
         Ok(shaders)
     }
 
     fn inputs(&self) -> Result<Vec<Input>, String> {
         let fixture = Self::fixture(VERTEX);
-        let mut inputs = vec![
-            Input {
-                name: "air".to_owned(),
-                digest: Digest::sha256(fixture.text(RUNTIME_TEXT)?.as_bytes()),
-            },
-            Input {
-                name: "air-typed".to_owned(),
-                digest: Digest::sha256(fixture.text(METAL_TEXT)?.as_bytes()),
-            },
+        let mut inputs = fixture.inputs()?;
+        inputs.extend([
             Input::bytes("target", &target_spec().words()),
             Input::bytes(
                 "pipelines",
@@ -264,7 +254,7 @@ impl Case for DiscardHoist {
             ),
             Input::bytes("texture:sampled", &sampled_texels()),
             Input::bytes("sampler", &SamplerSpec::new().words()),
-        ];
+        ]);
         for (index, bytes) in fragment_buffers().iter().enumerate() {
             inputs.push(Input::bytes(format!("buffer:{index}"), bytes));
         }
@@ -277,11 +267,7 @@ impl Case for DiscardHoist {
     }
 
     fn run(&self, side: &mut dyn Side, sites: &mut Sites) -> Result<(), Abort> {
-        let loaded = Self::fixture(VERTEX).loaded().map_err(|why| Abort {
-            at: "library".to_owned(),
-            failure: Failure::named("FixtureNotRead", why),
-        })?;
-        let library = made(sites, "library", side.library(&loaded.source()))?;
+        let library = Self::fixture(VERTEX).library(side, sites, "library")?;
         // One target for every row: each pass clears it, and the pieces of one command buffer run
         // in the order the case lists them, so a row sees only its own draw.
         let target = made(sites, "target", side.target(&target_spec()))?;
@@ -403,11 +389,6 @@ mod tests {
         ("counted_atomic", Answer::DroppedQuads),
     ];
 
-    /// Whether the quad of pixel `(x, y)` is kept.
-    fn kept(x: u32, y: u32) -> bool {
-        (KEPT_QUADS >> ((y / 2) * 4 + x / 2)) & 1 != 0
-    }
-
     /// The answer a target's bytes hold: the kept quad's four texels agree on one, and every other
     /// texel holds the clear value. `Err` names a texel outside both.
     fn answer(bytes: &[u8]) -> Result<Answer, String> {
@@ -446,9 +427,7 @@ mod tests {
         let named: BTreeSet<&str> = SHAPES.iter().copied().collect();
         assert_eq!(named.len(), SHAPES.len());
         assert_eq!(layout().extent(), (HEIGHT * ROW_PITCH) as usize);
-        let kept_texels = (0..WIDTH * HEIGHT)
-            .filter(|at| kept(at % WIDTH, at / WIDTH))
-            .count();
+        let kept_texels = kept_texels().count();
         assert_eq!(kept_texels, 4);
         // Every shape the allowance names is a shape the case runs: an allowance over a site no
         // row emits would be an excuse nothing holds to account.
@@ -466,10 +445,7 @@ mod tests {
     #[test]
     fn metal_s_recorded_targets_answer_as_the_table() {
         let case = DiscardHoist;
-        let Ok(recording) = crate::recording::read(case.name()) else {
-            println!("{}: no recording in the tree yet", case.name());
-            return;
-        };
+        let recording = crate::recording::read(case.name()).unwrap_or_else(|e| panic!("{e}"));
         let mut checked = 0usize;
         let mut differ = Vec::new();
         for recorded in &recording.answers {

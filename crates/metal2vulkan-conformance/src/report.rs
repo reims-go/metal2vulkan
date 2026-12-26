@@ -5,6 +5,7 @@
 
 use crate::compare::Unfired;
 use crate::known_gaps::{against, Expectation, Expects, KnownGap};
+use crate::lost_writes::{Suspect, MOST_CASES};
 use crate::replay::{ReplayError, Replayed};
 use crate::verdict::Verdict;
 use std::collections::{BTreeMap, BTreeSet};
@@ -17,6 +18,8 @@ pub struct Report {
     /// What the replay holds of each divergent case beyond its transcript, by the case's name
     /// ([`crate::diagnosis::divergent`]), for [`Report::divergences`].
     held: Vec<(String, Vec<String>)>,
+    /// The cases that differed as a lost colour write does, a loss or not ([`crate::lost_writes`]).
+    suspects: Vec<Suspect>,
 }
 
 impl Report {
@@ -47,6 +50,17 @@ impl Report {
     /// ([`crate::diagnosis::divergent`]), for [`Report::divergences`].
     pub fn hold(&mut self, case: &str, lines: Vec<String>) {
         self.held.push((case.to_owned(), lines));
+    }
+
+    /// Add a case that differed as a lost colour write does, replayed again: its divergence stays a
+    /// row, and where it was a loss the ledger's reading passes it ([`Report::unexpected`]).
+    pub fn suspect(&mut self, suspect: Suspect) {
+        self.suspects.push(suspect);
+    }
+
+    /// The cases that differed as a lost colour write does, a loss or not.
+    pub fn suspects(&self) -> &[Suspect] {
+        &self.suspects
     }
 
     /// What the replay held of each case whose divergence the ledger does not expect (an
@@ -95,6 +109,23 @@ impl Report {
         counts
     }
 
+    /// What the matrix reads of the cases this venue lacks a feature for (`docs/VALIDATION.md`): a
+    /// line naming each, as it names a test that skipped, then their count, a record. Such a row
+    /// passes, so a feature the runtime stops offering changes no verdict's standing: the count
+    /// against the base's is what tells it, and the names say of which case.
+    pub fn lacking_records(&self) -> String {
+        let mut out = String::new();
+        let mut lacking = 0;
+        for row in &self.rows {
+            if let Verdict::LacksFeature { needs } = &row.verdict {
+                let needs = needs.replace('\n', " ");
+                out.push_str(&format!("M2V-SKIPPED conformance/{} {needs}\n", row.case));
+                lacking += 1;
+            }
+        }
+        out + &format!("M2V-MATRIX metric conformance/lacks_feature {lacking}\n")
+    }
+
     /// Whether the selection is compliant: no divergence, no refusal, no unrecorded case and no
     /// error. A venue that lacks a feature does not spoil it; a case nobody recorded does.
     pub fn is_compliant(&self) -> bool {
@@ -107,9 +138,17 @@ impl Report {
     ///
     /// This is what the command exits by. It does not touch a verdict: a refusal the ledger
     /// expects is still a `Refused` row in the counts and is still printed in full, because the
-    /// ledger's rows are open bugs rather than accepted differences.
+    /// ledger's rows are open bugs rather than accepted differences. Neither is a colour write its
+    /// driver lost ([`Report::suspect`]), of [`MOST_CASES`] cases at most.
     pub fn unexpected(&self, ledger: &[KnownGap]) -> Vec<Expectation> {
         let mut found = against(&self.rows, ledger);
+        let lost = || self.suspects.iter().filter(|suspect| suspect.is_loss());
+        if lost().count() <= MOST_CASES {
+            found.retain(|why| {
+                let lost = |at: &str| lost().any(|lost| lost.case == at);
+                !matches!(why, Expectation::Unlisted { case, .. } if lost(case))
+            });
+        }
         for error in &self.errors {
             found.push(Expectation::NotLedgerable {
                 case: "a case that could not be replayed".to_owned(),
@@ -449,14 +488,6 @@ impl Report {
         }
         out
     }
-}
-
-/// Whether `verdict` is one the suite's own tests may let stand, with its words for a failure.
-pub fn must_hold(verdict: &Verdict) -> Result<(), String> {
-    if verdict.is_compliant() {
-        return Ok(());
-    }
-    Err(verdict.to_string())
 }
 
 /// The device's native notes ([`crate::replay::NATIVE_NOTES`]) `row`'s own run announced, by code.

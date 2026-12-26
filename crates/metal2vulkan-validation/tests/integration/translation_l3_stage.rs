@@ -52,7 +52,7 @@ fn stand_in(
     path
 }
 
-/// `corpus-triage`'s engine census of the rows in `hashes` on `vk12-floor`, with `spirv_val`
+/// `corpus-triage`'s engine census of the rows in `hashes` on `runtime-floor`, with `spirv_val`
 /// as the validator: its stdout.
 fn census(corpus: &Path, hashes: &Path, spirv_val: &Path) -> String {
     let output = Command::new(bin_exe!("corpus-triage"))
@@ -88,10 +88,6 @@ fn summary(stdout: &str) -> &str {
 
 #[test]
 fn spirv_val_runs_in_the_l3_stage_that_replaced_the_translation() {
-    if let Err(why) = metal2vulkan_devtools::tool_version("llvm-as") {
-        eprintln!("SKIPPED: {why:?}");
-        return;
-    }
     let sources = source::public_source_set().unwrap();
     let row = sources
         .rows

@@ -19,21 +19,15 @@ use crate::abi::{ArgTypeInfo, ParamBinding, ParamRole, Stage};
 use crate::budget::Meter;
 use crate::error::{DiagName, Error};
 use crate::intrinsics::{AirIntrinsic, Elem, GlobalBuiltin, GlobalVar};
-use crate::ir::{ArgIdx, Body, Call, Callee, Const, FuncId, InstKind, ModuleParts, Type};
+use crate::ir::{ArgIdx, Body, Call, Const, FuncId, InstKind, ModuleParts, Type};
 use crate::ir::{TypeId, Value};
 
 use super::rewrite::{append_params, apply, scoped, BodyEdit};
 
 /// The global built-in `kind` reads, with the call, when it is such a read.
 fn read(kind: &InstKind) -> Option<(GlobalBuiltin, &Call)> {
-    let InstKind::Call(call) = kind else {
-        return None;
-    };
-    match call.callee {
-        Callee::Air {
-            op: AirIntrinsic::GlobalBuiltin(g),
-            ..
-        } => Some((g, call)),
+    match kind.air_call()? {
+        (_, AirIntrinsic::GlobalBuiltin(g), call) => Some((g, call)),
         _ => None,
     }
 }
@@ -59,7 +53,7 @@ fn refused(var: GlobalVar, stage: &Stage) -> bool {
 /// parameters' bindings (none, and `body` unchanged, when nothing reads a global built-in at a
 /// lane it can name).
 pub(super) fn expand(
-    body: Body,
+    mut body: Body,
     parts: &mut ModuleParts,
     func: FuncId,
     stage: &Stage,
@@ -100,7 +94,7 @@ pub(super) fn expand(
         let at = read_as.iter().position(|r| r == g)?;
         first.checked_add(u32::try_from(at).ok()?)
     };
-    let out = scoped(m, |m, held| {
+    scoped(m, |m, held| {
         let mut edit = BodyEdit::keep_all(&body, m, held)?;
         for (i, inst) in body.insts.iter() {
             m.tick(1)?;
@@ -120,9 +114,8 @@ pub(super) fn expand(
                 edit.replace(i, arg);
             }
         }
-        apply(&body, &edit, &|c| c, m)
+        apply(&mut body, &edit, &|c| c, m)
     })?;
-    body.release(m);
     let bindings = read_as
         .iter()
         .zip(first..)
@@ -135,5 +128,5 @@ pub(super) fn expand(
             name: Some(DiagName::new("global built-in")),
         })
         .collect();
-    Ok((out, bindings))
+    Ok((body, bindings))
 }

@@ -23,22 +23,21 @@
 //! selection, or two latches) are not known to run the next iteration together, where Metal's run
 //! it as uniform control flow; `MaximallyReconvergesKHR` reconverges them there
 //! (`SPV_KHR_maximal_reconvergence`, "Reconvergence"). So the entry takes the mode the profile
-//! gives a tangled entry, and its `implementation_defined` (`PrecisionNote::DeviceReconvergence`
-//! where the profile has no maximal reconvergence), only where its module holds a tangled
+//! gives a tangled entry, and its `PrecisionNote::DeviceReconvergence`
+//! (where the profile has no maximal reconvergence), only where its module holds a tangled
 //! instruction, itself or through a call, in the construct of a loop whose continue target two or
 //! more blocks of the construct branch to ([`reentered`]); elsewhere it states no mode and its
 //! reconvergence is guaranteed.
 
 use super::{ReconvergenceMode, SimdPlan};
-use crate::pipeline::artifact::Reconvergence;
 use crate::spirv::error::BResult;
 use crate::spirv::ids::BlockId;
-use crate::spirv::ir::{Block, ExecMode, Inst, Merge, Terminator, TypedModule};
+use crate::spirv::ir::{Block, ExecMode, Inst, Merge, TypedModule};
 
-/// The entry's reconvergence once `module` is emitted, declaring the deferred mode of an entry
-/// whose tangled instructions lie in a re-entered loop ([`reentered`]).
-pub fn settle(simd: &SimdPlan, module: &mut TypedModule) -> BResult<Reconvergence> {
-    let implementation_defined = match simd.reentry {
+/// Whether the entry's reconvergence is the device's own once `module` is emitted, declaring the
+/// deferred mode of an entry whose tangled instructions lie in a re-entered loop ([`reentered`]).
+pub fn settle(simd: &SimdPlan, module: &mut TypedModule) -> BResult<bool> {
+    Ok(match simd.reentry {
         Some((mode, implementation_defined)) if reentered(module) => {
             let mode = match mode {
                 ReconvergenceMode::None => None,
@@ -46,42 +45,18 @@ pub fn settle(simd: &SimdPlan, module: &mut TypedModule) -> BResult<Reconvergenc
                 ReconvergenceMode::UniformControlFlow => Some(ExecMode::SubgroupUniformControlFlow),
             };
             if let Some(mode) = mode {
-                module.declare_modes(&[mode])?;
+                module.declare_modes(&[mode]);
             }
             implementation_defined
         }
         _ => simd.implementation_defined,
-    };
-    Ok(if implementation_defined {
-        Reconvergence::ImplementationDefined
-    } else {
-        Reconvergence::Guaranteed
     })
 }
 
 /// Whether `inst` is tangled: a derivative, an implicit-LOD sample, an LOD query, a control
 /// barrier or a group operation.
 fn tangled(inst: &Inst) -> bool {
-    match inst {
-        Inst::ImageSample { form, .. } => form.implicit,
-        Inst::Derivative { .. }
-        | Inst::ImageQueryLod { .. }
-        | Inst::ControlBarrier { .. }
-        | Inst::Group { .. } => true,
-        _ => false,
-    }
-}
-
-/// Whether `t` branches to `to`.
-fn branches_to(t: &Terminator, to: BlockId) -> bool {
-    match t {
-        Terminator::Branch(x) => *x == to,
-        Terminator::CondBranch { t, f, .. } => *t == to || *f == to,
-        Terminator::Switch { default, cases, .. } => {
-            *default == to || cases.iter().any(|(_, b)| *b == to)
-        }
-        _ => false,
-    }
+    inst.is_tangled() || matches!(inst, Inst::ControlBarrier { .. })
 }
 
 /// Whether `module` holds a tangled instruction ([`tangled`]), itself or through a call, in the
@@ -137,7 +112,7 @@ pub fn reentered(module: &TypedModule) -> bool {
                 && construct
                     .iter()
                     .filter_map(block)
-                    .filter(|b| branches_to(&b.term, cont))
+                    .filter(|b| b.term.targets().any(|t| t == cont))
                     .nth(1)
                     .is_some()
         })

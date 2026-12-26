@@ -47,13 +47,6 @@
 //!   `RGBA16Unorm` at 256x128 (the 8-bit pattern's channels times 257), each holding the
 //!   pattern's complement by a blit, then cleared by a pass of one attachment that draws the
 //!   pattern into the same rectangle: copied out and sampled, every texel compared.
-//! - `every_device_samples_a_screen_through_its_view_in_its_own_pass_every_texel`: Private
-//!   targets of rt's own at a screen's 2560x1600, `BGRA8Unorm` and `BGR10A2Unorm`, each holding
-//!   the pattern's complement by a blit, then drawn through its own-format view (identity
-//!   swizzle) by a pass that loads it, draws the pattern into the rectangle and, after a memory
-//!   barrier, samples the view, its own attachment, at each pixel's centre and writes the
-//!   complement of what it read: copied out and sampled through the view, every texel compared,
-//!   with the device's form and the pass's attachment counters.
 //!
 //! The shaders write each unorm channel's `k` of `L` (its largest value) as a float the target
 //! is to store as `k`. Vulkan's conversion of a float to a normalized fixed-point value pins only
@@ -68,14 +61,12 @@
 //! 10-bit cell that is not exact says which, with the first wrong texel's word and channels read
 //! and wanted, the difference in steps, and how many wrong texels are one step off at most in
 //! every channel.
-//!
-//! `llvm-as` assembles the shaders; without it the tests skip visibly.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
     use crate::pass::Pass;
-    use crate::tests::command::on_device::{each_device, finished};
-    use crate::tests::labels::Label;
+    use crate::tests::command::on_device::each_device;
+    use crate::tests::real_size::on_device::completed;
     use crate::tests::real_size::on_device::{
         copy_in, copy_out, kernel, kernel_read, sampled, Cells, Pack, Readers,
     };
@@ -84,15 +75,14 @@ mod on_device {
     use crate::tests::real_size_overs::{float_pattern, half, single};
     use crate::texture::{kept_features, TextureObject};
     use crate::{
-        Block, BufferLayout, ClearColor, ColorAttachmentDescriptor, CommandBuffer, CommandQueue,
-        Device, Error, FunctionDescriptor, IndexClass, Library, LoadAction, MemoryClass,
-        PixelFormat, PrimitiveType, RenderPassDescriptor, RenderPipelineDescriptor,
-        RenderPipelineState, Resource, SamplerState, ScissorRect, StageSource, StorageMode,
-        StoreAction, Texture, TextureDescriptor, TexturePlace, TextureSwizzleChannels, TextureType,
-        TextureUsage,
+        Block, BufferLayout, ClearColor, ColorAttachmentDescriptor, CommandQueue, Device, Error,
+        FunctionDescriptor, IndexClass, Library, LoadAction, MemoryClass, PixelFormat,
+        PrimitiveType, RenderPassDescriptor, RenderPipelineDescriptor, RenderPipelineState,
+        Resource, SamplerState, ScissorRect, StageSource, StorageMode, StoreAction, Texture,
+        TextureDescriptor, TexturePlace, TextureSwizzleChannels, TextureType, TextureUsage,
     };
     use ash::vk;
-    use metal2vulkan_devtools::{llvm_assemble_text, AssembleError};
+    use metal2vulkan_devtools::llvm_assemble_text;
     use std::ptr::NonNull;
 
     /// The owned shaders. `cover` draws the triangle that covers clip space. Each fragment writes
@@ -370,25 +360,17 @@ declare { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr a
 "#;
 
     /// The libraries the device tests take: `real_size.rs`'s readers, `real_size_overs.rs`'s
-    /// shaders (its float readers) and [`SHADERS`]; None where `llvm-as` is missing.
-    fn libraries() -> Option<(Library, Library, Library)> {
-        let readers = crate::tests::real_size::on_device::library()?;
-        let floats = crate::tests::real_size_overs::on_device::library()?;
+    /// shaders (its float readers) and [`SHADERS`].
+    fn libraries() -> (Library, Library, Library) {
+        let readers = crate::tests::real_size::on_device::library();
+        let floats = crate::tests::real_size_overs::on_device::library();
         let text = (SHADERS.replace("UNORM8\n", UNORM8))
             .replace("UNORM10\n", UNORM10)
             .replace("UNORM16\n", UNORM16)
             .replace("FLOAT\n", FLOAT);
-        match llvm_assemble_text(&text) {
-            Ok(bitcode) => {
-                let own = Library::from_air(&bitcode).expect("the library");
-                Some((readers, floats, own))
-            }
-            Err(AssembleError::Missing(why)) => {
-                eprintln!("SKIPPED: {why}");
-                None
-            }
-            Err(error) => panic!("the real-size render shaders: {error:?}"),
-        }
+        let bitcode = llvm_assemble_text(&text);
+        let own = Library::from_air(&bitcode).expect("the library");
+        (readers, floats, own)
     }
 
     /// How a render target's texels are held, drawn and read.
@@ -750,16 +732,6 @@ declare { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr a
         format!("{error} ({error:?})")
     }
 
-    /// Commits `command_buffer` and waits for it: what it failed with, if it did.
-    fn completed(name: &str, command_buffer: &CommandBuffer) -> Result<(), String> {
-        command_buffer.commit().map_err(said)?;
-        finished(name, command_buffer);
-        match command_buffer.error() {
-            None => Ok(()),
-            Some(error) => Err(format!("the command buffer: {error:?}")),
-        }
-    }
-
     /// The render state of `cover` and `kind`'s fragment into attachment 0 of `kind`'s format
     /// and attachment 1 of `RG16Float`.
     fn drawing(name: &str, device: &Device, library: &Library, kind: Kind) -> RenderPipelineState {
@@ -835,8 +807,9 @@ declare { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr a
     /// The layout `pass` renders its attachment 0 in, that image's home between commands, and
     /// the pass's areas, as the runtime checks the pass.
     fn laid(device: &Device, pass: &RenderPassDescriptor) -> String {
-        match Pass::check(device.core(), pass) {
-            Ok(checked) => {
+        let mut checked = Pass::default();
+        match checked.check(device.core(), pass) {
+            Ok(()) => {
                 let target = checked.colors[0].as_ref().expect("attachment 0");
                 format!(
                     "rendered in {}, home {}, Metal's area {:?}, the load's and store's reach \
@@ -1053,11 +1026,9 @@ declare { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr a
     /// other bytes as they were; at the end the whole block. Each line names the texture's form.
     #[test]
     fn every_device_renders_icon_targets_over_one_shared_block_every_texel() {
-        let Some((packed, _, own)) = libraries() else {
-            return;
-        };
+        let (packed, _, own) = libraries();
         assert!(BORDER.iter().all(|b| *b > 32 && b % 32 != 0), "{BORDER:?}");
-        each_device(Label::RealSizeBlockRenders, |name, _, device| {
+        each_device(|name, _, device| {
             let first = IndexClass::Texture.range().start;
             (device.grant_indices(IndexClass::Texture, first, 10))
                 .unwrap_or_else(|error| panic!("{name}: a texture grant: {error}"));
@@ -1306,11 +1277,9 @@ declare { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr a
     /// 256x256 texture downloaded into a Private buffer and read out of it, every texel compared.
     #[test]
     fn every_device_samples_both_targets_of_a_two_target_pass_in_it_every_texel() {
-        let Some((packed, floats, own)) = libraries() else {
-            return;
-        };
-        each_device(Label::RealSizeTwoTargetLoops, |name, _, device| {
-            let looped = device.core().feedback_loop;
+        let (packed, floats, own) = libraries();
+        each_device(|name, _, device| {
+            let looped = device.core().capabilities.feedback_loop;
             let readers = Readers::new(name, &device, &packed);
             let sample = kernel(name, &device, &floats, "float_sample");
             let first = IndexClass::Texture.range().start;
@@ -1710,10 +1679,8 @@ declare { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr a
     /// a blit and sampled, every texel the pattern inside the rectangle and the clear outside.
     #[test]
     fn every_device_draws_icon_layers_in_part_after_a_clear_every_texel() {
-        let Some((packed, _, own)) = libraries() else {
-            return;
-        };
-        each_device(Label::RealSizeLayers, |name, _, device| {
+        let (packed, _, own) = libraries();
+        each_device(|name, _, device| {
             let readers = Readers::new(name, &device, &packed);
             let first = IndexClass::Texture.range().start;
             (device.grant_indices(IndexClass::Texture, first, LAYERS.len() as u32))
@@ -1788,11 +1755,9 @@ declare { <4 x float>, i8 } @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr a
     /// and sampled through the view, every texel compared.
     #[test]
     fn every_device_samples_a_screen_through_its_view_in_its_own_pass_every_texel() {
-        let Some((packed, _, own)) = libraries() else {
-            return;
-        };
-        each_device(Label::RealSizeScreens, |name, _, device| {
-            let looped = device.core().feedback_loop;
+        let (packed, _, own) = libraries();
+        each_device(|name, _, device| {
+            let looped = device.core().capabilities.feedback_loop;
             let readers = Readers::new(name, &device, &packed);
             let first = IndexClass::Texture.range().start;
             let count = 2 * SCREENS.len() as u32;

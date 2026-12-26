@@ -1,8 +1,7 @@
 //! The texture atomics the decoder refused previously end to end: family C, over the owned fixture
 //! `unk_atomic_ops` and small kernels, on every committed profile that compiles them (and
-//! `moltenvk-m3` and `lavapipe` without robustness). Every module links and passes L3 (`G-val`).
-//! The CPU interpreter does not model image texel pointers, so the tests check the emitted
-//! instructions:
+//! `moltenvk-m3` and `lavapipe` without robustness). Every module links and passes L3 . The CPU
+//! interpreter does not model image texel pointers, so the tests check the emitted instructions:
 //!
 //! - every operation (`fetch_{add,sub,and,or,xor,min,max}`, `exchange`, `load`, `store`,
 //!   `compare_exchange_weak`) on 1D, 1D array, 2D array, 3D, buffer, and 2D (16-bit coordinate)
@@ -21,96 +20,44 @@
 //! Previously every kernel but the 2D `fetch_max` was refused `UnknownIntrinsic`, so these tests
 //! fail without it. A profile without a format's atomic feature refuses with the typed device gap,
 //! which the tests accept and count.
-//!
-//! `llvm-as` assembles the kernels; without it the tests skip visibly.
-
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::device::profile::DeviceProfile;
-use crate::device::requirements::VkFeature;
-use crate::device::{Device, DeviceDescription};
 use crate::error::{Error, Feature, Needs};
 use crate::library::FunctionArtifact;
 use crate::pipeline::testing::{
-    compile, engine_dir, link_and_validate, llvm_assemble, AssembleError,
+    compile, engine_dir, engine_fixture, link_and_validate, llvm_assemble_text, spirv_insts,
+    unrobust, uses, DATALAYOUT,
 };
 use crate::spirv::testing::committed_profiles;
 
-const OP_TYPE_INT: u16 = 21;
-const OP_TYPE_IMAGE: u16 = 25;
-const OP_CONSTANT: u16 = 43;
-const OP_COMPOSITE_CONSTRUCT: u16 = 80;
-const OP_IMAGE_TEXEL_POINTER: u16 = 60;
-const OP_IMAGE_QUERY_SIZE: u16 = 104;
-const OP_I_EQUAL: u16 = 170;
-const OP_ATOMIC_LOAD: u16 = 227;
-const OP_ATOMIC_STORE: u16 = 228;
-const OP_ATOMIC_EXCHANGE: u16 = 229;
-const OP_ATOMIC_COMPARE_EXCHANGE: u16 = 230;
-const OP_ATOMIC_I_ADD: u16 = 234;
-const OP_ATOMIC_I_SUB: u16 = 235;
-const OP_ATOMIC_S_MIN: u16 = 236;
-const OP_ATOMIC_U_MIN: u16 = 237;
-const OP_ATOMIC_S_MAX: u16 = 238;
-const OP_ATOMIC_U_MAX: u16 = 239;
-const OP_ATOMIC_AND: u16 = 240;
-const OP_ATOMIC_OR: u16 = 241;
-const OP_ATOMIC_XOR: u16 = 242;
+const OP_TYPE_INT: u16 = crate::spv::Op::TypeInt as u16;
+const OP_TYPE_IMAGE: u16 = crate::spv::Op::TypeImage as u16;
+const OP_CONSTANT: u16 = crate::spv::Op::Constant as u16;
+const OP_COMPOSITE_CONSTRUCT: u16 = crate::spv::Op::CompositeConstruct as u16;
+const OP_IMAGE_TEXEL_POINTER: u16 = crate::spv::Op::ImageTexelPointer as u16;
+const OP_IMAGE_QUERY_SIZE: u16 = crate::spv::Op::ImageQuerySize as u16;
+const OP_I_EQUAL: u16 = crate::spv::Op::IEqual as u16;
+const OP_ATOMIC_LOAD: u16 = crate::spv::Op::AtomicLoad as u16;
+const OP_ATOMIC_STORE: u16 = crate::spv::Op::AtomicStore as u16;
+const OP_ATOMIC_EXCHANGE: u16 = crate::spv::Op::AtomicExchange as u16;
+const OP_ATOMIC_COMPARE_EXCHANGE: u16 = crate::spv::Op::AtomicCompareExchange as u16;
+const OP_ATOMIC_I_ADD: u16 = crate::spv::Op::AtomicIAdd as u16;
+const OP_ATOMIC_I_SUB: u16 = crate::spv::Op::AtomicISub as u16;
+const OP_ATOMIC_S_MIN: u16 = crate::spv::Op::AtomicSMin as u16;
+const OP_ATOMIC_U_MIN: u16 = crate::spv::Op::AtomicUMin as u16;
+const OP_ATOMIC_S_MAX: u16 = crate::spv::Op::AtomicSMax as u16;
+const OP_ATOMIC_U_MAX: u16 = crate::spv::Op::AtomicUMax as u16;
+const OP_ATOMIC_AND: u16 = crate::spv::Op::AtomicAnd as u16;
+const OP_ATOMIC_OR: u16 = crate::spv::Op::AtomicOr as u16;
+const OP_ATOMIC_XOR: u16 = crate::spv::Op::AtomicXor as u16;
 const FORMAT_R32I: u32 = 24;
 const FORMAT_R32UI: u32 = 33;
 
-const DATALAYOUT: &str = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32";
-
-fn fixture(name: &str) -> Option<Vec<u8>> {
-    match llvm_assemble(&engine_dir().join(format!("{name}.ll"))) {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected {name}: {why}"),
-    }
-}
-
-fn assemble(name: &str, body: &str) -> Option<Vec<u8>> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
+fn assemble(body: &str) -> Vec<u8> {
     let text = format!(
         "target datalayout = \"{DATALAYOUT}\"\ntarget triple = \"air64_v28-apple-macosx26.0.0\"\n\n{body}"
     );
-    let dir = std::env::temp_dir().join(format!(
-        "m2v-texture-atomic-unk-{}-{}-{name}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&dir).expect("scratch");
-    let ll = dir.join("k.ll");
-    std::fs::write(&ll, &text).expect("write");
-    let r = llvm_assemble(&ll);
-    let _ = std::fs::remove_dir_all(&dir);
-    match r {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected {name}: {why}\n{text}"),
-    }
-}
-
-/// `stem` with the robustness features removed.
-fn unrobust(stem: &str) -> DeviceProfile {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../metal2vulkan-validation/profiles")
-        .join(format!("{stem}.json"));
-    let text = std::fs::read_to_string(path).expect("profile");
-    let mut desc = DeviceDescription::from_khronos_json(&text, None).expect("description");
-    for f in [VkFeature::RobustImageAccess, VkFeature::RobustImageAccess2] {
-        desc.features.remove(&f);
-    }
-    Device::from_queries(desc)
-        .expect("device")
-        .profile()
-        .clone()
+    llvm_assemble_text(&text)
 }
 
 /// Every committed profile, and `moltenvk-m3` and `lavapipe` without robustness.
@@ -150,14 +97,8 @@ fn artifact(
 /// The instructions of a SPIR-V module: opcode and its words.
 fn insts(words: &[u32]) -> Vec<(u16, &[u32])> {
     let mut out = Vec::new();
-    let mut i = 5;
-    while i < words.len() {
-        let n = ((words[i] >> 16) as usize).max(1);
-        out.push((
-            (words[i] & 0xFFFF) as u16,
-            &words[i..(i + n).min(words.len())],
-        ));
-        i += n;
+    for inst in spirv_insts(words) {
+        out.push(((inst[0] & 0xFFFF) as u16, inst));
     }
     out
 }
@@ -180,10 +121,6 @@ fn image_formats(a: &FunctionArtifact) -> Vec<u32> {
     out
 }
 
-fn uses(a: &FunctionArtifact, name: &str) -> u32 {
-    a.strategies.entries.get(name).map_or(0, |u| u.uses)
-}
-
 /// The uses of `texture.atomic_<op>`, guarded or not.
 fn op_uses(a: &FunctionArtifact, op: &str) -> u32 {
     uses(a, &format!("texture.atomic_{op}")) + uses(a, &format!("texture.atomic_{op}_guarded"))
@@ -191,9 +128,7 @@ fn op_uses(a: &FunctionArtifact, op: &str) -> u32 {
 
 #[test]
 fn every_texture_atomic_operation_is_one_image_atomic() {
-    let Some(bc) = fixture("unk_atomic_ops") else {
-        return;
-    };
+    let bc = engine_fixture("unk_atomic_ops");
     let (mut compiled, mut gaps) = (0, 0);
     for (stem, p) in profiles() {
         let Some(a) = artifact(&bc, "unk_atomic_ops", &stem, &p) else {
@@ -300,9 +235,7 @@ fn compare_exchange_reads_and_writes_lane_zero_of_expected() {
         ("vector", vector),
         ("unread", String::new()),
     ] {
-        let Some(bc) = assemble(what, &exchange_kernel(&tail)) else {
-            return;
-        };
+        let bc = assemble(&exchange_kernel(&tail));
         for (stem, p) in profiles() {
             let Some(a) = artifact(&bc, "k", &stem, &p) else {
                 continue;
@@ -370,9 +303,7 @@ fn every_lane_of_results_and_expected_lowers() {
     );
     let mut compiled = 0;
     for (what, tail) in [("lane 1", lane1), ("lane 2 through a pointer", gep)] {
-        let Some(bc) = assemble(what, &exchange_kernel(&tail)) else {
-            return;
-        };
+        let bc = assemble(&exchange_kernel(&tail));
         for (stem, p) in profiles() {
             let Some(a) = artifact(&bc, "k", &stem, &p) else {
                 continue;
@@ -381,9 +312,7 @@ fn every_lane_of_results_and_expected_lowers() {
             assert_eq!(count(&a, OP_ATOMIC_COMPARE_EXCHANGE), 1, "{stem} {what}");
         }
     }
-    let Some(bc) = fixture("unk_atomic_lanes") else {
-        return;
-    };
+    let bc = engine_fixture("unk_atomic_lanes");
     for (stem, p) in profiles() {
         let Some(a) = artifact(&bc, "unk_atomic_lanes", &stem, &p) else {
             continue;
@@ -497,23 +426,14 @@ fn alternate_texture_atomics_without_the_offset_compile_alike() {
         ("unk_ulong_atomics", "unk_ulong_atomics"),
         ("trh_texture_atomic", "trh_texture_atomic"),
     ] {
-        let Some(current) = fixture(stem) else {
-            return;
-        };
+        let current = engine_fixture(stem);
         let text = std::fs::read_to_string(engine_dir().join(format!("{stem}.ll"))).expect("read");
         let (alternate_text, decls, calls) = alternate_atomics(&text);
         assert!(
             decls > 0 && calls >= decls,
             "{stem}: {decls} declarations, {calls} calls"
         );
-        let alternate = match llvm_assemble_text(&alternate_text) {
-            Ok(b) => b,
-            Err(AssembleError::Missing(why)) => {
-                eprintln!("SKIPPED: {why}");
-                return;
-            }
-            Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected alternate {stem}: {why}"),
-        };
+        let alternate = llvm_assemble_text(&alternate_text);
         for (profile, p) in profiles() {
             let what = format!("{profile}: alternate {stem}");
             let a = artifact(&current, entry, &profile, &p);

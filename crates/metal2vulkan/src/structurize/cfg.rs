@@ -12,7 +12,7 @@
 
 use crate::air::ir::{BlockId, ValueId};
 use crate::budget::Meter;
-use crate::error::{Error, InternalError, InternalKind};
+use crate::error::{invariant, Error, InternalError, InternalKind};
 use crate::graph::{Graph, NodeId};
 
 /// A node of a [`StructCfg`].
@@ -323,11 +323,6 @@ impl Graph for StructCfg {
     }
 }
 
-/// An internal invariant failure.
-pub(super) fn invariant(detail: impl Into<String>) -> Error {
-    Error::Internal(InternalError::new(InternalKind::Invariant, detail))
-}
-
 /// A count or index as `u32`, refusing sizes beyond the index space.
 pub(super) fn to_u32(value: usize) -> Result<u32, Error> {
     u32::try_from(value)
@@ -346,17 +341,14 @@ pub(super) fn try_reserve<T>(v: &mut Vec<T>, additional: usize, bytes: usize) ->
     })
 }
 
-/// A ledger for the side tables one pass allocates: every vector is charged before it is
-/// reserved; [`Scratch::release`] returns the total.
-pub(super) struct Scratch {
+/// The ledger of the vectors one pass allocates, side tables or a result: every vector is charged
+/// before it is reserved; [`Charged::release`] returns the total.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Charged {
     bytes: usize,
 }
 
-impl Scratch {
-    pub(super) fn new() -> Scratch {
-        Scratch { bytes: 0 }
-    }
-
+impl Charged {
     /// A vector of `len` copies of `value`, charged first.
     pub(super) fn filled<T: Clone>(
         &mut self,
@@ -417,6 +409,18 @@ impl Scratch {
         try_reserve(v, additional, bytes)
     }
 
+    /// Charge `bytes` of heap owned by values kept with the vectors.
+    pub(super) fn charge(&mut self, meter: &mut Meter, bytes: usize) -> Result<(), Error> {
+        meter.charge(bytes)?;
+        self.bytes = self.bytes.saturating_add(bytes);
+        Ok(())
+    }
+
+    /// Everything charged.
+    pub(super) fn bytes(&self) -> usize {
+        self.bytes
+    }
+
     /// Return everything charged.
     pub(super) fn release(self, meter: &mut Meter) {
         meter.release(self.bytes);
@@ -426,9 +430,9 @@ impl Scratch {
 /// Run `body` with a scratch ledger that is released on every path.
 pub(super) fn with_scratch<T>(
     meter: &mut Meter,
-    body: impl FnOnce(&mut Meter, &mut Scratch) -> Result<T, Error>,
+    body: impl FnOnce(&mut Meter, &mut Charged) -> Result<T, Error>,
 ) -> Result<T, Error> {
-    let mut scratch = Scratch::new();
+    let mut scratch = Charged::default();
     let result = body(meter, &mut scratch);
     scratch.release(meter);
     result

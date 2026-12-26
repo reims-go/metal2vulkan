@@ -3,13 +3,10 @@
 use std::collections::HashSet;
 
 use super::*;
+use crate::budget::tests::meter;
 use crate::budget::{Budget, Meter};
 use crate::error::{BitcodeError, InputErrorKind, VerifyError};
 use crate::error::{Error, Feature, Limit};
-
-fn meter() -> Meter {
-    Meter::new(&Budget::default())
-}
 
 /// `ALL` lists are complete and duplicate-free. Each `position` is an exhaustive match, so a new
 /// variant fails to compile here until it is listed.
@@ -19,52 +16,6 @@ macro_rules! assert_all {
         let positions: Vec<usize> = all.iter().map(|&v| $position(v)).collect();
         assert_eq!(positions, (0..all.len()).collect::<Vec<_>>());
     }};
-}
-
-#[test]
-fn opcode_list_is_exhaustive() {
-    assert_all!(Opcode::ALL, |o: Opcode| match o {
-        Opcode::BinOp => 0,
-        Opcode::FNeg => 1,
-        Opcode::Cast => 2,
-        Opcode::ICmp => 3,
-        Opcode::FCmp => 4,
-        Opcode::Select => 5,
-        Opcode::Freeze => 6,
-        Opcode::ExtractElement => 7,
-        Opcode::InsertElement => 8,
-        Opcode::ShuffleVector => 9,
-        Opcode::ExtractValue => 10,
-        Opcode::InsertValue => 11,
-        Opcode::Alloca => 12,
-        Opcode::Load => 13,
-        Opcode::Store => 14,
-        Opcode::Gep => 15,
-        Opcode::AtomicRmw => 16,
-        Opcode::CmpXchg => 17,
-        Opcode::Fence => 18,
-        Opcode::Call => 19,
-        Opcode::Phi => 20,
-        Opcode::Ret => 21,
-        Opcode::Br => 22,
-        Opcode::CondBr => 23,
-        Opcode::Switch => 24,
-        Opcode::Unreachable => 25,
-    });
-    let terminators: Vec<Opcode> = Opcode::ALL
-        .into_iter()
-        .filter(|o| o.is_terminator())
-        .collect();
-    assert_eq!(
-        terminators,
-        [
-            Opcode::Ret,
-            Opcode::Br,
-            Opcode::CondBr,
-            Opcode::Switch,
-            Opcode::Unreachable
-        ]
-    );
 }
 
 #[test]
@@ -142,17 +93,13 @@ fn flag_sets_have_distinct_bits() {
 #[test]
 fn operand_walks_agree() {
     let v = |n| Value::Inst(InstId::new(n));
-    let mut kind = InstKind::Call(Box::new(Call {
-        callee: Callee::Indirect {
+    let mut kind = InstKind::call(
+        Callee::Indirect {
             callee: v(0),
             fn_ty: TypeId::new(0),
         },
-        args: Box::new([v(1), v(2)]),
-        fmf: FastMath::NONE,
-        tail: TailKind::None,
-        attrs: None,
-        range: None,
-    }));
+        [v(1), v(2)],
+    );
     let mut seen = Vec::new();
     kind.for_each_value(|x| seen.push(x));
     assert_eq!(seen, [v(0), v(1), v(2)]);
@@ -387,6 +334,34 @@ fn constants_intern_and_require_existing_children() {
     assert_eq!(c.ty(one), Some(i32t));
 }
 
+/// The one reader of an integer constant: an integer and a null of an integer type have a value; a
+/// null of another type, an `undef` and an operand that is no constant have none.
+#[test]
+fn an_integer_constant_reads_as_its_value() {
+    let mut m = meter();
+    let mut types = TypeTable::new();
+    let mut c = ConstTable::new();
+    let mut read = |ty: Type, value: Const| {
+        let ty = types.intern(ty, &mut m).unwrap();
+        let v = Value::Const(c.intern(Constant { ty, value }, &mut m).unwrap());
+        (c.int(&types, v), c.signed_int(&types, v))
+    };
+    assert_eq!(
+        read(Type::Int(8), Const::Int(0xF0)),
+        (Some(0xF0), Some(-16))
+    );
+    assert_eq!(read(Type::Int(1), Const::Int(1)), (Some(1), Some(-1)));
+    let all = Const::Int(u64::MAX);
+    assert_eq!(read(Type::Int(64), all), (Some(u64::MAX), Some(-1)));
+    assert_eq!(read(Type::Int(16), Const::Null), (Some(0), Some(0)));
+    assert_eq!(read(Type::Int(16), Const::Undef), (None, None));
+    let ptr = Type::Ptr {
+        space: AddrSpace::Device,
+    };
+    assert_eq!(read(ptr, Const::Null), (None, None));
+    assert_eq!(c.int(&types, Value::Arg(ArgIdx::new(0))), None);
+}
+
 #[test]
 fn symbols_intern_bytes() {
     let mut m = meter();
@@ -422,6 +397,59 @@ impl Fixture {
     fn layouts(&mut self, dl: &DataLayout) -> TypeLayouts {
         TypeLayouts::new(dl, &self.types, &mut self.m).unwrap()
     }
+}
+
+/// Each index of a type path steps over what the index before it reached; a path that names nothing
+/// ends in `None`.
+#[test]
+fn a_gep_steps_down_its_type_path() {
+    use super::gep::{steps, Over, Step};
+    let mut fx = Fixture::new();
+    let f = fx.ty(Type::Float);
+    let i64t = fx.ty(Type::Int(64));
+    let v = fx.ty(Type::Vector { elem: f, len: 4 });
+    let a = fx.ty(Type::Array { elem: v, len: 3 });
+    let s = fx.ty(Type::Struct {
+        fields: Box::new([f, a]),
+        packed: false,
+        name: None,
+    });
+    let layouts = fx.layouts(&DataLayout::parse(AIR_LAYOUT).unwrap());
+    let mut consts = ConstTable::new();
+    let mut int = |x: i64| {
+        let value = Const::Int(x as u64);
+        let c = Constant { ty: i64t, value };
+        Value::Const(consts.intern(c, &mut fx.m).unwrap())
+    };
+    let (minus, one, two) = (int(-1), int(1), int(2));
+    let run_time = Value::Arg(ArgIdx::new(0));
+    let of = |indices: &[Value]| -> Vec<Option<Step>> {
+        steps((&fx.types, &consts), &layouts, s, indices).collect()
+    };
+    let elements = |index, konst, elem, over| {
+        Some(Step::Elements {
+            index,
+            konst,
+            elem,
+            over,
+        })
+    };
+    assert_eq!(
+        of(&[minus, one, run_time, two]),
+        [
+            elements(minus, Some(-1), s, Over::Pointer),
+            Some(Step::Field(16)),
+            elements(run_time, None, v, Over::Array(3)),
+            elements(two, Some(2), f, Over::Vector(4)),
+        ]
+    );
+    let base = elements(run_time, None, s, Over::Pointer);
+    // A field chosen at run time, a field past the last, and an index into a scalar.
+    assert_eq!(of(&[run_time, run_time, one]), [base, None]);
+    assert_eq!(of(&[run_time, two]), [base, None]);
+    let scalar = of(&[run_time, one, one, one, one]);
+    assert_eq!(scalar.last(), Some(&None));
+    assert_eq!(scalar.len(), 5);
 }
 
 #[test]

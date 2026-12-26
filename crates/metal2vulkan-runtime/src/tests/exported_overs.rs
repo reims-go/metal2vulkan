@@ -10,22 +10,19 @@
 //! went out. The texture, read by three submissions that each then write through an address into
 //! another buffer (`store_through`), is copied in by none of them, and the count of blocks whose
 //! address went out reads 0; once the buffer the texture is over answers `gpu_address`, it reads
-//! 1, and each submission after the next copies the texture in again. A plane of an exported
-//! surface in the copy form, read by four such submissions, is copied in once, and the count reads
-//! 0; once its buffer's `gpu_address` is read, it reads 1, and each submission after the next
-//! copies the plane in again.
+//! 1, and each submission after the next copies the texture in again.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 pub(crate) mod on_device {
-    use crate::tests::command::on_device::{each_device, finished};
-    use crate::tests::labels::Label;
+    use crate::tests::command::on_device::{each_device, ran};
+    use crate::tests::failed_records::exported;
     use crate::{
         Block, Buffer, BufferLayout, CommandQueue, ComputePipelineDescriptor, ComputePipelineState,
-        Device, DispatchType, ExportHandle, FunctionDescriptor, IndexClass, Library, MemoryClass,
-        PixelFormat, PlaneSpec, Resource, ResourceUsage, StageSource, StorageMode, SurfaceForm,
-        SurfaceSpec, Texture, TextureDescriptor, TexturePlace, TextureType, TextureUsage,
+        Device, DispatchType, FunctionDescriptor, IndexClass, Library, MemoryClass, PixelFormat,
+        Resource, ResourceUsage, StageSource, StorageMode, Texture, TextureDescriptor,
+        TexturePlace, TextureType, TextureUsage,
     };
-    use metal2vulkan_devtools::{llvm_assemble_text, AssembleError};
+    use metal2vulkan_devtools::llvm_assemble_text;
 
     const WIDTH: u32 = 64;
     const HEIGHT: u32 = 8;
@@ -36,12 +33,6 @@ pub(crate) mod on_device {
         offset: 0,
         bytes_per_row: ROW,
         bytes_per_image: 0,
-    };
-
-    /// The opaque handle of this host.
-    const OPAQUE: ExportHandle = match cfg!(windows) {
-        true => ExportHandle::OpaqueWin32,
-        false => ExportHandle::OpaqueFd,
     };
 
     /// A kernel that loads a pointer from buffer 0, an argument buffer of one pointer member, and
@@ -84,9 +75,7 @@ entry:
         let mut encoder = command_buffer.blit_command_encoder().expect("an encoder");
         encode(&mut encoder);
         encoder.end_encoding();
-        command_buffer.commit().expect("a commit");
-        finished(name, &command_buffer);
-        assert_eq!(command_buffer.error(), None, "{name}");
+        ran(name, &command_buffer);
     }
 
     /// `count` submissions that each copy the texture into `out`, every byte of which then is
@@ -182,9 +171,7 @@ entry:
                 (compute.dispatch_threadgroups([1, 1, 1], [threads, 1, 1]))
                     .unwrap_or_else(|error| panic!("{name}: the write: {error}"));
                 compute.end_encoding();
-                command_buffer.commit().expect("a commit");
-                finished(name, &command_buffer);
-                assert_eq!(command_buffer.error(), None, "{name}");
+                ran(name, &command_buffer);
                 // SAFETY: the submission has completed; nothing else reaches the bytes.
                 let bytes =
                     unsafe { std::slice::from_raw_parts(contents.as_ptr(), out.length() as usize) };
@@ -231,87 +218,11 @@ entry:
         (state, block, held, target)
     }
 
-    /// A plane of an exported surface in the copy form, over a block whose address no call has
-    /// handed out, read by submissions that each then write through an address into another
-    /// buffer: the copies in each made before and after its buffer's `gpu_address` is read, and
-    /// the surface's form; `None` where the device makes no such surface.
-    fn through_addresses(
-        name: &str,
-        at: (&Device, &CommandQueue),
-        out: &Buffer,
-        writer: &Writer<'_>,
-    ) -> Option<(Vec<u64>, Vec<u64>, SurfaceForm)> {
-        let device = at.0;
-        let mut d =
-            TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA8Unorm, WIDTH, HEIGHT);
-        d.usage = TextureUsage::SHADER_READ;
-        d.storage_mode = StorageMode::Private;
-        let planes = [PlaneSpec {
-            descriptor: d,
-            index: None,
-            rows_below: 0,
-        }];
-        // A pitch multiple no driver's pitch of a 256-byte row meets: the copy form.
-        let spec = SurfaceSpec {
-            handle: OPAQUE,
-            pitch_multiple: 4096,
-            start_multiple: 1,
-            planes: &planes,
-            modifiers: &[],
-        };
-        let addressed = || device.counters().metrics().exported_blocks_addressed;
-        let made = addressed();
-        let (surface, export) = match device.new_exported_surface(&spec) {
-            Ok(made) => made,
-            Err(error) => {
-                println!("exported_overs: {name}: no {OPAQUE:?} surface: {error}");
-                return None;
-            }
-        };
-        if export.form == SurfaceForm::InPlace {
-            println!("exported_overs: {name}: the {OPAQUE:?} surface is in place");
-            return None;
-        }
-        let buffer = (surface.buffer()).unwrap_or_else(|error| panic!("{name}: {error}"));
-        run(name, at.1, |encoder| {
-            (encoder.fill_buffer(&buffer, 0..buffer.length(), 0x3c))
-                .unwrap_or_else(|error| panic!("{name}: the fill: {error}"));
-        });
-        let over = (&surface.planes()[0], out);
-        let before = written_reads(name, at, over, writer, 4, 0x3c);
-        assert_eq!(before, [1, 0, 0, 0], "{name}: no address of the block out");
-        assert_eq!(addressed() - made, 0, "{name}: no address of the block out");
-        assert_ne!(
-            buffer.gpu_address(),
-            0,
-            "{name}: the surface buffer's address"
-        );
-        assert_eq!(
-            addressed() - made,
-            1,
-            "{name}: the surface buffer's address read"
-        );
-        // The submission before the read owes nothing: no address of the block was out then.
-        let after = written_reads(name, at, over, writer, 3, 0x3c);
-        assert_eq!(after, [0, 1, 1], "{name}: the block's address out");
-        Some((before, after, export.form))
-    }
-
     #[test]
     fn an_exported_blocks_texture_is_copied_in_once_a_change() {
-        let library = match llvm_assemble_text(STORE_THROUGH) {
-            Ok(bitcode) => Some(Library::from_air(&bitcode).expect("the library")),
-            Err(AssembleError::Missing(why)) => {
-                eprintln!("SKIPPED: the writes through an address: {why}");
-                None
-            }
-            Err(error) => panic!("store_through: {error:?}"),
-        };
-        each_device(Label::ExportedOvers, |name, _, device| {
-            let Some(handle) = (ExportHandle::ALL.into_iter())
-                .find(|&handle| device.new_exported_block(handle, LEN).is_ok())
-            else {
-                println!("exported_overs: {name}: exports no handle");
+        let library = Library::from_air(&llvm_assemble_text(STORE_THROUGH)).expect("the library");
+        each_device(|name, _, device| {
+            let Some(handle) = exported(name, &device) else {
                 return;
             };
             let addressed = || device.counters().metrics().exported_blocks_addressed;
@@ -371,10 +282,7 @@ entry:
                  fill and no event: {} {} {} {}",
                 acquired.0, filled.0, zeroed.0, unchanged.0
             );
-            let Some(library) = &library else {
-                return;
-            };
-            let (state, _block, held, target) = store_through(name, &device, library);
+            let (state, _block, held, target) = store_through(name, &device, &library);
             let writer = Writer {
                 state: &state,
                 held: &held,
@@ -393,13 +301,6 @@ entry:
                  through an address, the block's address not out: {before:?}, then out: \
                  {after:?}; blocks addressed 0, then 1"
             );
-            if let Some((before, after, form)) = through_addresses(name, at, &out, &writer) {
-                println!(
-                    "exported_overs: {name}: {OPAQUE:?} surface, {form:?}: copies in a \
-                     submission that writes through an address, the block's address not out: \
-                     {before:?}, then out: {after:?}; blocks addressed 0, then 1"
-                );
-            }
         });
     }
 }

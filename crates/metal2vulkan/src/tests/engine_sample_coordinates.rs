@@ -14,41 +14,17 @@
 //! instruction but a bit move computes their coordinate operand. A texture slot sampled and
 //! gathered through one runtime sampler slot takes its pixel-coordinate factor once, in the
 //! function's first block: one level-0 size query and one division, however many sites read it.
-//!
-//! `llvm-as` assembles the kernels; without it the tests skip visibly.
-
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::device::requirements::VkProperty;
 use crate::library::FunctionArtifact;
+use crate::pipeline::sym::PushField;
 use crate::pipeline::testing::{
-    compile, engine_dir, link_and_validate, llvm_assemble, AssembleError,
+    compile, engine_dir, link_and_validate, llvm_assemble, llvm_assemble_text, uses, HEADER,
 };
 
-const HEADER: &str = "target datalayout = \"e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32\"\ntarget triple = \"air64_v28-apple-macosx26.0.0\"\n\n";
-
-/// Bitcode of the module `body` (after the AIR header), or `None` without `llvm-as`.
-fn assemble(name: &str, body: &str) -> Option<Vec<u8>> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!(
-        "m2v-coordinates-{}-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed),
-        name.replace(' ', "-")
-    ));
-    std::fs::create_dir_all(&dir).expect("scratch");
-    let ll = dir.join("k.ll");
-    std::fs::write(&ll, format!("{HEADER}{body}")).expect("write");
-    let r = llvm_assemble(&ll);
-    let _ = std::fs::remove_dir_all(&dir);
-    match r {
-        Ok(x) => Some(x),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("{name}: {why}"),
-    }
+/// Bitcode of the module `body` (after the AIR header).
+fn assemble(body: &str) -> Vec<u8> {
+    llvm_assemble_text(&format!("{HEADER}{body}"))
 }
 
 /// AIR address mode codes.
@@ -84,6 +60,8 @@ enum Op {
     Sample1D,
     /// `texture2d<float>::sample(s, uv)`.
     Sample2D,
+    /// `texture2d_array<float>::sample(s, uv, 1)`.
+    SampleArray,
     /// `texture2d<float>::sample(s, uv, level(lod))` with a dynamic level (buffer 2).
     SampleLevel,
     /// `texture3d<float>::sample(s, float3(uv, 0.5))`.
@@ -129,6 +107,11 @@ fn kernel_of(op: Op, words: Option<u64>, flushed: bool) -> String {
             "texture2d<float, sample>",
             format!("@air.sample_texture_2d.v4f32(ptr addrspace(1) %t, ptr addrspace(2) {s}, <2 x float> %uv, i1 true, <2 x i32> zeroinitializer, i1 false, float 0.0, float 0.0, i32 0)"),
             "@air.sample_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x float>, i1, <2 x i32>, i1, float, float, i32)",
+        ),
+        Op::SampleArray => (
+            "texture2d_array<float, sample>",
+            format!("@air.sample_texture_2d_array.v4f32(ptr addrspace(1) %t, ptr addrspace(2) {s}, <2 x float> %uv, i32 1, i1 true, <2 x i32> zeroinitializer, i1 false, float 0.0, float 0.0, i32 0)"),
+            "@air.sample_texture_2d_array.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x float>, i32, i1, <2 x i32>, i1, float, float, i32)",
         ),
         Op::SampleLevel => (
             "texture2d<float, sample>",
@@ -225,10 +208,6 @@ declare {{ <4 x float>, i8 }} {decl}
 {state_md}{tail}"#,
         arg_mds = arg_mds.join(", "),
     )
-}
-
-fn uses(a: &FunctionArtifact, name: &str) -> u32 {
-    a.strategies.entries.get(name).map_or(0, |u| u.uses)
 }
 
 /// Whether compiled `a` requires the device's sampler (`VkProperty::DeviceSampling`).
@@ -341,9 +320,7 @@ fn cases() -> Vec<(&'static str, Op, Option<u64>, &'static str)> {
 fn normalized_gathers_and_samples_are_the_device_s_sampler_s() {
     let profiles = crate::spirv::testing::committed_profiles().expect("profiles");
     for (name, op, words, census) in cases() {
-        let Some(bc) = assemble(name, &kernel(op, words)) else {
-            return;
-        };
+        let bc = assemble(&kernel(op, words));
         for (stem, p) in &profiles {
             let what = format!("{name} on {stem}");
             let a = compile(&bc, "k", p).unwrap_or_else(|e| panic!("{what}: {e}"));
@@ -359,10 +336,7 @@ fn normalized_gathers_and_samples_are_the_device_s_sampler_s() {
 /// sampler's on every committed profile that compiles it.
 #[test]
 fn the_fixture_cube_gathers_are_the_device_s() {
-    let Ok(bc) = llvm_assemble(&engine_dir().join("unk_gather.ll")) else {
-        eprintln!("SKIPPED: llvm-as");
-        return;
-    };
+    let bc = llvm_assemble(&engine_dir().join("unk_gather.ll"));
     for (stem, p) in crate::spirv::testing::committed_profiles().expect("profiles") {
         let a = match compile(&bc, "unk_gather", &p) {
             Ok(a) => a,
@@ -483,9 +457,7 @@ fn a_subnormal_coordinate_reaches_the_device_unflushed() {
     let profiles = crate::spirv::testing::committed_profiles().expect("profiles");
     for (name, op, words) in border_cases() {
         for flushed in [false, true] {
-            let Some(bc) = assemble(&name, &kernel_of(op, Some(words), flushed)) else {
-                return;
-            };
+            let bc = assemble(&kernel_of(op, Some(words), flushed));
             for (stem, p) in &profiles {
                 let what = format!("{name} (flushed: {flushed}) on {stem}");
                 let a = compile(&bc, "k", p).unwrap_or_else(|e| panic!("{what}: {e}"));
@@ -590,9 +562,7 @@ fn a_cube_direction_reaches_the_device_as_given() {
     ];
     let profiles = crate::spirv::testing::committed_profiles().expect("profiles");
     for (name, op, words) in cases {
-        let Some(bc) = assemble(name, &kernel(op, words)) else {
-            return;
-        };
+        let bc = assemble(&kernel(op, words));
         for (stem, p) in &profiles {
             let what = format!("{name} on {stem}");
             let a = compile(&bc, "k", p).unwrap_or_else(|e| panic!("{what}: {e}"));
@@ -653,15 +623,14 @@ declare {{ <4 x float>, i8 }} @air.gather_texture_2d.v4f32(ptr addrspace(1), ptr
 
 /// A texture slot's pixel-coordinate factor through a runtime sampler slot is made once per pair,
 /// in the function's first block: a kernel that samples one pair at two coordinates and gathers it
-/// at a third site holds one level-0 size query and one division on every committed profile. Each
-/// site multiplies by the factor (1 for a normalized sampler), so none queries or divides.
+/// at a third site holds one division on every committed profile, by the size it is pushed for the
+/// slot (`PushField::TextureSize`), and no query of the image. Each site multiplies by the factor
+/// (1 for a normalized sampler), so none divides.
 #[test]
 fn a_pairs_pixel_factor_is_made_once() {
     use crate::spirv_binary::parse_bytes;
     use crate::spv::Op as O;
-    let Some(bc) = assemble("pair", &pair_kernel()) else {
-        return;
-    };
+    let bc = assemble(&pair_kernel());
     let profiles = crate::spirv::testing::committed_profiles().expect("profiles");
     for (stem, p) in &profiles {
         let a = compile(&bc, "k", p).unwrap_or_else(|e| panic!("{stem}: {e}"));
@@ -684,8 +653,34 @@ fn a_pairs_pixel_factor_is_made_once() {
         };
         assert_eq!(
             (count(O::ImageQuerySizeLod), count(O::FDiv)),
-            (1, 1),
+            (0, 1),
             "{stem}: level-0 size queries and divisions"
         );
+        let sizes = (a.interface.push.fields.iter())
+            .filter(|f| matches!(f.field, PushField::TextureSize(s) if s.index == 0))
+            .count();
+        assert_eq!(sizes, 1, "{stem}: the slot's pushed size");
+    }
+}
+
+/// A nearest, clamp-to-edge pixel sampler's sample of a 2D texture is a fetch clamped by the slot's
+/// pushed size, with no query of the image; an array's asks the image for its layer count and its
+/// size at once, and pushes no word.
+#[test]
+fn a_pixel_fetch_is_clamped_by_the_pushed_size_but_an_array_s() {
+    let words = Some(sampler(0, 0, [EDGE; 3], true));
+    let profiles = crate::spirv::testing::committed_profiles().expect("profiles");
+    for (op, want) in [(Op::Sample2D, (1, 0)), (Op::SampleArray, (0, 1))] {
+        let bc = assemble(&kernel(op, words));
+        for (stem, p) in &profiles {
+            let a = compile(&bc, "k", p).unwrap_or_else(|e| panic!("{op:?} on {stem}: {e}"));
+            let (_, words) =
+                link_and_validate(&a, p).unwrap_or_else(|e| panic!("{op:?} on {stem}: {e}"));
+            assert_eq!(
+                super::engine_texture_size::sizes((&a, &words)),
+                want,
+                "{op:?} on {stem}: pushed sizes and size queries"
+            );
+        }
     }
 }

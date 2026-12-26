@@ -23,23 +23,26 @@ metallib | AIR bitcode
                     per value, slot windows
   ── select ──────► Plan: a strategy per instruction and interface      lower::select, lower::strategy
                     element, push-constant placement, requirements,
-                    four word stores at consecutive words one store     lower::access::quad
+                    four word stores at consecutive words one store,    lower::access::quad,
+                    a block's neighbouring loads of read-only memory    lower::access::joined
+                    read from one pointer
   ── structurize ─► a structured tree over the AIR CFG                  structurize
   ── emit ────────► a typed SPIR-V module through the builder           structurize::emit, lower::*, spirv::builder
   ── tidy ────────► single-store promotion, dead values removed,        structurize::promote, spirv::{dead, roll,
-                    half values held at 16 bits under the 16-bit float   hoist, carry, half_hold}
-                    controls, repeated regions of large entries rolled
+                    half values held at 16 bits under the 16-bit float   hoist, share, sink,
+                    controls, repeated regions of large entries rolled    carry, half_hold}
                     into loops, loop-invariant loads of uniform views
-                    moved before their loops, structurizer variables
-                    no later trip reads ended at each loop trip's top
+                    moved before their loops, one load of a storage
+                    image for its accesses, loads of the parameter
+                    block moved down to their first use, structurizer
+                    variables no later trip reads ended at each loop
+                    trip's top
   ── verify ──────► the full verifier; requirements within the profile  spirv::verify, spirv::requirements
   ── serialize ───► SPIR-V 1.5 words with typed relocations, held to    spirv::serialize
                     the word cap
   = CompiledFunction, keyed by FunctionCompileKey (the caller may cache it)
   ── link ────────► bindings, Locations, spec ids, the pipeline         pipeline::link
-                    layout, pipeline-wide limits, the generated         pipeline::link::band
-                    tessellation stages that draw a wide line as a
-                    band
+                    layout, pipeline-wide limits
   ── relocate ────► the final words of each stage                       pipeline::relocate
   = ComputePipeline | RenderPipeline | tile and mesh pipelines
 ```
@@ -72,20 +75,20 @@ rest is `crates/metal2vulkan/src/`.
 
 | Module | Role |
 |---|---|
-| `air` (`metal2vulkan-air`) | The container (metallib, bitcode wrapper, raw module), the bitstream and bitcode readers, the typed IR, the `air.*` and `llvm.*` intrinsic families, the metadata ABI (`AirAbi`), and canonicalization (`canon`: inlining (each `byval` argument's copy made at its call first), function constants, SCCP (a value one of a few constants, from a PHI of literal constants or a `select` between two, folded member by member so a branch every member decides alike is decided; reading the integer fields of a constant global whose value is known, folding the integer bit operations `llvm.ctpop`, `llvm.bitreverse` and `llvm.bswap` and the scalar `llvm.umin`, `llvm.umax`, `llvm.smin` and `llvm.smax` on constants, settling the float operations a constant operand decides whatever the others hold (a NaN operand, the first in order: as it is beside a value the run computes, quieted where every operand is a constant; a product by a zero under `nnan` and `nsz`, `+0`), and reading the immediates of an intrinsic call that its function's parameters gave it once inlining makes them its call site's constants), the unrolling of loops whose constant trip count decides a branch where that leaves the entry no larger, the allocation of a private array of nested arrays as far as its indices reach where constants and counted loops bound every one of them (`canon::reach`), a pointer loaded from a constant table at an index only the run knows (a table of constexpr samplers) read as the `select` chain over the table's elements (`canon::const_tables`), each of MSL 4.1's generic pointers made a pointer of the one address space every pointer it may hold comes from, its space queries answered (`canon::generic`), devirtualization, linking, the load of a stack allocation's field that one dominating store wrote read as the stored value (an aggregate holding a pointer excepted), and an allocation no read is left of removed with its stores, so a lambda's closure of captured addresses leaves the captured objects' own (`canon::forward`), pruning, pointee erasure, the speculation of the short branch arms Metal's backend runs in every lane, the split of a whole array's or struct's load or store in buffer, threadgroup or stack memory into its members' accesses, a kernel's plain loads of a `constant T&` parameter's object at an offset fixed at translation time made in its entry block where nothing on any path before them may write device memory and no other root shares the parameter's pointer, each marked speculative, as the speculated arms' loads are, so lowering contains it against a short or absent binding at any offset (`canon::const_hoist`), and a kernel of a pipeline of OpenCL mode linked as Metal links it: the three hidden buffers appended, its buffer indices 3 on, OpenCL C's work-item reads made reads of their built-ins or of the first buffer, each image format query a read of the third, each `air.wg.barrier`'s flags read as OpenCL C's `cl_mem_fence_flags`, and each operation of a 1D image the 2D texture's that Apple's OpenCL binds for it, `canon::opencl` and `canon::opencl_1d`; and OpenCL C's vector data loads and stores made their element accesses, `canon::vector_data`). Canonicalization also writes the formats the binder and runtime read: the visible-function table's words and the rasterization-rate map's parameter data |
+| `air` (`metal2vulkan-air`) | The container (metallib, bitcode wrapper, raw module), the bitstream and bitcode readers, the typed IR, the `air.*` and `llvm.*` intrinsic families, the metadata ABI (`AirAbi`), and canonicalization (`canon`: the blocks the bound function constants decide never run cut from each function the entry reaches (`canon::live`), inlining of what is left (each `byval` argument's copy made at its call first), function constants, SCCP (a value one of a few constants, from a PHI of literal constants or a `select` between two, folded member by member so a branch every member decides alike is decided; reading the integer and pointer fields of a constant global whose value is known, folding the integer bit operations `llvm.ctpop`, `llvm.bitreverse` and `llvm.bswap` and the scalar `llvm.umin`, `llvm.umax`, `llvm.smin` and `llvm.smax` on constants, settling the float operations a constant operand decides whatever the others hold (a NaN operand, the first in order: as it is beside a value the run computes, quieted where every operand is a constant; a product by a zero under `nnan` and `nsz`, `+0`), and reading the immediates of an intrinsic call that its function's parameters gave it once inlining makes them its call site's constants), the unrolling of loops whose constant trip count decides a branch where that leaves the entry no larger, the allocation of a private array of nested arrays as far as its indices reach where constants and counted loops bound every one of them (`canon::reach`), a pointer loaded from a constant table at an index only the run knows (a table of constexpr samplers) read as the `select` chain over the table's elements (`canon::const_tables`), each of MSL 4.1's generic pointers made a pointer of the one address space every pointer it may hold comes from, its space queries answered (`canon::generic`), devirtualization, linking, the load of a stack allocation's field that one dominating store wrote read as the stored value (an aggregate holding a pointer excepted), and an allocation no read is left of removed with its stores, so a lambda's closure of captured addresses leaves the captured objects' own (`canon::forward`), a scalar or vector field of a stack allocation several stores write read as the value of the store passed last, a PHI where ways meet, where that takes no more moves than the field has accesses (`canon::promote`), such PHIs that choose among structs of one constant buffer made one PHI of the struct's offset, its members loaded once (`canon::choices`), pruning, pointee erasure, the speculation of the short branch arms Metal's backend runs in every lane, the split of a whole array's or struct's load or store in buffer, threadgroup or stack memory into its members' accesses, a kernel's plain loads of a `constant T&` parameter's object at an offset fixed at translation time made in its entry block where nothing on any path before them may write device memory and no other root shares the parameter's pointer, each marked speculative, as the speculated arms' loads are, so lowering contains it against a short or absent binding at any offset (`canon::const_hoist`), and a kernel of a pipeline of OpenCL mode linked as Metal links it: the three hidden buffers appended, its buffer indices 3 on, OpenCL C's work-item reads made reads of their built-ins or of the first buffer, each image format query a read of the third, each `air.wg.barrier`'s flags read as OpenCL C's `cl_mem_fence_flags`, and each operation of a 1D image the 2D texture's that Apple's OpenCL binds for it, `canon::opencl` and `canon::opencl_1d`; and OpenCL C's vector data loads and stores made their element accesses, `canon::vector_data`). Canonicalization also writes the formats the binder and runtime read: the visible-function table's words and the rasterization-rate map's parameter data |
 | `graph` | The shared RPO, dominator tree, loop forest and SCC |
 | `budget` | `Budget`, `CancelToken`, and the per-attempt `Meter`: deadline, cancellation, work units, the byte ledger and every structural cap |
 | `memory/` | Pointer provenance, the `MemoryPlan`, leaf access emitters, arenas, root and handle lookups, word composition, atomics; `memory::views`, a descriptor slot's views: a storage block or a uniform block |
-| `lower/` | `select` (routing every instruction, intrinsic and parameter into the `Plan`), `strategy`, `push` (push-constant placement), `specialized` (bound-texture values read as push data), and one module per family: `arith` (each float operation in the AIR's order, decorated by its own fast-math flags, so the device's compiler groups and fuses only what they allow; `half_chain`, a fast-math `half` chain held at `float` precision between its roundings where the device has no 16-bit floats), `access` (with `quad`: four word stores of one block at consecutive words of one slot are one 16-byte store where each invocation finds their address a multiple of 16, and, where the IR proves it safe on a bound buffer, one 16-byte store of the aligned unit a lane shares with its subgroup neighbour elsewhere), `texture`, `sampler`, `simd`, `sync`, `fragment`, `stage_io`, `dispatch`, `tessellation`, `mesh`, `raytracing` |
+| `lower/` | `select` (routing every instruction, intrinsic and parameter into the `Plan`), `strategy`, `push` (push-constant placement), `specialized` (bound-texture values read as push data), and one module per family: `arith` (each float operation in the AIR's order, decorated by its own fast-math flags, so the device's compiler groups and fuses only what they allow; `half_chain`, a fast-math `half` chain held at `float` precision between its roundings where the device has no 16-bit floats), `access` (with `quad`: four word stores of one block at consecutive words of one slot are one 16-byte store where each invocation finds their address a multiple of 16, and, where the IR proves it safe on a bound buffer, one 16-byte store of the aligned unit a lane shares with its subgroup neighbour elsewhere; and `joined`: loads of one block at neighbouring constant offsets of a slot nothing writes, reached by its device address, are read from one pointer), `texture`, `sampler`, `simd`, `sync`, `fragment`, `stage_io`, `dispatch`, `tessellation`, `mesh`, `raytracing` |
 | `structurize/` | The structurizer over the AIR CFG, the emit walk that drives the families, and single-store promotion |
-| `spirv/` | The typed SPIR-V IR and interners, the module and function builders, dead-value removal, the roll pass, the move of loop-invariant loads of uniform views out of their loops (`hoist`), the stores of an undefined value at each loop trip's top that end the structurizer variables no later trip reads (`carry`), the 16-bit holding of `half` values under the 16-bit float controls (`half_hold`), the verifier, requirement derivation and the serializer. `spirv::interp` is a CPU interpreter used only by tests |
+| `spirv/` | The typed SPIR-V IR and interners, the module and function builders, dead-value removal, the roll pass, the move of loop-invariant loads of uniform views out of their loops (`hoist`), the one load of a storage image's handle for every access of a function that names that image (`share`), the move of the parameter block's loads out of the entry's first block to their first use (`sink`), the stores of an undefined value at each loop trip's top that end the structurizer variables no later trip reads (`carry`), the 16-bit holding of `half` values under the 16-bit float controls (`half_hold`), the verifier, requirement derivation and the serializer. `spirv::interp` is a CPU interpreter used only by tests |
 | `spv.rs` | The SPIR-V grammar's opcodes and enumerants the translator names, generated from Khronos's grammar (`scripts/regen-spirv-grammar/`) |
 | `spirv_binary/` | A reader of SPIR-V's binary form over the grammar's instruction table, used only by tests |
 | `device/` | `DeviceDescription` (from a Khronos profile, or from `ash`) and the derived `DeviceProfile` every decision reads |
 | `library/` | `Library`, `Function`, `CompiledFunction`, `FunctionCompileKey` |
 | `reflection/` | Metal-shaped reflection of functions and pipelines |
 | `pipeline/` | Descriptors, compile entry points, link and relocate, `PipelineInterface`, the pipeline layout, vertex input and fixed-function state, runtime facts, precision notes |
-| `bind/` | What a runtime computes beside the compile: argument-buffer layouts, the ASTC, ETC and PVRTC decoders, rasterization-rate maps, indirect-command records, Metal's draw and dispatch calls, and the heap classes and status words the lowering reads. It never calls Vulkan |
+| `bind/` | What a runtime computes beside the compile: argument-buffer layouts, the ASTC, ETC and PVRTC decoders, rasterization-rate maps, Metal's draw and dispatch calls, and the heap classes and status words the lowering reads. It never calls Vulkan |
 | `cache/` | `PipelineKey`, `SEMANTICS_VERSION`, the artifact encoding |
 | `metal/`, `vk/`, `ash_interop/` | Metal's enums and format facts; plain-data Vulkan values; `ash` conversions (feature `ash`) |
 | `error/` | The typed errors every entry point returns |
@@ -107,6 +110,18 @@ that needs an internal item is one of the crate's own tests (`src/tests/`).
   conversions are the device's own on every device,
   each difference from Metal recorded as a precision note; on MoltenVK on Apple's GPUs most are
   Metal's own.
+- **One body for a kernel's large functions.** An entry is one function with its calls inlined.
+  Where that body would pass a fixed bound, calls merge first (`air::canon::merge`): the calls of a
+  function that no thread makes twice in one turn of their loop become one call, which a switch on
+  the call's number leaves again, and calls one after another go round to one such call, those of
+  loops that call in every turn too. A function whose threads meet, at a barrier or another
+  operation among them, keeps its calls. Where the
+  merged body still passes a second bound, or a multiple of what the other form has, the kernel is
+  made in that form: from its own body, with one body for each of the functions whose copies cost
+  most (`air::canon::share`), where a call enters the body and its return goes back through switches
+  on the call's number, over a stack of frames in thread memory for what a caller keeps
+  (`air::canon::recursion`, which makes a recursion's machine too). That machine takes no kernel in
+  which threads meet. The module and fixed bounds decide, on every device alike.
 - **Structure, not names.** Families decide from IR types, address spaces, the metadata ABI and the
   `air.*` and `llvm.*` intrinsic contract. No branch keys on a function, type or variable name.
 - **Typed refusals.** An input the device cannot run exactly is `Error::Unsupported`, naming the
@@ -116,8 +131,7 @@ that needs an internal item is one of the crate's own tests (`src/tests/`).
   ([API.md](API.md), "Accepted differences"). A deterministic cap is `Error::LimitExceeded`. Only a deadline
   (`Error::Budget`) or a cancellation (`Error::Cancelled`) is transient.
 - **Recorded differences.** Where the output gives a near-equivalent of Metal's answer, the stage
-  records a `PrecisionNote`, and `Reconvergence::ImplementationDefined` where the profile lacks
-  maximal reconvergence.
+  records a `PrecisionNote`.
 
 ## Validity by construction
 
@@ -147,7 +161,7 @@ The structurizer reads the CFG through a view: blocks are opaque units and termi
 3. Find the loop nest.
 4. Demote every block-crossing value and phi to a `Function` variable.
 5. Canonicalize loops: back edges become `continue`, exits a `break` through one exit dispatch per
-   loop.
+   loop, written as switches of at most 16 ways.
 6. Place every acyclic region on the dominator tree, innermost loop first.
 7. Let tail jumps fall out and route the rest through one pending variable.
 8. Emit the tree through the builder, each block lowered by the plan's strategies.
@@ -175,8 +189,8 @@ Match the evidence to the claim; [VALIDATION.md](VALIDATION.md) has the full lad
 | unit and integration tests | construction and lowering regressions |
 | the always-on verifier, and `spirv-val` in tests and the command line | invalid modules |
 | interpreter tests (`spirv::interp`) | wrong compute lowering, out-of-bounds access, non-termination |
-| the fixture inventory (`tests/public_fixture_expectations_engine.tsv`) | a fixture that stops compiling or starts refusing on a committed profile |
-| golden output hashes (`src/tests/golden_hashes.rs`) | unintended output changes |
+| the fixture sweep (`src/tests/public_fixtures_engine.rs`) | an invalid module, or an internal error, of a public fixture on a committed profile |
+| golden output hashes (`src/tests/golden_hashes.rs`) | unintended output changes, and a fixture that stops compiling or starts to on a committed profile |
 | authored cases run on Metal and Vulkan | answers that differ from Metal's |
 | bounded release-mode corpus translation | time, memory and coverage over real AIR |
 

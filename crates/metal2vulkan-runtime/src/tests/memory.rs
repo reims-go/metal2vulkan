@@ -139,16 +139,20 @@ mod on_device {
     use crate::device::lock;
     use crate::memory::Internal;
     use crate::memory::{IDLE_AGE_NANOS, IDLE_EVENTS};
+    use crate::own_buffer::{OwnBuffer, OwnKind};
     use crate::ring::{Writes, CHUNK, SPARE};
-    use crate::tests::command::on_device::{finished, pass_events, PATIENCE};
+    use crate::tests::command::on_device::{
+        dispatched_on, idle_clock_held, pass_events, stocked, within, Stocked, PATIENCE,
+    };
     use crate::tests::compute::on_device::{add, WORDS};
     use crate::tests::devices_of_the_cfgs_kind;
-    use crate::tests::labels::Label;
+    use crate::tests::large::on_device::words;
+    use crate::tests::skips::skipped;
     use crate::{
         AllocationId, AllocationInfo, Block, BlockId, BlockInfo, BlockMappings, Buffer,
-        CommandBufferStatus, ComputePipelineState, Device, DeviceOptions, DispatchType, Error,
-        ExportHandle, Gauges, Limit, MemoryClass, Metrics, PixelFormat, Refusal, TextureDescriptor,
-        TextureType, MAX_BUFFER_LENGTH,
+        CommandBufferStatus, ComputePipelineState, Device, DeviceOptions, Error, ExportHandle,
+        Gauges, Limit, MemoryClass, Metrics, PixelFormat, Refusal, TextureDescriptor, TextureType,
+        MAX_BUFFER_LENGTH,
     };
     use ash::vk;
     use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
@@ -331,14 +335,6 @@ mod on_device {
         }
     }
 
-    fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(120);
-        while !done() {
-            assert!(Instant::now() < deadline, "timed out waiting for {what}");
-            thread::sleep(Duration::from_millis(1));
-        }
-    }
-
     /// A Shared block's bytes.
     fn bytes(block: &BlockInfo) -> &'static mut [u8] {
         let contents = block.contents.expect("a Shared block's contents");
@@ -467,19 +463,12 @@ mod on_device {
     fn device_with(hook: &Arc<Hook>, physical: &crate::PhysicalDevice, name: &str) -> Device {
         let options = DeviceOptions {
             block_mappings: Some(Arc::clone(hook) as Arc<dyn BlockMappings>),
-            ..DeviceOptions::default()
+            ..idle_clock_held()
         };
         let device =
             Device::new(physical, options).unwrap_or_else(|error| panic!("{name}: {error}"));
         device.core().pool.await_internals();
         device
-    }
-
-    /// The matrix's leak records: each kind's live count after the device dropped.
-    fn print_gauges_at_drop(test: Label, gauges: Gauges) {
-        for (kind, value) in [("buffers", gauges.buffers), ("blocks", gauges.blocks)] {
-            println!("M2V-MATRIX gauge {test}/{kind}@drop {value}");
-        }
     }
 
     /// Every allocation the hook mapped was unmapped exactly once by the end, and no other.
@@ -519,7 +508,7 @@ mod on_device {
                         ..
                     }),
                 ) => {
-                    eprintln!("SKIPPED: {name}: no Private block of 2 GiB: {error}");
+                    skipped(name, format_args!("no Private block of 2 GiB: {error}"));
                     continue;
                 }
                 Err(error) => panic!("{name}: {error}"),
@@ -548,7 +537,6 @@ mod on_device {
             device.release_block(block).expect("a release");
             drop(device);
             let gauges = counters.gauges();
-            print_gauges_at_drop(Label::Buffer2Gib, gauges);
             assert_eq!(gauges, Gauges::default(), "{name}: gauges after teardown");
             println!("memory: {name}: a buffer of 2 GiB made, 2 GiB and a byte refused");
         }
@@ -787,7 +775,7 @@ mod on_device {
             // this thread runs; then it goes on past the idle age, with the idle events.
             let clock = core.pool.hold_idle_clock();
             drop(last_view);
-            wait_until("the long block given back", || core.pool.holds(long_id));
+            within("the long block given back", || core.pool.holds(long_id));
             assert!(
                 hook.unmapped().is_empty(),
                 "{name}: unmapped as it went idle"
@@ -797,7 +785,7 @@ mod on_device {
 
             // Passed over, the block-maker thread frees its allocation through the hook, still
             // mapped, its bytes as written.
-            wait_until("the long block's unmap", || !hook.unmapped().is_empty());
+            within("the long block's unmap", || !hook.unmapped().is_empty());
             let unmapped = hook.unmapped();
             assert_eq!(unmapped.len(), 1, "{name}: {unmapped:?}");
             assert_eq!(unmapped[0].allocation, long_allocation);
@@ -813,7 +801,6 @@ mod on_device {
             drop((view, whole, gpu, queue));
             drop(device);
             let gauges = counters.gauges();
-            print_gauges_at_drop(Label::BlocksTeardown, gauges);
             assert_eq!(gauges, Gauges::default(), "{name}: gauges after teardown");
             assert_each_unmapped_once(name, &hook);
             for unmapped in &hook.unmapped()[1..] {
@@ -841,7 +828,7 @@ mod on_device {
         let devices = devices_of_the_cfgs_kind(&instance);
         assert!(!devices.is_empty(), "no device of this cfg's kind");
         for (name, physical) in &devices {
-            let device = Device::new(physical, DeviceOptions::default())
+            let device = Device::new(physical, idle_clock_held())
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             let core = device.core();
             core.pool.await_internals();
@@ -909,7 +896,7 @@ mod on_device {
                 );
                 assert_eq!(whole.offset, 0, "{name}: a wholly free {class:?} unit");
                 let next = made + 2 * (at as u64 + 1);
-                wait_until("the class's next allocation", || {
+                within("the class's next allocation", || {
                     counters.metrics().blocks_made == next && core.pool.stocked(class)
                 });
                 held.push((small, whole));
@@ -970,7 +957,7 @@ mod on_device {
             host[0] = 0x5A;
             host[host.len() - 1] = 0x5A;
             // The class's free bytes ran out: the block-maker thread makes the next allocation.
-            wait_until("the next Shared allocation", || {
+            within("the next Shared allocation", || {
                 core.pool.allocations(MemoryClass::Shared).len() == 2
             });
             let next = core.pool.allocations(MemoryClass::Shared)[1].0;
@@ -978,7 +965,7 @@ mod on_device {
             // reaches the idle age before, however late this thread runs.
             let clock = core.pool.hold_idle_clock();
             device.release_block(first).expect("a release");
-            wait_until("the block given back", || core.pool.holds(info.id));
+            within("the block given back", || core.pool.holds(info.id));
             let before = counters.metrics();
             let again = (device.take_block(MemoryClass::Shared, len))
                 .unwrap_or_else(|error| panic!("{name}: a block: {error}"));
@@ -1028,7 +1015,7 @@ mod on_device {
             let private_info = *private;
             gpu.fill(vk_buffer(&device, private.id), 0, private_len, u32::MAX);
             device.release_block(private).expect("a release");
-            wait_until("the Private block given back", || {
+            within("the Private block given back", || {
                 core.pool.holds(private_info.id)
             });
             let back = (device.take_block(MemoryClass::Private, private_len))
@@ -1154,7 +1141,7 @@ mod on_device {
             let low = (device.take_block(MemoryClass::Shared, 12 * MIB))
                 .unwrap_or_else(|error| panic!("{name}: a block of 12 MiB: {error}"));
             hook.assert_mapped(name, &low);
-            wait_until("the allocation made ahead", || {
+            within("the allocation made ahead", || {
                 hook.mapped().len() == 4 && core.pool.stocked(MemoryClass::Shared)
             });
             let ahead = hook.mapped()[3].clone();
@@ -1287,9 +1274,11 @@ mod on_device {
                     let unit = (device
                         .take_block(MemoryClass::Shared, MemoryClass::Shared.block_len()))
                     .unwrap_or_else(|error| panic!("{name}: a whole unit: {error}"));
-                    wait_until("the unit made ahead", || {
+                    within("the unit made ahead", || {
                         core.pool.stocked(MemoryClass::Shared)
                     });
+                    // From here on the idle age is the host clock's.
+                    drop(core.pool.hold_idle_clock());
                     device.release_block(unit).expect("a release");
                     pass_events(&device, IDLE_EVENTS);
                     None
@@ -1304,6 +1293,7 @@ mod on_device {
             // chunk the ring holds free.
             let (done, answer) = mpsc::channel();
             let (go, resume) = mpsc::channel::<()>();
+            let (asks, asked) = mpsc::channel();
             let taker = Arc::clone(core);
             thread::spawn(move || {
                 let bytes = vec![7u8; CHUNK as usize];
@@ -1312,6 +1302,7 @@ mod on_device {
                 while written.is_ok() && !taker.ring.asked() {
                     written = writes.write(&taker, &bytes).map(drop);
                 }
+                let _ = asks.send(());
                 if written.is_ok() && resume.recv_timeout(PATIENCE).is_ok() {
                     written =
                         (0..4 * SPARE).try_for_each(|_| writes.write(&taker, &bytes).map(drop));
@@ -1321,12 +1312,16 @@ mod on_device {
                 drop(taker);
                 let _ = done.send(written);
             });
-            wait_until("the ring's ask of the block-maker thread", || {
-                core.ring.asked()
+            // The word waits for the taking thread's own sight of its ask, not the test's: a word
+            // given between the take that asks and that thread's look at the ring would let the
+            // block-maker thread end first and withdraw the ask, and the takes, which stop at an
+            // ask, would go on without end.
+            (asked.recv_timeout(PATIENCE)).unwrap_or_else(|_| {
+                panic!("{name}: the ring's ask of the block-maker thread");
             });
             // The hook panics, the ring's ask outstanding, and the pool stops as the thread ends.
             word.send(()).expect("the hook waits for the word");
-            wait_until("the pool stopped as the thread ended", || {
+            within("the pool stopped as the thread ended", || {
                 core.pool.stopped()
             });
             // Then the takes, past the free chunks, with the thread ended.
@@ -1349,7 +1344,6 @@ mod on_device {
                 !core.pool.ask(Internal::ZeroSource),
                 "{name}: an internal asked of the ended thread"
             );
-            core.pool.await_made(Internal::ZeroSource);
             drop(held);
             drop(device);
             assert_eq!(
@@ -1523,7 +1517,7 @@ mod on_device {
                 let block = blocks.remove(0);
                 let id = block.id;
                 device.release_block(block).expect("a release");
-                wait_until("the block given back", || core.pool.holds(id));
+                within("the block given back", || core.pool.holds(id));
                 let at = base + blocks.len() as u64;
                 assert_eq!(
                     counted(),
@@ -1560,7 +1554,7 @@ mod on_device {
                 .unwrap_or_else(|error| panic!("{name}: a long Private block: {error}"));
             let (id, long) = (block.id, block.allocation);
             device.release_block(block).expect("a release");
-            wait_until("the block given back", || core.pool.holds(id));
+            within("the block given back", || core.pool.holds(id));
             core.pool.await_pass();
             let before = counters.gauges();
             assert_eq!(before.frees_in_flight, 0, "{name}: before the free");
@@ -1588,7 +1582,7 @@ mod on_device {
                 "{name}: in the free, its unmap parked"
             );
             word.send(()).expect("the parked unmap waits");
-            wait_until("the free's end", || counters.gauges().frees_in_flight == 0);
+            within("the free's end", || counters.gauges().frees_in_flight == 0);
             core.pool.await_pass();
             let after = counters.gauges();
             assert_eq!(
@@ -1602,39 +1596,64 @@ mod on_device {
         }
     }
 
+    /// A hold of the idle clock returns once the pass begun before it has ended. With the clock let
+    /// go on, the device goes quiet after a second and its block-maker thread frees the units it
+    /// made ahead, holding no block; the first one's unmap parks in the consumer's hook. A hold
+    /// taken there, on another thread, reads the idle frees as it returns, and they are the same
+    /// once the parked free and a further pass have ended. A hold that does not wait reads them
+    /// with the free still to be counted, so a test that counts frees under its hold finds one it
+    /// did not cause.
+    #[test]
+    fn every_device_holds_the_idle_clock_once_the_pass_begun_before_has_ended() {
+        let instance = crate::tests::validation::instance(&[]);
+        let devices = devices_of_the_cfgs_kind(&instance);
+        assert!(!devices.is_empty(), "no device of this cfg's kind");
+        for (name, physical) in &devices {
+            let hook = Arc::new(Hook::default());
+            let device = device_with(&hook, physical, name);
+            let (core, counters) = (device.core(), &device.counters());
+            let Stocked { clock, ahead } = stocked(core);
+            let (inside, at) = mpsc::channel();
+            let (word, waits) = mpsc::channel();
+            *lock(&hook.park) = Some(Park {
+                inside,
+                word: waits,
+            });
+            drop((ahead, clock));
+            let parked = at.recv_timeout(PATIENCE);
+            parked.unwrap_or_else(|_| panic!("{name}: no unit freed on the quiet device"));
+            thread::scope(|scope| {
+                let (returned, held) = mpsc::channel();
+                scope.spawn(move || {
+                    let clock = core.pool.hold_idle_clock();
+                    returned.send((clock, counters.metrics())).ok();
+                });
+                // Time enough for a hold that does not wait to return with the unmap parked.
+                let early = held.recv_timeout(Duration::from_millis(200)).ok();
+                word.send(()).expect("the parked unmap waits");
+                let (clock, before) = early.unwrap_or_else(|| {
+                    (held.recv_timeout(PATIENCE))
+                        .unwrap_or_else(|_| panic!("{name}: the hold never returned"))
+                });
+                core.pool.await_pass();
+                let after = counters.metrics();
+                assert_eq!(
+                    after.allocations_freed, before.allocations_freed,
+                    "{name}: idle frees under the hold; by cause {:?} as it returned, {:?} after",
+                    before.idle_frees_by_cause, after.idle_frees_by_cause
+                );
+                drop(clock);
+            });
+            drop(device);
+            assert_each_unmapped_once(name, &hook);
+        }
+    }
+
     /// A buffer of 4 KiB in an allocation of its own, given back to the block-maker thread to free
     /// as a parameter ring block is (`Pool::give_back_loose`): one release waiting.
     fn give_back_loose(core: &crate::device::Core) {
-        let vk_device = &core.device;
-        let info = vk::BufferCreateInfo::default()
-            .size(4096)
-            .usage(vk::BufferUsageFlags::TRANSFER_SRC)
-            .sharing_mode(vk::SharingMode::EXCLUSIVE);
-        // SAFETY: the device is live, and the create info valid.
-        let buffer = unsafe { vk_device.create_buffer(&info, None) }.expect("a buffer");
-        // SAFETY: the buffer is the device's.
-        let needs = unsafe { vk_device.get_buffer_memory_requirements(buffer) };
-        let allocate = vk::MemoryAllocateInfo::default()
-            .allocation_size(needs.size)
-            .memory_type_index(core.memory_type(MemoryClass::Shared));
-        // SAFETY: the Shared type serves a buffer of every usage.
-        let memory = unsafe {
-            crate::memory::allocate(
-                vk_device,
-                &core.counters,
-                core.max_allocations,
-                &allocate,
-                None,
-            )
-        }
-        .expect("its memory");
-        // SAFETY: the memory is the buffer's own, of its length.
-        unsafe { vk_device.bind_buffer_memory(buffer, memory, 0) }.expect("a bind");
-        let loose = crate::memory::Loose::RingBlock {
-            buffer,
-            memory,
-            bytes: needs.size,
-        };
+        let own = OwnBuffer::make(core, OwnKind::Staging, 4096).expect("a buffer");
+        let loose = crate::memory::Loose::Buffer(own, None);
         // SAFETY: nothing uses the buffer or its memory.
         unsafe { core.pool.give_back_loose(loose) };
     }
@@ -1660,18 +1679,13 @@ mod on_device {
             let hook = Arc::new(Hook::default());
             let device = device_with(&hook, physical, name);
             let (core, counters) = (device.core(), device.counters());
-            core.pool.await_internals();
-            wait_until("a wholly free unit in each class", || {
-                core.pool.stocked(MemoryClass::Private) && core.pool.stocked(MemoryClass::Shared)
-            });
-            let ahead = core.pool.hold_ahead();
-            let clock = core.pool.hold_idle_clock();
+            let Stocked { clock, ahead } = stocked(core);
             let len = MemoryClass::Shared.block_len() + 1;
             let block = (device.take_block(MemoryClass::Shared, len))
                 .unwrap_or_else(|error| panic!("{name}: a long Shared block: {error}"));
             let (id, long) = (block.id, block.allocation);
             device.release_block(block).expect("a release");
-            wait_until("the block given back", || core.pool.holds(id));
+            within("the block given back", || core.pool.holds(id));
             core.pool.await_pass();
             // Before the hold: a move of the held clock awaits a pass, which a thread held inside a
             // free cannot run.
@@ -1688,7 +1702,7 @@ mod on_device {
             core.submit_calls.hold_frees(true);
             let held = Held(&core.submit_calls);
             give_back_loose(core);
-            wait_until("the block-maker thread inside the first free", || {
+            within("the block-maker thread inside the first free", || {
                 core.submit_calls.freeing()
             });
             for _ in 0..QUEUED {
@@ -1714,7 +1728,7 @@ mod on_device {
                 QUEUED + 1,
                 QUEUED + 1 - TURNS
             );
-            wait_until("everything given back freed", || {
+            within("everything given back freed", || {
                 counters.gauges().releases_waiting == waiting
             });
             drop((ahead, clock));
@@ -1773,14 +1787,14 @@ mod on_device {
                 .unwrap_or_else(|error| panic!("{name}: a small block: {error}"));
             let taken: Vec<Block> = (0..4)
                 .map(|_| {
-                    wait_until("a Shared unit made ahead", || {
+                    within("a Shared unit made ahead", || {
                         core.pool.stocked(MemoryClass::Shared)
                     });
                     (device.take_block(MemoryClass::Shared, len))
                         .unwrap_or_else(|error| panic!("{name}: a block: {error}"))
                 })
                 .collect();
-            wait_until("the reserve made ahead", || {
+            within("the reserve made ahead", || {
                 core.pool.stocked(MemoryClass::Shared)
             });
             let four: Vec<AllocationId> = taken.iter().map(|block| block.allocation).collect();
@@ -1794,7 +1808,7 @@ mod on_device {
             for block in taken {
                 device.release_block(block).expect("a release");
             }
-            wait_until("the four given back", || {
+            within("the four given back", || {
                 ids.iter().all(|&id| core.pool.holds(id))
             });
             // The idle rule's gauges are the block-maker thread's, set in its pass.
@@ -1846,7 +1860,7 @@ mod on_device {
             );
             // The idle events come: the other three freed, oldest first.
             pass_events(&device, IDLE_EVENTS);
-            wait_until("three idle Shared allocations freed", || {
+            within("three idle Shared allocations freed", || {
                 core.pool.frees().len() == 3 && !core.submit_calls.freeing()
             });
             assert_freed_at_the_idle_age(name, &core.pool.frees());
@@ -1868,12 +1882,12 @@ mod on_device {
             // Given back again: freed once both have passed from now.
             let released = clock.at();
             device.release_block(again).expect("a release");
-            wait_until("the block taken again given back", || {
+            within("the block taken again given back", || {
                 core.pool.holds(again_id)
             });
             clock.advance(IDLE_AGE_NANOS);
             pass_events(&device, IDLE_EVENTS);
-            wait_until("the fourth freed", || {
+            within("the fourth freed", || {
                 core.pool.frees().len() == 4 && !core.submit_calls.freeing()
             });
             let frees = core.pool.frees();
@@ -1887,10 +1901,10 @@ mod on_device {
             // The small block's allocation freed once passed over too; the reserve kept past it,
             // unweighed.
             device.release_block(small).expect("a release");
-            wait_until("the small block given back", || core.pool.holds(small_id));
+            within("the small block given back", || core.pool.holds(small_id));
             clock.advance(IDLE_AGE_NANOS);
             pass_events(&device, IDLE_EVENTS);
-            wait_until("the small block's allocation freed", || {
+            within("the small block's allocation freed", || {
                 core.pool.frees().len() == 5 && !core.submit_calls.freeing()
             });
             clock.advance(IDLE_AGE_NANOS);
@@ -1963,13 +1977,13 @@ mod on_device {
             let mut blocks = Vec::new();
             for class in CLASSES {
                 for _ in 0..3 {
-                    wait_until("a unit made ahead", || core.pool.stocked(class));
+                    within("a unit made ahead", || core.pool.stocked(class));
                     blocks.push(
                         (device.take_block(class, unit))
                             .unwrap_or_else(|error| panic!("{name}: a {class:?} block: {error}")),
                     );
                 }
-                wait_until("the reserve made ahead", || core.pool.stocked(class));
+                within("the reserve made ahead", || core.pool.stocked(class));
             }
             let whole = |class: MemoryClass| {
                 (core.pool.allocations(class).into_iter())
@@ -1991,7 +2005,7 @@ mod on_device {
             for block in blocks {
                 device.release_block(block).expect("a release");
             }
-            wait_until("the six given back", || {
+            within("the six given back", || {
                 ids.iter().all(|&id| core.pool.holds(id))
             });
             for class in CLASSES {
@@ -1999,7 +2013,7 @@ mod on_device {
             }
             clock.advance(IDLE_AGE_NANOS);
             pass_events(&device, IDLE_EVENTS);
-            wait_until("six idle allocations freed", || {
+            within("six idle allocations freed", || {
                 core.pool.frees().len() == 6 && !core.submit_calls.freeing()
             });
             assert_freed_at_the_idle_age(name, &core.pool.frees());
@@ -2076,7 +2090,7 @@ mod on_device {
             device.release_block(long).expect("a release");
             clock.advance(IDLE_AGE_NANOS);
             pass_events(&device, IDLE_EVENTS);
-            wait_until("the long allocation freed", || {
+            within("the long allocation freed", || {
                 core.pool.frees().len() == 1 && !core.submit_calls.freeing()
             });
             assert_freed_at_the_idle_age(name, &core.pool.frees());
@@ -2154,7 +2168,7 @@ mod on_device {
             device.release_block(long).expect("a release");
             clock.advance(IDLE_AGE_NANOS);
             pass_events(&device, IDLE_EVENTS);
-            wait_until("the long allocation freed", || {
+            within("the long allocation freed", || {
                 core.pool.frees().len() == 1 && !core.submit_calls.freeing()
             });
             drop(clock);
@@ -2240,7 +2254,7 @@ mod on_device {
         let devices = devices_of_the_cfgs_kind(&instance);
         assert!(!devices.is_empty(), "no device of this cfg's kind");
         for (name, physical) in &devices {
-            let device = Device::new(physical, DeviceOptions::default())
+            let device = Device::new(physical, idle_clock_held())
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             let core = device.core();
             let counters = device.counters();
@@ -2260,12 +2274,14 @@ mod on_device {
                         .unwrap_or_else(|error| panic!("{name}: a block: {error}"))
                 })
                 .collect();
-            wait_until("the Shared reserve", || {
+            within("the Shared reserve", || {
                 core.pool.stocked(MemoryClass::Shared)
             });
             let made_ahead = counters.gauges().shared_idle_bytes;
             assert_eq!(made_ahead, len, "{name}: one Shared allocation made ahead");
             let before = counters.metrics();
+            // From here on the frees are the host clock's, while the commits go on.
+            drop(core.pool.hold_idle_clock());
 
             // Commits every 2 ms: a block given back 0.5 seconds in, the second once the first's
             // free ended, until the second's free ended.
@@ -2345,7 +2361,7 @@ mod on_device {
             core.submit_calls.hold_frees(true);
             device.release_block(blocks.remove(0)).expect("a release");
             pass_events(&device, IDLE_EVENTS);
-            wait_until("a free held open", || core.submit_calls.freeing());
+            within("a free held open", || core.submit_calls.freeing());
             fill(&buffer);
             assert_eq!(
                 counters.metrics().submissions_during_frees,
@@ -2353,7 +2369,7 @@ mod on_device {
                 "{name}: the submission during the free"
             );
             core.submit_calls.hold_frees(false);
-            wait_until("the third freed", || {
+            within("the third freed", || {
                 core.pool.frees().len() == 3 && !core.submit_calls.freeing()
             });
             fill(&buffer);
@@ -2364,7 +2380,7 @@ mod on_device {
             );
             drop((buffer, target, queue));
             drop(device);
-            wait_until("the teardown", || counters.gauges() == Gauges::default());
+            within("the teardown", || counters.gauges() == Gauges::default());
             println!(
                 "memory: {name}: frees once passed over under steady commits; metrics {:?}",
                 counters.metrics()
@@ -2390,6 +2406,8 @@ mod on_device {
         for (name, physical) in &devices {
             let hook = Arc::new(Hook::default());
             let device = device_with(&hook, physical, name);
+            // The idle rule frees on the host's clock throughout.
+            drop(device.core().pool.hold_idle_clock());
             let counters = device.counters();
             let worker = device.clone();
             let mappings = Arc::clone(&hook);
@@ -2493,7 +2511,7 @@ mod on_device {
         let devices = devices_of_the_cfgs_kind(&instance);
         assert!(!devices.is_empty(), "no device of this cfg's kind");
         for (name, physical) in &devices {
-            let device = Device::open(physical, DeviceOptions::default(), |limits| {
+            let device = Device::open(physical, idle_clock_held(), |limits| {
                 limits.max_memory_allocation_count = MAX;
             })
             .unwrap_or_else(|error| panic!("{name}: {error}"));
@@ -2555,8 +2573,7 @@ mod on_device {
             drop(placed);
             drop(first);
             drop(device);
-            wait_until("the teardown", || counters.gauges() == Gauges::default());
-            print_gauges_at_drop(Label::MemoryAllocationCount, counters.gauges());
+            within("the teardown", || counters.gauges() == Gauges::default());
             println!("memory: {name}: refused past {MAX} allocations");
         }
     }
@@ -2696,7 +2713,7 @@ mod on_device {
             );
             drop((texture, gpu, queue, private, shared));
             drop(device);
-            wait_until("the teardown", || counters.gauges() == Gauges::default());
+            within("the teardown", || counters.gauges() == Gauges::default());
             println!(
                 "memory: {name}: zeroed Private buffers filled before copies into them; metrics {:?}",
                 counters.metrics()
@@ -2711,27 +2728,12 @@ mod on_device {
         state: &ComputePipelineState,
         [a, b, out]: [&Buffer; 3],
     ) {
-        let command_buffer = queue.command_buffer().expect("a command buffer");
-        let mut encoder =
-            (command_buffer.compute_command_encoder(DispatchType::Serial)).expect("an encoder");
-        encoder.set_compute_pipeline_state(state).expect("a state");
-        encoder.set_buffer(Some(a), 0, 0).expect("a buffer");
-        encoder.set_buffer(Some(b), 0, 1).expect("a buffer");
-        encoder.set_buffer(Some(out), 0, 2).expect("a buffer");
-        (encoder.dispatch_threads([WORDS as u32, 1, 1], [16, 1, 1])).expect("a dispatch");
-        encoder.end_encoding();
-        command_buffer.commit().expect("a commit");
-        finished(name, &command_buffer);
-        assert_eq!(command_buffer.error(), None, "{name}");
-    }
-
-    /// A Shared buffer's words.
-    fn words(buffer: &Buffer) -> Vec<u32> {
-        let contents = buffer.contents().expect("a Shared buffer").cast::<u32>();
-        // SAFETY: the buffer is alive and holds `WORDS` words, and its work completed.
-        (0..WORDS)
-            .map(|index| unsafe { contents.as_ptr().add(index).read_volatile() })
-            .collect()
+        dispatched_on(name, queue, state, |encoder| {
+            encoder.set_buffer(Some(a), 0, 0)?;
+            encoder.set_buffer(Some(b), 0, 1)?;
+            encoder.set_buffer(Some(out), 0, 2)?;
+            encoder.dispatch_threads([WORDS as u32, 1, 1], [16, 1, 1])
+        });
     }
 
     /// A zero fill the consumer asks of a Private block ([`Device::zero_block_range`]): a block a
@@ -2780,7 +2782,7 @@ mod on_device {
             // the idle age before, however late this thread runs.
             let clock = core.pool.hold_idle_clock();
             device.release_block(private).expect("a release");
-            wait_until("the Private block given back", || core.pool.holds(first.id));
+            within("the Private block given back", || core.pool.holds(first.id));
             let again = (device.take_block(MemoryClass::Private, len))
                 .unwrap_or_else(|error| panic!("{name}: the Private bytes again: {error}"));
             assert_eq!(
@@ -2863,7 +2865,7 @@ mod on_device {
             );
             drop((again, queue, state));
             drop(device);
-            wait_until("the teardown", || counters.gauges() == Gauges::default());
+            within("the teardown", || counters.gauges() == Gauges::default());
         }
     }
 
@@ -2926,7 +2928,7 @@ mod on_device {
             drop((again, other));
             device.release_block(private).expect("a release");
             drop(device);
-            wait_until("the teardown", || counters.gauges() == Gauges::default());
+            within("the teardown", || counters.gauges() == Gauges::default());
         }
     }
 
@@ -3012,7 +3014,7 @@ mod on_device {
             drop((zeroed, source, ones, out, gpu, queue, state));
             drop((shared, private, words_block));
             drop(device);
-            wait_until("the teardown", || counters.gauges() == Gauges::default());
+            within("the teardown", || counters.gauges() == Gauges::default());
         }
     }
 
@@ -3048,10 +3050,7 @@ mod on_device {
             per_pair.push((count, counted / PAIRS));
         }
         println!("pool budget: {name}: instructions a take and its give-back, by allocations held: {per_pair:?}");
-        crate::tests::budget::measured(
-            "a_take_and_a_give_back_cost_flat_instructions_in_the_allocations",
-            name,
-        );
+        crate::tests::budget::measured(name);
         let (at16, at1024) = (per_pair[0].1, per_pair[2].1);
         assert!(
             2 * at1024 <= 3 * at16,

@@ -5,12 +5,6 @@
 use super::*;
 use crate::spv::{BuiltIn, Decoration, ExecutionMode, ExecutionModel, FPFastMathMode, Op};
 
-fn inst(op: Op, operands: &[u32]) -> Vec<u32> {
-    let mut words = vec![((operands.len() as u32 + 1) << 16) | op as u32];
-    words.extend_from_slice(operands);
-    words
-}
-
 fn string(text: &str) -> Vec<u32> {
     let mut bytes = text.as_bytes().to_vec();
     bytes.push(0);
@@ -161,6 +155,50 @@ fn graphics_stages_take_their_pipeline_options() {
     assert!(!has(&f.spirv_cross, &["--flip-vert-y"]));
 }
 
+/// Each runtime-sized descriptor array states the layout's count in the module MoltenVK's stand-in
+/// converts, as an array of a constant declared before it, of the module's own unsigned integer
+/// type where it has one, here declared after the arrays; a buffer block's own runtime array keeps
+/// its form.
+#[test]
+fn a_runtime_sized_descriptor_array_takes_its_layouts_count() {
+    const UNIFORM_CONSTANT: u32 = 0;
+    const STORAGE_BUFFER: u32 = 12;
+    let (float, words, block, buffer) = (10, 11, 12, 13);
+    let (sampler, samplers, pointer, uint) = (14, 15, 16, 17);
+    let bound =
+        |id: u32, set: u32| inst(Op::Decorate, &[id, Decoration::DescriptorSet as u32, set]);
+    let head = [bound(20, 0), bound(21, 1), bound(22, 1)];
+    let block = [
+        inst(Op::TypeFloat, &[float, 32]),
+        inst(Op::TypeRuntimeArray, &[words, float]),
+        inst(Op::TypeStruct, &[block, words]),
+        inst(Op::TypePointer, &[buffer, STORAGE_BUFFER, block]),
+        inst(Op::TypeSampler, &[sampler]),
+    ];
+    let array = inst(Op::TypeRuntimeArray, &[samplers, sampler]);
+    let tail = [
+        inst(Op::TypePointer, &[pointer, UNIFORM_CONSTANT, samplers]),
+        inst(Op::Variable, &[buffer, 20, STORAGE_BUFFER]),
+        inst(Op::Variable, &[pointer, 21, UNIFORM_CONSTANT]),
+        inst(Op::Variable, &[pointer, 22, UNIFORM_CONSTANT]),
+    ];
+    // The module's IDs are below 100: the count takes 100, and the type 101 where it has none.
+    for (own, uint) in [
+        (vec![inst(Op::TypeInt, &[uint, 32, 0])], uint),
+        (Vec::new(), 101),
+    ] {
+        let given = [&head[..], &block, std::slice::from_ref(&array), &tail, &own].concat();
+        let sized = [
+            inst(Op::TypeInt, &[uint, 32, 0]),
+            inst(Op::Constant, &[uint, 100, LAYOUT_COUNT]),
+            inst(Op::TypeArray, &[samplers, sampler, 100]),
+        ];
+        let mut want = module(&[&head[..], &block, &sized, &tail].concat());
+        want[3] = 102;
+        assert_eq!(with_layout_counts(&module(&given)), Ok(want));
+    }
+}
+
 #[test]
 fn an_invariant_position_preserves_invariance() {
     let position = |target: &[u32]| {
@@ -250,18 +288,11 @@ fn two_places(text: &str) -> ([PathBuf; 2], [Scratch; 2]) {
 /// and ledger bytes on every run. Read from a path, `llvm-as` named an unnamed module after that
 /// path, the bitcode carried it, and the bitstream reader meters a record by its operands: a census
 /// row assembled in scratch directories named for process ids and counters was charged by their
-/// lengths. Missing `llvm-as` skips visibly.
+/// lengths.
 #[test]
 fn a_text_is_charged_the_same_wherever_it_is_assembled() {
     let ([near, far], _scratch) = two_places(UNNAMED_KERNEL);
-    let assembled = |path: &Path| match llvm_assemble(path) {
-        Ok(bitcode) => Some(bitcode),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected the kernel: {why}"),
-    };
+    let assembled = |path: &Path| Some(llvm_assemble(path));
     let (Some(a), Some(b)) = (assembled(&near), assembled(&far)) else {
         return;
     };

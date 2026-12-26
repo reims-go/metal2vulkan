@@ -28,7 +28,7 @@ use crate::lower::texture::{dispatch, with_word, NullLeaf};
 use crate::spirv::builder::FunctionBuilder;
 use crate::spirv::error::BResult;
 use crate::spirv::ids::Value as SValue;
-use crate::spirv::ir::{ConstBits, Constant, ImageQuery, Type as SType};
+use crate::spirv::ir::{Constant, ImageQuery, Type as SType};
 
 use super::bicubic::Bicubic;
 use super::{BindingKey, CombinedImage, SampleOp, Sampling, Source};
@@ -79,8 +79,7 @@ fn key(cx: &mut EmitCx<'_>, a: &Sampling) -> BResult<BindingKey> {
 /// The image facts of the binding sampling `a` reads: its identity sampling's.
 fn image_facts(cx: &mut EmitCx<'_>, a: &Sampling) -> BResult<CombinedImage> {
     let key = key(cx, a)?;
-    let image = (cx.plan.families.sampler.identity.get(&key)).map(|i| i.combined());
-    image.ok_or_else(|| cx.fail(format!("combined binding {key:?} is not declared")))
+    Ok(super::emit::slot_sampling(cx, key.texture, key.compare)?.combined())
 }
 
 /// The bicubic sample every arm of a shared switch takes ([`Sampling::shared_shape`]).
@@ -125,7 +124,7 @@ pub(crate) fn shared_value(
         return Err(cx.fail("a shared switch's facts without their values"));
     };
     let x = super::bicubic::emit_shared(cx, fb, first, (size, image), b, bits, c)?;
-    let x = with_word(cx, fb, &first.result, x, None)?;
+    let x = with_word(cx, fb, &first.result, x)?;
     let [n] = null(cx, fb)?[..] else {
         return Err(cx.fail("a shared switch without its null value"));
     };
@@ -140,18 +139,9 @@ fn facts(
     c: &Candidates<'_>,
     image: CombinedImage,
 ) -> BResult<Vec<SValue>> {
-    let u32_ = fb.module().ty(SType::Int {
-        width: 32,
-        signed: false,
-    })?;
+    let u32_ = fb.uint_ty(32)?;
     let bool_ = fb.module().ty(SType::Bool)?;
-    let scalar = |fb: &mut FunctionBuilder<'_>, ty, bits: u64| {
-        fb.module().constant(Constant::Scalar {
-            ty,
-            bits: ConstBits(bits),
-        })
-    };
-    let one = scalar(fb, u32_, 1)?;
+    let one = fb.module().scalar_const(u32_, 1)?;
     let lanes = image.plane + u8::from(image.arrayed);
     let ones = if lanes == 1 {
         one
@@ -163,9 +153,9 @@ fn facts(
         let parts = vec![one; usize::from(lanes)].into_boxed_slice();
         fb.module().constant(Constant::Composite { ty, parts })?
     };
-    let zero = scalar(fb, u32_, 0)?;
-    let yes = scalar(fb, bool_, 1)?;
-    let no = scalar(fb, bool_, 0)?;
+    let zero = fb.module().scalar_const(u32_, 0)?;
+    let yes = fb.module().scalar_const(bool_, 1)?;
+    let no = fb.module().scalar_const(bool_, 0)?;
     let read = |cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, a: &Sampling| {
         let img = c.image(cx, fb, a)?;
         let level = fb.module().const_value(zero)?;

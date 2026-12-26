@@ -136,6 +136,10 @@ pub fn take(case: &dyn crate::case::Case) -> Result<Validated, LegError> {
         .output()
         .map_err(|error| LegError::NotStarted(format!("{}: {error}", program.display())))?;
     let said = String::from_utf8_lossy(&output.stderr).into_owned();
+    // The child faulted the GPU, so the plain leg would again.
+    if output.status.code() == Some(crate::gpu_fault::STOPPED) {
+        crate::gpu_fault::stop(&format!("under the validation layer:\n{said}"));
+    }
     match read(&said) {
         Some(validated) => Ok(validated),
         None if output.status.success() => Ok(Validated::Ran),
@@ -243,9 +247,7 @@ fn strip_addresses(text: &str) -> String {
 /// A side that announces each call it is about to make, so the parent can attribute Metal's own
 /// output to the call that provoked it. It observes nothing and changes nothing else.
 ///
-/// It is [`crate::watch::Watching`] with this watcher: the forwarding lives there, in one impl,
-/// shared with the timing wrapper, because two hand-written copies of it would be two places to
-/// forget a method that `Side` gives a default to.
+/// It is [`crate::watch::Watching`] with this watcher, the forwarding shared with the timing wrapper.
 pub type Announcing<S> = crate::watch::Watching<S, Announce>;
 
 /// Announce each call on standard error, and nothing else.

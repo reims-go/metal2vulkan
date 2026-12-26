@@ -282,6 +282,9 @@ impl UlpTable {
 /// - `ExtendedRangeDocumentedPadding`: [`Allowance::Recorded`]. A blended `BGR10_XR` word's two
 ///   top bits, which no read sees, hold zeros, the padding Apple's documentation gives, where
 ///   Metal's measured store writes ones: a difference is a mismatch for review.
+/// - `ThreadPointerBits`: [`Allowance::Recorded`]. The number of a thread pointer converted to an
+///   integer is not Metal's, but nothing computed from it that Metal defines differs: a difference
+///   is a mismatch for review.
 /// - `ExtendedRangeFetch`: [`Allowance::Recorded`]. A `[[color(n)]]` read of a `BGR10_XR`,
 ///   `BGRA10_XR` or `RGB10A8_2P_XR10` attachment reads the stored code's value where Metal's tile
 ///   holds the draw's `half`, within half a code but at a NaN: a difference is a mismatch for
@@ -299,8 +302,7 @@ impl UlpTable {
 ///   where a device that rounds first answers `2^-126`) and keeps a denormal on
 ///   others (`sin`, `tan`, `asin`, `sinh`, `asinh`, `atanh`), and the device may answer either. A
 ///   word where both answers lie at or below the smallest normal is excused; nothing above it is,
-///   though a flushed operand can carry its difference to any later value. [`value_difference`]
-///   tells which differing values it causes.
+///   though a flushed operand can carry its difference to any later value.
 /// - `NativeNanEncoding`: [`Allowance::BothNan`]. A NaN's sign and payload are the device's, in a
 ///   result and in a payload moved through loads, stores and selects: a word where both answers
 ///   are NaNs is excused, and no other.
@@ -309,10 +311,9 @@ impl UlpTable {
 ///   texel's NaN is the device's decode where Metal hands back the texel's own. The note's
 ///   documentation says validation derives no tolerance and no explanation from it, as for
 ///   `DeviceDenormals`, and keeps no difference a mismatch: it neither excuses a word nor holds
-///   one beside a note with no bound. C3 tells which differing values it causes
-///   ([`value_difference`]).
-/// - `FunctionStorageAssumed`: [`Allowance::Recorded`]. A vertex or fragment function's private
-///   memory passes the floor of a device not measured, resting on no measurement; a difference is
+///   one beside a note with no bound.
+/// - `FunctionStorageAssumed`: [`Allowance::Recorded`]. The private memory of a vertex,
+///   fragment, object or mesh function passes the floor of a device not measured, resting on no measurement; a difference is
 ///   a mismatch for review, never accepted or explained by the note.
 /// - `ViewBaseTexelOffset`: [`Allowance::Recorded`]. Only a view whose first level lies above its
 ///   parent's base level reads otherwise than Metal, which no authored case binds: a difference is
@@ -371,6 +372,7 @@ pub fn allowance(note: PrecisionNote) -> Allowance {
         | N::ExtendedRangeBlend
         | N::ExtendedRangeBlendWindow
         | N::ExtendedRangeDocumentedPadding
+        | N::ThreadPointerBits
         | N::ExtendedRangeFetch
         | N::HalfOutputPrecision
         | N::DevicePointSize
@@ -422,7 +424,6 @@ pub fn allowance(note: PrecisionNote) -> Allowance {
         | N::DevicePackConversion
         | N::CappedLodBias
         | N::DeviceReconvergence
-        | N::SimdgroupAccessOrder
         | N::SnormMinimumKept
         | N::DeviceDepthBias
         | N::DepthDenormals
@@ -436,33 +437,6 @@ pub fn allowance(note: PrecisionNote) -> Allowance {
         | N::VertexSimdgroupGrouping
         | N::DeviceHalfDenormals
         | N::RoundedSampleDepthCopy => Allowance::Unbounded,
-    }
-}
-
-/// How one differing value shows a precision note's difference from Metal, for the notes whose
-/// difference can be told value by value. C3 judges each value a reading differs in against these
-/// beside Apple's bound (`c3::bound`): a value that shows the difference of a note its row records
-/// is a near-equivalent of Metal's answer, open until an exact path exists (the user's decision of
-/// 2026-10-03). The comparison class does not read it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ValueDifference {
-    /// Both answers are NaNs, so only their encodings differ: Metal answers `0x7fc00000`, a
-    /// device need not.
-    NanEncoding,
-    /// A subnormal of the value's format is an operand, an operation's exact value, or an
-    /// answer: Metal flushes `float` denormals, a device need not.
-    Denormal,
-}
-
-/// The [`ValueDifference`] of `note`: `DeviceNanEncoding` and `DeviceDenormals` each have one.
-/// Every other note has none: C3 judges it for the whole row
-/// ([`crate::c3::DEFERRED_NEAR_EQUIVALENTS`]), per operation (`DeviceArithmetic`,
-/// [`crate::c3::bound::near_equivalent`]), against Apple's bound alone, or not at all.
-pub fn value_difference(note: PrecisionNote) -> Option<ValueDifference> {
-    match note {
-        PrecisionNote::DeviceNanEncoding => Some(ValueDifference::NanEncoding),
-        PrecisionNote::DeviceDenormals => Some(ValueDifference::Denormal),
-        _ => None,
     }
 }
 

@@ -30,15 +30,16 @@
 //! queries, ray intersection (`air.intersect`), tensor descriptors, indirect commands, OpenCL C's
 //! vector data loads and stores, MSL 4.1's generic-pointer space queries, and the
 //! closed `llvm.*` set with the AGX family. Every other `air.*` name (names whose declarations have not been observed) stays
-//! unknown, as does every other `llvm.*` name. [`UNDECODED`] lists the known families and names
-//! among them (`llvm.trap` the one `llvm.*` name), and the intrinsic census of the
-//! `bitcode-reader` audit reports every unknown name with row counts. [`UNDECODED_FEATURES`] names
-//! the undecoded families that belong to a typed feature not implemented yet (intersection function
-//! tables), so their calls are refused as that feature.
+//! unknown, as does every other `llvm.*` name. [`UNDECODED`] lists the families and names
+//! among them this crate tells apart (`llvm.trap` the one `llvm.*` name), not every one Metal's
+//! headers declare, and the intrinsic census of the
+//! `bitcode-reader` audit reports every unknown name with row counts. A listed family
+//! of a typed feature not implemented yet names it, so its calls are refused as that feature.
 
 mod atomic;
 mod convert;
 mod generic;
+mod group_copy;
 mod intersect;
 mod layout;
 mod llvm;
@@ -46,6 +47,9 @@ mod math;
 mod matrix;
 mod mesh;
 mod objects;
+mod opencl_math;
+mod packed_numbers;
+mod shuffle;
 mod sig;
 mod simd;
 mod stage;
@@ -61,12 +65,15 @@ mod intersect_tests;
 #[cfg(test)]
 mod tests;
 
-pub use atomic::{AccessKind, Atomic, AtomicOp, AtomicSpace, Coherent, MemoryOrder, ThreadScope};
-pub use convert::{Convert, Fp8, NumKind, Pack, PackDir, PackFormat, Rounding};
+pub use atomic::{AccessKind, Atomic, AtomicOp, Coherent, MemoryOrder, ThreadScope};
+pub use convert::{Convert, Fp8, Interleave, NumKind, Pack, PackDir, PackFormat, Rounding};
 pub use generic::PointerSpace;
-pub use intersect::{Instancing, Intersect, IntersectTags, ResultField, Role as IntersectRole};
+pub use group_copy::GroupCopy;
+pub use intersect::{
+    Instancing, Intersect, IntersectAbi, IntersectTags, ResultField, Role as IntersectRole,
+};
 pub use layout::Layout;
-pub use llvm::{dropped_family, AgxSpace};
+pub use llvm::dropped_family;
 pub use llvm::{AgxOp, Dropped, LlvmFloatOp, LlvmIntOp, LlvmIntrinsic};
 pub use math::{Math, MathFn, Precision};
 pub use matrix::{MatElem, SimdMatrix};
@@ -75,21 +82,24 @@ pub use objects::{
     AccelerationStructure, AsyncCopy, CommandStage, FunctionTable, IndirectCommand, RenderState,
     Tensor,
 };
+pub use opencl_math::{OpenClMath, OpenClMathFn};
+pub use packed_numbers::{NumberFormat, PackedNumbers, PackedNumbersOp};
+pub use shuffle::Shuffle;
 #[cfg(test)]
 pub use sig::ImmKind;
 pub use sig::{HandleKind, ImageDim, ImageShape, Immediates, Operand, Signature};
-pub use simd::{Group, GroupOp, GroupScope, IsUniform, SimdgroupSize};
+pub use simd::{Group, GroupOp, GroupScope, IsUniform, MaskVote, SimdgroupSize};
 pub use stage::Imageblock;
-pub use stage::{AbsentAccess, BoolReduce, Derivative, DerivativeOp, Fragment, FunctionConstant};
+pub use stage::{BoolReduce, Derivative, DerivativeOp, Fragment, FunctionConstant};
 pub use stage::{GlobalBuiltin, GlobalVar, WorkItem};
 pub use stage::{Interpolate, InterpolateAt};
-pub use sync::{BarrierName, MemFlags, Sync};
+pub use sync::{MemFlags, Sync};
 #[cfg(test)]
 pub use texture::Form;
 pub use texture::{Access, Component, LodMode, Query, SamplerOp, TexOp, TexRole, Texture};
 pub use ty::NumTy;
 pub use ty::{Elem, Sign};
-pub use vector_data::{HalfRounding, VectorData, VectorDataOp};
+pub use vector_data::{VectorData, VectorDataOp};
 
 use crate::error::Feature;
 use crate::error::IntrinsicError;
@@ -105,6 +115,9 @@ pub enum AirIntrinsic {
     Convert(Convert),
     /// `air.{pack,unpack}.<format>.<type>`: floats to or from a packed integer.
     Pack(Pack),
+    /// `air.{interleave,deinterleave}.<type>` (MSL 4.1): the bits of a pair and of a word twice as
+    /// wide.
+    Interleave(Interleave),
     /// `air.atomic.{global,local,private}.<op>.*`: an atomic on memory.
     Atomic(Atomic),
     /// `air.{load,store}.{device,system}_coherent.*`: a plain access with coherent semantics.
@@ -121,6 +134,9 @@ pub enum AirIntrinsic {
     Sync(Sync),
     /// A simdgroup or quad operation: `air.{simd,quad}_<op>[.<s|u>].<type>`.
     Group(Group),
+    /// `air.simd_vote_{all,any}.i64` and `air.quad_vote_{all,any}`: whether a vote mask names
+    /// every thread, or any, of its group.
+    MaskVote(MaskVote),
     /// `air.is_uniform.<type>`: whether a value is the same across the simdgroup.
     IsUniform(IsUniform),
     /// `air.get_simdgroup_size.<i16|i32>`: the simdgroup's execution width.
@@ -159,9 +175,23 @@ pub enum AirIntrinsic {
     /// OpenCL C's vector data loads and stores: `air.vload[a][_half].<space>.<type>` and
     /// `air.vstore[a][_half].<space>[.<rounding>].<type>`.
     VectorData(VectorData),
+    /// OpenCL C's `shuffle` and `shuffle2`: `air.shuffle[2].<result>.<vector>.<mask>`.
+    Shuffle(Shuffle),
+    /// OpenCL C's work-group copies and their events: `air.async_wg_copy.p<d>T.p<s>T`,
+    /// `air.async_wg_strided_copy.p<d>T.p<s>T`, `air.get_null_wg_event` and `air.wait_wg_events`.
+    GroupCopy(GroupCopy),
+    /// OpenCL C's maths functions that MSL has not: `air.<stem>.<T>`.
+    OpenClMath(OpenClMath),
+    /// MSL 4.1's packed numbers of 4 and of 8 bits: `air.{pack,unpack}.<kind>.<packed>.f.<type>` and
+    /// `air.extract.<kind>.<packed>.<packed>`.
+    PackedNumbers(PackedNumbers),
     /// `air.is_{device,thread,threadgroup}_pointer`: which address space a generic pointer points
     /// into (MSL 4.1).
     PointerSpace(PointerSpace),
+    /// `air.get_num_patch_control_points`: `i16 ()`, `patch_control_point<T>::size()` in a
+    /// post-tessellation function that states no count of control points (`[[patch(quad)]]`): the
+    /// draw's `numberOfPatchControlPoints`. Where the function states one, Metal's compiler folds it.
+    PatchControlPoints,
 }
 
 impl AirIntrinsic {
@@ -172,6 +202,9 @@ impl AirIntrinsic {
         let rest = name.strip_prefix("air.")?;
         if let Some(r) = rest.strip_prefix("convert.") {
             return Convert::parse(r).map(AirIntrinsic::Convert);
+        }
+        if let Some(p) = PackedNumbers::parse(rest) {
+            return Some(AirIntrinsic::PackedNumbers(p));
         }
         if let Some(r) = rest.strip_prefix("pack.") {
             return Pack::parse(PackDir::Pack, r).map(AirIntrinsic::Pack);
@@ -186,6 +219,9 @@ impl AirIntrinsic {
             return Atomic::parse(r).map(AirIntrinsic::Atomic);
         }
         use AirIntrinsic as A;
+        if rest == "get_num_patch_control_points" {
+            return Some(A::PatchControlPoints);
+        }
         if let Some(i) = Intersect::parse(rest) {
             return Some(A::Intersect(i));
         }
@@ -204,6 +240,7 @@ impl AirIntrinsic {
             .or_else(|| Derivative::parse(rest).map(A::Derivative))
             .or_else(|| BoolReduce::parse(rest).map(A::BoolReduce))
             .or_else(|| Group::parse(rest).map(A::Group))
+            .or_else(|| MaskVote::parse(rest).map(A::MaskVote))
             .or_else(|| IsUniform::parse(rest).map(A::IsUniform))
             .or_else(|| SimdgroupSize::parse(rest).map(A::SimdgroupSize))
             .or_else(|| GlobalBuiltin::parse(rest).map(A::GlobalBuiltin))
@@ -219,7 +256,11 @@ impl AirIntrinsic {
             .or_else(|| IndirectCommand::parse(rest).map(A::IndirectCommand))
             .or_else(|| Mesh::parse(rest).map(A::Mesh))
             .or_else(|| VectorData::parse(rest).map(A::VectorData))
+            .or_else(|| Shuffle::parse(rest).map(A::Shuffle))
+            .or_else(|| OpenClMath::parse(rest).map(A::OpenClMath))
+            .or_else(|| GroupCopy::parse(rest).map(A::GroupCopy))
             .or_else(|| PointerSpace::parse(rest).map(A::PointerSpace))
+            .or_else(|| Interleave::parse(rest).map(A::Interleave))
             .or_else(|| Math::parse(rest).map(A::Math))
     }
 
@@ -227,7 +268,9 @@ impl AirIntrinsic {
     /// 64-bit atomic min or max without its result, the AIR 2.9 form of an atomic or a barrier,
     /// the AIR 2.7 form of a simdgroup-matrix block load or store, the AIR 2.5 kernel or vertex
     /// buffer setter without its attribute stride, the AIR 2.9 form of a tensor's extent or
-    /// strided initialization).
+    /// strided initialization, the AIR 2.3 form of an asynchronous copy without its alignment, the
+    /// sample count of Metal 1.1 to 2.0 without its operand, an intersector's call in a library for
+    /// macOS 11 to 13).
     fn alternative(self) -> Option<AirIntrinsic> {
         match self {
             AirIntrinsic::Texture(t) => t.alternative().map(AirIntrinsic::Texture),
@@ -236,6 +279,9 @@ impl AirIntrinsic {
             AirIntrinsic::SimdMatrix(m) => m.alternative().map(AirIntrinsic::SimdMatrix),
             AirIntrinsic::IndirectCommand(c) => c.alternative().map(AirIntrinsic::IndirectCommand),
             AirIntrinsic::Tensor(t) => t.alternative().map(AirIntrinsic::Tensor),
+            AirIntrinsic::AsyncCopy(a) => a.alternative().map(AirIntrinsic::AsyncCopy),
+            AirIntrinsic::Fragment(f) => f.alternative().map(AirIntrinsic::Fragment),
+            AirIntrinsic::Intersect(i) => i.alternative().map(AirIntrinsic::Intersect),
             _ => None,
         }
     }
@@ -247,6 +293,7 @@ impl AirIntrinsic {
             AirIntrinsic::Math(m) => m.signature(),
             AirIntrinsic::Convert(c) => c.signature(),
             AirIntrinsic::Pack(p) => p.signature(),
+            AirIntrinsic::Interleave(i) => i.signature(),
             AirIntrinsic::Atomic(a) => a.signature(),
             AirIntrinsic::Coherent(c) => c.signature(),
             AirIntrinsic::Derivative(d) => d.signature(),
@@ -255,6 +302,7 @@ impl AirIntrinsic {
             AirIntrinsic::Sampler(s) => s.signature(),
             AirIntrinsic::Sync(s) => s.signature(),
             AirIntrinsic::Group(g) => g.signature(),
+            AirIntrinsic::MaskVote(v) => v.signature(),
             AirIntrinsic::IsUniform(u) => u.signature(),
             AirIntrinsic::SimdgroupSize(s) => s.signature(),
             AirIntrinsic::GlobalBuiltin(g) => g.signature(),
@@ -272,7 +320,14 @@ impl AirIntrinsic {
             AirIntrinsic::IndirectCommand(c) => c.signature(),
             AirIntrinsic::Mesh(m) => m.signature(),
             AirIntrinsic::VectorData(v) => v.signature(),
+            AirIntrinsic::Shuffle(s) => s.signature(),
+            AirIntrinsic::OpenClMath(math) => math.signature(),
+            AirIntrinsic::GroupCopy(copy) => copy.signature(),
+            AirIntrinsic::PackedNumbers(p) => p.signature(),
             AirIntrinsic::PointerSpace(p) => p.signature(),
+            AirIntrinsic::PatchControlPoints => {
+                Signature::new(Operand::Num(NumTy::scalar(Elem::I16)), &[])
+            }
         }
     }
 
@@ -301,17 +356,23 @@ impl AirIntrinsic {
 }
 
 /// The `air.*` families, and the `llvm.*` names, the decoder knows of but does not decode, each
-/// with the reason: their calls stay `Callee::UnknownIntrinsic`. This is the "listed" half of the
-/// census contract: every corpus name decodes or matches an entry here. Each entry is a name
-/// prefix.
-pub const UNDECODED: &[(&str, &str)] = &[
+/// a name prefix of the stable AIR ABI with the reason: their calls stay
+/// `Callee::UnknownIntrinsic`. This is the "listed" half of the census contract: every corpus name
+/// decodes or matches an entry here. An entry with a feature belongs to one not implemented yet: a
+/// call that survives canonicalization is refused as that feature ([`undecoded_feature`]) rather
+/// than as an unknown intrinsic.
+pub const UNDECODED: &[(&str, &str, Option<Feature>)] = &[
     (
         "air.function_constant_predicate",
         "no declaration observed in the corpus or the fixtures",
+        None,
     ),
+    // Binding an intersection function table, as its decoded sibling
+    // `air.set_buffer_intersection_function_table` is.
     (
         "air.set_intersection_function_table.",
         "no declaration observed in the corpus or the fixtures",
+        Some(Feature::IntersectionFunctionTable),
     ),
     // A conversion to an 8-bit float. On Apple M3 (AGXMetalG15X, macOS 26.7), Metal does not
     // compile one from a float (its compiler service is interrupted); one from an integer compiles
@@ -321,22 +382,47 @@ pub const UNDECODED: &[(&str, &str)] = &[
     // The prefixes cover the scalar destinations, the only ones observed; a vector destination
     // (`air.convert.f.v<N>f8<format>.`) matches none of them, so such a name would stay an unlisted
     // unknown intrinsic.
-    ("air.convert.f.f8e4m3.", FP8_NARROWING),
-    ("air.convert.f.f8e4m3fn.", FP8_NARROWING),
-    ("air.convert.f.f8e5m2.", FP8_NARROWING),
+    ("air.convert.f.f8e4m3.", FP8_NARROWING, None),
+    ("air.convert.f.f8e4m3fn.", FP8_NARROWING, None),
+    ("air.convert.f.f8e5m2.", FP8_NARROWING, None),
     // A multisample imageblock's operations: its sample count (`get_num_samples`), the colors its
     // pixel holds and each one's coverage mask (`get_num_colors`, `get_color_coverage_mask`), and
-    // a store to the samples a coverage mask names. Typed as [`UNDECODED_FEATURES`].
-    ("air.get_imageblock_samples", MULTISAMPLE_IMAGEBLOCK),
-    ("air.get_imageblock_num_colors", MULTISAMPLE_IMAGEBLOCK),
-    ("air.get_color_coverage_mask", MULTISAMPLE_IMAGEBLOCK),
+    // a store to the samples a coverage mask names.
+    (
+        "air.get_imageblock_samples",
+        MULTISAMPLE_IMAGEBLOCK,
+        Some(Feature::Imageblocks),
+    ),
+    (
+        "air.get_imageblock_num_colors",
+        MULTISAMPLE_IMAGEBLOCK,
+        Some(Feature::Imageblocks),
+    ),
+    (
+        "air.get_color_coverage_mask",
+        MULTISAMPLE_IMAGEBLOCK,
+        Some(Feature::Imageblocks),
+    ),
     (
         "air.store.implicit_imageblock.mask.",
         MULTISAMPLE_IMAGEBLOCK,
+        Some(Feature::Imageblocks),
     ),
+    // An element's address and a stride of a tensor made in the function. [`undecoded_feature`]
+    // types them, as it types every other operation of a tensor outside `matmul2d`'s.
+    (
+        "air.get_data_pointer_private_tensor.",
+        TENSOR_ELEMENTS,
+        None,
+    ),
+    ("air.get_stride_private_tensor.", TENSOR_ELEMENTS, None),
     // MSL's `__builtin_trap`: a call, then `unreachable`.
-    ("llvm.trap", TRAP),
+    ("llvm.trap", TRAP, None),
 ];
+
+/// The reason the reads of a tensor's elements and strides are [`UNDECODED`].
+const TENSOR_ELEMENTS: &str = "a tensor is built for MetalPerformancePrimitives' matmul2d alone, \
+                               whose lowering reads its elements itself";
 
 /// The reason `llvm.trap` is [`UNDECODED`].
 const TRAP: &str = "MSL and Metal's headers do not define a reached trap; a trap that survives \
@@ -345,8 +431,10 @@ const TRAP: &str = "MSL and Metal's headers do not define a reached trap; a trap
 /// The reason a multisample imageblock's operations are [`UNDECODED`].
 const MULTISAMPLE_IMAGEBLOCK: &str = "a multisample imageblock's sample count, colors, coverage \
                                       masks and masked stores: tile functions and fragment \
-                                      imageblocks run on single-sample passes only, and how many \
-                                      colors Metal keeps for a pixel is not probed";
+                                      imageblocks run on single-sample passes only, how many \
+                                      colors Metal keeps for a pixel is not probed, and Metal \
+                                      gives imageblocks from the Apple4 family, which the \
+                                      runtime does not answer";
 
 /// The reason the conversions to an 8-bit float are [`UNDECODED`].
 const FP8_NARROWING: &str = "Metal on M3 (AGXMetalG15X, macOS 26.7) does not compile a float \
@@ -354,43 +442,25 @@ const FP8_NARROWING: &str = "Metal on M3 (AGXMetalG15X, macOS 26.7) does not com
                              that are not fp8 encodings and ignore the format; MSL defines no \
                              air.convert narrowing rule; no device here can pin it";
 
-/// The [`UNDECODED`] entry `name` belongs to, if any.
-pub fn undecoded_family(name: &str) -> Option<&'static (&'static str, &'static str)> {
+/// Whether `name` belongs to an [`UNDECODED`] family.
+pub fn is_undecoded(name: &str) -> bool {
     UNDECODED
         .iter()
-        .find(|(prefix, _)| name.starts_with(prefix))
+        .any(|(prefix, ..)| name.starts_with(prefix))
 }
 
-/// The undecoded `air.*` families that belong to a typed feature not implemented yet, by the name
-/// prefix of the stable AIR ABI, with that feature. A call to one of them that survives
-/// canonicalization is refused as that feature (`NotImplemented`) rather than as an unknown
-/// intrinsic; so is a name of the ray tracing families that does not decode
-/// ([`undecoded_feature`]); every other undecoded name stays `Feature::UnknownIntrinsic`. Every
-/// prefix here is also an [`UNDECODED`] prefix, so no such name ever decodes.
-pub const UNDECODED_FEATURES: &[(&str, Feature)] = &[
-    // Binding an intersection function table, as its decoded sibling
-    // `air.set_buffer_intersection_function_table` is.
-    (
-        "air.set_intersection_function_table.",
-        Feature::IntersectionFunctionTable,
-    ),
-    // A multisample imageblock's operations: imageblocks, on a single-sample pass only.
-    ("air.get_imageblock_samples", Feature::Imageblocks),
-    ("air.get_imageblock_num_colors", Feature::Imageblocks),
-    ("air.get_color_coverage_mask", Feature::Imageblocks),
-    ("air.store.implicit_imageblock.mask.", Feature::Imageblocks),
-];
-
-/// The typed feature of the undecoded intrinsic `name` ([`UNDECODED_FEATURES`]), if it belongs
-/// to such a family, or `RayTracing` for an undecoded name of the ray tracing families (an
-/// intersector name the grammar rejects, or an `intersection_query` operation). `name` is a
-/// declaration's symbol bytes.
+/// The typed feature of the undecoded intrinsic `name`, if it belongs to an [`UNDECODED`] family that
+/// has one; `RayTracing` for an undecoded name of the ray tracing families (an
+/// intersector name the grammar rejects, or an `intersection_query` operation); `Tensors` for one
+/// of a tensor's operations outside `matmul2d`'s (`air.<op>_tensor[.<form>]*`: an element's
+/// address, a stride, a bound tensor's extent). `name` is a declaration's symbol bytes.
 pub fn undecoded_feature(name: &[u8]) -> Option<Feature> {
-    UNDECODED_FEATURES
+    UNDECODED
         .iter()
-        .find(|(prefix, _)| name.starts_with(prefix.as_bytes()))
-        .map(|(_, feature)| feature.clone())
+        .filter(|(prefix, ..)| name.starts_with(prefix.as_bytes()))
+        .find_map(|(_, _, feature)| feature.clone())
         .or_else(|| undecoded_ray_tracing(name).then_some(Feature::RayTracing))
+        .or_else(|| undecoded_tensor(name).then_some(Feature::Tensors))
 }
 
 /// Whether `name` is a ray tracing intrinsic that does not decode, by the first component of its
@@ -399,14 +469,28 @@ pub fn undecoded_feature(name: &[u8]) -> Option<Feature> {
 /// `air.<op>_intersection_query[.<tag>]*` (`next`, `reset`, `commit_triangle_intersection`, the
 /// candidate and committed getters), which is not decoded yet.
 fn undecoded_ray_tracing(name: &[u8]) -> bool {
-    let Some(rest) = name.strip_prefix(b"air.") else {
+    let Some((head, rest)) = air_head(name) else {
         return false;
     };
-    let head = rest.split(|&b| b == b'.').next().unwrap_or_default();
     if head == b"intersect" {
         return std::str::from_utf8(rest).map_or(true, |r| Intersect::parse(r).is_none());
     }
     head.ends_with(b"_intersection_query")
+}
+
+/// Whether `name` is an operation of a tensor that does not decode, by the first component of its
+/// stable AIR name.
+fn undecoded_tensor(name: &[u8]) -> bool {
+    air_head(name).is_some_and(|(head, rest)| {
+        head.ends_with(b"_tensor")
+            && std::str::from_utf8(rest).map_or(true, |r| Tensor::parse(r).is_none())
+    })
+}
+
+/// The first component of an `air.*` name, and all of it past `air.`.
+fn air_head(name: &[u8]) -> Option<(&[u8], &[u8])> {
+    let rest = name.strip_prefix(b"air.")?;
+    Some((rest.split(|&b| b == b'.').next().unwrap_or_default(), rest))
 }
 
 /// What a declaration named `air.*` / `llvm.*` decodes to. The `Air` / `Llvm` variants hold the
@@ -431,7 +515,8 @@ pub enum DeclClass {
 const ROUTINE_PREFIX: &[u8] = b"___metal_";
 
 /// The Metal runtime routine a declaration named `name` is, when the math family models it:
-/// `___metal_frexp_*` or `___metal_ilogb_*`.
+/// `___metal_frexp_*`, `___metal_ilogb_*`, `___metal_extract_bits_*`, `___metal_insert_bits_*` or
+/// `___metal_reverse_bits_*`.
 fn routine(name: &[u8]) -> Option<Math> {
     let rest = name.strip_prefix(ROUTINE_PREFIX)?;
     Math::parse_routine(std::str::from_utf8(rest).ok()?)
@@ -446,7 +531,7 @@ pub(crate) fn is_routine_family(name: &[u8]) -> bool {
 
 /// Whether a declaration named `name` is an intrinsic: its name has the `air.` or the `llvm.`
 /// prefix of the stable ABI, or it is a Metal runtime routine the math family models (`frexp`,
-/// `ilogb`). Any other declaration is an ordinary function.
+/// `ilogb`, the bit-field functions). Any other declaration is an ordinary function.
 pub fn is_intrinsic_name(name: &[u8]) -> bool {
     name.starts_with(b"air.") || name.starts_with(b"llvm.") || routine(name).is_some()
 }

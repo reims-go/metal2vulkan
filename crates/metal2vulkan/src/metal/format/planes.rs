@@ -41,21 +41,27 @@ pub enum YCbCrMatrix {
 /// The formats of the images a texture of `pf` is held in, its luma plane's and then its chroma
 /// plane's, each code a texel, a Cb and then a Cr code a chroma texel, one chroma texel for each 2
 /// x 2 luma texels of a 4:2:0 format and for each luma texel of a 4:4:4 one
-/// (`ChromaSubsampling::halved`): `R16Unorm` and `RG16Unorm` for `YCBCR10_420_2P`, whose codes are
-/// the high 10 bits of 16-bit words, and `R8Unorm` and `RG8Unorm`, a byte a code, for
-/// `YCBCR8_420_2P`, `RGB8_420_2P`, `RGB8_444_2P` and `YCBCR8_444_2P`. `None` for every other
-/// format.
+/// (`ChromaSubsampling::halved`). `YCBCR10_420_2P` and `RGB10_420_2P` use `R16Unorm` and
+/// `RG16Unorm`, each code in the high 10 bits of a 16-bit word. `R8Unorm` and `RG8Unorm` hold
+/// a byte per code for
+/// `YCBCR8_420_2P`, `RGB8_420_2P`, `RGB8_444_2P` and `YCBCR8_444_2P`. An `_sRGB` twin
+/// (`YCBCR8_420_2P_sRGB`, `YCBCR8_444_2P_sRGB`, `YCBCR10_420_2P_sRGB`) is held as its base format
+/// is, its texels read through the sRGB curve by a function lowered under
+/// `LoweringInputs::two_plane_srgb`. `None` for every other format.
 pub fn plane_formats(pf: PixelFormat) -> Option<[PixelFormat; 2]> {
     let f = ycbcr_format(pf)?;
     match (f.bits, f.packed, f.subsampling, f.reads) {
-        (10, false, ChromaSubsampling::Chroma420, YCbCrReads::Converted) => {
-            Some([PixelFormat::R16Unorm, PixelFormat::RG16Unorm])
-        }
+        (
+            10,
+            false,
+            ChromaSubsampling::Chroma420,
+            YCbCrReads::Codes | YCbCrReads::Converted | YCbCrReads::Srgb,
+        ) => Some([PixelFormat::R16Unorm, PixelFormat::RG16Unorm]),
         (
             8,
             false,
             ChromaSubsampling::Chroma420 | ChromaSubsampling::Chroma444,
-            YCbCrReads::Codes | YCbCrReads::Converted,
+            YCbCrReads::Codes | YCbCrReads::Converted | YCbCrReads::Srgb,
         ) => Some([PixelFormat::R8Unorm, PixelFormat::RG8Unorm]),
         _ => None,
     }

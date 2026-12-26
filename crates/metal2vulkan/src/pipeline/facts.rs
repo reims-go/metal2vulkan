@@ -1,42 +1,20 @@
-//! `RuntimeFact` and `Mechanism`.
-//!
-//! `RuntimeFact` is the single dependency vocabulary: `select` emits facts, the planner supplies
-//! their values, and `device::mechanism(fact, profile)` is a total function with one [`Mechanism`]
-//! per (fact, profile).
+//! [`RuntimeFact`]: what a consumer does for a pipeline at its creation or its draws and
+//! dispatches that the pipeline's interface does not say. What the interface names (a push field, a
+//! specialization constant, a descriptor, a built-in, a pulled attribute) is no fact beside it.
 
+use crate::metal::PrimitiveType;
 use crate::pipeline::sym::SlotRef;
 
-/// Translation-relevant state that Metal binds at pipeline or encode time.
+/// A need of a pipeline that none of its push fields, specialization constants, descriptors and
+/// built-ins states.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum RuntimeFact {
-    /// Metal threads per threadgroup.
-    ThreadsPerThreadgroup,
-    /// Length of threadgroup-memory argument `index`.
-    ThreadgroupMemoryLength { index: u32 },
     /// Every dispatch region's local size must be a multiple of this.
     LocalSizeConstraint { multiple: u32 },
-    /// Local sizes are checked against the device's per-axis, total, and subgroup limits.
-    LocalSizeLimits,
-    /// Grid size and region base of a dispatch.
-    DispatchGrid,
-    /// GPU-written indirect group counts.
-    IndirectGroupCount,
-    /// Rasterization sample count.
-    SampleCount,
     /// View shape of the texture bound to the slot (cube-as-2D-array).
     ImageViewShape { slot: SlotRef },
-    /// How a vertex attribute is fetched (fixed-function or pulled, and the pulled format).
-    VertexFetch { attr: u32 },
-    /// Stride of a vertex buffer layout.
-    VertexBufferStride { layout: u32 },
-    /// Base vertex and base instance.
-    BaseVertexInstance,
-    /// The slot needs a device address (`BufferForm::Psb`).
-    DeviceAddresses { slot: SlotRef },
-    /// Framebuffer fetch of this color index.
-    FramebufferFetch { color: u32 },
     /// The kernel's simdgroups are emulated through workgroup memory: beside its threadgroup arena
     /// it takes `bytes_per_simdgroup` for each of the `⌈N / 32⌉` simdgroups of a threadgroup of `N`
     /// threads, which every dispatch region must fit in `maxComputeSharedMemorySize`. `arena` is
@@ -47,88 +25,39 @@ pub enum RuntimeFact {
         bytes_per_simdgroup: u32,
         arena: Option<u32>,
     },
-    /// The render encoder's vertex amplification count, which a stage reads as
-    /// `[[amplification_count]]` (`SpecKey::AmplificationCount`).
-    AmplificationCount,
-    /// The kernel was compiled under `VariantKey::emulated_simdgroups`: its simdgroups run in the
-    /// emulated tier whatever tier the profile's subgroups give them, so every threadgroup size
-    /// runs, partial simdgroups included. Its plans state the variant.
-    EmulatedSimdgroups,
     /// The compute encoder's imageblock size (`setImageblockWidth:height:`,
     /// `SpecKey::ImageblockWidth` and `SpecKey::ImageblockHeight`): the kernel's explicit
     /// imageblock takes `cell_bytes` of the threadgroup's Workgroup memory per pixel, after its
     /// threadgroup arena.
     ImageblockSize { cell_bytes: u32 },
-    /// The vertex function writes `[[render_target_array_index]]`, which selects a slice only
-    /// in a render pass whose `renderTargetArrayLength` is at least 2: it reads the length from
-    /// `PushField::RenderTargetArrayLength`, which the binder writes per draw, and stores `Layer`
-    /// as 0 for an index at or past it, where Metal renders the pass's first layer, so in a pass of
-    /// at most one layer every index renders slice 0. `layer_dropped` states that it was compiled
-    /// to draw one amplification at a time in a pass of one layer
-    /// (`LoweringInputs::amplification_draws`, not layered), which writes no `Layer`.
-    RenderTargetArrayLength { layer_dropped: bool },
-    /// The kernel reads the compute encoder's stage-in region (`setStageInRegion:`): a
-    /// `[[stage_in]]` attribute stepping by thread position clamps its element to the region and
-    /// adds the region's origin, and `[[grid_origin]]`/`[[grid_size]]` read the region
-    /// (`PushField::StageInRegion`).
-    StageInRegion,
-    /// The kernel fetches `[[stage_in]]` attributes from the buffer at Metal buffer index
-    /// `layout` at the stride the encoder binds it with (`setBuffer:offset:attributeStride:
-    /// atIndex:` and its forms), its stage-input layout being `MTLBufferLayoutStrideDynamic`: the
-    /// binder writes the bound stride into `PushField::StageInStride`, or 0 for a buffer bound
-    /// without one, as Metal reads it (`MTLAttributeStrideStatic` is its low 32 bits). A layout of a fixed stride reads its own, compiled in,
-    /// whatever the bind's, and records nothing.
-    StageInStride { layout: u32 },
     /// The kernel is a tile function (`Device::compile_tile_pipeline`): a dispatch covers the
-    /// render pass's render area (`renderTargetWidth` and `renderTargetHeight`,
-    /// `SpecKey::RenderAreaWidth` and `SpecKey::RenderAreaHeight`) in tiles of the pass's tile
-    /// size, one threadgroup per tile, and stages the color attachments it reaches through the
-    /// threadgroup's imageblock. A layered pass is not modeled.
+    /// render pass's render area (`renderTargetWidth` and `renderTargetHeight`) in tiles of the
+    /// pass's tile size, one threadgroup per tile. A layered pass is not modeled.
     TileFunction,
-    /// The tile function stages color attachment `color` as a storage image of pixel format
-    /// `format` (`LoweringInputs::tile_attachments`): its texel conversions and declared image
-    /// format are that format's. The binder views the attachment in that format's staging format
-    /// (`WriteSource::TileAttachment`), and a tile pipeline whose descriptor gives the attachment
-    /// another format is `InvalidDescriptor(ColorAttachment)`.
-    TileAttachmentFormat {
-        color: u32,
-        format: crate::metal::PixelFormat,
-    },
     /// The function's texels at the storage texture bound to the slot take the numeric type
     /// (signed or unsigned) of its pixel format, which nothing in the function states: an integer
     /// imageblock slice element spells no signedness, and no other operation on the slot names
     /// one. The type is the slot's `StorageImageChoice` input (`StorageImageChoice::numeric` where
-    /// the choice declares no format), so the binder keys the slot's choice even where a formatless
-    /// declaration would serve its format.
+    /// the choice declares no format), so the consumer keys the slot's choice even where a
+    /// formatless declaration would serve its format.
     StorageTextureNumericType { slot: SlotRef },
     /// The function reads the instance count of the instance acceleration structure bound at the
     /// buffer slot (`get_instance_count()`, `PushField::InstanceCount`): no Vulkan instruction
     /// reads a structure's instance count, and the consumer that built the Metal structure knows
-    /// it, so the binder writes the count of the structure bound at the slot, and 0 for an unbound
-    /// slot (the structure of no instances the binder stands in for one). A slot read only this way needs no acceleration-structure descriptor, so no ray
-    /// tracing feature.
+    /// it, so the consumer writes the count of the structure bound at the slot, and 0 for an
+    /// unbound slot (the structure of no instances the consumer stands in for one). A slot read
+    /// only this way needs no acceleration-structure descriptor, so no ray tracing feature.
     AccelerationStructureInstanceCount { slot: SlotRef },
     /// The kernel's predicated walk votes in a workgroup word of its own
     /// (`lower::simd::divergent::VOTE_BYTES`, 4 bytes beside its threadgroup arena): it runs a
     /// workgroup barrier that part of the workgroup skips in the source in every invocation, and
-    /// a loop holding one iterates while any invocation is still in it. The planner counts the word
-    /// with the arena's static part and `[[threadgroup(n)]]` lengths against
+    /// a loop holding one iterates while any invocation is still in it. The consumer counts the
+    /// word with the arena's static part and `[[threadgroup(n)]]` lengths against
     /// `maxComputeSharedMemorySize`, and the reflected static threadgroup length includes it. A
     /// kernel in the emulated tier votes in its scratch instead
-    /// (`RuntimeFact::SimdgroupEmulation`).
+    /// (`RuntimeFact::SimdgroupEmulation`), and one whose static arena leaves no room for the word
+    /// in the arena's first, which it saves and restores: neither states this fact.
     PredicationVote,
-    /// The vertex function writes `[[viewport_array_index]]`, which selects a viewport only below
-    /// the render encoder's viewport count (`setViewports:count:`): Metal draws a primitive whose
-    /// index is at or past the count through viewport 0, so the function stores `ViewportIndex`
-    /// as 0 there, reading the count from `PushField::ViewportCount`, which the consumer writes per
-    /// draw.
-    ViewportCount,
-    /// The tile function aliases an explicit imageblock onto its implicit one
-    /// (`air.alias_implicit_imageblock`), of `data_size` bytes (`air.imageblock_data_size`): a
-    /// tile pipeline state's `imageblockSampleLength`, which Metal answers with that size
-    /// whatever the attachments pack to (measured on an M3 Max and an M4). Nothing on the device
-    /// depends on it.
-    AliasedImageblock { data_size: u32 },
     /// The stage recurses through visible functions on a call stack sized for its pipeline's
     /// `maxCallStackDepth` for it, `depth` (`LoweringInputs::max_call_stack_depth`, at least 1):
     /// a compute or tile pipeline's, or a render pipeline's vertex or fragment depth. A
@@ -143,83 +72,6 @@ pub enum RuntimeFact {
     /// otherwise); a `Function` kernel is compiled under its pipeline's. Nothing on the device
     /// reads it.
     OpenClMode,
-    /// The kernel was compiled under `VariantKey::flat_grid` (`LoweringInputs::flat_grid`): it
-    /// runs any grid in threadgroups of its own size, reading the grid from the 32-byte region
-    /// record at its `PushField::ReplayRegionAddress`, which a preprocess writes beside the
-    /// dispatch's group counts. Its plans state the variant.
-    FlatGrid,
-    /// The kernel was compiled under `VariantKey::call_threadgroups`
-    /// (`LoweringInputs::call_threadgroups`), with `FlatGrid`: it runs a one-row grid in the
-    /// call's threadgroups of one row, its invocations counting their threads in its simdgroups'
-    /// lane order. Its plans state the variant.
-    CallThreadgroups,
-    /// The tile function reads its threadgroup argument `index` (`[[threadgroup(index)]]`):
-    /// memory of its tile that the render pass keeps across its tile dispatches, at the offset
-    /// and in the tile memory the encoder sets (`setThreadgroupMemoryLength:offset:atIndex:` and
-    /// the pass's `threadgroupMemoryLength`). The consumer
-    /// specializes `SpecKey::TgOffset(index)`, `SpecKey::TileThreadgroupLength` and
-    /// `SpecKey::TileGridWidth`, binds the pass's `SyntheticBinding::TileMemory`, and refuses an
-    /// index the encoder did not set. A fragment
-    /// function's threadgroup arguments are the same memory: its draws read and write it in the
-    /// buffer, at its tile, which `SpecKey::ImageblockWidth` and `SpecKey::ImageblockHeight` (the
-    /// pass's tile size) place.
-    TileThreadgroupMemory { index: u32 },
-    /// The tile function declares an explicit imageblock that stands alone (no implicit one
-    /// beside it, and not aliased onto one), of `data_size` bytes (`air.imageblock_data_size`)
-    /// whose layout aligns to `alignment` (`air.arg_type_align_size`). Its cells are the render
-    /// pass's imageblock storage (`SyntheticBinding::Imageblock`), which the consumer keeps for
-    /// the pass: a dispatch whose plan writes `WriteSource::Imageblock` binds it, and the pass's
-    /// dispatches share it by its bytes. With the color attachments it gives the tile pipeline state's
-    /// `imageblockSampleLength` as a fragment function's explicit imageblock does (measured on an
-    /// M4).
-    TileImageblock { data_size: u32, alignment: u32 },
-    /// The vertex function was compiled under `VariantKey::amplification_draws`
-    /// (`LoweringInputs::amplification_draws` of these fields): its pipeline draws each vertex
-    /// amplification as a draw of its own, amplification-major as Metal renders them (a Metal probe
-    /// on the M3 Max and an M4), and reads the amplification and its view mapping's offsets from
-    /// `PushField::AmplificationId`, `AmplificationLayerOffset` and `AmplificationViewportOffset`,
-    /// which the binder writes before each of those draws. With `layered` it writes `Layer` (the
-    /// pass has at least two layers), and with `viewports` it writes `ViewportIndex` where it
-    /// writes no viewport index of its own (a mapping offsets the viewport). Its plans state the
-    /// variant the shape's amplification asks for.
-    AmplificationDraws { layered: bool, viewports: bool },
-    /// The kernel was compiled under `VariantKey::folded_groups`
-    /// (`LoweringInputs::folded_groups`): it runs a threadgroup dispatch of its own threadgroup
-    /// size whose group counts it reads from the 32-byte region record at its
-    /// `PushField::ReplayRegionAddress`, which a preprocess writes beside the dispatch's group
-    /// counts, folded within the device's limits. Its plans state the variant. An object function,
-    /// always folded, reads its draw's group counts at its `PushField::GroupCountsAddress` instead,
-    /// and the rest of its region from its own `PushField::DispatchRegion`.
-    FoldedGroups,
-    /// The fragment function was compiled under `VariantKey::zeroed_colors`
-    /// (`LoweringInputs::zeroed_colors`): it writes zero to color attachment `color`, of pixel
-    /// format `format`, which its Metal pipeline lacks and the pass has, as plain Metal stores
-    /// zero bytes there at every sample a draw covers.
-    ZeroedColor {
-        color: u32,
-        format: crate::metal::PixelFormat,
-    },
-    /// The fragment function was compiled under `LoweringInputs::dropped_colors` holding
-    /// `color`: it keeps no output at that color attachment, which the render pass lacks and
-    /// whose writes plain Metal drops. A draw whose pass has the attachment takes the variant
-    /// without it.
-    DroppedColor { color: u32 },
-    /// The fragment function was compiled under `VariantKey::depth_clamp_range`
-    /// (`LoweringInputs::depth_clamp_range`) and writes its depth: it clamps that depth to the
-    /// draw's depth clamp range itself, read from `PushField::DepthClampRange`, which the consumer
-    /// writes, a negative NaN storing 0 as Metal's does.
-    DepthClampRange,
-    /// The fragment function was compiled under `VariantKey::rotated_weights`
-    /// (`LoweringInputs::rotated_weights`) and reads `[[barycentric_coord]]`: it takes Metal's
-    /// weights back from a triangle drawn with Metal's last vertex first.
-    RotatedWeights,
-    /// The function reads visible-function tables by their resource ids: the snapshot cannot hold
-    /// a listed table whose words pass `maxStorageBufferRange`, so the plan of a shape whose tables
-    /// may pass it
-    /// (`FunctionTablesShape::bytes_class`) asks for the variant that reads every table's words
-    /// through its device address (`VariantKey::addressed_function_tables`). `addressed` states
-    /// that this compile is that variant.
-    FunctionTableRange { addressed: bool },
     /// The tile function reads a builtin whose answer depends on its pipeline's
     /// `threadgroupSizeMatchesTileSize` (its threads per threadgroup, simdgroups or quadgroups
     /// per threadgroup or their `dispatch_` forms, its position in the grid, the threads per
@@ -231,57 +83,34 @@ pub enum RuntimeFact {
     /// other value is `InvalidDescriptor(TileThreadgroupSize)`.
     TileThreadgroup { tile_sized: bool },
     /// An object function's `[[threadgroup(n)]]` arguments, whose lengths the render encoder sets
-    /// (`setObjectThreadgroupMemoryLength:atIndex:`), each a `ThreadgroupMemoryLength`: the
+    /// (`setObjectThreadgroupMemoryLength:atIndex:`), each a `SpecKey::TgLength`: the
     /// static part of its threadgroup arena (`memory::arena::TgShape::static_bytes`) and its
-    /// payload's bytes (`lower::mesh::payload_extent`), beside which the binder places the
-    /// lengths, each rounded up to 16, and checks the total against the object stage's workgroup
-    /// memory limit (`lower::mesh::stage_workgroup_limit`).
+    /// payload's bytes (`lower::mesh::payload_extent`), beside which the consumer places the
+    /// lengths, each rounded up to 16, and is to check the total, with the 12 bytes the entry keeps
+    /// its mesh grid in, against `maxTaskSharedMemorySize`, and with the payload's too, whole words
+    /// and 32 at least, against `maxTaskPayloadAndSharedMemorySize`
+    /// (`lower::mesh::stage_workgroup_limit`).
     ObjectThreadgroupArena {
         static_bytes: u32,
         payload: Option<u32>,
     },
-    /// The render pipeline was compiled under `VariantKey::quad_primitive_ids`, and its fragment
-    /// function reads `[[primitive_id]]` from Vulkan's `PrimitiveId` shifted right by one
-    /// (`LoweringInputs::quad_primitive_ids`): for a draw of Metal's private quads or quad strip,
-    /// listed as two triangles a quad.
-    QuadPrimitiveIds,
-    /// The render pipeline was compiled under `VariantKey::private_list`, and its vertex function
-    /// runs the consumer's list of one of Metal's private primitive types in the pulled list form
-    /// (`LoweringInputs::private_list`): its index and Metal's base vertex read at
-    /// `PushHole::CaptureIndexAddress`, each list position run once.
-    PrivateList,
-    /// The object function runs a partial threadgroup of a `drawMeshThreads` as Metal does
-    /// (`lower::dispatch`'s partial object threadgroups): where its `DispatchRegion` (or a folded
-    /// variant's region record) carries `lower::dispatch::NONUNIFORM`, it answers its
-    /// threadgroup's threads, `min(L, threads_per_grid − position · L)` per axis, and its
-    /// invocations past them run none of the body: they return before it, or, in a body that
-    /// holds a workgroup barrier, walk it predicated, never live, to each barrier. Recorded for
-    /// every object function but one whose barriers are uniform and whose predicated walk's vote
-    /// word does not fit its workgroup memory; the binder refuses a draw that leaves a partial
-    /// object threadgroup of that one (`NotImplemented(MeshShading)`).
-    PartialObjectThreadgroups,
     /// The render pipeline was compiled under `VariantKey::region_viewports`, and its vertex
     /// function stores `ViewportIndex` as `DrawIndex` (`LoweringInputs::region_viewports`): each
     /// draw of a multi-draw renders through the viewport and scissor at its index, the runtime's
     /// draw of a rasterization-rate-mapped pass's regions several at a time.
     RegionViewports,
-    /// The kernel was compiled under `VariantKey::partial_threadgroups`
-    /// (`LoweringInputs::partial_threadgroups`): where its `DispatchRegion` carries
-    /// `lower::dispatch::NONUNIFORM`, its last threadgroup along an axis runs only Metal's
-    /// partial threadgroup's threads, so a `dispatchThreads` grid that is not a whole number of
-    /// threadgroups runs at the call's threadgroup size alone. Its plans state the variant, and
-    /// plan such a dispatch so.
-    PartialThreadgroups,
     /// Under the identity domains, the buffer slot's address, its buffer's `gpuAddress` plus the
     /// bind offset, is a multiple of `align` (2, 4, 8 or 16): its argument's alignment
-    /// (`air.arg_type_align_size`, at most 16). Metal's API validation refuses a bind offset that
-    /// is not a multiple of it ("must be a multiple of 4 but was set to 2" for a `uint *` argument,
-    /// `probes/vector_access_placement.m` in the conformance crate), and the runtime refuses a
-    /// dispatch at such an address. Where `align` is at least 4 the function reaches the slot from
-    /// that address as it is: no access rounds it to a word, and an 8- or 16-byte access at an
-    /// offset proven a multiple of its size is one `uvec2` or `uvec4`.
+    /// (`air.arg_type_align_size`, at most 16), or the wider one its accesses state
+    /// (`LoweringInputs::stated_alignments`). Metal's API validation refuses a bind offset that is
+    /// not a multiple of the argument's ("must be a multiple of 4 but was set to 2" for a `uint *`
+    /// argument, `probes/vector_access_placement.m` in the conformance crate). The runtime runs a
+    /// dispatch at an address off `align` but at a multiple of 4 through the function lowered for
+    /// it (`LoweringInputs::word_bound_buffers`) and refuses any other. Where `align` is at least 4
+    /// the function reaches the slot from that address as it is: no access rounds it to a word, and
+    /// an 8- or 16-byte access at an offset proven a multiple of its size is one `uvec2` or `uvec4`.
     AddressAlignment { slot: SlotRef, align: u32 },
-    /// The kernel's partial-threadgroups variant (`RuntimeFact::PartialThreadgroups`) runs its
+    /// The kernel's partial-threadgroups variant (`VariantKey::partial_threadgroups`) runs its
     /// grid in tiles: a kernel that does not observe its threadgroup partition, on a profile that
     /// tiles such a kernel's grid (`Device::from_queries`') under the identity domains. Where its
     /// region's `MultiRegion` is 1, its workgroup of `pipeline::GRID_TILE_THREADS` threads is one
@@ -289,16 +118,20 @@ pub enum RuntimeFact {
     /// (`pipeline::grid_tile`); where it is 0, the kernel runs at its pipeline's size. Under
     /// either, where the region is flagged `lower::dispatch::NONUNIFORM`, which a runtime sets for
     /// a grid its workgroups do not divide, an invocation past the region's grid returns before the
-    /// body; an unflagged region runs no test of the grid's edge. Its plans run a `dispatchThreads`
-    /// grid in such tiles, flagged where the tile does not divide it.
+    /// body; an unflagged region runs no test of the grid's edge. A consumer runs a
+    /// `dispatchThreads` grid in such tiles, flagged where the tile does not divide it.
     GridTiles,
     /// The kernel's private memory past the floor every device holds
     /// (`device::function_storage::FLOOR`) lives in memory the runtime owns: a slot of
     /// `slot_bytes` (a multiple of 16) for each invocation of a dispatch, at the address it pushes
     /// (`PushField::PrivateArenaAddress`, which says which slot an invocation takes). A dispatch
     /// whose invocations' slots pass what the runtime keeps runs as several dispatches, each of
-    /// them in its own slots' memory or ordered after the last one that used it. The kernel's own
-    /// bytes decide it, never a device fact.
+    /// them in its own slots' memory or ordered after the last one that used it. A dispatch whose
+    /// counts the GPU holds alone is one of `D` by 1 by 1 workgroups, `D` as many as the runtime
+    /// keeps slots for and at most 65,535, that pushes the counts' address
+    /// (`PushField::GroupCountsAddress`): the kernel's workgroup `w` runs threadgroups `w`,
+    /// `w + D`, `w + 2D` and on of those counts, up to 2^32 - 2^16 of them, each as Metal starts
+    /// it. The kernel's own bytes decide it, never a device fact.
     PrivateArena { slot_bytes: u32 },
     /// The fragment function writes `[[stencil]]` on a profile without
     /// `VK_EXT_shader_stencil_export` (`FragmentCaps::stencil_export`): it stores no stencil
@@ -324,14 +157,42 @@ pub enum RuntimeFact {
     /// `max(minStorageBufferOffsetAlignment, 16)` through its last (`docs/API.md` section 5). A
     /// read outside the range then reads zero and a write there changes nothing.
     RobustStorageBuffers,
-    /// The vertex function was compiled under `VariantKey::depth_range_fold`
-    /// (`LoweringInputs::depth_range_fold`) and stores its position: it folds the draw's viewport
-    /// depth range, read from `PushField::DepthRangeFold`, into the position's z, and stores clip
-    /// space's z bounds (`0 <= z <= w`, of the z it was given) as its last two clip distances. The
-    /// consumer draws it with the viewport's depths `[0, 1]` and depth clamping enabled, so a
-    /// range past `[0, 1]` maps clip space as Metal maps it: `[[position]].z` reads
-    /// `znear + z * (zfar - znear)`, and the depth stored and tested is that clamped to `[0, 1]`.
-    DepthRangeFold,
+    /// The function copies a render command onto another (`render_command::copy_command`): it
+    /// copies the command's record, which holds no pipeline state. A consumer that keeps the
+    /// states of the commands of buffers made without `inheritPipelineState` beside their records
+    /// keeps the destination command's, where Metal copies the source's.
+    CommandCopies,
+    /// The kernel encodes a dispatch (`compute_command::concurrent_dispatch_threadgroups`, or
+    /// `concurrent_dispatch_threads` where `threads`) at a threadgroup size of `size`, one fact for
+    /// each size it names as a constant, or of one it finds as it runs (`None`). A command's record
+    /// holds its size, and the pipeline that runs it is made for one: the consumer joins these to
+    /// what the CPU encoded of the commands the kernel may write, and runs each command under the
+    /// pipeline of the size its record holds.
+    EncodedDispatch {
+        size: Option<[u32; 3]>,
+        threads: bool,
+    },
+    /// The kernel sets a dispatch's threadgroup memory length
+    /// (`compute_command::set_threadgroup_memory_length`): `length` at `index`, `None` for either
+    /// it finds as it runs. No record holds one: the consumer makes the pipelines of the commands
+    /// the kernel may write with at least that much.
+    EncodedThreadgroupMemory {
+        index: Option<u32>,
+        length: Option<u32>,
+    },
+    /// The function encodes a draw of `primitive_type` into an indirect command buffer
+    /// (`render_command::draw_primitives`, or where `indexed` `draw_indexed_primitives`): one it
+    /// names as a constant, or none where it finds the type as it runs. A command's record holds a
+    /// word for each type (`IndirectDrawLayout::draws`), and a pipeline draws one topology: the
+    /// consumer joins these to the types the CPU gave the commands the function may write, and
+    /// where there are several draws each command once under each, its count that type's word.
+    EncodedDraw {
+        primitive_type: Option<PrimitiveType>,
+        indexed: bool,
+    },
+    /// The kernel sets a dispatch's barrier (`compute_command::set_barrier`). No record holds one:
+    /// the consumer runs each command the kernel may write after the one before it.
+    EncodedBarrier,
 }
 
 impl RuntimeFact {
@@ -339,98 +200,31 @@ impl RuntimeFact {
     /// runtime does not supply the fact, without its fields.
     pub fn name(self) -> &'static str {
         match self {
-            RuntimeFact::ThreadsPerThreadgroup => "ThreadsPerThreadgroup",
-            RuntimeFact::ThreadgroupMemoryLength { .. } => "ThreadgroupMemoryLength",
             RuntimeFact::LocalSizeConstraint { .. } => "LocalSizeConstraint",
-            RuntimeFact::LocalSizeLimits => "LocalSizeLimits",
-            RuntimeFact::DispatchGrid => "DispatchGrid",
-            RuntimeFact::IndirectGroupCount => "IndirectGroupCount",
-            RuntimeFact::SampleCount => "SampleCount",
             RuntimeFact::ImageViewShape { .. } => "ImageViewShape",
-            RuntimeFact::VertexFetch { .. } => "VertexFetch",
-            RuntimeFact::VertexBufferStride { .. } => "VertexBufferStride",
-            RuntimeFact::BaseVertexInstance => "BaseVertexInstance",
-            RuntimeFact::DeviceAddresses { .. } => "DeviceAddresses",
-            RuntimeFact::FramebufferFetch { .. } => "FramebufferFetch",
             RuntimeFact::SimdgroupEmulation { .. } => "SimdgroupEmulation",
-            RuntimeFact::AmplificationCount => "AmplificationCount",
-            RuntimeFact::EmulatedSimdgroups => "EmulatedSimdgroups",
             RuntimeFact::ImageblockSize { .. } => "ImageblockSize",
-            RuntimeFact::RenderTargetArrayLength { .. } => "RenderTargetArrayLength",
-            RuntimeFact::StageInRegion => "StageInRegion",
-            RuntimeFact::StageInStride { .. } => "StageInStride",
             RuntimeFact::TileFunction => "TileFunction",
-            RuntimeFact::TileAttachmentFormat { .. } => "TileAttachmentFormat",
             RuntimeFact::StorageTextureNumericType { .. } => "StorageTextureNumericType",
             RuntimeFact::AccelerationStructureInstanceCount { .. } => {
                 "AccelerationStructureInstanceCount"
             }
             RuntimeFact::PredicationVote => "PredicationVote",
-            RuntimeFact::ViewportCount => "ViewportCount",
-            RuntimeFact::AliasedImageblock { .. } => "AliasedImageblock",
             RuntimeFact::CallStackDepth { .. } => "CallStackDepth",
             RuntimeFact::OpenClMode => "OpenClMode",
-            RuntimeFact::FlatGrid => "FlatGrid",
-            RuntimeFact::CallThreadgroups => "CallThreadgroups",
-            RuntimeFact::TileThreadgroupMemory { .. } => "TileThreadgroupMemory",
-            RuntimeFact::TileImageblock { .. } => "TileImageblock",
-            RuntimeFact::AmplificationDraws { .. } => "AmplificationDraws",
-            RuntimeFact::FoldedGroups => "FoldedGroups",
-            RuntimeFact::ZeroedColor { .. } => "ZeroedColor",
-            RuntimeFact::DroppedColor { .. } => "DroppedColor",
-            RuntimeFact::DepthClampRange => "DepthClampRange",
-            RuntimeFact::RotatedWeights => "RotatedWeights",
-            RuntimeFact::FunctionTableRange { .. } => "FunctionTableRange",
             RuntimeFact::TileThreadgroup { .. } => "TileThreadgroup",
             RuntimeFact::ObjectThreadgroupArena { .. } => "ObjectThreadgroupArena",
-            RuntimeFact::QuadPrimitiveIds => "QuadPrimitiveIds",
-            RuntimeFact::PrivateList => "PrivateList",
-            RuntimeFact::PartialObjectThreadgroups => "PartialObjectThreadgroups",
             RuntimeFact::RegionViewports => "RegionViewports",
-            RuntimeFact::PartialThreadgroups => "PartialThreadgroups",
             RuntimeFact::AddressAlignment { .. } => "AddressAlignment",
             RuntimeFact::GridTiles => "GridTiles",
             RuntimeFact::PrivateArena { .. } => "PrivateArena",
             RuntimeFact::StencilBitDraws => "StencilBitDraws",
             RuntimeFact::RobustStorageBuffers => "RobustStorageBuffers",
-            RuntimeFact::DepthRangeFold => "DepthRangeFold",
+            RuntimeFact::CommandCopies => "CommandCopies",
+            RuntimeFact::EncodedDispatch { .. } => "EncodedDispatch",
+            RuntimeFact::EncodedThreadgroupMemory { .. } => "EncodedThreadgroupMemory",
+            RuntimeFact::EncodedDraw { .. } => "EncodedDraw",
+            RuntimeFact::EncodedBarrier => "EncodedBarrier",
         }
     }
-}
-
-/// How a profile honors one runtime fact.
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub enum Mechanism {
-    /// Same SPIR-V; the value is a specialization constant.
-    Specialization,
-    /// Different SPIR-V; a separate per-function compile (`LowerInputs`).
-    Variant,
-    /// A per-draw push-constant field.
-    PushConstant,
-    /// Vulkan dynamic state.
-    DynamicState,
-    /// Dynamic state for fixed-function vertex layouts, a push field for pulled ones.
-    DynamicStateOrPushConstant,
-    /// A Vulkan builtin (e.g. base vertex with `shaderDrawParameters`).
-    Builtin,
-    /// Checked by the planner.
-    PlanTimeCheck,
-    /// Realized by the binder's view choice; no shader change.
-    BinderView,
-    /// Part of the `LowerInputs` key projection; the rest is link-time state.
-    KeyProjection,
-    /// `NumWorkgroups` for single-region dispatches, push fields for multi-region ones.
-    RegionSelected,
-    /// Graphics state plus the render-pass contract.
-    RenderPassContract,
-    /// Nothing is needed on this profile.
-    None,
-    /// Static pipeline state for fixed-function layouts (no dynamic stride on the profile), a
-    /// push field for pulled ones.
-    PipelineStateOrPushConstant,
-    /// Static pipeline state the consumer states as it makes the pipeline
-    /// (`VkPipelineRobustnessCreateInfo`).
-    PipelineState,
 }

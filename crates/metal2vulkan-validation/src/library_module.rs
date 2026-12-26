@@ -1771,6 +1771,22 @@ mod tests {
                 .collect::<Vec<_>>(),
             [
                 (
+                    "public/linked/api_intersections.ll",
+                    vec![
+                        "api_triangle".to_string(),
+                        "api_box".to_string(),
+                        "_GLOBAL__sub_I__".to_string()
+                    ]
+                ),
+                (
+                    "public/linked/exported_unread_functions.ll",
+                    vec![
+                        "unread_between".to_string(),
+                        "unread_level".to_string(),
+                        "unread_all".to_string()
+                    ]
+                ),
+                (
                     "public/linked/mps_postfix_primary_4xf_to_last_buffer.ll",
                     vec!["postfixPrimary_4xf".to_string()]
                 ),
@@ -1782,8 +1798,16 @@ mod tests {
                     ]
                 ),
                 (
+                    "public/linked/triangle_hit_filter.ll",
+                    vec!["accept_near_second_vertex".to_string()]
+                ),
+                (
                     "public/linked/ubh_visible_handles.ll",
                     vec!["ubh_shade".to_string(), "ubh_store".to_string()]
+                ),
+                (
+                    "public/linked/visible_function_add_one.ll",
+                    vec!["visible_function_add_one".to_string()]
                 ),
                 (
                     "public/linked/visible_table_ops.ll",
@@ -1808,25 +1832,21 @@ mod tests {
             );
             let (typed, is_typed) = crate::source::public_metal_input(&module.label).unwrap();
             assert!(is_typed && typed.is_file(), "{}", typed.display());
-            match metal2vulkan_devtools::llvm_assemble(
+            let bitcode = metal2vulkan_devtools::llvm_assemble(
                 &crate::source::public_source_path(&module.label)
                     .map(|path| metal2vulkan_devtools::workspace_dir().join(path))
                     .unwrap(),
-            ) {
-                Ok(bitcode) => assert_eq!(module.bitcode().unwrap(), bitcode),
-                Err(metal2vulkan_devtools::AssembleError::Missing(why)) => {
-                    eprintln!("SKIPPED the bitcode comparison: {why}")
-                }
-                Err(metal2vulkan_devtools::AssembleError::Rejected(why)) => {
-                    panic!("llvm-as rejected {}: {why}", module.label)
-                }
-            }
+            );
+            assert_eq!(module.bitcode().unwrap(), bitcode);
         }
         assert_eq!(find_public_library_module(&"00".repeat(32)).unwrap(), None);
         // A retained module is never public, whatever it holds.
         assert!(!row("define void @f() { ret void }", &"11".repeat(32)).is_public());
 
-        let secondary = &modules[1];
+        let secondary = modules
+            .iter()
+            .find(|module| module.label.contains("/mps_prefix_secondary_"))
+            .unwrap();
         let mut resolved_modules = HashMap::new();
         let mut names = HashMap::new();
         let mut errors = Vec::new();

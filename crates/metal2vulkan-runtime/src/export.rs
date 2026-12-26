@@ -10,11 +10,10 @@
 //! buffers export it (`vkGetPhysicalDeviceExternalBufferProperties`), and refused elsewhere.
 
 use crate::block::Block;
-use crate::counters::Part;
 use crate::device::Device;
 use crate::error::{Error, Limit, Refusal};
 use crate::floor;
-use crate::handed::{Aliases, Handed};
+use crate::handed::Handed;
 use crate::memory::{self, Own};
 use ash::vk;
 use std::ffi::CStr;
@@ -90,8 +89,10 @@ pub struct Export {
     /// The allocation's size, at least the block's length, which an import of the handle names
     /// (`VkMemoryAllocateInfo::allocationSize`).
     pub size: u64,
-    /// The index of the memory type it is in, the device's Private type, which a Vulkan import of
-    /// an opaque handle names again.
+    /// The index of the memory type it is in, which a Vulkan import of an opaque handle names
+    /// again: the device's Private type, or its Shared type for an opaque handle's block on a
+    /// driver of the row
+    /// [`DriverBug::OpaqueSurfaceCompression`](crate::floor::DriverBug::OpaqueSurfaceCompression).
     pub memory_type: u32,
 }
 
@@ -114,12 +115,6 @@ pub(crate) struct Exports {
     /// `VK_KHR_external_memory_win32`, where it is enabled.
     #[cfg(windows)]
     win32: Option<ash::khr::external_memory_win32::Device>,
-    /// `VK_KHR_external_semaphore_fd`, where it is enabled and a binary semaphore imports a Linux
-    /// sync file (`vkGetPhysicalDeviceExternalSemaphoreProperties` of
-    /// `VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT`, importable): the waits for a surface's
-    /// release points ([`Surface::wait_for_release`](crate::Surface::wait_for_release)).
-    #[cfg(target_os = "linux")]
-    pub(crate) sync_file: Option<ash::khr::external_semaphore_fd::Device>,
 }
 
 impl Exports {
@@ -176,24 +171,6 @@ impl Exports {
             #[cfg(windows)]
             win32: enabled(ash::khr::external_memory_win32::NAME)
                 .then(|| ash::khr::external_memory_win32::Device::new(instance, device)),
-            #[cfg(target_os = "linux")]
-            sync_file: (enabled(ash::khr::external_semaphore_fd::NAME) && {
-                let info = vk::PhysicalDeviceExternalSemaphoreInfo::default()
-                    .handle_type(vk::ExternalSemaphoreHandleTypeFlags::SYNC_FD);
-                let mut properties = vk::ExternalSemaphoreProperties::default();
-                // SAFETY: the caller's; the info names a binary semaphore, as no type info
-                // chains.
-                unsafe {
-                    instance.get_physical_device_external_semaphore_properties(
-                        physical,
-                        &info,
-                        &mut properties,
-                    )
-                };
-                (properties.external_semaphore_features)
-                    .contains(vk::ExternalSemaphoreFeatureFlags::IMPORTABLE)
-            })
-            .then(|| ash::khr::external_semaphore_fd::Device::new(instance, device)),
         }
     }
 
@@ -219,7 +196,10 @@ impl Device {
     /// A dma-buf also needs `VK_EXT_queue_family_foreign`: the other side of a dma-buf is another
     /// driver, which an ownership transfer names as the foreign queue family
     /// (`VUID-VkBufferMemoryBarrier2-srcQueueFamilyIndex-09099`). The memory is in the device's
-    /// Private type.
+    /// Private type, but for an opaque handle's on a driver of the row
+    /// [`DriverBug::OpaqueSurfaceCompression`](crate::floor::DriverBug::OpaqueSurfaceCompression),
+    /// which is in its Shared type where the buffer takes it: still a Private block, which the
+    /// host never maps.
     ///
     /// With the block comes the [`Export`]: a new handle of the memory (`vkGetMemoryFdKHR`,
     /// `vkGetMemoryWin32HandleKHR`), the consumer's to close, and what an import of it names: the
@@ -250,7 +230,7 @@ impl Device {
     ///
     /// Err: [`Limit::NoExport`] where the device does not export the handle;
     /// [`Limit::ExportType`] for a dma-buf on a device without the foreign queue family, or where
-    /// the buffer's memory requirements do not list the Private type;
+    /// the buffer's memory requirements do not list the type;
     /// [`Limit::BlockLen`] past the device's longest allocation or
     /// buffer; [`Limit::MemoryAllocations`];
     /// [`Error::Vulkan`] where the buffer, the
@@ -261,19 +241,6 @@ impl Device {
         handle: ExportHandle,
         len: u64,
     ) -> Result<(Block, Export), Error> {
-        self.exported_block(handle, len, None)
-    }
-
-    /// [`Device::new_exported_block`], the block's memory joined to `aliases` where given: a
-    /// copy-form surface's, whose release points the block's hand-overs wait for
-    /// (`crate::release`).
-    pub(crate) fn exported_block(
-        &self,
-        handle: ExportHandle,
-        len: u64,
-        aliases: Option<Arc<Aliases>>,
-    ) -> Result<(Block, Export), Error> {
-        let started = crate::host_time();
         let core = self.core();
         if core.closed() {
             return Err(Error::Quiesced);
@@ -288,32 +255,21 @@ impl Device {
             }));
         }
         // SAFETY: the device's buffers export `handle`, its extensions enabled.
-        let (memory, size) = unsafe { memory::export(core, len, handle) }?;
+        let (memory, size, memory_type) = unsafe { memory::export(core, len, handle) }?;
         let info = memory.info();
         let raw = memory.device_memory();
-        let claiming = crate::host_time();
-        let mut made = memory::Block::new(memory, Arc::clone(core));
-        made.aliases = aliases;
-        let block = Block::claim(core, info, made);
+        let block = Block::claim(core, info, memory::Block::new(memory, Arc::clone(core)));
         // Its buffer goes to the other API in the next commit's submission, which the make does
         // not wait for: the consumer waits for it on its own thread (`Block::wait_until_ready`).
         let (_, made) = block.held()?;
-        if let Some(aliases) = &made.aliases {
-            aliases.join(&Handed::Block(Arc::clone(&made)));
-        }
         block.set_ready(core.work.create(core, &[Handed::Block(made)])?);
-        let exporting = crate::host_time();
-        (core.counters).timed(Part::ExportClaim, size, exporting - claiming, false);
         // A failure here gives the block back with its memory as `block` drops.
         let handle = core.exports.handle(raw, handle)?;
-        let exported = crate::host_time();
-        (core.counters).timed(Part::ExportHandle, size, exported - exporting, false);
         let export = Export {
             handle,
             size,
-            memory_type: core.memory_type(crate::MemoryClass::Private),
+            memory_type,
         };
-        (core.counters).timed(Part::ExportMake, size, exported - started, true);
         Ok((block, export))
     }
 }
@@ -335,9 +291,8 @@ impl Block {
     /// before its next use.
     ///
     /// Err: [`Refusal::NotExported`] for a block that is not exported;
-    /// [`Refusal::InScheduledHandler`] in a scheduled handler; [`Error::Quiesced`].
+    /// [`Error::Quiesced`].
     pub fn external_writes_done(&self) -> Result<(), Error> {
-        crate::command::not_in_scheduled_handler()?;
         let (core, block) = self.held()?;
         if !matches!(block.memory.own, Some(Own::Export { .. })) {
             return Err(Error::Refused(Refusal::NotExported { block: self.id }));
@@ -369,10 +324,9 @@ impl Block {
     /// submissions it waited for.
     ///
     /// Err: [`Refusal::NotExported`] for a block that is not exported;
-    /// [`Refusal::InScheduledHandler`] in a scheduled handler; [`Error::Quiesced`];
-    /// [`Error::Vulkan`] where the device is lost first or the progress semaphore cannot be read.
+    /// [`Error::Quiesced`]; [`Error::Vulkan`] where the device is lost first or the progress
+    /// semaphore cannot be read.
     pub fn wait_until_ready(&self) -> Result<(), Error> {
-        crate::command::not_in_scheduled_handler()?;
         let (core, _) = self.held()?;
         let Some(ready) = self.ready() else {
             return Err(Error::Refused(Refusal::NotExported { block: self.id }));

@@ -24,8 +24,8 @@ seed of the line it compares with in its output.
 `authored-compile.tsv` is the authored compile census's expectation file: one line
 per committed case, and one per kernel case's partial-threadgroups variant (its case id then
 `/partial_threadgroups`), each with its outcome on each profile of its header, `compiled` or the
-executor's refusal label. Only `corpus-triage --audit authored-compile` writes it: each train's
-gate adds new rows and venues' profiles and drops removed rows (`--bless-additions`), and a change
+executor's refusal label. Only `corpus-triage --audit authored-compile` writes it: each
+landing's gate adds new rows and census profiles and drops removed rows (`--bless-additions`), and a change
 that moves a row's outcome commits the file blessed with it (`--bless`; docs/VALIDATION.md,
 "Audits", its `authored-compile` row).
 
@@ -166,12 +166,13 @@ exact usable Metal observation and compare only against that observation's selec
 
 `crates/metal2vulkan-validation/fixtures/public/` holds owned synthetic fixtures, not corpus data. Its top-level
 `.ll` files (except `<name>.air.ll`, the typed-pointer Metal half of a fixture) are indexed as
-public source rows. The product's fixture inventory
-(`crates/metal2vulkan/tests/public_fixture_expectations_engine.tsv`) compiles every `.ll` file here and in
-`engine/`.
+public source rows. The product's golden table
+(`crates/metal2vulkan/tests/golden_hashes.tsv`) holds what every `.ll` file here and in
+`engine/` compiles to.
 A module's `air_sha256` is the SHA-256 of the whole `.ll` text, comments included, so an edited
 fixture is a new AIR: its cases are reinstalled under the new hash and their observations
-re-recorded. A module that declares one entry point is one row with that identity;
+re-recorded. An edit of a source's path in the module's metadata alone, which no instruction reads,
+moves the hash of its cases and observations instead, by a proof that nothing else differs. A module that declares one entry point is one row with that identity;
 a row of a module that declares several is keyed by the module and its entry (below). Every
 committed `.ll` here and below (again except `<name>.air.ll`) must assemble with `llvm-as` of the
 LLVM that `engine/TOOLCHAIN` pins, the oldest the gates use

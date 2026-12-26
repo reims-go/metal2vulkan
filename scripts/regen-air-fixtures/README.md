@@ -6,9 +6,16 @@ a GPU. `--dir <directory>` does the same for `crates/metal2vulkan-validation/fix
 TOOLCHAIN of its own: `reflection/` holds the reflection fixtures, `stage_bound/` the
 stage-bound fixture, `unmatched_varyings/` the conformance case `unmatched-varyings`'s,
 `half_word_outputs/` the conformance cases `shared-exponent-draw-*`'s, `own_pixel_tail/` the
-own-pixel reads of fragment functions that push more than one field, `constant_views/` the
-constant-space reads that decide a kernel's uniform views, `rows/` the textures that may be rows
-of their buffers and the uses that keep a texture its image, and `debug_info/` one source compiled
+own-pixel reads of fragment functions that push more than one field or read at 16-bit
+coordinates, `constant_views/` the
+constant-space reads that decide a kernel's uniform views, `repeated_frames/` the frames the
+runtime's device tests draw over and over, `layer_reads/` the draws into one layer of a target that
+read another, `mesh_memory/` the mesh function whose outputs fill the device's output memory,
+`rows/` the textures that may be rows
+of their buffers and the uses that keep a texture its image, `forms/` the forms of shader text only
+the conformance suite and the runtime's device tests run, `metadata/` the forms an argument's
+metadata takes, each source compiled for the deployment targets that write it differently, and
+`debug_info/` one source compiled
 with and without full debug info, which the translator's fixture sweeps do not read.
 
 | Output | Produced by | Committed |
@@ -36,7 +43,11 @@ compiles. It compiles with the compiler's default fast math unless it has the li
 `air.compile.fast_math_disable`, the plain MSL names reach the precise `air` symbols, and no float
 operation carries a fast-math flag, so a lane whose input is a NaN, an infinity, or a signed zero
 asks a defined question (under `nnan` or `ninf` such an operand or result is poison, and under
-`nsz` either zero is correct). No other value is accepted. It compiles without debug info unless it
+`nsz` either zero is correct). No other value is accepted. It compiles with the compiler's default
+optimization unless it has the line `// metal-optimize: off`, which passes `-O0` and
+`-Xclang -disable-O0-optnone` to both compiles: every local of the source is then an `alloca`, each
+read and write of one is a load or a store, and no function is marked `optnone`, so what compiles
+the module may still optimize it. No other value is accepted. It compiles without debug info unless it
 has the line `// metal-debug-info: full`, which passes `-g` to both compiles: the module then
 describes the source's functions, types and locals, with calls to LLVM's debug markers
 (`llvm.dbg.*`) whose operands are metadata. Debug info records three host paths, and flags that go
@@ -55,6 +66,16 @@ script). Both compiles get `-mmacosx-version-min=<version>`, which outranks
 `MACOSX_DEPLOYMENT_TARGET`. Without it the compiler's default follows the host: on macOS 27 it is
 27.0, which moves the triple from `air64_v28-apple-macosx26.0.0` to `air64_v29-apple-macosx27.0.0`
 along with the AIR and language versions the module records.
+
+A source that includes a header by a name in quotes finds it in its own directory (`-I`), so one
+text compiles for several deployment targets: `<name>.h` holds it, and a source of two lines for each
+target states the target and includes it.
+
+A line `// metal-source: <directory>/<other>` compiles that fixture's source under this file's own
+directives, so one source has a companion for each of several deployment targets and standards
+(`reflection/old_bindings_10_13` is `reflection/old_bindings` for macOS 10.13). The compiler takes
+targets down to 10.11, and writes other metadata and other intrinsic declarations for them. The
+other source may name no source itself and edit no module (`air-rename`, `air-by-value-buffer`).
 
 A line `// air-rename: <declared> <intrinsic>` (any number of them) names a function the source
 declares and never defines (its mangled name, such as `_Z9rfs_yieldt` for `void rfs_yield(ushort)`)
@@ -128,7 +149,7 @@ Moving the pin to a newer major is a regeneration like any other toolchain chang
 sound once every gate's `llvm-as` is at least that major.
 
 **The `.air` companion.** A run refreshes a `<name>.air` the fixture directory already holds and
-writes none where there is none. `engine/` holds seven, `reflection/` one and `debug_info/` two,
+writes none where there is none. `engine/` holds seven, `reflection/` five, `metadata/` twelve and `debug_info/` two,
 which tests read as Apple AIR bitcode and a run keeps in step with their text (`debug_info/`'s, so
 its tests read the debug markers as Apple's compiler writes them on every host, where `llvm-as`
 writes LLVM's debug records instead); for every other fixture the `.air` is an intermediate of the

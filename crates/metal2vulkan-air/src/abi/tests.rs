@@ -5,6 +5,7 @@ use super::keys::{Key, BUFFER_ACCESS, TEXTURE_ACCESS};
 use super::md::Site;
 use super::*;
 use crate::bitcode::PointeeTable;
+use crate::budget::tests::meter;
 use crate::budget::{Budget, Meter};
 use crate::container::{ContainerConstant, FunctionPublicMetadata, FunctionStage, LibraryFunction};
 use crate::error::{AbiError, DiagName, InputErrorKind, Location};
@@ -15,10 +16,6 @@ use crate::ir::{
     TypeId, TypeLayouts,
 };
 use crate::metal::DataType;
-
-fn meter() -> Meter {
-    Meter::new(&Budget::default())
-}
 
 // ---- A small metadata builder ----
 
@@ -180,16 +177,10 @@ fn expect_abi<T: std::fmt::Debug>(r: Result<T, Error>, want: AbiError) {
 
 #[test]
 fn key_spellings_round_trip_and_are_unique() {
-    // `Key::parse` and `Key::name` are matches, not scans of the table: this is what holds the
-    // three in step. Every entry of the table must parse to its key and every key must name its
-    // entry, so a key added to the table without its `parse` arm fails here, and one added to the
-    // enum without its spelling is a compile error in `name`'s exhaustive match. `parse` also
-    // debug-asserts that `name` is its inverse, so a mistyped arm fails wherever it is reached.
-    let mut seen = std::collections::HashSet::new();
-    for (name, k) in Key::all() {
-        assert!(seen.insert(name), "{name} listed twice");
-        assert_eq!(Key::parse(name.as_bytes()), Some(k));
-        assert_eq!(k.name(), name);
+    // A spelling two keys share parses to the first, so the second fails its round trip.
+    for &k in Key::ALL {
+        let name = k.name();
+        assert_eq!(Key::parse(name.as_bytes()), Some(k), "{name}");
         assert!(name.starts_with("air."), "{name}");
     }
     assert_eq!(Key::parse(b"air.not_a_key"), None);
@@ -425,8 +416,8 @@ fn an_unknown_key_names_what_it_read() {
         saw(at(None, None, Some("air.signature")), "air.other_signature")
     );
     assert_eq!(
-        module("llvm.module.flags", |_| vec![I(8), S("PIC Level"), I(2)]),
-        saw(at(None, None, Some("llvm.module.flags")), "PIC Level")
+        module("llvm.module.flags", |_| vec![I(8), S("PIE Level"), I(2)]),
+        saw(at(None, None, Some("llvm.module.flags")), "PIE Level")
     );
 }
 
@@ -708,23 +699,49 @@ fn a_buffer_without_an_address_space_takes_its_pointer_s() {
             None
         ]
     );
-    // An `array_ref` of buffers is a thread-space pointer, which does not carry its elements'
-    // space: the key is still needed.
-    let mut b = ModuleBuilder::new();
-    let thread = b.ptr(AddrSpace::Thread);
-    let void = b.void();
-    let f = entry_fn(&mut b, "k", void, &[thread]);
-    let ops = buffer_arg_without_space(0);
-    let arg = node(&mut b, &ops);
-    let inputs = node(&mut b, &[N(arg)]);
-    let outputs = node(&mut b, &[]);
-    let e = node(&mut b, &[F(f), N(outputs), N(inputs)]);
-    b.named_md("air.kernel", &[e]);
-    let m = b.finish().unwrap();
-    expect_abi(
-        decode(&m, &PointeeTable::default(), &mut meter()),
-        AbiError::MissingKey,
+}
+
+/// An `array_ref` of buffers is a thread-space pointer to the buffers' pointers, and a compiler
+/// before AIR 2.5 states no address space for it. The parameter's pointee, which typed-pointer
+/// bitcode states, carries the space: `i8 addrspace(1)**` is a table of `device` buffers, as the
+/// AIR 2.3 of macOS 11's system libraries declares one. Opaque-pointer bitcode states no pointee,
+/// so there the key is still needed, as it is where the pointee is not a pointer.
+#[test]
+fn a_buffer_table_without_an_address_space_takes_its_elements() {
+    let decoded = |pointee: Option<fn(&mut ModuleBuilder) -> TypeId>| {
+        let mut b = ModuleBuilder::new();
+        let thread = b.ptr(AddrSpace::Thread);
+        let void = b.void();
+        let f = entry_fn(&mut b, "k", void, &[thread]);
+        let ops = buffer_arg_without_space(0);
+        let arg = node(&mut b, &ops);
+        let inputs = node(&mut b, &[N(arg)]);
+        let outputs = node(&mut b, &[]);
+        let e = node(&mut b, &[F(f), N(outputs), N(inputs)]);
+        b.named_md("air.kernel", &[e]);
+        let pointee = pointee.map(|pointee| pointee(&mut b));
+        let m = b.finish().unwrap();
+        let abi = decode(&m, &PointeeTable::from_params(&[&[pointee]]), &mut meter())?;
+        match &abi.entries[0].params[0].role {
+            ParamRole::Buffer(buffer) => Ok::<AddrSpace, Error>(buffer.space),
+            other => panic!("a buffer, not {other:?}"),
+        }
+    };
+    assert_eq!(
+        decoded(Some(|b| b.ptr(AddrSpace::Device))).unwrap(),
+        AddrSpace::Device
     );
+    assert_eq!(
+        decoded(Some(|b| b.ptr(AddrSpace::Constant))).unwrap(),
+        AddrSpace::Constant
+    );
+    let array = |b: &mut ModuleBuilder| {
+        let device = b.ptr(AddrSpace::Device);
+        b.array(device, 3)
+    };
+    assert_eq!(decoded(Some(array)).unwrap(), AddrSpace::Device);
+    expect_abi(decoded(None), AbiError::MissingKey);
+    expect_abi(decoded(Some(|b| b.int(8))), AbiError::MissingKey);
 }
 
 #[test]
@@ -1017,6 +1034,90 @@ fn a_kernel_s_required_work_group_size_decodes() {
     );
 }
 
+/// OpenCL C's `work_group_size_hint(64, 1, 1)` and `vec_type_hint(float4)`, as Apple's OpenCL
+/// compiler writes them after the kernel's argument list, alone, together and beside a required
+/// size, leave the kernel what it is without them. A hint of another shape, one stated twice, and
+/// one of another stage are refused.
+#[test]
+fn a_kernel_s_opencl_hints_decode_and_change_nothing() {
+    type Attribute = fn(&mut ModuleBuilder) -> O<'static>;
+    let with = |attributes: &[Attribute]| {
+        let mut b = ModuleBuilder::new();
+        let params = kernel_params(&mut b);
+        let void = b.void();
+        let f = entry_fn(&mut b, "k", void, &params);
+        let args = [buffer_arg(0), texture_arg(1), sampler_arg(2), gid_arg(3)];
+        let arg_nodes: Vec<_> = args.iter().map(|a| N(node(&mut b, a))).collect();
+        let inputs = node(&mut b, &arg_nodes);
+        let outputs = node(&mut b, &[]);
+        let mut entry = vec![F(f), N(outputs), N(inputs)];
+        entry.extend(attributes.iter().map(|attribute| attribute(&mut b)));
+        let e = node(&mut b, &entry);
+        b.named_md("air.kernel", &[e]);
+        decode(&b.finish().unwrap(), &PointeeTable::default(), &mut meter())
+    };
+    let size: Attribute = |b| N(node(b, &[S("air.work_group_size_hint"), I(64), I(1), I(1)]));
+    let vector: Attribute = |b| N(node(b, &[S("air.vec_type_hint"), S("float4")]));
+    let required: Attribute = |b| N(node(b, &[S("air.work_group_size"), I(64), I(1), I(1)]));
+    let decoded = |attributes: &[Attribute]| {
+        with(attributes)
+            .unwrap_or_else(|error| panic!("{error}"))
+            .entries
+    };
+    let plain = decoded(&[]);
+    for hinted in [&[size][..], &[vector], &[vector, size], &[size, vector]] {
+        assert_eq!(decoded(hinted), plain);
+    }
+    let sized = decoded(&[required]);
+    assert_eq!(sized[0].stage.work_group_size(), Some([64, 1, 1]));
+    assert_eq!(decoded(&[required, size]), sized);
+    assert_eq!(decoded(&[vector, required]), sized);
+    let malformed: [Attribute; 7] = [
+        |b| N(node(b, &[S("air.work_group_size_hint"), I(64), I(1)])),
+        |b| {
+            N(node(
+                b,
+                &[S("air.work_group_size_hint"), I(64), I(1), I(1), I(1)],
+            ))
+        },
+        |b| {
+            N(node(
+                b,
+                &[S("air.work_group_size_hint"), S("64"), I(1), I(1)],
+            ))
+        },
+        |b| N(node(b, &[S("air.vec_type_hint")])),
+        |b| N(node(b, &[S("air.vec_type_hint"), I(4)])),
+        |b| N(node(b, &[S("air.vec_type_hint"), S("")])),
+        |b| N(node(b, &[S("air.vec_type_hint"), S("int"), S("int")])),
+    ];
+    for (at, attribute) in malformed.into_iter().enumerate() {
+        assert!(with(&[attribute]).is_err(), "malformed hint {at}");
+    }
+    expect_abi(with(&[size, size]), AbiError::BadValue);
+    expect_abi(with(&[vector, size, vector]), AbiError::BadValue);
+    // The key as a bare string is no hint, and a vertex function states none.
+    expect_abi(
+        with(&[|_| S("air.vec_type_hint")]),
+        AbiError::UnknownStageAttribute(DiagName::new("air.vec_type_hint")),
+    );
+    let mut b = ModuleBuilder::new();
+    let i32t = b.int(32);
+    let ret = b.float();
+    let f = entry_fn(&mut b, "v", ret, &[i32t]);
+    let out = node(&mut b, &[S("air.position")]);
+    let outs = node(&mut b, &[N(out)]);
+    let id = node(&mut b, &[I(0), S("air.vertex_id")]);
+    let ins = node(&mut b, &[N(id)]);
+    let attr = size(&mut b);
+    let e = node(&mut b, &[F(f), N(outs), N(ins), attr]);
+    b.named_md("air.vertex", &[e]);
+    expect_abi(
+        decode(&b.finish().unwrap(), &PointeeTable::default(), &mut meter()),
+        AbiError::UnknownStageAttribute(DiagName::new("air.work_group_size_hint")),
+    );
+}
+
 /// The standard kernel whose texture is gated by a predicate global built by `global`.
 fn kernel_with_predicate(
     global: impl FnOnce(&mut ModuleBuilder) -> GlobalId,
@@ -1069,10 +1170,19 @@ fn predicates_name_a_static_initializer_integer_or_float_global() {
             Err(site.err(AbiError::BadValue, Some("air.function_constant")))
         );
     };
-    // A function-constant initializer is the constant itself, not a predicate.
-    refused(kernel_with_predicate(|b| {
-        fc_global(b, "fc0", Some(Section::FcInitializer))
-    }));
+    // A function constant's own global, as a compile for Metal 1.2 names it (`xcrun metal
+    // -std=macos-metal1.2`): the module lists it as one. A global of the same shape that no list
+    // names has no value to gate by.
+    let listed = |section: Option<Section>| {
+        kernel_with_predicate(|b| {
+            let g = fc_global(b, "fc0", section);
+            let record = node(b, &[G(g), S("short"), S("fc0"), I(0)]);
+            b.named_md("air.function_constants", &[record]);
+            g
+        })
+    };
+    assert!(listed(None).is_ok(), "{:?}", listed(None));
+    refused(kernel_with_predicate(|b| fc_global(b, "fc0", None)));
     // A `double`: the predicate's normalization takes `half` and `float` only.
     refused(kernel_with_predicate(|b| {
         let t = b.ty(Type::Double);
@@ -1745,6 +1855,25 @@ fn roles_belong_to_their_stage() {
     ];
     for (list, input, output) in accepted {
         assert!(single_io(list, input, output).is_ok(), "{list}");
+    }
+}
+
+/// `[[thread_execution_width]]` and `[[threads_per_simdgroup]]` are one value. Apple's compiler
+/// states the first under a key of its own for a Metal language version up to 2.4, and as the
+/// second's from 3.0 on (`xcrun metal -std=macos-metal1.1` to `-std=metal4.1`, a kernel of each
+/// attribute); both keys decode to one builtin, in a kernel.
+#[test]
+fn the_older_width_key_is_the_simdgroup_s_width() {
+    for key in ["air.thread_execution_width", "air.threads_per_simdgroup"] {
+        let abi = single_io("air.kernel", &[I(0), S(key)], None).expect(key);
+        let roles: Vec<_> = (abi.entries.iter().flat_map(|e| &e.params))
+            .map(|p| p.role.clone())
+            .collect();
+        assert_eq!(
+            roles,
+            [ParamRole::Builtin(Builtin::ThreadsPerSimdgroup)],
+            "{key}"
+        );
     }
 }
 
@@ -2479,6 +2608,19 @@ fn layout_kernel(layouts: impl FnOnce(&mut ModuleBuilder) -> [MdId; 2]) -> Resul
 
 /// The module of [`layout_kernel`].
 fn layout_module(layouts: impl FnOnce(&mut ModuleBuilder) -> [MdId; 2]) -> Module {
+    layout_builder(layouts).finish().unwrap()
+}
+
+/// The builder of [`layout_module`].
+fn layout_builder(layouts: impl FnOnce(&mut ModuleBuilder) -> [MdId; 2]) -> ModuleBuilder {
+    argument_buffers_builder(1, layouts)
+}
+
+/// [`layout_builder`], the first `indirect` of the two layouts an argument buffer's.
+fn argument_buffers_builder(
+    indirect: u64,
+    layouts: impl FnOnce(&mut ModuleBuilder) -> [MdId; 2],
+) -> ModuleBuilder {
     let mut b = ModuleBuilder::new();
     let params = kernel_params(&mut b);
     let void = b.void();
@@ -2487,7 +2629,7 @@ fn layout_module(layouts: impl FnOnce(&mut ModuleBuilder) -> [MdId; 2]) -> Modul
     let buffer = |i: u64, layout: MdId| {
         vec![
             I(i),
-            S(if i == 0 {
+            S(if i < indirect {
                 "air.indirect_buffer"
             } else {
                 "air.buffer"
@@ -2508,7 +2650,7 @@ fn layout_module(layouts: impl FnOnce(&mut ModuleBuilder) -> [MdId; 2]) -> Modul
     let outputs = node(&mut b, &[]);
     let e = node(&mut b, &[F(f), N(outputs), N(inputs)]);
     b.named_md("air.kernel", &[e]);
-    b.finish().unwrap()
+    b
 }
 
 /// A layout with one plain `uint` member.
@@ -2653,6 +2795,221 @@ fn an_air_buffer_layout_holding_an_argument_buffer_member_is_refused() {
         [indirect_member_layout(b, "air.buffer", leaf), leaf]
     });
     assert!(abi.is_ok(), "{abi:?}");
+}
+
+/// A member of a [`graph_kernel`] layout, by the place of the layout it names.
+#[derive(Clone, Copy)]
+enum Names {
+    /// A pointer to it.
+    Points(usize),
+    /// A member that holds it.
+    Holds(usize),
+}
+
+use Names::{Holds, Points};
+
+/// The ABI of a kernel whose argument buffer's layout is the first of `layouts`, each its members,
+/// which name any of them: decoded within five seconds, so a walk that never ends fails.
+fn graph_kernel(layouts: &[Vec<Names>]) -> Result<AirAbi, Error> {
+    graph_kernel_spelled(layouts, None, false)
+}
+
+/// [`graph_kernel`], its second parameter's layout `second` of `layouts` (`None` for a leaf), with
+/// the struct types its first two parameters point to stated, as typed-pointer bitcode does, where
+/// `stated`.
+fn graph_kernel_spelled(
+    layouts: &[Vec<Names>],
+    second: Option<usize>,
+    stated: bool,
+) -> Result<AirAbi, Error> {
+    // Each layout names a leaf until all of them have a node.
+    let mut names: Vec<(MdId, usize, usize)> = Vec::new();
+    let mut nodes = Vec::new();
+    let mut pointees = [None; 4];
+    let indirect = 1 + u64::from(second.is_some());
+    let mut parts = argument_buffers_builder(indirect, |b| {
+        let leaf = leaf_layout(b);
+        let pointer = b.ptr(AddrSpace::Device);
+        let mut holder = |at: usize| b.struct_ty(&vec![pointer; layouts[at].len()]);
+        if stated {
+            pointees[0] = Some(holder(0));
+            pointees[1] = second.map(&mut holder);
+        }
+        for (at, members) in layouts.iter().enumerate() {
+            let tags: Vec<String> = (0..members.len()).map(|i| format!("m{at}_{i}")).collect();
+            let mut ops = Vec::new();
+            let mut held = Vec::new();
+            for ((i, member), tag) in (0u64..).zip(members).zip(&tags) {
+                match *member {
+                    Points(to) => {
+                        let arg = [
+                            I(i),
+                            S("air.indirect_buffer"),
+                            S("air.location_index"),
+                            I(i),
+                            I(1),
+                            S("air.read"),
+                            S("air.address_space"),
+                            I(1),
+                            S("air.struct_type_info"),
+                            N(leaf),
+                            S("air.arg_name"),
+                            S(tag),
+                        ];
+                        let arg = node(b, &arg);
+                        names.push((arg, 9, to));
+                        ops.extend([I(8 * i), I(8), I(0), S("device S*"), S(tag)]);
+                        ops.extend([S("air.indirect_argument"), N(arg)]);
+                    }
+                    Holds(to) => {
+                        held.push((ops.len() + 1, to));
+                        ops.extend([S("air.struct_type_info"), N(leaf)]);
+                        ops.extend([I(8 * i), I(8), I(0), S("S"), S(tag)]);
+                    }
+                }
+            }
+            let layout = node(b, &ops);
+            names.extend(held.into_iter().map(|(op, to)| (layout, op, to)));
+            nodes.push(layout);
+        }
+        [nodes[0], second.map_or(leaf, |at| nodes[at])]
+    })
+    .finish_parts()
+    .unwrap();
+    for (from, op, to) in names {
+        let Some(Md::Node { ops, .. }) = parts.metadata.get_mut(from) else {
+            panic!("a node");
+        };
+        ops[op] = Some(nodes[to]);
+    }
+    let module = Module::new(parts, &mut meter()).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut meter = Meter::new(&Budget::with_deadline(Some(deadline)));
+    let pointees = match stated {
+        true => PointeeTable::from_params(&[&pointees]),
+        false => PointeeTable::default(),
+    };
+    decode(&module, &pointees, &mut meter)
+}
+
+/// The layout the pointer member `member` of layout `of` leads to.
+fn pointee(abi: &AirAbi, of: StructRef, member: usize) -> StructRef {
+    match &abi.struct_info(of).unwrap().members[member].kind {
+        MemberKind::Indirect(IndirectArg {
+            role: ParamRole::ArgumentBuffer(b),
+            ..
+        }) => b.layout.unwrap(),
+        other => panic!("no pointer to a struct: {other:?}"),
+    }
+}
+
+/// The layout of a kernel's argument buffer.
+fn root(abi: &AirAbi) -> StructRef {
+    match &abi.entries[0].params[0].role {
+        ParamRole::ArgumentBuffer(b) => b.layout.unwrap(),
+        other => panic!("no argument buffer: {other:?}"),
+    }
+}
+
+/// A struct may hold a pointer to its own type, or to one that leads back to it (a list, a tree):
+/// the table holds one layout of each, and the pointer names the one it leads back to. Metal's
+/// compiler states such structs so (the fixture `self_pointing_structs`).
+#[test]
+fn a_layout_that_points_back_to_itself_is_one_entry() {
+    // The leaf of the second parameter is an entry beside them.
+    let own = graph_kernel(&[vec![Points(0)]]).expect("a list");
+    assert_eq!(
+        (own.structs.len(), pointee(&own, root(&own), 0)),
+        (2, root(&own))
+    );
+
+    let pair = graph_kernel(&[vec![Points(1)], vec![Points(0)]]).expect("a pair");
+    let odd = pointee(&pair, root(&pair), 0);
+    assert_eq!(
+        (pair.structs.len(), pointee(&pair, odd, 0)),
+        (3, root(&pair))
+    );
+    assert_ne!(odd, root(&pair));
+
+    // A struct held by value that points back to its holder.
+    let holder = graph_kernel(&[vec![Holds(1)], vec![Points(0)]]).expect("a holder");
+    let held = holder.struct_info(root(&holder)).unwrap().members[0].layout;
+    let held = held.expect("the held struct");
+    assert_eq!(
+        (holder.structs.len(), pointee(&holder, held, 0)),
+        (3, root(&holder))
+    );
+    // The same from the struct held: its pointer leads to a struct that holds it.
+    let from_held = graph_kernel(&[vec![Points(1)], vec![Holds(0)]]).expect("a held struct");
+    let back = pointee(&from_held, root(&from_held), 0);
+    let back = from_held.struct_info(back).unwrap().members[0].layout;
+    assert_eq!(back, Some(root(&from_held)));
+}
+
+/// Typed-pointer bitcode states the struct type a parameter points to, and opaque-pointer bitcode
+/// does not: a struct that points back to itself, to one that points back to it or to its holder is
+/// the same table of layouts either way, from one parameter and from two.
+#[test]
+fn layouts_that_point_back_decode_alike_in_both_spellings() {
+    let graphs: [&[Vec<Names>]; 7] = [
+        &[vec![Points(0)]],
+        &[vec![Points(0), Points(0)]],
+        &[vec![Points(1)], vec![Points(0)]],
+        &[vec![Holds(1)], vec![Points(0)]],
+        &[vec![Points(1)], vec![Holds(0)]],
+        &[vec![Points(1), Points(2)], vec![Points(1)], vec![Points(2)]],
+        &[
+            vec![Points(1), Points(2), Points(0)],
+            vec![Points(2)],
+            vec![Points(1)],
+        ],
+    ];
+    for (at, graph) in graphs.into_iter().enumerate() {
+        for second in [None].into_iter().chain((0..graph.len()).map(Some)) {
+            let spelled = |stated| {
+                graph_kernel_spelled(graph, second, stated)
+                    .unwrap_or_else(|error| panic!("graph {at}, {second:?}: {error:?}"))
+            };
+            assert_eq!(spelled(true), spelled(false), "graph {at}, {second:?}");
+        }
+    }
+}
+
+/// Structs that all point to one another decode to one layout each: the decoder visits each once,
+/// however many paths lead to it.
+#[test]
+fn a_web_of_pointers_costs_one_visit_a_layout() {
+    const STRUCTS: usize = 60;
+    let web: Vec<Vec<Names>> = (0..STRUCTS)
+        .map(|_| (0..STRUCTS).map(Points).collect())
+        .collect();
+    let abi = graph_kernel(&web).expect("a web");
+    assert_eq!(abi.structs.len(), STRUCTS + 1);
+    for member in 0..STRUCTS {
+        let to = pointee(&abi, root(&abi), member);
+        assert_eq!(pointee(&abi, to, 0), root(&abi));
+    }
+}
+
+/// No struct holds itself by value, and metadata that says so is refused, however the ring is
+/// reached: closed by its own members, or behind a pointer that leads back into it.
+#[test]
+fn a_ring_of_layouts_held_by_value_is_refused() {
+    for ring in [
+        vec![vec![Holds(0)]],
+        vec![vec![Holds(1)], vec![Holds(0)]],
+        vec![vec![Points(1)], vec![Holds(2)], vec![Holds(1)]],
+        // The pointer decodes the second first, whose member then leads back to the first.
+        vec![vec![Points(1), Holds(1)], vec![Holds(0)]],
+        vec![
+            vec![Points(1), Holds(2)],
+            vec![Points(0), Holds(2)],
+            vec![Holds(1), Holds(3)],
+            vec![Points(0)],
+        ],
+    ] {
+        expect_abi(graph_kernel(&ring), AbiError::BadValue);
+    }
 }
 
 /// The Metal front end names a member's nested layout with `air.struct_type_info, !n` BEFORE the
@@ -2844,8 +3201,10 @@ fn pointee_size_and_layout_checks() {
         function_constants: vec![],
         static_samplers: vec![],
         global_bindings: vec![],
+        external_initializations: vec![],
         visible_function_refs: vec![],
         visible_functions: vec![],
+        intersection_functions: vec![],
         core_image_kernels: vec![],
         linkage_signature: None,
         structs: vec![StructInfo { members }],
@@ -3160,7 +3519,7 @@ fn closed_module_level_sets() {
     // Unknown module flag.
     expect_abi(
         module_with(|b| {
-            let n = node(b, &[I(8), S("PIC Level"), I(2)]);
+            let n = node(b, &[I(8), S("PIE Level"), I(2)]);
             b.named_md("llvm.module.flags", &[n]);
         }),
         AbiError::UnknownKey,
@@ -3173,6 +3532,68 @@ fn closed_module_level_sets() {
         }),
         AbiError::BadValue,
     );
+}
+
+/// The versions a module Metal links at run time merges from its modules repeat like its compile
+/// options, and so does a signature: a repeat states nothing new. A list of two values, or of
+/// none, is refused naming the list.
+#[test]
+fn a_repeated_version_states_it_once() {
+    type Nodes = fn(&mut ModuleBuilder) -> Vec<MdId>;
+    let of = |name: &str, nodes: Nodes| {
+        module_with(|b| {
+            let nodes = nodes(b);
+            b.named_md(name, &nodes);
+        })
+    };
+    let metal = |b: &mut ModuleBuilder, minor| node(b, &[S("Metal"), I(2), I(minor), I(0)]);
+    let once: [(&str, Nodes); 3] = [
+        ("air.version", |b| vec![node(b, &[I(2), I(3), I(0)])]),
+        ("air.language_version", |b| {
+            vec![node(b, &[S("Metal"), I(2), I(3), I(0)])]
+        }),
+        ("air.signature", |b| {
+            vec![node(b, &[S("air.linked_constants_signature"), I(1)])]
+        }),
+    ];
+    let merged: [Nodes; 3] = [
+        |b| (0..3).map(|_| node(b, &[I(2), I(3), I(0)])).collect(),
+        |b| {
+            let of = |b: &mut _| node(b, &[S("Metal"), I(2), I(3), I(0)]);
+            vec![of(b), of(b)]
+        },
+        |b| {
+            let of = |b: &mut _| node(b, &[S("air.linked_constants_signature"), I(1)]);
+            vec![of(b), of(b)]
+        },
+    ];
+    for ((name, nodes), merged) in once.into_iter().zip(merged) {
+        assert_eq!(of(name, merged), of(name, nodes), "{name}");
+        assert!(of(name, nodes).is_ok(), "{name}");
+    }
+    let refused = |name: &'static str, r: Result<AirAbi, Error>| {
+        let Err(Error::InvalidInput(e)) = r else {
+            panic!("{name}: {r:?}");
+        };
+        assert_eq!(e.kind, InputErrorKind::Abi(AbiError::BadValue), "{name}");
+        assert_eq!(e.at.in_metadata(), Some((None, None, Some(name))));
+    };
+    refused(
+        "air.version",
+        of("air.version", |b| {
+            vec![node(b, &[I(2), I(3), I(0)]), node(b, &[I(2), I(4), I(0)])]
+        }),
+    );
+    refused(
+        "air.language_version",
+        module_with(|b| {
+            let nodes = [metal(b, 3), metal(b, 4)];
+            b.named_md("air.language_version", &nodes);
+        }),
+    );
+    for (name, _) in once {
+        refused(name, of(name, |_| Vec::new()));
+    }
 }
 
 /// What `-gline-tables-only` and `-frecord-sources` add to a module (Xcode's
@@ -3673,6 +4094,80 @@ fn a_renamed_function_s_signature_is_the_one_it_wraps() {
     );
 }
 
+/// A stitched module's signature states the graph it was built from. The module's own code is what
+/// runs, so of the graph the count of its parts is kept, whatever nodes it has: each kind of input,
+/// a call of a function, an early return, and the constants given to the modules it was made of.
+#[test]
+fn a_stitched_module_s_graph_is_not_read() {
+    let abi = module_with(|b| {
+        let ty = node(b, &[S("air.float_type"), I(4), I(4)]);
+        let index = node(b, &[I(0), S("ushort"), I(3)]);
+        let input = |b: &mut ModuleBuilder, kind| node(b, &[S(kind), I(0), N(ty)]);
+        let mut nodes = vec![
+            input(b, "air.stitching_buffer_node"),
+            input(b, "air.stitching_buffer_address_node"),
+            input(b, "air.stitching_texture_node"),
+            input(b, "air.stitching_sampler_node"),
+            node(b, &[S("air.stitching_buffer_data_node"), N(ty)]),
+        ];
+        for (kind, name) in [
+            ("air.stitching_builtin_node", "air.thread_position_in_grid"),
+            ("air.stitching_function_node", "gain"),
+            ("air.stitching_early_return_node", "ended"),
+        ] {
+            let inputs = node(b, &[N(nodes[0]), N(index)]);
+            nodes.push(node(b, &[S(kind), S(name), N(inputs)]));
+        }
+        let graph: Vec<_> = nodes.into_iter().map(N).collect();
+        let graph = node(b, &graph);
+        let hash = node(b, &[S("air.module_signature"), S("0123ABCD")]);
+        let s = node(
+            b,
+            &[S("air.stitching_modules_signature"), N(graph), N(hash)],
+        );
+        b.named_md("air.signature", &[s]);
+    })
+    .unwrap();
+    assert_eq!(
+        abi.linkage_signature,
+        Some(LinkageSignature {
+            kind: LinkageSignatureKind::StitchingModules,
+            operands: 2,
+        })
+    );
+}
+
+/// A buffer that states its type's name alone, without a size, an alignment or a name of its own,
+/// binds as one that states them all.
+#[test]
+fn a_buffer_states_its_size_and_name_or_neither() {
+    let whole = Kernel::standard().decode().unwrap();
+    let bare: Vec<_> = vec![
+        I(0),
+        S("air.buffer"),
+        S("air.location_index"),
+        I(0),
+        I(1),
+        S("air.read_write"),
+        S("air.address_space"),
+        I(1),
+        S("air.arg_type_name"),
+        S("float"),
+    ];
+    let bare = Kernel::with(&[bare, texture_arg(1), sampler_arg(2), gid_arg(3)]);
+    let bare = bare.decode().unwrap();
+    let (whole, bare) = (&whole.entries[0].params[0], &bare.entries[0].params[0]);
+    assert_eq!(
+        (bare.ty.size, bare.ty.align, &bare.name),
+        (None, None, &None)
+    );
+    let place = |p: &ParamBinding| match &p.role {
+        ParamRole::Buffer(b) => (b.location, b.space, b.access),
+        role => panic!("{role:?}"),
+    };
+    assert_eq!(place(bare), place(whole));
+}
+
 // ---- Visible functions (`!air.visible`) ----
 
 /// `float f(int x, <padding>)` plus helper functions, with `!air.visible` entry `visible`
@@ -3759,6 +4254,7 @@ fn visible_functions_decode() {
                 kind: VisibleParamKind::Input {
                     type_name: Some(DiagName::new("int")),
                     name: Some(DiagName::new("x")),
+                    unused: false,
                 },
             },
             VisibleParam {
@@ -3806,6 +4302,37 @@ fn visible_functions_decode() {
     );
 }
 
+/// A visible function's user annotation stands alone or beside its stitching info, in either
+/// order, and once.
+#[test]
+fn a_visible_functions_annotation_is_kept() {
+    const NOTE: &[O<'static>] = &[S("air.user_annotation"), S("note")];
+    const INFO: &[O<'static>] = &[S("air.stitching_info"), Z];
+    let of = |nodes: &[&'static [O<'static>]]| {
+        let nodes = nodes.to_vec();
+        visible_module(move |b, f, _| {
+            let mut ops = vec![F(f), N(visible_output(b)), N(visible_inputs(b))];
+            ops.extend(nodes.iter().map(|ops| N(node(b, ops))));
+            vec![node(b, &ops)]
+        })
+    };
+    for (nodes, annotated, stitched) in [
+        ([NOTE].as_slice(), true, false),
+        (&[INFO, NOTE], true, true),
+        (&[NOTE, INFO], true, true),
+        (&[INFO], false, true),
+        (&[], false, false),
+    ] {
+        let abi = of(nodes).unwrap();
+        let v = &abi.visible_functions[0];
+        let want = annotated.then(|| DiagName::new("note"));
+        assert_eq!(v.user_annotation, want);
+        assert_eq!(v.stitching.is_some(), stitched);
+    }
+    expect_abi(of(&[NOTE, NOTE]), AbiError::BadValue);
+    expect_abi(of(&[INFO, NOTE, INFO]), AbiError::BadValue);
+}
+
 #[test]
 fn visible_function_grammar_is_strict() {
     // Replace one input node.
@@ -3820,7 +4347,7 @@ fn visible_function_grammar_is_strict() {
     };
     // A key the visible grammar does not define, a known role of another list, and a repeat.
     expect_abi(
-        with_input(&[I(0), S("air.visible_input"), S("air.arg_unused")]),
+        with_input(&[I(0), S("air.visible_input"), S("air.read")]),
         AbiError::UnknownKey,
     );
     expect_abi(
@@ -3911,7 +4438,7 @@ fn visible_function_grammar_is_strict() {
         }),
         AbiError::SignatureMismatch,
     );
-    // Not a function, and an extra operand after the stitching info.
+    // Not a function, and the stitching info twice.
     expect_abi(
         visible_module(|b, _, _| {
             let outputs = node(b, &[]);
@@ -3926,6 +4453,61 @@ fn visible_function_grammar_is_strict() {
             let inputs = visible_inputs(b);
             let info = node(b, &[S("air.stitching_info"), Z]);
             vec![node(b, &[F(f), N(outputs), N(inputs), N(info), N(info)])]
+        }),
+        AbiError::BadValue,
+    );
+}
+
+/// AIR 2.3's stitching type: the value's size and alignment, then `helpers`.
+fn sized_stitching_type(b: &mut ModuleBuilder, helpers: [O; 3]) -> MdId {
+    let [x, y, z] = helpers;
+    node(b, &[S("air.stitching_type"), I(4), I(4), x, y, z])
+}
+
+/// A module of AIR 2.3 gives a stitching type as a size, an alignment and three helpers, and lists
+/// the arguments' types themselves, without an argument node around each.
+#[test]
+fn sized_stitching_types_decode() {
+    let abi = visible_module(|b, f, h| {
+        let outputs = visible_output(b);
+        let inputs = visible_inputs(b);
+        let result = sized_stitching_type(b, [F(h[0]), F(h[1]), Z]);
+        let arg = sized_stitching_type(b, [F(h[2]), Z, F(h[0])]);
+        let info = node(b, &[S("air.stitching_info"), N(result), N(arg), N(arg)]);
+        vec![node(b, &[F(f), N(outputs), N(inputs), N(info)])]
+    })
+    .unwrap();
+    let info = abi.visible_functions[0].stitching.as_ref().expect("info");
+    let given = |t: &StitchingType| t.helpers.map(|h| h.is_some());
+    assert_eq!(given(&info.result.unwrap()), [true, true, false, false]);
+    assert_eq!(info.arguments.len(), 2);
+    for a in &info.arguments {
+        assert_eq!(given(&a.ty), [true, false, true, false]);
+        assert_eq!(a.name, None);
+    }
+
+    // A size without an alignment, with two helpers, and with four.
+    let with_type = |ty: fn(&mut ModuleBuilder, [FuncId; 3]) -> MdId| {
+        visible_module(move |b, f, h| {
+            let outputs = visible_output(b);
+            let inputs = visible_inputs(b);
+            let ty = ty(b, h);
+            let info = node(b, &[S("air.stitching_info"), Z, N(ty)]);
+            vec![node(b, &[F(f), N(outputs), N(inputs), N(info)])]
+        })
+    };
+    expect_abi(
+        with_type(|b, h| node(b, &[S("air.stitching_type"), I(4), F(h[0]), Z, Z])),
+        AbiError::BadValue,
+    );
+    expect_abi(
+        with_type(|b, h| node(b, &[S("air.stitching_type"), I(4), I(4), F(h[0]), Z])),
+        AbiError::MissingKey,
+    );
+    expect_abi(
+        with_type(|b, h| {
+            let ops = &[S("air.stitching_type"), I(4), I(4), F(h[0]), Z, Z, Z];
+            node(b, ops)
         }),
         AbiError::UnknownKey,
     );
@@ -4025,6 +4607,256 @@ fn stitching_info_grammar_is_strict() {
 }
 
 // ---- Core Image kernels (`!air.ci`) ----
+
+/// A module whose `!air.intersection` entry names `f`, a function of parameter types `params`
+/// returning `fields` (one is a bare value, more are a struct), with the nodes `outputs` and
+/// `inputs` and the operands `tags`; an operand `O::Z` of `tags` stands for a user annotation.
+fn intersection(
+    fields: &[Ty],
+    params: &[Ty],
+    (outputs, inputs): (&[&[O<'_>]], &[&[O<'_>]]),
+    tags: &[O<'_>],
+) -> Result<AirAbi, Error> {
+    module_with(|b| {
+        let ty = |b: &mut ModuleBuilder, t: &Ty| {
+            let float = b.float();
+            match t {
+                Ty::Bool => b.int(1),
+                Ty::Uint => b.int(32),
+                Ty::Float => float,
+                Ty::Vector(n) => b.vector(float, *n),
+                Ty::Device => b.ptr(AddrSpace::Device),
+            }
+        };
+        let rets: Vec<_> = fields.iter().map(|t| ty(b, t)).collect();
+        let ret = match rets.as_slice() {
+            [] => b.void(),
+            [one] => *one,
+            many => b.struct_ty(many),
+        };
+        let params: Vec<_> = params.iter().map(|t| ty(b, t)).collect();
+        let f = entry_fn(b, "f", ret, &params);
+        let list = |b: &mut ModuleBuilder, nodes: &[&[O<'_>]]| {
+            let nodes: Vec<_> = nodes.iter().map(|n| N(node(b, n))).collect();
+            node(b, &nodes)
+        };
+        let (outputs, inputs) = (list(b, outputs), list(b, inputs));
+        let mut ops = vec![F(f), N(outputs), N(inputs)];
+        for t in tags {
+            ops.push(match *t {
+                S(s) => S(s),
+                I(v) => I(v),
+                _ => N(node(b, &[S("air.user_annotation"), S("note")])),
+            });
+        }
+        let e = node(b, &ops);
+        b.named_md("air.intersection", &[e]);
+    })
+}
+
+/// A type of [`intersection`]'s function.
+enum Ty {
+    Bool,
+    Uint,
+    Float,
+    Vector(u32),
+    Device,
+}
+
+const ACCEPT: &[O<'_>] = &[
+    S("air.accept_intersection"),
+    S("air.arg_type_name"),
+    S("bool"),
+];
+const CONTINUE: &[O<'_>] = &[
+    S("air.continue_search"),
+    S("air.arg_type_name"),
+    S("bool"),
+    S("air.arg_name"),
+    S("go_on"),
+];
+const DISTANCE: &[O<'_>] = &[S("air.distance"), S("air.arg_type_name"), S("float")];
+const BARYCENTRICS: &[O<'_>] = &[
+    I(0),
+    S("air.barycentric_coord"),
+    S("air.arg_type_name"),
+    S("float2"),
+    S("air.arg_name"),
+    S("barycentrics"),
+];
+const ORIGIN: &[O<'_>] = &[
+    I(0),
+    S("air.origin"),
+    S("air.arg_type_name"),
+    S("float3"),
+    S("air.arg_name"),
+    S("origin"),
+];
+const PRIMITIVE: &[O<'_>] = &[
+    I(1),
+    S("air.primitive_id"),
+    S("air.arg_type_name"),
+    S("uint"),
+    S("air.arg_name"),
+    S("id"),
+    S("air.arg_unused"),
+];
+
+/// An `!air.intersection` entry decodes as Apple's compiler writes it: a triangle function (a
+/// `bool` returned bare, the tags of `[[intersection(triangle, instancing, triangle_data)]]`), a
+/// bounding-box function (its results a struct, `max_levels` after its tag, an unused input, a
+/// user annotation) and a curve function without tags. Transcribed from `xcrun metal -S`
+/// (metalfe-32023.928).
+#[test]
+fn intersection_functions_decode() {
+    let named = |r: Result<AirAbi, Error>| {
+        let abi = r.unwrap();
+        assert!(abi.entries.is_empty() && abi.visible_functions.is_empty());
+        let names = abi.intersection_functions.iter();
+        names.map(|f| f.name.to_string()).collect::<Vec<_>>()
+    };
+    let triangle = [
+        S("air.triangle"),
+        S("air.instancing"),
+        S("air.triangle_data"),
+    ];
+    assert_eq!(
+        named(intersection(
+            &[Ty::Bool],
+            &[Ty::Vector(2)],
+            (&[ACCEPT], &[BARYCENTRICS]),
+            &triangle,
+        )),
+        ["f"]
+    );
+    let bounding_box = [
+        S("air.bounding_box"),
+        S("air.multi_level_instancing"),
+        I(3),
+        S("air.world_space_data"),
+        O::Z,
+    ];
+    assert_eq!(
+        named(intersection(
+            &[Ty::Bool, Ty::Bool, Ty::Float],
+            &[Ty::Vector(3), Ty::Uint],
+            (&[ACCEPT, CONTINUE, DISTANCE], &[ORIGIN, PRIMITIVE]),
+            &bounding_box,
+        )),
+        ["f"]
+    );
+    assert_eq!(
+        named(intersection(
+            &[Ty::Bool],
+            &[],
+            (&[ACCEPT], &[]),
+            &[S("air.curve")],
+        )),
+        ["f"]
+    );
+}
+
+/// The entry's grammar is closed, and it agrees with its function: an unknown primitive, tag,
+/// output, input or attribute, a tag or an annotation stated twice, a level count that is missing,
+/// an unbound or twice-bound parameter, an output the function does not return and a returned value
+/// without its output are errors.
+#[test]
+fn intersection_function_grammar_is_strict() {
+    let triangle = |outputs: &[&[O<'_>]], inputs: &[&[O<'_>]], tags: &[O<'_>]| {
+        intersection(&[Ty::Bool], &[Ty::Vector(2)], (outputs, inputs), tags)
+    };
+    let tagged = |tags: &[O<'_>]| triangle(&[ACCEPT], &[BARYCENTRICS], tags);
+    let kept = [S("air.triangle"), S("air.instancing")];
+    assert!(tagged(&kept).is_ok());
+    for (tags, want) in [
+        (&[][..], AbiError::MissingKey),
+        (&[S("air.quad")], AbiError::UnknownKey),
+        (&[S("air.instancing")], AbiError::UnknownKey),
+        (
+            &[S("air.triangle"), S("air.half_space_data")],
+            AbiError::UnknownKey,
+        ),
+        (
+            &[S("air.triangle"), S("air.instancing"), S("air.instancing")],
+            AbiError::BadValue,
+        ),
+        (&[S("air.triangle"), O::Z, O::Z], AbiError::BadValue),
+        (&[S("air.triangle"), I(1)], AbiError::BadValue),
+        (
+            &[S("air.triangle"), S("air.multi_level_instancing")],
+            AbiError::MissingKey,
+        ),
+    ] {
+        expect_abi(tagged(tags), want);
+    }
+    for output in [
+        &[S("air.position")][..],
+        &[S("air.accept_intersection"), S("air.flat")],
+    ] {
+        expect_abi(
+            triangle(&[output], &[BARYCENTRICS], &kept),
+            AbiError::UnknownKey,
+        );
+    }
+    for input in [
+        &[I(0), S("air.vertex_id")][..],
+        &[I(0), S("air.barycentric_coord"), S("air.center")],
+    ] {
+        expect_abi(triangle(&[ACCEPT], &[input], &kept), AbiError::UnknownKey);
+    }
+    for (outputs, inputs) in [
+        (&[ACCEPT][..], &[][..]),
+        (&[ACCEPT], &[BARYCENTRICS, BARYCENTRICS]),
+        (&[], &[BARYCENTRICS]),
+        (&[ACCEPT, CONTINUE], &[BARYCENTRICS]),
+    ] {
+        expect_abi(
+            triangle(outputs, inputs, &kept),
+            AbiError::SignatureMismatch,
+        );
+    }
+    // A function that returns nothing decides nothing.
+    expect_abi(
+        intersection(&[], &[], (&[], &[]), &kept),
+        AbiError::SignatureMismatch,
+    );
+}
+
+/// An intersection function's resource, payload or gated argument is not read: the module is
+/// `Unsupported` as an intersection function (stage 6), at that argument, not invalid input.
+#[test]
+fn an_intersection_functions_resource_is_unsupported() {
+    for role in [
+        "air.buffer",
+        "air.indirect_buffer",
+        "air.visible_function_table",
+        "air.user_data_buffer",
+        "air.payload",
+        "air.function_constant",
+    ] {
+        let input = [I(0), S(role), S("air.location_index"), I(0), I(1)];
+        let r = intersection(
+            &[Ty::Bool],
+            &[Ty::Device],
+            (&[ACCEPT], &[&input]),
+            &[S("air.triangle")],
+        );
+        let Err(Error::Unsupported(u)) = r else {
+            panic!("{role}: not a refusal: {r:?}")
+        };
+        assert_eq!(u.feature, Feature::Stage(6), "{role}");
+        assert_eq!(
+            u.location,
+            Some(Location::metadata(
+                Some(DiagName::new("f")),
+                Some(0),
+                Some("air.intersection")
+            )),
+            "{role}"
+        );
+        assert_eq!(u.symbol, Some(DiagName::new(role)));
+    }
+}
 
 /// The functions of [`core_image_module`]: `k` returns a `float4` from a texture wrapped in a
 /// struct, a sampler wrapped in a struct, a constant pointer, a `float2`, a bare and a wrapped
@@ -4184,6 +5016,7 @@ fn core_image_kernels_decode() {
     let param = |param, role, type_name: Option<DiagName>, name: Option<DiagName>| CoreImageParam {
         param,
         role,
+        unused: false,
         type_name,
         name,
     };
@@ -4218,6 +5051,7 @@ fn core_image_kernels_decode() {
                     access: Access::Read,
                     size: 64,
                     align: 16,
+                    layout: None,
                 },
                 name("float4x4"),
                 None,
@@ -4301,9 +5135,278 @@ fn core_image_kernels_decode() {
                 access: want,
                 size: 12,
                 align: 4,
+                layout: None,
             }
         );
     }
+}
+
+/// An input the function does not read is marked `air.arg_unused` in either list of what a module
+/// exports, on every kind of input, after its names and without them. It stays a parameter: the
+/// inputs are still held to the function's, one for one.
+#[test]
+fn an_unread_input_of_an_exported_function_stays_its_parameter() {
+    let unread = |b: &mut ModuleBuilder, ops: &[O<'static>]| {
+        let mut ops = ops.to_vec();
+        ops.push(S("air.arg_unused"));
+        node(b, &ops)
+    };
+    let inputs: [&[O<'static>]; 7] = [
+        &[
+            I(0),
+            S("air.ci_texture"),
+            S("air.location_count"),
+            I(1),
+            S("air.write"),
+            S("air.arg_type_name"),
+            S("texture2d<float, write>"),
+            S("air.arg_name"),
+            S("dst"),
+        ],
+        &[
+            I(1),
+            S("air.ci_sampler"),
+            S("air.arg_type_name"),
+            S("sampler"),
+            S("air.arg_name"),
+            S("s"),
+        ],
+        &[
+            I(2),
+            S("air.ci_pointer"),
+            S("air.read"),
+            S("air.arg_type_size"),
+            I(64),
+            S("air.arg_type_align_size"),
+            I(16),
+            S("air.arg_type_name"),
+            S("float4x4"),
+            S("air.arg_name"),
+            S("p"),
+        ],
+        &[
+            I(3),
+            S("air.ci_builtin"),
+            S("air.arg_type_name"),
+            S("float2"),
+        ],
+        &[
+            I(4),
+            S("air.ci_matrix"),
+            S("air.arg_type_name"),
+            S("float4x4"),
+            S("air.arg_name"),
+            S("m"),
+        ],
+        &[I(5), S("air.ci_matrix")],
+        &[
+            I(6),
+            S("air.ci_builtin"),
+            S("air.arg_type_name"),
+            S("float"),
+            S("air.arg_name"),
+            S("x"),
+        ],
+    ];
+    let of = |marked: bool, count: usize| {
+        core_image_module(move |b, f| {
+            let outputs = ci_output(b);
+            let nodes: Vec<_> = inputs[..count]
+                .iter()
+                .map(|ops| if marked { unread(b, ops) } else { node(b, ops) })
+                .collect();
+            vec![ci_entry(b, f.k, outputs, &nodes)]
+        })
+    };
+    let kernel = |marked| {
+        let abi = of(marked, 7).unwrap_or_else(|e| panic!("marked {marked}: {e}"));
+        abi.core_image_kernels[0].params.clone()
+    };
+    let (read, marked) = (kernel(false), kernel(true));
+    assert!(read.iter().all(|p| !p.unused));
+    assert!(marked.iter().all(|p| p.unused));
+    let cleared: Vec<_> = marked
+        .into_iter()
+        .map(|p| CoreImageParam { unused: false, ..p })
+        .collect();
+    assert_eq!(cleared, read, "nothing else differs");
+    expect_abi(of(true, 6), AbiError::SignatureMismatch);
+
+    let visible = |ops: &'static [O<'static>]| {
+        visible_module(move |b, f, _| {
+            let outputs = visible_output(b);
+            let x = unread(b, ops);
+            let pad = node(b, &[I(1), S("air.visible_padding")]);
+            let inputs = node(b, &[N(x), N(pad)]);
+            vec![node(b, &[F(f), N(outputs), N(inputs)])]
+        })
+    };
+    for (ops, name) in [
+        (
+            &[
+                I(0),
+                S("air.visible_input"),
+                S("air.arg_type_name"),
+                S("int"),
+                S("air.arg_name"),
+                S("x"),
+            ][..],
+            Some(DiagName::new("x")),
+        ),
+        (
+            &[
+                I(0),
+                S("air.visible_input"),
+                S("air.arg_type_name"),
+                S("int"),
+            ],
+            None,
+        ),
+    ] {
+        let abi = visible(ops).unwrap();
+        assert_eq!(
+            abi.visible_functions[0].params[0],
+            VisibleParam {
+                param: 0,
+                kind: VisibleParamKind::Input {
+                    type_name: Some(DiagName::new("int")),
+                    name,
+                    unused: true,
+                },
+            }
+        );
+    }
+    // Stated twice, and of a return value or a parameter the function's text does not have.
+    expect_abi(
+        visible(&[I(0), S("air.visible_input"), S("air.arg_unused")]),
+        AbiError::BadValue,
+    );
+    expect_abi(
+        visible(&[I(0), S("air.visible_padding")]),
+        AbiError::UnknownKey,
+    );
+    expect_abi(
+        core_image_module(|b, f| {
+            let output = unread(b, &[S("air.ci_builtin")]);
+            let outputs = node(b, &[N(output)]);
+            let inputs = ci_k_inputs(b);
+            vec![ci_entry(b, f.k, outputs, &inputs)]
+        }),
+        AbiError::UnknownKey,
+    );
+}
+
+/// A Core Image kernel's pointer to a struct names the struct's layout, which is read as any
+/// buffer's: a layout that is none is refused, and so is one on another kind of input.
+#[test]
+fn a_core_image_pointer_names_the_layout_it_points_to() {
+    let with_layout = |fields: &'static [O<'static>], role: &'static [O<'static>], index: usize| {
+        core_image_module(move |b, f| {
+            let layout = node(b, fields);
+            let mut ops = role.to_vec();
+            ops.extend([
+                S("air.struct_type_info"),
+                N(layout),
+                S("air.arg_type_size"),
+                I(32),
+                S("air.arg_type_align_size"),
+                I(16),
+                S("air.arg_type_name"),
+                S("S"),
+            ]);
+            let outputs = ci_output(b);
+            let mut inputs = ci_k_inputs(b);
+            inputs[index] = node(b, &ops);
+            vec![ci_entry(b, f.k, outputs, &inputs)]
+        })
+    };
+    const FIELDS: &[O<'static>] = &[
+        I(0),
+        I(16),
+        I(0),
+        S("float4"),
+        S("a"),
+        I(16),
+        I(4),
+        I(0),
+        S("float"),
+        S("b"),
+    ];
+    const POINTER: &[O<'static>] = &[I(2), S("air.ci_pointer"), S("air.read")];
+    let abi = with_layout(FIELDS, POINTER, 2).unwrap();
+    let CoreImageRole::Pointer {
+        access: Access::Read,
+        size: 32,
+        align: 16,
+        layout: Some(layout),
+    } = abi.core_image_kernels[0].params[2].role
+    else {
+        panic!("{:?}", abi.core_image_kernels[0].params[2]);
+    };
+    let members = &abi.struct_info(layout).expect("the layout").members;
+    let at: Vec<_> = members.iter().map(|m| (m.offset, m.size)).collect();
+    assert_eq!(at, [(0, 16), (16, 4)]);
+    expect_abi(
+        with_layout(&[I(0), I(16)], POINTER, 2),
+        AbiError::MissingKey,
+    );
+    expect_abi(
+        with_layout(FIELDS, &[I(4), S("air.ci_matrix")], 4),
+        AbiError::UnknownKey,
+    );
+}
+
+/// `PIC Level` is LLVM's flag of code compiled to run at any address: an integer that changes
+/// nothing.
+#[test]
+fn the_flag_of_position_independent_code_changes_nothing() {
+    let with = |ops: &'static [O<'static>]| {
+        module_with(move |b| {
+            let limit = node(b, &[I(7), S("air.max_textures"), I(128)]);
+            let flag = node(b, ops);
+            b.named_md("llvm.module.flags", &[limit, flag]);
+        })
+    };
+    let abi = with(&[I(8), S("PIC Level"), I(2)]).unwrap();
+    assert_eq!(abi, with(&[I(1), S("wchar_size"), I(4)]).unwrap());
+    assert_eq!(abi.limits.max_textures, Some(128));
+    expect_abi(with(&[I(8), S("PIC Level"), S("2")]), AbiError::BadValue);
+    expect_abi(with(&[I(8), S("PIC Level")]), AbiError::MissingKey);
+    expect_abi(
+        with(&[I(8), S("PIC Level"), I(2), I(2)]),
+        AbiError::UnknownKey,
+    );
+}
+
+/// The list of the constants that take their values from outside the module: each names a global
+/// that says so of itself, its type and its name.
+#[test]
+fn constants_given_their_values_from_outside_are_listed() {
+    let with = |external: bool, ops: fn(GlobalId) -> Vec<O<'static>>| {
+        module_with(move |b| {
+            let g = bound_global(b, external);
+            let n = node(b, &ops(g));
+            b.named_md("air.external_initializations", &[n]);
+        })
+    };
+    let whole = |g| vec![S("air.externally_initialized"), G(g), S("float"), S("gain")];
+    let abi = with(true, whole).unwrap();
+    let [e] = abi.external_initializations.as_slice() else {
+        panic!("{:?}", abi.external_initializations);
+    };
+    assert_eq!(e.type_name, DiagName::new("float"));
+    assert_eq!(e.name, DiagName::new("gain"));
+    expect_abi(with(false, whole), AbiError::BadValue);
+    expect_abi(
+        with(true, |g| vec![S("air.externally_set"), G(g)]),
+        AbiError::UnknownKey,
+    );
+    expect_abi(
+        with(true, |g| {
+            vec![S("air.externally_initialized"), G(g), S("float")]
+        }),
+        AbiError::MissingKey,
+    );
 }
 
 #[test]
@@ -4322,7 +5425,7 @@ fn core_image_grammar_is_strict() {
         AbiError::UnknownKey,
     );
     expect_abi(
-        ci_with_input(3, &[I(3), S("air.ci_builtin"), S("air.arg_unused")]),
+        ci_with_input(3, &[I(3), S("air.ci_builtin"), S("air.arg_type_size")]),
         AbiError::UnknownKey,
     );
     // A key another Core Image role defines.
@@ -4616,6 +5719,7 @@ fn core_image_pointer_sizes_are_checked_against_typed_pointees() {
         let p = CoreImageParam {
             param: 0,
             role,
+            unused: false,
             type_name: None,
             name: None,
         };
@@ -4625,6 +5729,7 @@ fn core_image_pointer_sizes_are_checked_against_typed_pointees() {
         access: Access::Read,
         size,
         align,
+        layout: None,
     };
     assert_eq!(check(pointer(64, 16), m4), Ok(()));
     // The size disagrees with the pointee, and the alignment is not a power of two.

@@ -38,8 +38,9 @@
 //!
 //! Nothing here reaches the GPU: a texture is created and the host copies bytes into and out of it.
 
+use crate::allowance::Allowance;
 use crate::case::{Abort, Case, Input, MetalSource, Side, TextureRole, TextureSpec};
-use crate::transcript::{Aspect, ByteLayout, Element, Gaps, Node, Observed, Region, Sites, Value};
+use crate::transcript::{Aspect, ByteLayout, Element, Gaps, Node, Observed, Sites, Value};
 use metal2vulkan::metal::PixelFormat;
 
 /// The texture's side in texels.
@@ -156,7 +157,7 @@ const FORMATS: [(PixelFormat, u32, &str); 77] = [
 /// answer with as static strings, so the list cannot be built from the predicate at run time, and
 /// this is what keeps the two from parting.
 #[cfg(test)]
-fn texel_bytes(pf: PixelFormat) -> Option<u32> {
+pub(super) fn texel_bytes(pf: PixelFormat) -> Option<u32> {
     if metal2vulkan::metal::format::copies_only(pf)
         || matches!(pf, PixelFormat::GBGR422 | PixelFormat::BGRG422)
     {
@@ -227,26 +228,16 @@ impl TextureRoundTrip {
     /// The layout a read-back's bytes are compared under: `SIDE` rows of the row's bytes at the
     /// case's pitch, byte by byte, with the bytes between the rows compared too.
     fn layout(&self) -> ByteLayout {
-        ByteLayout {
-            region: Region::Texture {
-                level: 0,
-                slice: 0,
-                aspect: Aspect::Color,
-                sample: 0,
-                origin: [0, 0, 0],
-                size: [SIDE, SIDE, 1],
-            },
-            element: Element::U8,
-            row_offset: 0,
-            row_elements: self.row(),
-            row_pitch: self.pitch(),
-            rows: SIDE,
-            image_pitch: self.pitch() * SIDE,
-            images: 1,
-            // The question the padding asks: a copy that wrote a byte between the rows differs
-            // from Metal, and this is what says so.
-            gaps: Gaps::Compared,
-        }
+        // The question the padding asks: a copy that wrote a byte between the rows differs
+        // from Metal, and this is what says so.
+        ByteLayout::image(
+            Aspect::Color,
+            [SIDE, SIDE],
+            Element::U8,
+            self.row(),
+            self.pitch(),
+            Gaps::Compared,
+        )
     }
 }
 
@@ -283,6 +274,12 @@ impl Case for TextureRoundTrip {
 
     fn metal_source(&self) -> MetalSource {
         MetalSource::Run
+    }
+
+    fn allowances(&self) -> Vec<Allowance> {
+        crate::replay::padded_plane_notice(self.format)
+            .into_iter()
+            .collect()
     }
 
     fn inputs(&self) -> Result<Vec<Input>, String> {

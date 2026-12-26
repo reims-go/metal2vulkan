@@ -8,7 +8,8 @@
 //! each with its header's PHIs replaced by that iteration's values, so the SCCP that follows folds
 //! what each copy decides, and deletes the paths no copy takes. A loop qualifies when:
 //!
-//! - it is reducible, with one preheader edge into its header and one back edge, from its latch;
+//! - it is reducible, with one preheader edge into its header and one back edge, from its latch,
+//!   whose only way on in the loop that is (a latch a nested loop shares also starts its next turn);
 //! - it is left only from its header or its latch, each a conditional branch with one way out;
 //! - its exits are decided by integer arithmetic, comparisons, selects, element and member
 //!   accesses and constant-global reads ([`super::const_loads::constant_field_load`]) on its
@@ -48,11 +49,11 @@ use crate::error::Error;
 use crate::graph::{Cfg, LoopForest, LoopId};
 use crate::intrinsics::{AirIntrinsic, TexRole};
 use crate::ir::{Arena, Block, BlockId, Body, CastOp, Const, ConstId, Constant, Global};
-use crate::ir::{Callee, GlobalId, Idx, Inst, InstId, InstKind, ModuleParts, Unroll, Value};
+use crate::ir::{GlobalId, Idx, Inst, InstId, InstKind, ModuleParts, Unroll, Value};
 
 use super::const_loads;
 use super::fold::Folder;
-use super::rewrite::{filled, invariant, scoped};
+use super::rewrite::{filled, invariant, scoped, unread_values};
 
 /// The most iterations a loop is unrolled for.
 pub(super) const TRIPS: u32 = 64;
@@ -80,70 +81,22 @@ pub(super) enum Decides {
 /// No entry in a dense table.
 const NONE: u32 = u32::MAX;
 
-/// The size of `body` once nothing unobserved is left in it: every instruction that is not
-/// [`super::sccp::is_pure`] (a store, a call, an atomic, a terminator), and every pure one such an
-/// instruction reads, directly or through others, but for unconditional branches and PHIs of one
-/// entry, which the copies of an unrolled loop leave where its blocks join. A pure value nothing
-/// of those reads (a counter SCCP folded, an address no load uses any more) is not counted, as
-/// the deletion of unobserved code removes it later.
-pub(super) fn live_size(body: &Body, m: &mut Meter) -> Result<u64, Error> {
+/// The size of `body` once nothing unobserved is left in it: its instructions but the values nothing
+/// with an effect reads ([`unread_values`]), and but unconditional branches and PHIs of one entry,
+/// which the copies of an unrolled loop leave where its blocks join and which go where blocks merge.
+pub(super) fn live_size(body: &Body, m: &mut Meter) -> Result<usize, Error> {
     scoped(m, |m, held| {
-        let mut live = filled(m, held, body.insts.len(), false)?;
-        let mut work: Vec<InstId> = Vec::new();
-        for b in body.blocks.ids() {
-            for (i, inst) in body.block_insts(b) {
-                m.tick(1)?;
-                if !super::sccp::is_pure(&inst.kind) {
-                    mark(&mut work, &mut live, i, m)?;
-                }
-            }
-        }
-        let mut n = 0u64;
-        let mut used: Vec<InstId> = Vec::new();
-        while let Some(i) = work.pop() {
-            m.tick(1)?;
-            let inst = body
-                .insts
-                .get(i)
-                .ok_or_else(|| invariant("instruction out of range"))?;
-            // A jump and a PHI of one entry are no work of their own: they go where blocks merge.
+        let unread = unread_values(body, m, held)?;
+        let live = body.insts.values().zip(&unread).filter(|(inst, &unread)| {
             let copy = match &inst.kind {
                 InstKind::Br { .. } => true,
                 InstKind::Phi { incoming, .. } => incoming.len() == 1,
                 _ => false,
             };
-            n += u64::from(!copy);
-            let mut count = 0;
-            inst.kind.for_each_value(|_| count += 1);
-            used.clear();
-            m.grow(&mut used, count)?;
-            inst.kind.for_each_value(|v| {
-                if let Value::Inst(u) = v {
-                    used.push(u);
-                }
-            });
-            for &u in &used {
-                mark(&mut work, &mut live, u, m)?;
-            }
-        }
-        *held = held
-            .saturating_add((work.capacity() + used.capacity()) * std::mem::size_of::<InstId>());
-        Ok(n)
+            !unread && !copy
+        });
+        Ok(live.count())
     })
-}
-
-/// Mark instruction `i` of [`live_size`] live and queue it, once.
-fn mark(work: &mut Vec<InstId>, live: &mut [bool], i: InstId, m: &mut Meter) -> Result<(), Error> {
-    match live.get_mut(i.index()) {
-        Some(seen) if !*seen => {
-            *seen = true;
-            m.grow(work, 1)?;
-            work.push(i);
-            Ok(())
-        }
-        Some(_) => Ok(()),
-        None => Err(invariant("instruction out of range")),
-    }
 }
 
 /// One loop to unroll.
@@ -279,11 +232,7 @@ fn unroll_in(
             continue;
         }
         let (types, consts, globals) = (&parts.types, &mut parts.consts, &parts.globals);
-        let mut folder = Folder {
-            types,
-            consts,
-            held: 0,
-        };
+        let mut folder = Folder::new((types, &parts.data_layout), consts);
         let plan = plan(
             &cx,
             l,
@@ -552,12 +501,17 @@ fn plan(
         return Ok(None);
     };
     let (header, latch) = (s.header, s.latch);
+    // Another way from the latch into the loop is a nested loop's back edge, which a copy, whose
+    // latch goes on to the next copy alone, would lose.
+    let shared = body
+        .successors(latch)
+        .any(|b| b != header && forest.contains(l, b));
     let disabled = body.terminator(latch).is_none_or(|term| {
         term.kind
             .loop_hints()
             .is_some_and(|h| h.unroll == Unroll::Disable)
     });
-    if disabled {
+    if shared || disabled {
         s.release(m);
         return Ok(None);
     }
@@ -672,26 +626,8 @@ fn profitable(
             let ints = const_loads::integers_only(types, inst.ty);
             let candidate = match &inst.kind {
                 InstKind::Phi { .. } => nested_header && ints,
-                InstKind::BinOp { op, .. } => !op.is_float() && ints,
-                InstKind::ICmp { .. } => true,
-                InstKind::Cast {
-                    op: CastOp::Trunc | CastOp::ZExt | CastOp::SExt,
-                    ..
-                } => ints,
-                InstKind::Select { .. }
-                | InstKind::Freeze(_)
-                | InstKind::ExtractElement { .. }
-                | InstKind::InsertElement { .. }
-                | InstKind::ShuffleVector { .. }
-                | InstKind::ExtractValue { .. }
-                | InstKind::InsertValue { .. } => ints,
-                InstKind::Gep { .. } => true,
-                InstKind::Load {
-                    volatile: false,
-                    atomic: None,
-                    ..
-                } => ints,
-                _ => false,
+                InstKind::ICmp { .. } | InstKind::Gep { .. } => true,
+                kind => evaluated(kind) && ints,
             };
             if let Some(slot) = inside.get_mut(i.index()) {
                 *slot = candidate;
@@ -768,16 +704,31 @@ fn profitable(
     Ok(decided)
 }
 
+/// Whether an iteration's evaluation ([`Sim::eval`]) computes `kind` over constants: no float
+/// arithmetic, comparison or conversion (module docs).
+fn evaluated(kind: &InstKind) -> bool {
+    match kind {
+        InstKind::BinOp { op, .. } => !op.is_float(),
+        InstKind::Cast { op, .. } => matches!(op, CastOp::Trunc | CastOp::ZExt | CastOp::SExt),
+        InstKind::Load {
+            volatile, atomic, ..
+        } => !volatile && atomic.is_none(),
+        InstKind::ICmp { .. }
+        | InstKind::Select { .. }
+        | InstKind::Freeze(_)
+        | InstKind::ExtractElement { .. }
+        | InstKind::InsertElement { .. }
+        | InstKind::ShuffleVector { .. }
+        | InstKind::ExtractValue { .. }
+        | InstKind::InsertValue { .. }
+        | InstKind::Gep { .. } => true,
+        _ => false,
+    }
+}
+
 /// The texel offset a texture operation `inst` reads, if it reads one.
 fn texel_offset(inst: &Inst) -> Option<Value> {
-    let InstKind::Call(call) = &inst.kind else {
-        return None;
-    };
-    let Callee::Air {
-        op: AirIntrinsic::Texture(t),
-        ..
-    } = &call.callee
-    else {
+    let (_, AirIntrinsic::Texture(t), call) = inst.kind.air_call()? else {
         return None;
     };
     call.args.get(t.layout().index(TexRole::Offset)?).copied()
@@ -829,12 +780,12 @@ impl Sim<'_> {
             .insts
             .get(i)
             .ok_or_else(|| invariant("instruction out of range"))?;
-        let ty = inst.ty;
-        let mut ops = Vec::new();
-        match &inst.kind {
-            InstKind::Phi { .. } => {}
-            kind => kind.for_each_value(|v| ops.push(v)),
+        if !evaluated(&inst.kind) {
+            self.memo.push((i, None));
+            return Ok(None);
         }
+        let mut ops = Vec::new();
+        inst.kind.for_each_value(|v| ops.push(v));
         let mut cs = Vec::with_capacity(ops.len());
         for v in ops {
             match self.eval(v, vals, (&mut *f, globals), m)? {
@@ -846,41 +797,12 @@ impl Sim<'_> {
             }
         }
         let r = match (&inst.kind, cs.as_slice()) {
-            (InstKind::BinOp { op, .. }, &[a, b]) if !op.is_float() => f.binop(*op, ty, a, b, m)?,
-            (InstKind::ICmp { pred, .. }, &[a, b]) => f.icmp(*pred, ty, a, b, m)?,
-            (
-                InstKind::Cast {
-                    op: op @ (CastOp::Trunc | CastOp::ZExt | CastOp::SExt),
-                    ..
-                },
-                &[x],
-            ) => f.cast(*op, x, ty, m)?,
             (InstKind::Select { .. }, &[c, t, e]) => match f.int(c) {
                 Some(0) => Some(e),
                 Some(_) => Some(t),
                 None => None,
             },
-            (InstKind::Freeze(_), &[x]) => f.freeze(x, m)?,
-            (InstKind::ExtractElement { .. }, &[v, x]) => f.extract_element(v, x, m)?,
-            (InstKind::InsertElement { .. }, &[v, e, x]) => f.insert_element(ty, v, e, x, m)?,
-            (InstKind::ExtractValue { indices, .. }, &[a]) => f.extract_value(a, indices, m)?,
-            (InstKind::InsertValue { indices, .. }, &[a, v]) => f.insert_value(a, v, indices, m)?,
-            (InstKind::ShuffleVector { mask, .. }, &[a, b]) => f.shuffle(ty, a, b, mask, m)?,
-            (
-                InstKind::Gep {
-                    src_ty, inbounds, ..
-                },
-                ops,
-            ) => const_loads::constant_field_address(f, globals, (*src_ty, *inbounds, ty), ops, m)?,
-            (
-                InstKind::Load {
-                    volatile: false,
-                    atomic: None,
-                    ..
-                },
-                &[p],
-            ) => const_loads::constant_field_load(f, globals, p, ty, m)?,
-            _ => None,
+            (kind, ops) => f.inst(kind, inst.ty, ops, globals, m)?,
         };
         // An undefined value decides nothing here.
         let r = r.filter(|&c| {
@@ -1046,7 +968,7 @@ fn build(
             .blocks
             .get(b)
             .ok_or_else(|| invariant("block out of range"))?;
-        let start = InstId::new(u32::try_from(out.insts.len()).map_err(|_| invariant("ids"))?);
+        let start = out.next_inst()?;
         let ctx = (p != NONE).then_some((p, k));
         for (i, inst) in body.block_insts(b) {
             if ctx.is_some() && at(&phi_slot, i.index())? != NONE {
@@ -1055,15 +977,7 @@ fn build(
             let kind = map.inst(ctx, b, inst, &subs, consts, m)?;
             out.push_inst(Inst { ty: inst.ty, kind }, m)?;
         }
-        let end = InstId::new(u32::try_from(out.insts.len()).map_err(|_| invariant("ids"))?);
-        out.blocks.push(
-            Block {
-                start,
-                end,
-                name: block.name,
-            },
-            m,
-        )?;
+        out.push_block(start, block.name, m)?;
     }
     if out.insts.len() != ni as usize || out.blocks.len() != nb as usize {
         return Err(invariant("the unrolled body is not its measured size"));
@@ -1257,32 +1171,8 @@ impl Map<'_> {
             *incoming = kept.into_boxed_slice();
             return Ok(kind);
         }
-        let mut ops = Vec::new();
-        kind.for_each_value(|v| ops.push(v));
-        let mut mapped = Vec::with_capacity(ops.len());
-        for v in ops {
-            mapped.push(self.value(ctx, v, subs, &[], consts, m)?);
-        }
-        let mut next = mapped.into_iter();
-        kind.for_each_value_mut(|v| {
-            if let Some(n) = next.next() {
-                *v = n;
-            }
-        });
-        match &mut kind {
-            InstKind::Br { dest, .. } => *dest = self.block(ctx, *dest)?,
-            InstKind::CondBr { t, f, .. } => {
-                *t = self.block(ctx, *t)?;
-                *f = self.block(ctx, *f)?;
-            }
-            InstKind::Switch { default, cases, .. } => {
-                *default = self.block(ctx, *default)?;
-                for (_, d) in cases.iter_mut() {
-                    *d = self.block(ctx, *d)?;
-                }
-            }
-            _ => {}
-        }
+        kind.try_map_values(|v| self.value(ctx, v, subs, &[], consts, m))?;
+        kind.try_map_successors(|b| self.block(ctx, b))?;
         Ok(kind)
     }
 }

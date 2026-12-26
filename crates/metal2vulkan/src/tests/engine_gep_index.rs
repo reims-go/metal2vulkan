@@ -11,59 +11,26 @@
 //!   when the latch has already written the next one.
 //! - An `i64` index that is not such an extension (a 64-bit load, a shift right of the extended
 //!   value) is a 64-bit value, a `u64`, and both profiles compile it exactly.
-//!
-//! `llvm-as` assembles the kernels; without it the tests skip visibly.
-
-use std::sync::atomic::{AtomicU64, Ordering};
+//! - A constant index is the same index whether the module spells its zero `0` or a null, which a
+//!   folded `freeze` of an `undef` is.
 
 use crate::device::DeviceProfile;
-use crate::lower::select::Plan;
-use crate::pipeline::interface::PushLoc;
-use crate::pipeline::sym::{ResourceKind, ResourceSlot, Stage};
 use crate::pipeline::testing::{
-    compile, link_and_validate, llvm_assemble, typed_module, AssembleError,
+    buffer_slot, compile, link_and_validate, llvm_assemble_text, profile, push_bytes, typed_module,
+    HEADER,
 };
 use crate::spirv::ids::{DemoteTy, ScalarTy};
 use crate::spirv::interp::{run, Buffer, Config, Resources};
 
-const HEADER: &str = "target datalayout = \"e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32\"\ntarget triple = \"air64_v28-apple-macosx26.0.0\"\n\n";
-
 /// The runtime's floor and a device above it.
 const PROFILES: [&str; 2] = ["runtime-floor", "moltenvk-m3"];
-
-/// Committed profile `stem`.
-fn profile_with(stem: &str) -> DeviceProfile {
-    crate::pipeline::testing::profile(stem).expect(stem)
-}
 
 /// Every tested profile.
 fn profiles() -> Vec<(String, DeviceProfile)> {
     PROFILES
         .into_iter()
-        .map(|stem| (stem.to_owned(), profile_with(stem)))
+        .map(|stem| (stem.to_owned(), profile(stem).expect("profile")))
         .collect()
-}
-
-fn assemble_text(name: &str, text: &str) -> Option<Vec<u8>> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!(
-        "m2v-gep-index-{}-{}-{name}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&dir).expect("scratch");
-    let ll = dir.join("k.ll");
-    std::fs::write(&ll, text).expect("write");
-    let r = llvm_assemble(&ll);
-    let _ = std::fs::remove_dir_all(&dir);
-    match r {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected {name}: {why}\n{text}"),
-    }
 }
 
 /// A kernel `name` over buffers `data` (0, read-write), `out` (1), and `params` (2, read, element
@@ -84,14 +51,6 @@ fn kernel(name: &str, body: &str, params: (&str, u32), tid: bool) -> String {
     )
 }
 
-fn kslot(index: u32) -> ResourceSlot {
-    ResourceSlot {
-        stage: Stage::Kernel,
-        kind: ResourceKind::Buffer,
-        index,
-    }
-}
-
 /// A buffer bound at its start over `data` padded with zeros to a multiple of 16.
 fn bound(index: u32, data: &[u8]) -> Buffer {
     let mut bytes = data.to_vec();
@@ -99,23 +58,10 @@ fn bound(index: u32, data: &[u8]) -> Buffer {
         bytes.push(0);
     }
     Buffer {
-        slot: Some(kslot(index)),
+        slot: Some(buffer_slot(index)),
         address: None,
         bytes,
     }
-}
-
-/// Zero push bytes of `plan` (every field is in the push window), which
-/// `identity_harness::bind` then fills.
-fn push_bytes(plan: &Plan) -> Vec<u8> {
-    for f in &plan.push.fields {
-        assert!(
-            matches!(f.loc, PushLoc::Push { .. }),
-            "{:?} in the argument table",
-            f.field
-        );
-    }
-    vec![0u8; 128]
 }
 
 fn pattern(n: usize) -> Vec<u8> {
@@ -304,9 +250,7 @@ fn marker_bytes(marker: &str, bytes: u32) -> Vec<u8> {
 #[test]
 fn extended_loaded_indices_are_exact() {
     for k in index_kernels() {
-        let Some(bc) = assemble_text(k.name, &k.text()) else {
-            return;
-        };
+        let bc = llvm_assemble_text(&k.text());
         for (what, p) in profiles() {
             let what = format!("{what} {}", k.name);
             let a = compile(&bc, k.name, &p).unwrap_or_else(|e| panic!("{what}: {e}"));
@@ -349,9 +293,7 @@ fn extended_loaded_indices_are_exact() {
 #[test]
 fn a_grid_position_index_is_exact() {
     let body = "  %e = zext i32 %3 to i64\n  %p = getelementptr inbounds i32, ptr addrspace(1) %0, i64 %e\n  %v = load i32, ptr addrspace(1) %p, align 4\n  %q = getelementptr inbounds i32, ptr addrspace(1) %1, i64 %e\n  store i32 %v, ptr addrspace(1) %q, align 4\n";
-    let Some(bc) = assemble_text("grid_copy", &kernel("grid_copy", body, ("uint", 4), true)) else {
-        return;
-    };
+    let bc = llvm_assemble_text(&kernel("grid_copy", body, ("uint", 4), true));
     for (what, p) in profiles() {
         let a = compile(&bc, "grid_copy", &p).unwrap_or_else(|e| panic!("{what}: {e}"));
         assert!(
@@ -398,9 +340,7 @@ fn an_extension_used_after_a_loop_is_exact() {
         ("loop_zext_index", "zext", false),
         ("loop_grid_index", "zext", true),
     ] {
-        let Some(bc) = assemble_text(name, &loop_kernel(name, ext, tid)) else {
-            return;
-        };
+        let bc = llvm_assemble_text(&loop_kernel(name, ext, tid));
         for (what, p) in profiles() {
             let what = format!("{what} {name}");
             let a = compile(&bc, name, &p).unwrap_or_else(|e| panic!("{what}: {e}"));
@@ -500,9 +440,7 @@ fn an_extension_of_a_loop_header_phi_used_after_the_loop_is_exact() {
     for (shape, last) in [("latch", -1), ("body", -1), ("header", 0)] {
         for ext in ["sext", "zext"] {
             let name = format!("loop_phi_{shape}_{ext}");
-            let Some(bc) = assemble_text(&name, &loop_phi_kernel(&name, ext, shape)) else {
-                return;
-            };
+            let bc = llvm_assemble_text(&loop_phi_kernel(&name, ext, shape));
             let starts: &[i32] = if ext == "sext" {
                 &[-12, -3, 0, 4]
             } else {
@@ -586,11 +524,9 @@ fn an_i64_index_that_is_not_an_extension_is_a_64_bit_value() {
         ),
     ];
     for (name, params, body, value, index) in cases {
-        let Some(bc) = assemble_text(name, &kernel(name, body, params, false)) else {
-            return;
-        };
+        let bc = llvm_assemble_text(&kernel(name, body, params, false));
         for stem in PROFILES {
-            let p = profile_with(stem);
+            let p = profile(stem).expect("profile");
             let a = compile(&bc, name, &p).unwrap_or_else(|e| panic!("{name} {stem}: {e}"));
             assert!(
                 !a.strategies.entries.contains_key("arith.index_extension"),
@@ -610,5 +546,29 @@ fn an_i64_index_that_is_not_an_extension_is_a_64_bit_value() {
             let at = usize::try_from(index * 4).expect("in range");
             assert_eq!(out.buffers[1][..4], data[at..at + 4], "{name} {stem}");
         }
+    }
+}
+
+/// An index folded to a null reads as the literal 0 wherever a constant index is read: a GEP, the
+/// extraction of an element and its insertion.
+#[test]
+fn a_null_index_is_the_index_zero() {
+    let name = "null_index";
+    let text = |zero: &str| {
+        let body = format!(
+            "  %z = {zero}\n  %p = getelementptr <4 x i32>, ptr addrspace(1) %0, i64 %z\n  %v = load <4 x i32>, ptr addrspace(1) %p, align 16\n  %e = extractelement <4 x i32> %v, i64 %z\n  %f = add i32 %e, 7\n  %w = insertelement <4 x i32> %v, i32 %f, i64 %z\n  store <4 x i32> %w, ptr addrspace(1) %1, align 16\n"
+        );
+        kernel(name, &body, ("uint", 4), false)
+    };
+    let (null, zero) = (
+        llvm_assemble_text(&text("freeze i64 undef")),
+        llvm_assemble_text(&text("add i64 0, 0")),
+    );
+    for (what, p) in profiles() {
+        let [null, zero] = [&null, &zero].map(|bc| {
+            let a = compile(bc, name, &p).unwrap_or_else(|e| panic!("{what}: {e}"));
+            a.module.words.clone()
+        });
+        assert_eq!(null, zero, "{what}");
     }
 }

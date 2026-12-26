@@ -26,10 +26,10 @@
 //! per-attempt [`Meter`] with every table charged to its ledger.
 
 use crate::budget::Meter;
-use crate::error::{Error, InternalError, InternalKind};
+use crate::error::{invariant, Error};
 use crate::graph::{Cfg, DomTree, Graph};
 use crate::spirv::ids::{BlockId, FuncId, Value, VarId};
-use crate::spirv::ir::{Inst, InstAt, Promotion, Shape, Terminator, TypedModule};
+use crate::spirv::ir::{Inst, InstAt, Promotion, Shape, TypedModule};
 
 /// What P9 did to a module.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -38,10 +38,6 @@ pub struct PromoteReport {
     pub promoted: u32,
     /// Variables kept (escaping, several or no stores, or a load the store does not dominate).
     pub kept: u32,
-}
-
-fn invariant(detail: impl Into<String>) -> Error {
-    Error::Internal(InternalError::new(InternalKind::Invariant, detail))
 }
 
 /// A function's blocks as a graph over layout positions (the entry is position 0).
@@ -69,17 +65,6 @@ impl Graph for FnGraph {
     }
 }
 
-fn targets(t: &Terminator) -> Vec<BlockId> {
-    match t {
-        Terminator::Branch(b) => vec![*b],
-        Terminator::CondBranch { t, f, .. } => vec![*t, *f],
-        Terminator::Switch { default, cases, .. } => std::iter::once(*default)
-            .chain(cases.iter().map(|(_, b)| *b))
-            .collect(),
-        _ => Vec::new(),
-    }
-}
-
 /// What the scan saw of one variable.
 #[derive(Clone, Debug, Default)]
 struct Uses {
@@ -98,7 +83,7 @@ pub fn promote_single_store(
     // Each value's variable slot in the function being planned (`u32::MAX`: not one of its
     // variables), one table for every function: the scan looks up every operand it reads.
     let mut table = 0usize;
-    charge::<u32>(meter, &mut table, m.values().len())?;
+    meter.hold::<u32>(&mut table, m.values().len())?;
     let mut slots = vec![u32::MAX; m.values().len()];
     for fi in 0..m.functions().len() {
         let func = FuncId::new(u32::try_from(fi).map_err(|_| invariant("function count"))?);
@@ -125,14 +110,6 @@ pub fn promote_single_store(
     Ok(report)
 }
 
-/// Charge `n` elements of `T` to the ledger.
-fn charge<T>(meter: &mut Meter, ledger: &mut usize, n: usize) -> Result<(), Error> {
-    let bytes = n.saturating_mul(std::mem::size_of::<T>());
-    meter.charge(bytes)?;
-    *ledger = ledger.saturating_add(bytes);
-    Ok(())
-}
-
 /// Decide the promotions of `func` (read-only), with `slots` (every entry `u32::MAX`, and so
 /// again on return) for its variables' slots.
 fn plan(
@@ -152,7 +129,7 @@ fn plan(
     let blocks = m.blocks();
 
     // Layout position of each block of the function (sorted by block id for lookup).
-    charge::<(BlockId, u32)>(meter, ledger, f.blocks.len())?;
+    meter.hold::<(BlockId, u32)>(ledger, f.blocks.len())?;
     let mut pos: Vec<(BlockId, u32)> = f
         .blocks
         .iter()
@@ -176,12 +153,12 @@ fn plan(
 
     // The output CFG and its dominators.
     let mut succ = Vec::with_capacity(f.blocks.len());
-    charge::<Vec<u32>>(meter, ledger, f.blocks.len())?;
+    meter.hold::<Vec<u32>>(ledger, f.blocks.len())?;
     for b in &f.blocks {
         meter.tick(1)?;
-        let ts = targets(&block(*b)?.term);
-        charge::<u32>(meter, ledger, ts.len())?;
-        succ.push(ts.into_iter().map(pos_of).collect::<Result<Vec<_>, _>>()?);
+        let term = &block(*b)?.term;
+        meter.hold::<u32>(ledger, term.targets().count())?;
+        succ.push(term.targets().map(pos_of).collect::<Result<Vec<_>, _>>()?);
     }
     let g = FnGraph { succ };
     let cfg = Cfg::build(&g, meter)?;
@@ -211,7 +188,7 @@ fn decide(
         .ok_or_else(|| invariant(format!("{func:?} out of range")))?;
     // Pointer value -> variable slot.
     let mut ptrs = Vec::with_capacity(f.vars.len());
-    charge::<Value>(meter, ledger, f.vars.len())?;
+    meter.hold::<Value>(ledger, f.vars.len())?;
     for v in &f.vars {
         let lv = m
             .vars()
@@ -254,7 +231,7 @@ fn decide_slots(
             .filter(|s| *s != u32::MAX)
             .map(|s| s as usize)
     };
-    charge::<Uses>(meter, ledger, f.vars.len())?;
+    meter.hold::<Uses>(ledger, f.vars.len())?;
     let mut uses: Vec<Uses> = vec![Uses::default(); f.vars.len()];
     let escape = |uses: &mut Vec<Uses>, v: Value| {
         if let Some(u) = slot_of(v).and_then(|s| uses.get_mut(s)) {
@@ -282,7 +259,7 @@ fn decide_slots(
             match &n.inst {
                 Inst::Load { ptr, access } => match slot_of(*ptr).and_then(|s| uses.get_mut(s)) {
                     Some(u) if !access.volatile => {
-                        charge::<(u32, usize)>(meter, ledger, 1)?;
+                        meter.hold::<(u32, usize)>(ledger, 1)?;
                         u.loads.push((p, i));
                     }
                     Some(u) => u.escaped = true,
@@ -292,7 +269,7 @@ fn decide_slots(
                     escape(&mut uses, *value);
                     match slot_of(*ptr).and_then(|s| uses.get_mut(s)) {
                         Some(u) if !access.volatile => {
-                            charge::<(u32, usize)>(meter, ledger, 1)?;
+                            meter.hold::<(u32, usize)>(ledger, 1)?;
                             u.stores.push((p, i));
                         }
                         Some(u) => u.escaped = true,
@@ -313,7 +290,7 @@ fn decide_slots(
             continue;
         }
         if let Some(pr) = promotable(u, dom, order, func, *var) {
-            charge::<Promotion>(meter, ledger, 1)?;
+            meter.hold::<Promotion>(ledger, 1)?;
             out.push(pr);
         }
     }

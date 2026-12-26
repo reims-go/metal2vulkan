@@ -17,16 +17,17 @@
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
     use crate::device::Core;
+    use crate::submit::HoldAt;
     use crate::tests::command::on_device::each_device;
-    use crate::tests::import::on_device::{free, host_memory, releasing, wait_until};
-    use crate::tests::labels::Label;
+    use crate::tests::failed_records::exported;
+    use crate::tests::import::on_device::HostImport;
+    use crate::tests::skips::skipped;
     use crate::texture::TextureObject;
     use crate::{
-        CommandBufferStatus, Device, ExportHandle, IndexClass, MemoryClass, PixelFormat,
-        TextureDescriptor, TextureType, TextureUsage,
+        CommandBufferStatus, Device, IndexClass, MemoryClass, PixelFormat, TextureDescriptor,
+        TextureType, TextureUsage,
     };
     use ash::vk;
-    use std::sync::atomic::Ordering;
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
@@ -68,14 +69,14 @@ mod on_device {
 
     #[test]
     fn each_device_returns_from_a_restoring_make_ahead_of_a_groups_command_buffers() {
-        each_device(Label::RestoreBatch, |name, _, device| {
+        each_device(|name, _, device| {
             beside_a_held_group("restore_batch", name, &device, false);
         });
     }
 
     #[test]
     fn each_device_returns_from_a_restoring_make_whose_uploads_share_memory_ahead_of_a_group() {
-        each_device(Label::RestoreBatchShared, |name, _, device| {
+        each_device(|name, _, device| {
             beside_a_held_group("restore_batch_shared", name, &device, true);
         });
     }
@@ -87,22 +88,15 @@ mod on_device {
     /// with the restore hold a new buffer's zero fill in an export, on a device that exports a
     /// handle.
     fn beside_a_held_group(test: &str, name: &str, device: &Device, shared: bool) {
-        let Some(&(_, alignment)) = device.core().imports.host.as_ref() else {
-            println!("{test}: {name}: imports no host memory; skipped");
-            return;
-        };
         if !device.has_unified_memory() {
-            println!("{test}: {name}: not unified memory, so no restore; skipped");
+            skipped(name, "not unified memory, so no restore");
             return;
         }
         // Made, and its making gone, before the test holds the thread.
         let export = match shared {
             false => None,
             true => {
-                let Some(handle) = (ExportHandle::ALL.into_iter())
-                    .find(|&handle| device.new_exported_block(handle, EXPORT).is_ok())
-                else {
-                    println!("{test}: {name}: exports no handle; skipped");
+                let Some(handle) = exported(name, device) else {
                     return;
                 };
                 let (export, _handle) = (device.new_exported_block(handle, EXPORT))
@@ -114,14 +108,10 @@ mod on_device {
         let answer = (device.minimum_linear_texture_alignment(PixelFormat::RGBA8Unorm))
             .unwrap_or_else(|error| panic!("{name}: {error}"));
         let pitch = (u64::from(WIDTH) * 4).next_multiple_of(answer);
-        let len = (pitch * u64::from(HEIGHT)).next_multiple_of(alignment);
-        let (pointer, mapping) = host_memory(len, alignment);
-        let (release, released) = releasing();
-        // SAFETY: the memory is the test's, allocated until it frees it after the import's
-        // release.
-        let (import, _) = unsafe { device.import_host_memory(pointer, len, release) }
-            .unwrap_or_else(|error| panic!("{name}: an import: {error}"));
-        let buffer = (device.new_buffer(import.id, 0, len, None)).expect("a buffer");
+        let Some(host) = HostImport::sized(name, device, pitch * u64::from(HEIGHT)) else {
+            return;
+        };
+        let buffer = &host.buffer;
         let mut d =
             TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA8Unorm, WIDTH, HEIGHT);
         d.usage = TextureUsage::SHADER_READ;
@@ -131,10 +121,9 @@ mod on_device {
         let probe = (buffer.new_texture(&d, Some(first), 0, pitch))
             .unwrap_or_else(|error| panic!("{name}: a make: {error}"));
         if probe.copied_over().is_some() {
-            println!("{test}: {name}: the texture is the counted copy; skipped");
-            drop((probe, buffer, import, export));
-            wait_until(device, "the release", || released.load(Ordering::SeqCst));
-            free(mapping);
+            skipped(name, "the texture is the counted copy");
+            drop((probe, export));
+            host.end(device);
             return;
         }
         drop(probe);
@@ -143,13 +132,13 @@ mod on_device {
         let filled = (device.new_buffer(block.id, 0, 256, None)).expect("a buffer");
         let queue = device.new_command_queue(4).expect("a queue");
         let core = device.core();
-        let semaphore = crate::event::timeline(&core.device).expect("a semaphore");
+        let semaphore = crate::complete::timeline(&core.device).expect("a semaphore");
         let mut held = Held {
             core,
             semaphore,
             signalled: false,
         };
-        core.work.hold_next(semaphore, 1);
+        core.work.hold_next(HoldAt::First, semaphore, 1);
         core.work.pause();
         let command_buffer = queue.command_buffer().expect("a command buffer");
         let mut encoder = command_buffer.blit_command_encoder().expect("an encoder");
@@ -165,7 +154,7 @@ mod on_device {
         });
         let (sent, made) = mpsc::channel();
         let status = std::thread::scope(|scope| {
-            let (buffer, d) = (&buffer, &d);
+            let d = &d;
             // Whether the texture is in place, so the make restored.
             scope.spawn(move || {
                 let made = buffer.new_texture(d, Some(first + 1), 0, pitch);
@@ -217,8 +206,7 @@ mod on_device {
         drop(held);
         // SAFETY: the one wait on the semaphore, the fill's, completed with its command buffer.
         unsafe { core.device.destroy_semaphore(semaphore, None) };
-        drop((queue, filled, block, buffer, import, zeroed, export));
-        wait_until(device, "the release", || released.load(Ordering::SeqCst));
-        free(mapping);
+        drop((queue, filled, block, zeroed, export));
+        host.end(device);
     }
 }

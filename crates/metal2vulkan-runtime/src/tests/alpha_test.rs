@@ -9,16 +9,14 @@
 //! The fragment writes green at alpha 0.6, code 153, under `Greater`: the default reference (code
 //! 255) and 0.75 (code 191) kill it, 0.25 (code 64) and 0 (code 0) keep it. One draw a quadrant,
 //! through scissor rectangles, in two encoders.
-//!
-//! `llvm-as` assembles the functions; without it the test skips visibly.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
     use crate::tests::command::on_device::each_device;
+    use crate::tests::command::on_device::ran;
     use crate::tests::draw::on_device::{
-        descriptor, examples, floats, pass, read, run, state, target, Buffers, SIDE,
+        descriptor, examples, floats, pass, read, state, target, Buffers, SIDE,
     };
-    use crate::tests::labels::Label;
     use crate::{LoadAction, PixelFormat, PrimitiveType, ScissorRect, TextureUsage};
 
     /// `MTLCompareFunctionGreater`.
@@ -47,13 +45,11 @@ mod on_device {
     /// changes nothing, and its draw under 0 fills the quadrant the first encoder's 0.75 kept.
     #[test]
     fn every_device_alpha_tests_against_the_encoder_s_reference() {
-        let Some(library) = examples() else {
-            return;
-        };
+        let library = examples();
         let mut d = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
         d.private.alpha_test_enabled = true;
         d.private.alpha_test_function = GREATER;
-        each_device(Label::AlphaTest, |name, _, device| {
+        each_device(|name, _, device| {
             let state = state(name, &device, &d);
             let mut buffers = Buffers::new(&device);
             let positions = buffers.of(&device, &floats(&[-1.0, -1.0, 3.0, -1.0, -1.0, 3.0]));
@@ -104,7 +100,7 @@ mod on_device {
                 }
                 encoder.end_encoding();
             }
-            run(name, &command_buffer);
+            ran(name, &command_buffer);
             let half = SIDE / 2;
             let want: Vec<u8> = (0..SIDE)
                 .flat_map(|y| (0..SIDE).map(move |x| (x, y)))

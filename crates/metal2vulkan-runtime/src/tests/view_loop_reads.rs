@@ -22,17 +22,16 @@
 //! feedback layout made without the sampled usage.
 //!
 //! `examples/runtime_examples`' `own_pixel_fragment` reads the attachment at the fragment's own
-//! pixel and `colored_fragment` writes the vertices' colour. `llvm-as` assembles them; without it
-//! the test skips visibly.
+//! pixel and `colored_fragment` writes the vertices' colour.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
     use crate::tests::blit::on_device::settled;
     use crate::tests::command::on_device::each_device;
+    use crate::tests::command::on_device::ran;
     use crate::tests::draw::on_device::{
-        descriptor, examples, floats, read, run, state, target, Buffers, BLUE,
+        descriptor, examples, floats, read, state, target, Buffers, BLUE,
     };
-    use crate::tests::labels::Label;
     use crate::texture::TextureObject;
     use crate::{
         Error, IndexClass, LoadAction, PixelFormat, PrimitiveType, RenderPassDescriptor,
@@ -55,14 +54,12 @@ mod on_device {
     /// Every texel is then blue plus green. Each device prints which.
     #[test]
     fn every_device_reads_its_attachment_through_a_view_of_another_format() {
-        let Some(library) = examples() else {
-            return;
-        };
+        let library = examples();
         let format = PixelFormat::RGBA8UnormSRGB;
         let plain = descriptor(&library, "colored_fragment", format);
         let own = descriptor(&library, "own_pixel_fragment", format);
-        each_device(Label::ViewLoopReads, |name, _, device| {
-            let looped = device.core().feedback_loop;
+        each_device(|name, _, device| {
+            let looped = device.core().capabilities.feedback_loop;
             (device.grant_indices(IndexClass::Texture, 4096, 1))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             let plain = state(name, &device, &plain);
@@ -112,7 +109,7 @@ mod on_device {
             draw(encoder.set_render_pipeline_state(&reading));
             draw(encoder.draw_primitives(PrimitiveType::Triangle, 6, 3, 1, 0));
             encoder.end_encoding();
-            run(name, &command_buffer);
+            ran(name, &command_buffer);
             let after = counters.metrics();
             let loop_reads = after.attachment_loop_reads - before.attachment_loop_reads;
             let copies = after.attachment_read_copies - before.attachment_read_copies;

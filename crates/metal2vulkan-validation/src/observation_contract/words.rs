@@ -57,16 +57,13 @@ pub enum Family {
     /// result or an argument is one. It feeds beside the operation's own family; a move (a load,
     /// a select, a bitcast, a lane move) is no operation.
     HalfArithmetic,
-    /// Another thread of the kernel may write the word: a store the scan cannot place among the
-    /// bytes of its own thread.
-    Unordered,
     /// Anything: a load of memory the function writes, a call outside the closed intrinsic set, an
     /// intrinsic family the scan does not model, a write the scan cannot describe.
     Unknown,
 }
 
 impl Family {
-    const ALL: [Family; 14] = [
+    const ALL: [Family; 13] = [
         Family::FloatArithmetic,
         Family::Division,
         Family::Fma,
@@ -79,7 +76,6 @@ impl Family {
         Family::Group,
         Family::StageInput,
         Family::HalfArithmetic,
-        Family::Unordered,
         Family::Unknown,
     ];
 
@@ -297,7 +293,6 @@ pub fn reach(note: PrecisionNote) -> Reach {
         | N::ExtrapolatedInterpolation
         | N::DeviceInterpolationOffset
         | N::MultisamplePosition => families(&[F::StageInput]),
-        N::SimdgroupAccessOrder => families(&[F::Unordered]),
         // A NaN's bits are the device's wherever it reads a `half` from its bits or moves a
         // `float`, which no operation family marks: the note reaches every float lane, and its
         // bound excuses only two NaNs there.
@@ -316,6 +311,7 @@ pub fn reach(note: PrecisionNote) -> Reach {
         | N::ExtendedRangeBlend
         | N::ExtendedRangeBlendWindow
         | N::ExtendedRangeDocumentedPadding
+        | N::ThreadPointerBits
         | N::ExtendedRangeFetch
         | N::HalfOutputPrecision
         | N::HalfOutputFastMathBlend
@@ -381,7 +377,7 @@ pub struct Judgement {
     pub unexcused: usize,
     /// For each note that holds a word for review ([`Allowance::Recorded`] with `holds`), the
     /// unexcused words it reaches: it excuses none of them, but an answer gap of the note holds
-    /// them open (`c3::AnswerGap::held_by_words`).
+    /// them open (`AnswerGap::held_by_words`).
     pub recorded: BTreeMap<PrecisionNote, usize>,
     /// The differing words the scan could not follow ([`Family::Unknown`]): every note reaches
     /// them.

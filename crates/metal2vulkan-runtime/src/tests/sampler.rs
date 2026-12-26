@@ -51,18 +51,19 @@ fn a_device_sampler_is_shared_by_create_info_up_to_the_cap() {
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
-    use crate::tests::command::on_device::{each_device, finished, within, Arena};
+    use crate::tests::command::on_device::{each_device, ran, within, Arena};
     use crate::tests::devices_of_the_cfgs_kind;
-    use crate::tests::labels::Label;
+    use crate::tests::draw::on_device::put;
     use crate::{
         CommandBuffer, CompareFunction, ComputeCommandEncoder, ComputePipelineDescriptor, Counters,
-        Device, DeviceOptions, DispatchType, Error, FunctionDescriptor, Gap, HostBytes, IndexClass,
-        KernelInputKind, Library, Limit, PixelFormat, Region, RenderPassDescriptor,
-        SamplerBorderColor, SamplerDescriptor, SamplerMinMagFilter, SamplerMipFilter, SamplerState,
-        StageSource, StorageMode, TextureDescriptor, TextureType, TextureUsage,
+        Device, DeviceOptions, DispatchType, Error, FunctionDescriptor, Gap, Gauges, IndexClass,
+        KernelInputKind, Library, Limit, PixelFormat, RenderPassDescriptor, SamplerBorderColor,
+        SamplerDescriptor, SamplerMinMagFilter, SamplerMipFilter, SamplerState, StageSource,
+        StorageMode, TextureDescriptor, TextureType, TextureUsage,
     };
     use metal2vulkan::metal::sampler::SamplerWord;
-    use metal2vulkan_devtools::{engine_dir, llvm_assemble, AssembleError};
+    use metal2vulkan_devtools::{engine_dir, llvm_assemble};
+    use std::sync::Arc;
 
     #[test]
     fn every_device_shares_sampler_states_device_samplers() {
@@ -150,6 +151,51 @@ mod on_device {
         }
     }
 
+    /// A state released once the device's threads have ended, while work that may read its index
+    /// counts as in flight, waits among the pool's releases for the core's own teardown, which
+    /// frees its index and destroys its device samplers with it: the gauge reads zero, and the
+    /// validation layer reports no sampler `vkDestroyDevice` left live.
+    #[test]
+    fn every_device_destroys_the_samplers_of_a_state_its_teardown_releases() {
+        let instance = crate::tests::validation::instance(&[]);
+        for (name, physical) in devices_of_the_cfgs_kind(&instance) {
+            let device = Device::new(&physical, DeviceOptions::default())
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let counters = device.counters();
+            device
+                .grant_indices(IndexClass::Sampler, 1, 1)
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let defaults = counters.gauges().device_samplers;
+            let mut linear = SamplerDescriptor::new();
+            linear.min_filter = SamplerMinMagFilter::Linear;
+            linear.mag_filter = SamplerMinMagFilter::Linear;
+            let state = (device.new_sampler_state(&linear, 1))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let made = counters.gauges().device_samplers;
+            assert!(made > defaults, "{name}: {made} from {defaults}");
+            let core = Arc::clone(device.core());
+            // As a command buffer that kept the state holds it.
+            let kept = Arc::clone(crate::kept::Handle::object(&state));
+            drop(state);
+            drop(device);
+            assert!(core.pool.stopped(), "{name}: the block-maker thread runs");
+            // Work that may read any index, in flight as the last hold goes, and over by the
+            // core's own drop.
+            core.pool.committed(1, true, 0);
+            drop(kept);
+            core.pool.reaching.retired([1]);
+            core.pool.ended();
+            let waiting = counters.gauges();
+            assert_eq!(
+                (waiting.releases_waiting, waiting.device_samplers),
+                (1, made),
+                "{name}: the state's release waits, its device samplers with it"
+            );
+            drop(core);
+            assert_eq!(counters.gauges(), Gauges::default(), "{name}");
+        }
+    }
+
     /// The state the LOD-clamp tests bind: nearest filters and a nearest mip filter, clamped to
     /// the edge, its own clamps [`OWN`].
     fn clamped_state(name: &str, device: &Device) -> SamplerState {
@@ -179,9 +225,7 @@ mod on_device {
     /// Commits `command_buffer` and waits for it, then for it to retire: until the live variants
     /// are `live`.
     fn retired(name: &str, counters: &Counters, command_buffer: CommandBuffer, live: u64) {
-        command_buffer.commit().expect("a commit");
-        finished(name, &command_buffer);
-        assert_eq!(command_buffer.error(), None, "{name}");
+        ran(name, &command_buffer);
         drop(command_buffer);
         within("the command buffer's retirement", || {
             counters.gauges().lod_clamp_variants == live
@@ -196,8 +240,7 @@ mod on_device {
     /// past its command buffer and which goes with the state. No state binds with any clamps.
     #[test]
     fn every_device_binds_a_state_with_lod_clamps() {
-        let test = Label::LodClampBinds;
-        each_device(test, |name, _, device| {
+        each_device(|name, _, device| {
             let counters = device.counters();
             let variants = || counters.gauges().lod_clamp_variants;
             let _grant = device
@@ -252,11 +295,6 @@ mod on_device {
             drop(state);
             within("the state's variants", || variants() == 0);
             drop(device);
-            let gauges = counters.gauges();
-            println!(
-                "M2V-MATRIX gauge {test}/lod_clamp_variants@drop {}",
-                gauges.lod_clamp_variants
-            );
         });
     }
 
@@ -272,14 +310,9 @@ mod on_device {
         const SIDE: u32 = 16;
         const LEVELS: u32 = 5;
         const LANES: usize = 8;
-        let library = match llvm_assemble(&engine_dir().join("unv_runtime_levels.ll")) {
-            Ok(bitcode) => Library::from_air(&bitcode).expect("the library"),
-            Err(AssembleError::Missing(why)) => {
-                eprintln!("SKIPPED: {why}");
-                return;
-            }
-            Err(error) => panic!("unv_runtime_levels.ll: {error:?}"),
-        };
+        let library =
+            Library::from_air(&llvm_assemble(&engine_dir().join("unv_runtime_levels.ll")))
+                .expect("the library");
         // Each row's binds in order, `None` a plain one, and the clamps it samples with.
         type Row = (&'static [Option<(f32, f32)>], (f32, f32));
         let rows: [Row; 8] = [
@@ -293,7 +326,7 @@ mod on_device {
             (&[Some((f32::NAN, 4.0))], OWN),
         ];
         const AGAIN: usize = 6;
-        each_device(Label::LodClampSamples, |name, _, device| {
+        each_device(|name, _, device| {
             let counters = device.counters();
             let ok = |result: Result<(), Error>| {
                 result.unwrap_or_else(|error| panic!("{name}: {error}"))
@@ -313,20 +346,7 @@ mod on_device {
                 let side = SIDE >> level;
                 let texel = (level + 1) as f32;
                 let bytes: Vec<u8> = (0..side * side).flat_map(|_| texel.to_le_bytes()).collect();
-                let whole = Region {
-                    origin: [0; 3],
-                    size: [side, side, 1],
-                };
-                let row = u64::from(side) * 4;
-                (texture.replace_region(
-                    whole,
-                    level,
-                    0,
-                    HostBytes::from(&bytes[..]),
-                    row,
-                    row * u64::from(side),
-                ))
-                .unwrap_or_else(|error| panic!("{name}: level {level}: {error}"));
+                put(&texture, level, 0, &bytes);
             }
             let state = clamped_state(name, &device);
             let function = library.function("unv_rpos2d").expect("the kernel");
@@ -384,9 +404,7 @@ mod on_device {
                 "{name}: the variants of (0, 4), (1, 1) and (6, 9)"
             );
             encoder.end_encoding();
-            command_buffer.commit().expect("a commit");
-            finished(name, &command_buffer);
-            assert_eq!(command_buffer.error(), None, "{name}");
+            ran(name, &command_buffer);
             let contents = out.contents().expect("a Shared buffer");
             // SAFETY: the dispatches that wrote the buffer finished, and their writes reach the
             // host; the buffer holds 256 bytes, the eight rows of eight words.
@@ -417,8 +435,7 @@ mod on_device {
     /// state's variants go with it.
     #[test]
     fn every_device_keeps_the_16_variants_a_state_bound_last() {
-        let test = Label::LodClampVariantsKept;
-        each_device(test, |name, _, device| {
+        each_device(|name, _, device| {
             let counters = device.counters();
             let variants = || counters.gauges().lod_clamp_variants;
             let writes = || counters.metrics().sampler_element_writes;
@@ -473,10 +490,6 @@ mod on_device {
             drop(state);
             within("the state's variants", || variants() == 0);
             drop(device);
-            println!(
-                "M2V-MATRIX gauge {test}/lod_clamp_variants@drop {}",
-                counters.gauges().lod_clamp_variants
-            );
         });
     }
 
@@ -487,8 +500,7 @@ mod on_device {
     /// 16, and a new pair binds again in a freed element.
     #[test]
     fn every_device_fills_the_variant_elements_past_their_capacity() {
-        let test = Label::LodClampVariantsFull;
-        each_device(test, |name, _, device| {
+        each_device(|name, _, device| {
             let counters = device.counters();
             let variants = || counters.gauges().lod_clamp_variants;
             let _grant = (device.grant_indices(IndexClass::Sampler, 1, 1))
@@ -534,10 +546,6 @@ mod on_device {
             drop(state);
             within("the state's variants", || variants() == 0);
             drop(device);
-            println!(
-                "M2V-MATRIX gauge {test}/lod_clamp_variants@drop {}",
-                counters.gauges().lod_clamp_variants
-            );
         });
     }
 
@@ -548,8 +556,7 @@ mod on_device {
     /// iteration 200, 16 variants, and zero once the device is gone.
     #[test]
     fn every_device_s_variants_hold_flat_across_a_bind_and_retire_loop() {
-        let test = Label::LodClampVariantsLoop;
-        each_device(test, |name, _, device| {
+        each_device(|name, _, device| {
             let counters = device.counters();
             let _grant = (device.grant_indices(IndexClass::Sampler, 1, 1))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
@@ -588,10 +595,6 @@ mod on_device {
             assert_eq!(read[0].0, 16, "{name}");
             drop(state);
             drop(device);
-            println!(
-                "M2V-MATRIX gauge {test}/lod_clamp_variants@drop {}",
-                counters.gauges().lod_clamp_variants
-            );
         });
     }
 

@@ -17,9 +17,7 @@
 //!   `NotImplemented(RasterizationRateMap)`; a device without `shaderDrawParameters` names the
 //!   three features the variant needs.
 //!
-//! `llvm-as` assembles the fixtures; a missing tool skips visibly. No GPU is used.
-
-use std::path::Path;
+//! No GPU is used.
 
 use crate::device::requirements::VkFeature as F;
 use crate::device::{Device, DeviceDescription, DeviceProfile};
@@ -27,32 +25,11 @@ use crate::error::{Capability, Error, Feature, Unsupported};
 use crate::library::FunctionArtifact;
 use crate::pipeline::facts::RuntimeFact;
 use crate::pipeline::link::{link, LinkInputs};
-use crate::pipeline::lower_inputs::{AmplificationDraws, LoweringInputs};
+use crate::pipeline::lower_inputs::LoweringInputs;
 use crate::pipeline::relocate::relocate;
 use crate::pipeline::stage_io::StageBuiltin;
-use crate::pipeline::testing::{compile_with, engine_dir, llvm_assemble, AssembleError};
+use crate::pipeline::testing::{compile_with, description, engine_fixture};
 use crate::spirv::testing::check_words_valid;
-
-/// The bitcode of the owned fixture `stem` (`engine/<stem>.ll`), or `None` (printed) where
-/// `llvm-as` is missing.
-fn fixture(stem: &str) -> Option<Vec<u8>> {
-    match llvm_assemble(&engine_dir().join(format!("{stem}.ll"))) {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected {stem}.ll: {why}"),
-    }
-}
-
-fn description(stem: &str) -> DeviceDescription {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../metal2vulkan-validation/profiles")
-        .join(format!("{stem}.json"));
-    let text = std::fs::read_to_string(path).expect("profile");
-    DeviceDescription::from_khronos_json(&text, None).expect("description")
-}
 
 fn profile_of(desc: DeviceDescription) -> DeviceProfile {
     Device::from_queries(desc)
@@ -97,14 +74,10 @@ fn unlocated(e: Error) -> Error {
 /// fragment function reading the index reads 0 under it, declaring no `ViewportIndex`.
 #[test]
 fn a_region_vertex_function_stores_its_draw_index_as_its_viewport() {
-    let Some(viewports) = fixture("rfb_viewports") else {
-        return;
-    };
-    let Some(selects) = fixture("rt6_viewports") else {
-        return;
-    };
+    let viewports = engine_fixture("rfb_viewports");
+    let selects = engine_fixture("rt6_viewports");
     for stem in ["lavapipe", "moltenvk-m3", "intel-irisxe-rplp-anv"] {
-        let p = profile_of(description(stem));
+        let p = profile_of(description(stem).expect("description"));
         let plain = compile_with(&viewports, "rfb_full", &p, &inputs(false))
             .unwrap_or_else(|e| panic!("{stem}: {e}"));
         let plain_words = validate(&plain, &p).len();
@@ -149,16 +122,10 @@ fn a_region_vertex_function_stores_its_draw_index_as_its_viewport() {
 /// `shaderDrawParameters` names the three features the variant needs.
 #[test]
 fn region_viewports_refuse_what_is_drawn_region_by_region() {
-    let Some(viewports) = fixture("rfb_viewports") else {
-        return;
-    };
-    let Some(selects) = fixture("rt6_viewports") else {
-        return;
-    };
-    let Some(amplification) = fixture("vertex_amplification") else {
-        return;
-    };
-    let p = profile_of(description("lavapipe"));
+    let viewports = engine_fixture("rfb_viewports");
+    let selects = engine_fixture("rt6_viewports");
+    let amplification = engine_fixture("vertex_amplification");
+    let p = profile_of(description("lavapipe").expect("description"));
     let not_implemented = Err(Error::Unsupported(Unsupported::not_implemented(
         Feature::RasterizationRateMap,
     )));
@@ -175,13 +142,7 @@ fn region_viewports_refuse_what_is_drawn_region_by_region() {
         refusal(&amplification, "amp_post_tessellation", &inputs(true)),
         not_implemented
     );
-    let mut amplified = inputs(true);
-    amplified.amplification_draws = Some(AmplificationDraws {
-        layered: false,
-        viewports: true,
-    });
-    assert_eq!(refusal(&viewports, "rfb_full", &amplified), not_implemented);
-    let mut desc = description("lavapipe");
+    let mut desc = description("lavapipe").expect("description");
     assert!(desc.features.remove(&F::ShaderDrawParameters));
     let without = profile_of(desc);
     let refusal = compile_with(&viewports, "rfb_full", &without, &inputs(true))

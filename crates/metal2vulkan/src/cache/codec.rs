@@ -19,11 +19,12 @@
 //! value is zero and reordered or inserted variants.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::CStr;
 use std::sync::Arc;
 
 use crate::device::profile::Independence;
 use crate::device::requirements::{
-    ApiVersion, FloatControl, FloatWidth, FormatUsage, Requirements, ResolveMode, SpirvCapability,
+    ApiVersion, FloatControl, FloatWidth, FormatUsage, Requirements, SpirvCapability,
     SpirvExtension, StageCreateFlag, SubgroupOp, VkExtension, VkFeature, VkLimit, VkProperty,
 };
 use crate::device::subgroup::SubgroupRequirement;
@@ -32,28 +33,27 @@ use crate::metal;
 use crate::metal::format::{ExtendedRange, WordAttachment, WordField};
 use crate::metal::{CompareFunction, TextureWriteRoundingMode};
 use crate::pipeline::artifact::{
-    ComputePipeline, ComputePipelineMetalInfo, ModuleStats, PrecisionNote, Reconvergence,
-    RenderPipeline, RuntimeDependency, SpecConstant, SpecializationLayout, StageModule,
-    StrategyCensus, StrategyUse,
+    ComputePipeline, ComputePipelineMetalInfo, ConstantData, KernelBuffers, ModuleStats,
+    PrecisionNote, RenderPipeline, RuntimeDependency, SpecConstant, SpecializationLayout,
+    StageModule, StrategyCensus, StrategyUse,
 };
 use crate::pipeline::descriptor::TessellationDescriptor;
-use crate::pipeline::facts::{Mechanism, RuntimeFact};
+use crate::pipeline::facts::RuntimeFact;
 use crate::pipeline::graphics::{
-    BandPrimitive, BlendState, ColorAttachmentState, GraphicsState, LineBandState,
-    TessellationState,
+    BlendState, ColorAttachmentState, GraphicsState, TessellationState,
 };
 use crate::pipeline::interface::{
-    AccessSet, BufferForm, BufferKind, BufferSlot, CommandWrites, NumberedSampler, PatchDomain,
+    AccessSet, BufferForm, BufferKind, BufferSlot, MeshOutputShape, NumberedSampler, PatchDomain,
     PipelineInterface, PlacedField, PushLoc, PushPlacement, SamplerSlot, SlotInterface,
     StageDescriptor, StageInterface, StageSpec, TessellationStage, TextureAccess, TextureSlot,
-    ThreadgroupArgument, Window,
+    Window,
 };
 use crate::pipeline::layout::{
     BindingSource, DescriptorBinding, DescriptorSetLayout, PipelineLayout, PushConstantRange,
 };
 use crate::pipeline::lower_inputs::{
-    ChannelWrite, ExtendedRangeColor, ExtendedUnormBlend, ExtendedUnormColor, FactorLane,
-    VertexFetch,
+    ChannelWrite, ColorForm, ExtendedRangeColor, ExtendedUnormBlend, ExtendedUnormColor,
+    FactorLane, HeldColor, VertexFetch,
 };
 use crate::pipeline::stage_io::{
     CoverageLoop, CoverageLoopRefusal, DepthCompares, DepthMode, FloatColor,
@@ -63,20 +63,19 @@ use crate::pipeline::stage_io::{
 use crate::pipeline::sym::{
     AccelerationStructureLevel, AirUserKey, Axis, CombinedSampler, HandleClass, ImageAccess,
     ImageDim, ImageHandleClass, PushField, ResourceKind, ResourceSlot, SampledType, SamplerRef,
-    SlotClass, SlotRef, SpecKey, Stage, StorageFormatClass, Symbol, SyntheticBinding, VaryingKey,
+    SlotClass, SlotRef, SpecKey, Stage, StorageFormatClass, Symbol, VaryingKey,
 };
 use crate::pipeline::vertex::{
     PulledAttribute, VertexAttribute, VertexBinding, VertexInputState, VertexStride,
 };
 use crate::reflection::{
-    ArrayType, Binding as ReflectionBinding, BindingKind, BufferBinding, DirectArgumentUse,
-    LinkedUseAnswers, LinkedUseGap, ObjectPayloadBinding, PointerType, RenderPipelineReflection,
-    SlotWritability, SlotWrite, SlotWriteGap, StageReflection, StructMember, StructType,
-    TextureBinding, TextureReferenceType, ThreadgroupBinding, TypeDetail, UnwrittenFragmentInputs,
+    ArrayBody, Binding as ReflectionBinding, BindingKind, BufferBinding, MemberBody,
+    ObjectPayloadBinding, PointerBody, StageReflection, StructBody, TextureBinding,
+    TextureReferenceType, ThreadgroupBinding, TypeDetail,
 };
-use crate::spirv::serialize::RelocatableModule;
+use crate::spirv::serialize::{RelocatableModule, ENTRY_NAME};
 use crate::vk;
-use crate::vk::{ComponentMapping, SamplerDesc};
+use crate::vk::ComponentMapping;
 
 use super::digest::Node;
 use super::PipelineKey;
@@ -345,6 +344,23 @@ impl Codec for String {
         let n = r.count(1)?;
         let bytes = r.take(n)?;
         String::from_utf8(bytes.to_vec()).map_err(|_| Malformed)
+    }
+}
+
+/// An entry point's name, in a string's encoding. Every module's is [`ENTRY_NAME`], so another
+/// name is not an artifact of the translator's.
+impl Codec for &'static CStr {
+    const MIN_BYTES: usize = 4;
+    fn put(&self, w: &mut Writer) {
+        w.count(self.count_bytes());
+        w.raw(self.to_bytes());
+    }
+    fn get(r: &mut Reader<'_>) -> Result<Self, Malformed> {
+        let n = r.count(1)?;
+        match r.take(n)? == ENTRY_NAME.to_bytes() {
+            true => Ok(ENTRY_NAME),
+            false => Err(Malformed),
+        }
     }
 }
 
@@ -681,12 +697,7 @@ codec_vk_raw!(
     BlendFactor: i32,
     BlendOp: i32,
     LogicOp: i32,
-    Filter: i32,
-    SamplerMipmapMode: i32,
-    SamplerAddressMode: i32,
     CompareOp: i32,
-    BorderColor: i32,
-    SamplerReductionMode: i32,
     ComponentSwizzle: i32,
     PipelineShaderStageCreateFlags: u32,
     DescriptorSetLayoutCreateFlags: u32,
@@ -741,6 +752,7 @@ codec_metal_enum!(
     BindingType,
     BindingAccess,
     SamplerAddressMode,
+    PrimitiveType,
 );
 
 /// A SPIR-V capability by its grammar number; one the grammar does not name is malformed, since
@@ -770,7 +782,6 @@ impl Codec for ModuleStats {
             instructions: _,
             constructs: _,
             loops: _,
-            inert: _,
             entry_weight: _,
         } = self;
         Node::ZERO
@@ -783,7 +794,6 @@ impl Codec for ModuleStats {
             instructions,
             constructs,
             loops,
-            inert,
             entry_weight,
         } = self;
         functions.put(w);
@@ -792,7 +802,6 @@ impl Codec for ModuleStats {
         instructions.put(w);
         constructs.put(w);
         loops.put(w);
-        inert.put(w);
         entry_weight.put(w);
     }
     fn get(r: &mut Reader<'_>) -> Result<Self, Malformed> {
@@ -803,20 +812,12 @@ impl Codec for ModuleStats {
             instructions: Codec::get(r)?,
             constructs: Codec::get(r)?,
             loops: Codec::get(r)?,
-            inert: Codec::get(r)?,
             entry_weight: Codec::get(r)?,
         })
     }
 }
 
-// Sampler state carries floats; `vk::SamplerDesc` compares them by bits, as `f32`'s codec
-// round-trips them.
 codec_struct! {
-    SamplerDesc {
-        mag_filter, min_filter, mipmap_mode, address_mode_u, address_mode_v, address_mode_w,
-        mip_lod_bias, max_anisotropy, compare, min_lod, max_lod, border_color, reduction,
-        border_components,
-    }
     ComponentMapping { r, g, b, a }
 }
 
@@ -840,41 +841,29 @@ codec_enum! {
     ImageAccess { Sampled, Storage }
     StorageFormatClass { NotStorage, Unknown, Format(f0) }
     HandleClass { Image(f0), SecondPlane(f0), Sampler { compare, integer }, FunctionTable }
-    SyntheticBinding {
-        Imageblock, FunctionTableDirectory, TileMemory, FunctionTableSnapshot,
-    }
     ResourceKind {
-        Buffer, Heap(f0), Synthetic(f0), AccelerationStructure(f0), TileAttachment(f0),
-        InputAttachment(f0),
+        Buffer, Heap(f0), AccelerationStructure(f0), InputAttachment(f0),
     }
     AccelerationStructureLevel { Primitive, Instance }
     SamplerRef { Slot(f0), Constexpr(f0) }
     SpecKey {
         LocalSize(f0), FlatLocalSize, MultiRegion, TgLength(f0), SampleCount,
         AmplificationCount, ImageblockWidth, ImageblockHeight,
-        RenderAreaWidth, RenderAreaHeight, TgOffset(f0),
-        TileThreadgroupLength, TileGridWidth,
-        ObjectLocalSize(f0), ObjectFlatLocalSize, ObjectMultiRegion, SamplerMinLevel(f0),
+        ObjectLocalSize(f0), ObjectFlatLocalSize, ObjectMultiRegion,
         DeepThreadgroup,
         WorkgroupSize(f0), TexelBufferWords { stage, handles },
-        TextureRows { stage },
+        TextureRows { stage }, PointClass, PolygonPoints,
     }
     PushField {
-        DispatchRegion, BaseVertexInstance,
-        SlotBindOffset(f0), SlotGuestBase(f0), VertexBufferStride(f0), StageInRegion,
-        TessellationFactorOffset, TessellationFactorInstanceStride, TessellationFactorScale,
-        TextureLevels(f0), InstanceCount(f0), ReplayRegionAddress,
+        DispatchRegion,
+        SlotBindOffset(f0), SlotGuestBase(f0), VertexBufferStride(f0), StageInRegionAddress,
+        TessellationFactorInstanceStride, TessellationFactorScale, PatchControlPoints,
+        TextureLevels(f0), InstanceCount(f0),
         ViewportCount, RenderTargetArrayLength,
-        PatchIndexOffset, PatchIndexBound, StageInStride(f0),
-        AmplificationId, AmplificationLayerOffset, AmplificationViewportOffset,
-        DepthClampRange,
-        CaptureLayout,
-        CaptureIndexAddress,
+        StageInStride(f0),
         TextureIntegerChannels(f0),
         BicubicTexels(f0),
-        VerticesPerPrimitive,
         AlphaTestReference,
-        LineBand,
         ArgumentTableAddress,
         ConstexprSampler(f0),
         TessellationFactorAddress,
@@ -894,7 +883,14 @@ codec_enum! {
         GroupCountsAddress,
         FetchedPlane { color },
         TextureRows(f0),
-        RowsTable,
+        ViewportFold,
+        SamplePositions,
+        IndirectRecords,
+        IndirectLayout,
+        ConstantDataAddress,
+        TextureSize(f0),
+        CommandStrides,
+        CommandHeader,
     }
     Symbol { Binding(f0), DescriptorSet(f0), Location(f0), Component(f0), SpecId(f0) }
 }
@@ -912,78 +908,47 @@ codec_struct! {
 
 codec_enum! {
     VkFeature {
-        RobustImageAccess, RobustImageAccess2, NullDescriptor, ShaderInt8, ShaderInt16,
-        ShaderInt64, ShaderFloat16, ShaderFloat64,
-        StorageBuffer8BitAccess, UniformAndStorageBuffer8BitAccess, StoragePushConstant8,
-        StorageBuffer16BitAccess, UniformAndStorageBuffer16BitAccess, StoragePushConstant16,
-        StorageInputOutput16, ShaderBufferInt64Atomics, ShaderSharedInt64Atomics,
-        ShaderImageInt64Atomics, ShaderBufferFloat32Atomics, ShaderBufferFloat32AtomicAdd,
-        ShaderBufferFloat32AtomicMinMax, ShaderSharedFloat32Atomics, ShaderSharedFloat32AtomicAdd,
-        ShaderSharedFloat32AtomicMinMax, ShaderImageFloat32Atomics, ShaderImageFloat32AtomicAdd,
-        ShaderImageFloat32AtomicMinMax, BufferDeviceAddress, ScalarBlockLayout,
-        UniformBufferStandardLayout, VulkanMemoryModel, VulkanMemoryModelDeviceScope,
-        WorkgroupMemoryExplicitLayout, WorkgroupMemoryExplicitLayout8BitAccess,
-        WorkgroupMemoryExplicitLayout16BitAccess, ShaderZeroInitializeWorkgroupMemory,
+        RobustImageAccess, RobustImageAccess2, NullDescriptor, ShaderInt8, ShaderInt16, ShaderInt64,
+        ShaderFloat16, ShaderFloat64, StorageBuffer8BitAccess, UniformAndStorageBuffer8BitAccess,
+        StoragePushConstant8, StorageBuffer16BitAccess, UniformAndStorageBuffer16BitAccess,
+        StoragePushConstant16, StorageInputOutput16, ShaderBufferInt64Atomics,
+        ShaderSharedInt64Atomics, ShaderImageInt64Atomics, ShaderBufferFloat32Atomics,
+        ShaderSharedFloat32Atomics, ShaderImageFloat32Atomics, BufferDeviceAddress,
+        ScalarBlockLayout, UniformBufferStandardLayout, VulkanMemoryModel,
+        VulkanMemoryModelDeviceScope, ShaderZeroInitializeWorkgroupMemory,
         VertexPipelineStoresAndAtomics, FragmentStoresAndAtomics, ShaderDrawParameters,
         GeometryShader, TessellationShader, SampleRateShading, DualSrcBlend, IndependentBlend,
         ShaderClipDistance, ShaderCullDistance, ShaderOutputLayer, ShaderOutputViewportIndex,
         Multiview, FragmentShaderBarycentric, FragmentShaderPixelInterlock,
-        FragmentShaderSampleInterlock, ShaderDemoteToHelperInvocation, ShaderTerminateInvocation,
-        DynamicRenderingLocalRead, RasterizationOrderColorAttachmentAccess,
-        RasterizationOrderDepthAttachmentAccess, RasterizationOrderStencilAttachmentAccess,
-        VertexAttributeInstanceRateDivisor, VertexAttributeInstanceRateZeroDivisor,
-        DrawIndirectFirstInstance, MultiDrawIndirect, DepthClamp, FillModeNonSolid,
-        ImageCubeArray, ShaderImageGatherExtended, ShaderResourceMinLod, SamplerAnisotropy,
-        SamplerFilterMinmax, SamplerMirrorClampToEdge, ShaderStorageImageMultisample,
-        ShaderStorageImageExtendedFormats, ShaderStorageImageReadWithoutFormat,
-        ShaderStorageImageWriteWithoutFormat, RuntimeDescriptorArray,
-        DescriptorBindingPartiallyBound, DescriptorBindingVariableDescriptorCount,
+        ShaderDemoteToHelperInvocation, ShaderTerminateInvocation, DynamicRenderingLocalRead,
+        RasterizationOrderColorAttachmentAccess, VertexAttributeInstanceRateDivisor,
+        DrawIndirectFirstInstance, MultiDrawIndirect, DepthClamp, FillModeNonSolid, ImageCubeArray,
+        ShaderImageGatherExtended, ShaderResourceMinLod, SamplerAnisotropy,
+        SamplerMirrorClampToEdge, ShaderStorageImageMultisample, ShaderStorageImageExtendedFormats,
+        ShaderStorageImageReadWithoutFormat, ShaderStorageImageWriteWithoutFormat,
+        RuntimeDescriptorArray, DescriptorBindingPartiallyBound,
         DescriptorBindingSampledImageUpdateAfterBind, DescriptorBindingStorageImageUpdateAfterBind,
-        DescriptorBindingStorageBufferUpdateAfterBind,
         DescriptorBindingUniformTexelBufferUpdateAfterBind,
         DescriptorBindingStorageTexelBufferUpdateAfterBind,
         ShaderSampledImageArrayNonUniformIndexing, ShaderStorageImageArrayNonUniformIndexing,
-        ShaderStorageBufferArrayNonUniformIndexing,
-        ShaderUniformTexelBufferArrayNonUniformIndexing,
-        ShaderStorageTexelBufferArrayNonUniformIndexing, SubgroupSizeControl,
-        ComputeFullSubgroups, ShaderSubgroupExtendedTypes, ShaderMaximalReconvergence,
-        ShaderSubgroupUniformControlFlow, ComputeDerivativeGroupQuads,
-        ComputeDerivativeGroupLinear, Maintenance4, Synchronization2, ExtendedDynamicState,
+        ShaderStorageBufferArrayNonUniformIndexing, ShaderUniformTexelBufferArrayNonUniformIndexing,
+        ShaderStorageTexelBufferArrayNonUniformIndexing, SubgroupSizeControl, ComputeFullSubgroups,
+        ShaderSubgroupExtendedTypes, ShaderMaximalReconvergence, ShaderSubgroupUniformControlFlow,
+        Maintenance4, Synchronization2, ExtendedDynamicState,
         ShaderUniformBufferArrayDynamicIndexing, ShaderSampledImageArrayDynamicIndexing,
         ShaderStorageBufferArrayDynamicIndexing, ShaderStorageImageArrayDynamicIndexing,
         ShaderUniformTexelBufferArrayDynamicIndexing, ShaderStorageTexelBufferArrayDynamicIndexing,
         ShaderInputAttachmentArrayDynamicIndexing, ShaderBufferFloat16Atomics,
-        ShaderBufferFloat16AtomicAdd, ShaderBufferFloat16AtomicMinMax, ShaderSharedFloat16Atomics,
-        ShaderSharedFloat16AtomicAdd, ShaderSharedFloat16AtomicMinMax, ShaderBufferFloat64Atomics,
-        ShaderBufferFloat64AtomicAdd, ShaderBufferFloat64AtomicMinMax, ShaderSharedFloat64Atomics,
-        ShaderSharedFloat64AtomicAdd, ShaderSharedFloat64AtomicMinMax,
-        WorkgroupMemoryExplicitLayoutScalarBlockLayout, ShaderSubgroupRotate,
-        ShaderSubgroupRotateClustered, MultiViewport, Maintenance8, BorderColorSwizzle,
-        BorderColorSwizzleFromImage, RayQuery, AccelerationStructure, MultiviewTessellationShader,
-        DepthBiasClamp, ConstantAlphaColorBlendFactors, VertexAttributeAccessBeyondStride,
-        SamplerMipLodBias, MutableComparisonSamplers, ShaderSampleRateInterpolationFunctions,
-        ShaderResourceResidency,
-        ShaderFmaFloat32,
-        Maintenance5,
-        OcclusionQueryPrecise, DepthBiasControl, FloatRepresentation, DepthBiasExact,
-        MultisampleArrayImage, ImageView2DOn3DImage, SeparateStencilMaskRef, FullDrawIndexUint32,
-        DepthClipEnable, DepthClampControl, PrimitiveTopologyListRestart,
-        PrimitiveTopologyPatchListRestart,
-        ImageViewFormatSwizzle, TaskShader, MeshShader,
-        DescriptorBindingUpdateUnusedWhilePending,
-        ExtendedDynamicState2,
-        ShaderQuadControl,
-        ShaderTessellationAndGeometryPointSize, MultiviewGeometryShader,
-        AttachmentFeedbackLoopLayout, ExtendedDynamicState3ColorWriteMask,
-        ShaderFmaFloat16,
-        ProvokingVertexLast, LogicOp, DrawIndirectCount,
-        AlphaToOne,
-        BresenhamLines,
-        WideLines,
-        MultiDraw,
-        ShaderFloat8,
-        PointPolygons,
-        PipelineRobustness,
+        ShaderSharedFloat16Atomics, ShaderBufferFloat64Atomics, ShaderSharedFloat64Atomics,
+        MultiViewport, Maintenance8, BorderColorSwizzle, BorderColorSwizzleFromImage, RayQuery,
+        AccelerationStructure, MultiviewTessellationShader, DepthBiasClamp,
+        ConstantAlphaColorBlendFactors, VertexAttributeAccessBeyondStride, SamplerMipLodBias,
+        MutableComparisonSamplers, ShaderSampleRateInterpolationFunctions, Maintenance5,
+        OcclusionQueryPrecise, MultisampleArrayImage, ImageView2DOn3DImage, SeparateStencilMaskRef,
+        FullDrawIndexUint32, ImageViewFormatSwizzle, TaskShader, MeshShader,
+        DescriptorBindingUpdateUnusedWhilePending, ExtendedDynamicState2, ShaderQuadControl,
+        ShaderTessellationAndGeometryPointSize, AttachmentFeedbackLoopLayout, LogicOp,
+        DrawIndirectCount, AlphaToOne, BresenhamLines, PointPolygons, PipelineRobustness,
         ShaderTileImageColorReadAccess,
     }
     VkExtension {
@@ -994,27 +959,15 @@ codec_enum! {
         ExtExtendedDynamicState, ExtMutableDescriptorType, ExtDescriptorBuffer, ExtMeshShader,
         KhrShaderTerminateInvocation, KhrShaderMaximalReconvergence,
         KhrShaderSubgroupUniformControlFlow, KhrFragmentShaderBarycentric,
-        KhrComputeShaderDerivatives, KhrWorkgroupMemoryExplicitLayout,
-        KhrZeroInitializeWorkgroupMemory, KhrDynamicRenderingLocalRead, KhrVertexAttributeDivisor,
-        KhrPushDescriptor, KhrMaintenance4, KhrSynchronization2, KhrShaderUntypedPointers,
-        KhrCooperativeMatrix, KhrShaderBfloat16, KhrRayQuery, QcomTileShading,
-        KhrShaderSubgroupRotate, KhrMaintenance8, KhrMaintenance5, ExtTextureCompressionAstcHdr,
+        KhrZeroInitializeWorkgroupMemory, KhrDynamicRenderingLocalRead,
+        KhrVertexAttributeDivisor, KhrPushDescriptor, KhrMaintenance4, KhrSynchronization2,
+        KhrShaderUntypedPointers, KhrCooperativeMatrix, KhrShaderBfloat16, KhrRayQuery,
+        QcomTileShading, KhrMaintenance8, KhrMaintenance5, ExtTextureCompressionAstcHdr,
         ImgFormatPvrtc, ExtBorderColorSwizzle, ExtCustomBorderColor, KhrPortabilitySubset,
-        KhrDynamicRendering, KhrAccelerationStructure, KhrDeferredHostOperations, KhrShaderFma,
-        ExtDepthRangeUnrestricted,
-        ExtDepthBiasControl,
-        ExtDepthClipEnable, ExtDepthClampControl, ExtSampleLocations,
-        ExtPrimitiveTopologyListRestart,
-        ExtExtendedDynamicState2,
-        KhrShaderQuadControl,
-        ExtAttachmentFeedbackLoopLayout, ExtExtendedDynamicState3,
-        KhrFormatFeatureFlags2,
-        ExtProvokingVertex, ExtPostDepthCoverage,
-        ExtLineRasterization,
-        Ext4444Formats,
-        ExtMultiDraw,
-        ExtShaderFloat8,
-        ExtPipelineRobustness,
+        KhrDynamicRendering, KhrAccelerationStructure, KhrDeferredHostOperations,
+        ExtDepthRangeUnrestricted, ExtSampleLocations, ExtExtendedDynamicState2,
+        KhrShaderQuadControl, ExtAttachmentFeedbackLoopLayout, KhrFormatFeatureFlags2,
+        ExtPostDepthCoverage, ExtLineRasterization, Ext4444Formats, ExtPipelineRobustness,
         ExtShaderTileImage,
     }
     SubgroupOp { Basic, Vote, Arithmetic, Ballot, Shuffle, ShuffleRelative, Clustered, Quad }
@@ -1023,58 +976,36 @@ codec_enum! {
         DenormPreserve, DenormFlushToZero, RoundingModeRte, RoundingModeRtz,
         SignedZeroInfNanPreserve,
     }
-    ResolveMode { SampleZero, Average, Min, Max }
     VkProperty {
         SubgroupStage(f0), SubgroupOperation(f0), SubgroupQuadOperationsInAllStages,
-        RequiredSubgroupSizeStage(f0), FloatControl(f0, f1), FilterMinmaxSingleComponentFormats,
-        DenormIndependence32BitOnly, DenormIndependenceAll, RoundingIndependence32BitOnly,
-        RoundingIndependenceAll, Rgba4OpaqueBlackSwizzled, FramebufferColorSampleCount(f0),
-        FramebufferIntegerColorSampleCount(f0), FramebufferDepthSampleCount(f0),
-        FramebufferStencilSampleCount(f0), FramebufferNoAttachmentsSampleCount(f0),
-        InterpolateAtOffsetCentered, StorageImageSampleCount(f0),
-        DepthResolveMode(f0), StencilResolveMode(f0), IndependentResolveNone, IndependentResolve,
-        ColorAttachmentSampleCount(f0, f1),
-        DeviceSampling,
-        InterpolateAtOffsetFromSevenSixteenths,
+        RequiredSubgroupSizeStage(f0), FloatControl(f0, f1), DenormIndependence32BitOnly,
+        DenormIndependenceAll, RoundingIndependence32BitOnly, RoundingIndependenceAll,
+        FramebufferColorSampleCount(f0), FramebufferIntegerColorSampleCount(f0),
+        FramebufferDepthSampleCount(f0), FramebufferStencilSampleCount(f0),
+        FramebufferNoAttachmentsSampleCount(f0), InterpolateAtOffsetCentered,
+        ColorAttachmentSampleCount(f0, f1), DeviceSampling,
     }
     VkLimit {
-        MaxComputeWorkGroupSize(f0), MaxComputeWorkGroupCount(f0), MaxComputeWorkGroupInvocations,
-        MaxComputeSharedMemorySize, MaxComputeWorkgroupSubgroups, MinSubgroupSize,
-        MaxSubgroupSize, MaxPushConstantsSize, MaxPushDescriptors, MaxBoundDescriptorSets,
+        MaxComputeWorkGroupSize(f0), MaxComputeWorkGroupInvocations, MaxComputeSharedMemorySize,
+        MinSubgroupSize, MaxSubgroupSize, MaxPushConstantsSize, MaxBoundDescriptorSets,
         MaxPerStageDescriptorSamplers, MaxPerStageDescriptorUniformBuffers,
         MaxPerStageDescriptorStorageBuffers, MaxPerStageDescriptorSampledImages,
-        MaxPerStageDescriptorStorageImages, MaxPerStageResources, MaxDescriptorSetSamplers, MaxDescriptorSetUniformBuffers,
-        MaxDescriptorSetStorageBuffers, MaxDescriptorSetSampledImages,
-        MaxDescriptorSetStorageImages,
-        MaxDescriptorSetUpdateAfterBindSamplers, MaxDescriptorSetUpdateAfterBindSampledImages,
-        MaxDescriptorSetUpdateAfterBindStorageImages,
-        MaxPerStageDescriptorUpdateAfterBindSamplers,
-        MaxPerStageDescriptorUpdateAfterBindSampledImages,
-        MaxPerStageDescriptorUpdateAfterBindStorageImages, MaxPerStageUpdateAfterBindResources,
-        MaxUpdateAfterBindDescriptorsInAllPools,
-        MaxStorageBufferRange, MaxUniformBufferRange, MinStorageBufferOffsetAlignment,
-        MinUniformBufferOffsetAlignment, MinTexelBufferOffsetAlignment, MaxTexelBufferElements,
-        MaxSamplerLodBias, MaxSamplerAnisotropy, MinTexelOffset, MaxTexelOffset,
-        MinTexelGatherOffset, MaxTexelGatherOffset, MinInterpolationOffset,
-        MaxInterpolationOffset, MaxImageDimension1D, MaxImageDimension2D, MaxImageDimension3D,
-        MaxImageDimensionCube, MaxImageArrayLayers, MaxVertexInputAttributes,
-        MaxVertexInputBindings, MaxVertexInputAttributeOffset, MaxVertexInputBindingStride,
-        MaxVertexOutputComponents, MaxTessellationGenerationLevel,
-        MaxTessellationEvaluationOutputComponents, MaxFragmentInputComponents,
-        MaxFragmentOutputAttachments,
-        MaxFragmentDualSrcAttachments, MaxFragmentCombinedOutputResources, MaxColorAttachments,
-        MaxClipDistances, MaxCullDistances, MaxCombinedClipAndCullDistances,
-        MaxVertexAttribDivisor, MaxMultiviewViewCount, MaxMultiviewInstanceIndex,
-        MaxPerStageDescriptorAccelerationStructures, MaxDescriptorSetAccelerationStructures,
-        MaxFramebufferWidth, MaxFramebufferHeight, MaxFramebufferLayers,
-        MaxDrawIndexedIndexValue, MaxTessellationPatchSize, FunctionStorageBytesPerThread,
+        MaxPerStageDescriptorStorageImages, MaxPerStageResources,
+        MaxDescriptorSetUniformBuffers, MaxDescriptorSetStorageBuffers,
+        MaxDescriptorSetUpdateAfterBindSampledImages,
+        MaxPerStageDescriptorUpdateAfterBindSampledImages, MaxPerStageUpdateAfterBindResources,
+        MaxUpdateAfterBindDescriptorsInAllPools, MaxSamplerLodBias,
+        MinTexelOffset, MaxTexelOffset, MinTexelGatherOffset, MaxTexelGatherOffset,
+        MaxVertexInputAttributes, MaxVertexInputBindings, MaxVertexOutputComponents,
+        MaxTessellationGenerationLevel, MaxTessellationEvaluationOutputComponents,
+        MaxFragmentInputComponents, MaxFragmentOutputAttachments, MaxFragmentDualSrcAttachments,
+        MaxColorAttachments, MaxClipDistances, MaxCullDistances, MaxCombinedClipAndCullDistances,
+        MaxVertexAttribDivisor, MaxMultiviewViewCount, MaxPerStageDescriptorAccelerationStructures,
+        MaxDescriptorSetAccelerationStructures, FunctionStorageBytesPerThread,
         MaxMeshOutputVertices, MaxMeshOutputPrimitives, MaxMeshOutputComponents,
-        MaxTaskSharedMemorySize, MaxMeshSharedMemorySize, MaxMeshWorkGroupCount(f0),
-        MaxMeshWorkGroupTotalCount, MaxMeshWorkGroupSize(f0), MaxMeshWorkGroupInvocations,
-        MaxMeshOutputLayers, MaxTaskWorkGroupCount(f0), MaxTaskWorkGroupTotalCount,
-        MaxTaskWorkGroupSize(f0), MaxTaskWorkGroupInvocations, MaxTaskPayloadSize,
+        MaxTaskSharedMemorySize, MaxMeshSharedMemorySize, MaxMeshOutputLayers, MaxTaskPayloadSize,
         MaxTaskPayloadAndSharedMemorySize, MaxMeshPayloadAndSharedMemorySize,
-        MaxGeometryInputComponents, MaxGeometryOutputComponents, MaxGeometryTotalOutputComponents,
+        MaxMeshOutputMemorySize, MaxMeshPayloadAndOutputMemorySize,
     }
     FormatUsage {
         VertexBuffer, UniformTexelBuffer, StorageTexelBuffer, StorageTexelBufferAtomic,
@@ -1087,7 +1018,7 @@ codec_enum! {
         KhrTerminateInvocation, ExtDemoteToHelperInvocation, ExtFragmentShaderInterlock,
         KhrFragmentShaderBarycentric, ExtShaderStencilExport, ExtShaderViewportIndexLayer,
         ExtShaderAtomicFloatAdd, ExtShaderAtomicFloatMinMax, ExtShaderImageInt64,
-        KhrWorkgroupMemoryExplicitLayout, KhrComputeShaderDerivatives,
+        KhrWorkgroupMemoryExplicitLayout,
         KhrSubgroupUniformControlFlow, KhrMaximalReconvergence, KhrFloatControls,
         KhrVulkanMemoryModel, KhrShaderDrawParameters, KhrPhysicalStorageBuffer,
         ExtDescriptorIndexing, ExtShaderAtomicFloat16Add, KhrSubgroupRotate, KhrRayQuery, KhrFma,
@@ -1104,14 +1035,14 @@ codec_enum! {
 // ---- Function interface (`pipeline::{interface, stage_io, facts, lower_inputs}`) ----
 
 codec_struct! {
-    CommandWrites { operations, primitive_types, kinds }
     StageInterface {
-        stage, slots, threadgroup, push, descriptors, spec, io, tessellation, writes_memory, payload, reaches_command_buffers, command_writes, writes_textures,
+        stage, slots, push, descriptors, spec, io, tessellation, writes_memory, payload, reaches_command_buffers, writes_textures,
         reads_unbound_resources, writes_unbound_resources, unbound_storage_textures,
         reaches_unbound_handles, numbered_samplers, own_pixel_textures,
-        private_bytes, handle_float_images, in_place_colors, in_place_textures,
-        handle_image_writes,
+        private_bytes, handle_float_images, handle_float_writes, in_place_colors,
+        in_place_textures, mesh_outputs,
     }
+    MeshOutputShape { vertices, primitives, vertex_builtins, primitive_builtins }
     TessellationStage { domain, control_points }
     TessellationDescriptor {
         max_tessellation_factor, partition_mode, factor_format, factor_step_function,
@@ -1122,27 +1053,25 @@ codec_struct! {
         texture_type, sampled_type, depth_compare, access, storage, declared_format, rows,
     }
     TextureAccess { sample, read, write }
-    SamplerSlot { compare, coordinate_sensitive }
+    SamplerSlot { compare }
     AccessSet { read, write }
     StageDescriptor { slot, ty, count }
     StageSpec { key, size, default }
     PushPlacement { stage, fields, push_range, argument_table_size, tail_word }
     PlacedField { field, loc, size }
-    ThreadgroupArgument { stage, index, alignment }
     StageIo {
         inputs, outputs, builtins, pulled, stage_in, multisampled, varyings_at_pixel,
-        position_depth, coverage_loop, color_writes, rounded_colors, primitive_inputs,
-        early_fragment_tests, extended_range_colors, extended_unorm_colors, unattached_colors,
-        sample_mask,
-        rotated_colors, rotated_factors, rotated_blends, decoded_fetches,
+        position_depth, coverage_loop, held_colors, rounded_colors, primitive_inputs,
+        early_fragment_tests, unattached_colors, sample_mask, decoded_fetches,
         texture_write_rounding, uniform_outputs, uniform_inputs, instanced_attributes,
-        half_blend_colors, half_fast_colors, float_blend_colors, zero_indices,
-        word_colors, alpha_in_red_colors, alpha_test, depth_compares,
+        half_blend_colors, half_fast_colors, float_blend_colors, zero_indices, fetches_layer,
+        opaque_color, alpha_test, depth_compares,
         mismatched_component_counts, float_colors,
     }
     FloatColor { lanes, half, nan_free }
     DepthCompares { samplers, clamped }
     WordField { shift, bits }
+    HeldColor { rules, form, factors }
     ExtendedRangeColor { form, blended, nearest_even }
     ExtendedUnormColor { pixel_format, blend, plane }
     ExtendedUnormBlend {
@@ -1171,9 +1100,13 @@ codec_enum! {
         Color { attachment, index },
         ViewportIndex, RenderTargetArrayIndex, PrimitiveVarying { user },
         PrimitiveId,
+        IndirectCommand,
     }
     IoInterpolation { Flat, Smooth { sampling, perspective } }
     IoSampling { Center, Centroid, Sample, Interpolant { center, centroid, sample } }
+    ColorForm {
+        Own, Raw(f0), Unorm(f0), Word(f0), Rotated { alpha_in_red, inexact },
+    }
     CoverageLoop { NotNeeded, Looped, Unlooped, Refused(f0) }
     ChannelWrite {
         Unorm { bits }, Snorm { bits, blended }, Srgb, FloatTowardZero { mantissa, signed }, Device,
@@ -1205,53 +1138,28 @@ codec_enum! {
         Pulled { format, buffer_index, offset, step_function, step_rate },
     }
     RuntimeFact {
-        ThreadsPerThreadgroup, ThreadgroupMemoryLength { index },
-        LocalSizeConstraint { multiple }, LocalSizeLimits, DispatchGrid, IndirectGroupCount,
-        SampleCount, ImageViewShape { slot },
-        VertexFetch { attr }, VertexBufferStride { layout }, BaseVertexInstance,
-        DeviceAddresses { slot }, FramebufferFetch { color },
-        SimdgroupEmulation { bytes_per_simdgroup, arena }, AmplificationCount,
-        EmulatedSimdgroups,
+        LocalSizeConstraint { multiple }, ImageViewShape { slot },
+        SimdgroupEmulation { bytes_per_simdgroup, arena },
         ImageblockSize { cell_bytes },
-        RenderTargetArrayLength { layer_dropped }, StageInRegion,
-        StageInStride { layout },
-        TileFunction, TileAttachmentFormat { color, format },
+        TileFunction,
         StorageTextureNumericType { slot },
         AccelerationStructureInstanceCount { slot },
-        PredicationVote, ViewportCount,
-        AliasedImageblock { data_size },
+        PredicationVote,
         CallStackDepth { depth },
         OpenClMode,
-        FlatGrid,
-        CallThreadgroups,
-        TileThreadgroupMemory { index },
-        TileImageblock { data_size, alignment },
-        AmplificationDraws { layered, viewports },
-        FoldedGroups,
-        ZeroedColor { color, format },
-        DroppedColor { color },
-        DepthClampRange,
-        RotatedWeights,
-        FunctionTableRange { addressed },
         TileThreadgroup { tile_sized },
         ObjectThreadgroupArena { static_bytes, payload },
-        QuadPrimitiveIds,
-        PrivateList,
-        PartialObjectThreadgroups,
         RegionViewports,
-        PartialThreadgroups,
         AddressAlignment { slot, align },
         GridTiles,
         PrivateArena { slot_bytes },
         StencilBitDraws,
         RobustStorageBuffers,
-        DepthRangeFold,
-    }
-    Mechanism {
-        Specialization, Variant, PushConstant, DynamicState, DynamicStateOrPushConstant,
-        Builtin, PlanTimeCheck, BinderView, KeyProjection, RegionSelected,
-        RenderPassContract, None, PipelineStateOrPushConstant,
-        PipelineState,
+        CommandCopies,
+        EncodedDispatch { size, threads },
+        EncodedThreadgroupMemory { index, length },
+        EncodedBarrier,
+        EncodedDraw { primitive_type, indexed },
     }
 }
 
@@ -1260,66 +1168,61 @@ codec_enum! {
 codec_struct! {
     RelocatableModule { words, relocs, requirements }
     FunctionArtifact {
-        key, module, interface, facts, subgroup, reconvergence, precision, strategies,
-        requirements, variant_bits, profile, kernel, reflection, slot_writes, stats,
+        key, module, interface, facts, subgroup, precision, strategies,
+        requirements, profile, kernel, reflection, stats,
+        constant_data,
     }
+    ConstantData { bytes, addresses }
     StageReflection { bindings, attributes }
-    SlotWrite { name, parameter, binding_type, index, count, used, access, writes }
-    RenderPipelineReflection { vertex, fragment, tile, object, mesh }
-    LinkedUseAnswers {
-        vertex_returns_value, fragment_writes_depth_unattached, stages_using_direct_arguments,
-        unwritten_fragment_inputs,
-    }
-    DirectArgumentUse { stage, gap }
-    UnwrittenFragmentInputs { names, gap }
     ReflectionBinding { name, binding_type, access, index, used, argument, kind }
-    BufferBinding { alignment, data_size, data_type, struct_type, pointer_type }
+    BufferBinding { alignment, data_size, data_type, pointer, structs }
     ThreadgroupBinding { alignment, data_size }
     ObjectPayloadBinding { alignment, data_size }
     TextureBinding { texture_type, data_type, depth, array_length }
-    StructType { members }
-    StructMember { name, offset, data_type, argument_index, detail }
-    ArrayType { element_type, array_length, stride, argument_index_stride, element }
-    PointerType { element_type, access, alignment, data_size, element_is_argument_buffer, element }
+    StructBody { members }
+    MemberBody { name, offset, data_type, argument_index, detail }
+    ArrayBody { element_type, array_length, stride, argument_index_stride, element }
+    PointerBody { element_type, access, alignment, data_size, element_is_argument_buffer, element }
     TextureReferenceType { data_type, texture_type, access, depth }
     KernelFacts {
         max_total_threads, work_group_size, flat_local_size, static_threadgroup_bytes,
-        partition_oblivious, partition_simdgroups, image_only,
+        partition_oblivious, image_only, buffers,
     }
+    KernelBuffers { read_only, written, reloaded, loaded_pointers }
     StrategyCensus { entries }
     StrategyUse { uses, words }
     ComputePipeline {
-        key, profile, stage, layout, dependencies, interface, metal_info, requirements,
-        variant_bits,
+        key, profile, stage, layout, dependencies, interface, metal_info, requirements, buffers,
     }
     RenderPipeline {
         key, profile, stages, layout, vertex_input, graphics, dependencies, interface,
-        requirements, variant_bits,
+        requirements,
     }
     StageModule {
         stage, entry_point, spirv, specialization, required_subgroup_size, stage_flags,
-        reconvergence, precision_notes, strategies, rounded_colors, own_pixel_textures,
-        private_bytes, stats, in_place_colors, in_place_textures,
+        precision_notes, strategies, rounded_colors, own_pixel_textures,
+        private_bytes, stats, in_place_colors, in_place_textures, constant_data,
     }
     SpecializationLayout { constants }
     SpecConstant { id, key, size, default }
-    RuntimeDependency { fact, mechanism }
+    RuntimeDependency { fact }
     ComputePipelineMetalInfo {
         max_total_threads_per_threadgroup, thread_execution_width,
         static_threadgroup_memory_length, support_indirect_command_buffers,
         metal_max_total_threads_per_threadgroup,
     }
     PipelineInterface {
-        slots, threadgroup, push,
-        reaches_command_buffers, command_writes, texture_writing_stages,
-        reads_unbound_resources, writes_unbound_resources, unbound_storage_textures,
+        slots, push,
+        reaches_command_buffers, texture_writing_stages,
+        reads_unbound_resources, unbound_reading_stages, writes_unbound_resources,
+        unbound_storage_textures,
         reaches_unbound_handles, writes_memory, numbered_samplers, stage_in, handle_float_images,
-        handle_image_writes,
+        handle_float_writes,
     }
     PipelineLayout { sets, push_constants }
     DescriptorSetLayout { set, bindings, flags }
     DescriptorBinding {
-        binding, ty, count, stages, source, flags, variables,
+        binding, ty, count, stages, source, flags,
     }
     PushConstantRange { stages, offset, size }
     VertexInputState { bindings, attributes, pulled }
@@ -1328,29 +1231,23 @@ codec_struct! {
     PulledAttribute { attribute, buffer_index, format, offset, step_function, step_rate, stride }
     GraphicsState {
         topology, color_attachments, depth_format, stencil_format, rasterization_samples,
-        alpha_to_coverage, alpha_to_one, rasterizer_discard, dynamic_states,
+        alpha_to_coverage, alpha_to_one, rotated_blend_color, rasterizer_discard, dynamic_states,
         max_vertex_amplification_count, declares_layer,
-        tessellation, vertex_writes_memory, writes_viewport_index, writes_point_size, writes_depth,
-        reads_barycentric_coord, reads_primitive_id, interpolates_at_sample,
+        tessellation, vertex_writes_memory, writes_viewport_index, writes_point_size,
+        reads_barycentric_coord, reads_flat_input, reads_primitive_id, interpolates_at_sample,
         fragment_writes_memory, color_outputs,
-        sample_mask, logic_op, line_band,
+        sample_mask, logic_op,
         max_total_threads_per_object_threadgroup, max_total_threads_per_mesh_threadgroup,
     }
     TessellationState {
         patch_control_points, domain, control_points, factor_step_function, push_offset,
         control_point_index_type,
     }
-    LineBandState { push_offset, primitive }
     ColorAttachmentState { format, write_mask, blend }
     BlendState { src_color, dst_color, color_op, src_alpha, dst_alpha, alpha_op }
 }
 
 codec_enum! {
-    Reconvergence { Guaranteed, ImplementationDefined }
-    LinkedUseGap { EndlessLoop, StackMemory, GatedOffMeshBuiltin, UnmeasuredColorWrite }
-    SlotWritability { Never, Maybe, Unknown(f0) }
-    SlotWriteGap { UnresolvedIndex, UnmeasuredPayloadStage, MemberRole }
-    BandPrimitive { Lines, Triangles }
     PrecisionNote {
         F16FmaDoubleRounding, GradFromBias,
         DeviceTranscendentals, ReductionOrder, DeviceDenormals,
@@ -1415,7 +1312,6 @@ codec_enum! {
         SharedExponentKept,
         DeviceRoundedResolve,
         SwizzledOpaqueBlackBorder,
-        SimdgroupAccessOrder,
         DeviceLineRasterization,
         DeviceFragmentRuns,
         DeviceOcclusionCount,
@@ -1431,10 +1327,10 @@ codec_enum! {
         UndefinedFetchInHelpers,
         GpuDefinedTiledLevels,
         ExtendedRangeDocumentedPadding,
+        ThreadPointerBits,
     }
     BindingSource {
-        Buffer(f0), Synthetic { stage, binding }, IdentityArray,
-        AccelerationStructure { slot, level }, TileAttachment(f0), InputAttachment(f0),
+        Buffer(f0), IdentityArray, AccelerationStructure { slot, level }, InputAttachment(f0),
     }
     VertexStride { Static(f0), PerBind }
 }

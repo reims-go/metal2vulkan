@@ -4,7 +4,7 @@
 //! stage, so no hole sits under a used binding and no Metal argument table collides with another.
 //! Set 0 holds every per-slot and synthetic binding; set 1 exists only for the handle heap.
 
-use crate::pipeline::sym::{AccelerationStructureLevel, SlotRef, Stage, SyntheticBinding};
+use crate::pipeline::sym::{AccelerationStructureLevel, SlotRef};
 use crate::vk;
 
 /// A pipeline layout as plain data.
@@ -45,16 +45,6 @@ pub struct DescriptorBinding {
     pub source: BindingSource,
     /// Binding flags (`PARTIALLY_BOUND`, `UPDATE_AFTER_BIND`, `VARIABLE_DESCRIPTOR_COUNT`).
     pub flags: vk::DescriptorBindingFlags,
-    /// The most variables one stage's entry point uses at the binding (those its `OpEntryPoint`
-    /// lists): a function that reaches a buffer through several types uses a variable of each
-    /// type at the buffer's binding (each `Aliased` where it is writable). 0 where only a stage
-    /// the pipeline adds at its creation uses it (a tessellation pipeline's control stage), whose
-    /// module the layout does not see, or no stage uses it. A
-    /// translator from SPIR-V to another language may handle a binding of several variables
-    /// apart: MoltenVK 1.4.1's SPIRV-Cross writes Metal that does not compile for a dynamic buffer
-    /// binding of more than one.
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub variables: u32,
 }
 
 /// What feeds a [`DescriptorBinding`].
@@ -64,12 +54,6 @@ pub struct DescriptorBinding {
 pub enum BindingSource {
     /// A Metal `[[buffer(n)]]` slot.
     Buffer(SlotRef),
-    /// A binding the translator adds for one stage (argument table, root or handle table,
-    /// constant blob).
-    Synthetic {
-        stage: Stage,
-        binding: SyntheticBinding,
-    },
     /// An array of the identity domains' set 1: binding 0 the sampled images, binding 1 the
     /// storage images, element `i` the texture whose resource ID holds index `i`
     /// (`docs/RESOURCE-ID.md`). The consumer writes an element as it makes a texture, for every
@@ -82,8 +66,6 @@ pub enum BindingSource {
         slot: SlotRef,
         level: AccelerationStructureLevel,
     },
-    /// A tile function's color attachment of this color index, bound as a storage image.
-    TileAttachment(u32),
     /// The input attachment of this colour index: the render pass object's input attachment `c`,
     /// colour attachment `c` of the pass, through the view the pass renders
     /// (`VariantKey::input_attachments`).

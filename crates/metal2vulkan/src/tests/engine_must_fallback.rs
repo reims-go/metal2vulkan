@@ -1,52 +1,36 @@
-//! The old engine's must-fallback specifics that no other engine test pins.
+//! Inputs that must be refused, or lowered exactly, that no other engine test pins.
 //!
-//! `tests/must_fallback.rs` pinned the old engine's clean refusals until 0.2.0 deleted both: an
-//! unsupported input gives an
-//! `Err`, never valid-looking SPIR-V that computes something else. Most of its classes are pinned
-//! for the engine elsewhere (`src/tests/engine_refused_families.rs`, the truncation tests of
-//! `air::bitstream` and `air::container`, the ABI strictness tests of `air::abi`, and the
+//! An unsupported input gives an `Err`, never valid-looking SPIR-V that computes something else.
+//! Most classes are pinned elsewhere (`src/tests/engine_refused_families.rs`, the truncation tests
+//! of `air::bitstream` and `air::container`, the ABI strictness tests of `air::abi`, and the
 //! function-constant and function-table boundaries of `air::canon`), or the engine lowers them
-//! (execution masks, texture atomics, function tables, intersection function buffers). Three were
-//! pinned nowhere:
+//! (execution masks, texture atomics, function tables, intersection function buffers). The others:
 //!
 //! - **A module with no function definitions.** It is a library with no functions, and asking it
 //!   for one is a typed refusal, not an empty module.
-//! - **A byte-view vector store into a word block** was the old engine's GAP, pinned because its
-//!   two tempting lowerings are wrong: a non-atomic read-modify-write of the surrounding words
-//!   races another thread writing the neighbouring bytes, and a plain word store is byte-exact
-//!   only at a four-byte-aligned offset. The engine's leaf model (`memory::leaf`) decides the
-//!   path from the access's own alignment and writes a partial word's bytes with two relaxed
-//!   atomics, so the gap is closed, and this pins the closed form: the old input's shape, made
-//!   well-formed, stores exactly its bytes on the CPU interpreter from eight threads writing
-//!   neighbouring 12-byte vectors, aligned and unaligned, in both scheduling orders.
-//! - **A kernel whose only write is into an imageblock** was refused because the old engine had no
-//!   attachment to resolve the imageblock into, so a tile clear kernel compiled to a module that
-//!   cleared nothing. The engine compiles a tile function as a tile pipeline whose staging
-//!   stores the cells to the attachments (`src/tests/engine_tile.rs`'s
+//! - **A byte-view vector store into a word block.** Its two tempting lowerings are wrong: a
+//!   non-atomic read-modify-write of the surrounding words races another thread writing the
+//!   neighbouring bytes, and a plain word store is byte-exact only at a four-byte-aligned offset.
+//!   The engine's leaf model (`memory::leaf`) decides the path from the access's own alignment and
+//!   writes a partial word's bytes with two relaxed atomics: the store writes exactly its bytes on
+//!   the CPU interpreter from eight threads writing neighbouring 12-byte vectors, aligned and
+//!   unaligned, in both scheduling orders.
+//! - **A kernel whose only write is into an imageblock.** The engine compiles a tile function as a
+//!   tile pipeline whose staging stores the cells to the attachments (`src/tests/engine_tile.rs`'s
 //!   `every_tile_stages_its_pixels`), and a compute kernel's imageblock is threadgroup staging
-//!   whose only output is the slices it writes, as in Metal. There is no refusal left to pin.
-//!
-//! `llvm-as` assembles the inputs; without it the tests skip visibly.
+//!   whose only output is the slices it writes, as in Metal, so nothing is refused here.
 
 use std::collections::BTreeMap;
-use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::device::profile::DeviceProfile;
-use crate::device::{Device, DeviceDescription};
 use crate::error::{DescriptorError, Error};
 use crate::library::Library;
 use crate::lower::select::Plan;
-use crate::pipeline::interface::PushLoc;
-use crate::pipeline::sym::{PushField, ResourceKind, ResourceSlot, Stage};
+use crate::pipeline::sym::{ResourceKind, ResourceSlot, Stage};
 use crate::pipeline::testing::{
-    compile, link_and_validate, llvm_assemble, typed_module, AssembleError,
+    compile, device, link_and_validate, llvm_assemble_text, typed_module, HEADER,
 };
 use crate::spirv::interp::{run, Buffer, Config, Order, Resources};
-
-const HEADER: &str = r#"target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
-target triple = "air64_v28-apple-macosx26.0.0"
-"#;
 
 const TRAILER: &str = r#"!air.version = !{!93}
 !air.language_version = !{!94}
@@ -54,44 +38,11 @@ const TRAILER: &str = r#"!air.version = !{!93}
 !94 = !{!"Metal", i32 4, i32 0, i32 0}
 "#;
 
-/// `llvm-as` of `text`, through a scratch file that is removed at once. `None` when `llvm-as` is
-/// not installed (the reason is printed).
-fn assemble(text: &str) -> Option<Vec<u8>> {
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let path = std::env::temp_dir().join(format!(
-        "m2v-must-fallback-{}-{}.ll",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::write(&path, text).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-    let assembled = llvm_assemble(&path);
-    std::fs::remove_file(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-    match assembled {
-        Ok(bitcode) => Some(bitcode),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejects an input:\n{why}\n{text}"),
-    }
-}
-
-fn device(stem: &str) -> Device {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../metal2vulkan-validation/profiles")
-        .join(format!("{stem}.json"));
-    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-    let description = DeviceDescription::from_khronos_json(&text, None).expect(stem);
-    Device::from_queries(description).expect(stem)
-}
-
 /// A module that defines no function is a library of none, and asking it for one is refused as
 /// a missing entry, by index and by name.
 #[test]
 fn a_module_with_no_function_definitions_is_an_empty_library() {
-    let Some(bitcode) = assemble(&format!("{HEADER}\n{TRAILER}")) else {
-        return;
-    };
+    let bitcode = llvm_assemble_text(&format!("{HEADER}\n{TRAILER}"));
     let library = Library::from_air(&bitcode).expect("a module without functions is a library");
     assert_eq!(library.functions().count(), 0);
     for refusal in [library.function_at(0).err(), library.function("k").err()] {
@@ -106,9 +57,8 @@ fn a_module_with_no_function_definitions_is_an_empty_library() {
     }
 }
 
-/// The old engine's reduced input (a `device uchar*` view of a buffer the kernel also reads as
-/// `uint`, the pointer kept in a private struct and reached across a call), made well-formed: the
-/// kernel's arguments match its signature, and each thread stores its own `<3 x float>` at byte
+/// A `device uchar*` view of a buffer the kernel also reads as `uint`, the pointer kept in a
+/// private struct and reached across a call. Each thread stores its own `<3 x float>` at byte
 /// offset `BASE + 12 * gid` (`ALIGN` is the alignment that offset has). The vectors start past a
 /// 16-byte header, whose first word the kernel loads and nothing writes.
 const BYTE_VIEW: &str = r#"%struct.view = type { ptr addrspace(2), ptr addrspace(1) }
@@ -172,18 +122,7 @@ fn vector_bytes(gid: u32) -> Vec<u8> {
 fn resources(plan: &Plan, bytes: Vec<u8>) -> Resources {
     let mut spec = BTreeMap::new();
     spec.extend(crate::pipeline::threadgroup_constants([THREADS, 1, 1]));
-    let mut push = vec![0u8; plan.push.push_range.map_or(0, |(_, end)| end as usize)];
-    for field in &plan.push.fields {
-        match (field.field, field.loc) {
-            (PushField::SlotBindOffset(_), PushLoc::Push { offset }) => {
-                push[offset as usize..offset as usize + 4].fill(0)
-            }
-            // A single-region dispatch: the region is unused.
-            (PushField::DispatchRegion, PushLoc::Push { .. }) => {}
-            (field, _) if super::identity_harness::fills(field) => {}
-            other => panic!("unexpected push field {other:?}"),
-        }
-    }
+    let push = super::identity_harness::push_block(plan, super::identity_harness::no_region);
     super::identity_harness::bind_plan(
         plan,
         Resources {
@@ -208,17 +147,14 @@ fn resources(plan: &Plan, bytes: Vec<u8>) -> Resources {
 /// with the two atomics each.
 const PROFILES: [&str; 2] = ["runtime-floor", "moltenvk-m3"];
 
-/// The old engine refused this rather than write it wrongly; the engine lowers it, and every
-/// thread's twelve bytes land exactly while every byte around them keeps its value.
+/// Every thread's twelve bytes land exactly while every byte around them keeps its value.
 #[test]
 fn a_byte_view_vector_store_into_a_word_block_is_exact() {
     for (base, align) in [(16u32, 4u32), (17, 1)] {
         let text = BYTE_VIEW
             .replace("BASE", &base.to_string())
             .replace("ALIGN", &align.to_string());
-        let Some(bitcode) = assemble(&format!("{HEADER}\n{text}\n{TRAILER}")) else {
-            return;
-        };
+        let bitcode = llvm_assemble_text(&format!("{HEADER}\n{text}\n{TRAILER}"));
         let len = (base + 12 * THREADS + 15).next_multiple_of(16) as usize;
         let before: Vec<u8> = (0..len).map(|i| 0xA0 ^ (i as u8)).collect();
         let mut want = before.clone();

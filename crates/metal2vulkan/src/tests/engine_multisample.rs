@@ -17,24 +17,17 @@
 //!   what has no pixel form under sample shading (`[[position]]`'s z and w, a
 //!   centroid varying) where Vulkan evaluates it for its sample, and notes
 //!   `PrecisionNote::MultisamplePosition`, as Metal accepts it.
-//! - At one sample every function compiles as without multisampling.
-//! - A pixel-rate function of a multisampled pipeline that reads a value Vulkan evaluates at an
-//!   implementation-defined position (`[[position]]`'s z, a centroid varying) notes
-//!   `PrecisionNote::MultisamplePosition`.
 //! - `get_num_samples()` reads the `SampleCount` specialization constant, which the pipeline's
-//!   plan sets to its sample count (the owned fixture `engine/spc_num_samples`).
+//!   plan sets to its sample count (the owned fixture `engine/spc_num_samples`), also where the
+//!   call has no operand, as Metal 1.1 to 2.0 compile it (`engine/sample_count_metal20`).
 //!
 //! Every pipeline that compiles passes L3 (`spirv-val` and requirements within the profile) for
 //! each stage module; on `moltenvk-m3` the multisampled fragment modules also convert to MSL and
-//! compile as MoltenVK's do
-//! (`spirv-cross` and `xcrun metal`, compile only). `llvm-as` assembles the fixtures; a missing
-//! tool skips visibly. No GPU is used.
-
-use std::path::Path;
+//! compile as MoltenVK's do (`spirv-cross` and `xcrun metal`, compile only). No GPU is used.
 
 use crate::budget::Budget;
 use crate::device::requirements::{VkExtension, VkFeature, VkProperty};
-use crate::device::{Device, DeviceDescription};
+use crate::device::Device;
 use crate::error::{Capability, Error, Feature, Unsupported};
 use crate::library::Library;
 use crate::metal::{PixelFormat, VertexFormat};
@@ -44,9 +37,12 @@ use crate::pipeline::descriptor::{
     VertexAttributeDescriptor, VertexBufferLayoutDescriptor, VertexDescriptor,
 };
 use crate::pipeline::lower_inputs::LoweringInputs;
-use crate::pipeline::testing::{engine_dir, llvm_assemble, moltenvk_msl_compile, AssembleError};
+use crate::pipeline::sym::PushField;
+use crate::pipeline::testing::{
+    check_stages, compile, description, engine_dir, link_and_validate, llvm_assemble,
+    moltenvk_msl_compile, profile, spirv_insts, typed_module, AssembleError,
+};
 use crate::pipeline::RenderPipeline;
-use crate::spirv::testing::check_words_valid;
 
 const VERTEX: &str = "multisample_vertex";
 const CENTER: &str = "multisample_center_at_sample";
@@ -61,32 +57,17 @@ const FETCH_DEPTH: &str = "multisample_fetch_depth";
 const FLOOR: u32 = 8;
 const INTERPOLATE_AT_OFFSET: u32 = 78;
 
-fn fixture() -> Option<Library> {
+fn fixture() -> Library {
     library("multisample")
 }
 
-pub(super) fn library(name: &str) -> Option<Library> {
-    match llvm_assemble(&engine_dir().join(format!("{name}.ll"))) {
-        Ok(b) => Some(Library::from_air(&b).expect("library")),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected {name}.ll: {why}"),
-    }
-}
-
-pub(super) fn description(stem: &str) -> DeviceDescription {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../metal2vulkan-validation/profiles")
-        .join(format!("{stem}.json"));
-    let text = std::fs::read_to_string(path).expect("profile");
-    DeviceDescription::from_khronos_json(&text, None).expect("description")
+pub(super) fn library(name: &str) -> Library {
+    Library::from_air(&llvm_assemble(&engine_dir().join(format!("{name}.ll")))).expect("library")
 }
 
 /// Every committed profile's stem, sorted.
 pub(super) fn stems() -> Vec<String> {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../metal2vulkan-validation/profiles");
+    let dir = metal2vulkan_devtools::profiles_dir();
     let mut out: Vec<String> = std::fs::read_dir(&dir)
         .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
         .map(|e| e.expect("profile directory entry").path())
@@ -160,16 +141,11 @@ fn stage_io_render(lib: &Library, samples: u32) -> RenderPipelineDescriptor {
 /// The `GLSL.std.450` instruction numbers of every `OpExtInst` in `words`.
 pub(super) fn ext_insts(words: &[u32]) -> Vec<u32> {
     let mut out = Vec::new();
-    let mut i = 5;
-    while let Some(&w) = words.get(i) {
-        let (len, op) = ((w >> 16) as usize, w & 0xFFFF);
+    for inst in spirv_insts(words) {
+        let op = inst[0] & 0xFFFF;
         if op == 12 {
-            out.extend(words.get(i + 4).copied());
+            out.extend(inst.get(4).copied());
         }
-        if len == 0 {
-            break;
-        }
-        i += len;
     }
     out
 }
@@ -181,14 +157,6 @@ pub(super) fn fragment_words(p: &RenderPipeline) -> &[u32] {
         .find(|m| m.stage == crate::vk::ShaderStage::FRAGMENT)
         .expect("fragment stage")
         .spirv
-}
-
-/// L3 for every stage of `p` on `dev`.
-pub(super) fn validate(p: &RenderPipeline, dev: &Device, what: &str) {
-    for m in &p.stages {
-        check_words_valid(&m.spirv, &p.requirements, dev.profile())
-            .unwrap_or_else(|e| panic!("{what} {:?}: L3: {e}", m.stage));
-    }
 }
 
 /// Whether the fragment module of `p` notes `MultisamplePosition`.
@@ -247,12 +215,12 @@ pub(super) fn pixel_form(dev: &Device) -> bool {
 /// notes `DeviceFragmentRuns` at four samples only.
 #[test]
 fn multisampled_fragments_read_the_pixel_center_or_are_refused() {
-    let Some(lib) = fixture() else { return };
+    let lib = fixture();
     let mut checked = 0usize;
     let mut unformed = 0usize;
     let mut writers = 0usize;
     for stem in stems() {
-        let dev = Device::from_queries(description(&stem)).expect("device");
+        let dev = Device::from_queries(description(&stem).expect("description")).expect("device");
         let fields = dev.profile().fields();
         let rate = fields.fragment.sample_rate_shading;
         let stores = fields.leaf.fragment_stores_and_atomics;
@@ -294,7 +262,7 @@ fn multisampled_fragments_read_the_pixel_center_or_are_refused() {
             let one = dev
                 .compile_render_pipeline(&render(&lib, fragment, 1), &Budget::standard())
                 .unwrap_or_else(|e| panic!("{what} at 1: {e}"));
-            validate(&one, &dev, &what);
+            check_stages(&one, &dev, &what);
             assert!(
                 !ext_insts(fragment_words(&one)).contains(&INTERPOLATE_AT_OFFSET),
                 "{what} at 1"
@@ -306,7 +274,7 @@ fn multisampled_fragments_read_the_pixel_center_or_are_refused() {
                     eprintln!("{what}: four samples are not a framebuffer sample count");
                 }
                 (CENTER | SAMPLED, Ok(p)) => {
-                    validate(&p, &dev, &what);
+                    check_stages(&p, &dev, &what);
                     // `InterpolateAtOffset` at offset 0 is the pixel form.
                     let ext = ext_insts(fragment_words(&p));
                     assert!(ext.contains(&INTERPOLATE_AT_OFFSET), "{what}: {ext:?}");
@@ -337,7 +305,7 @@ fn multisampled_fragments_read_the_pixel_center_or_are_refused() {
                 // Metal accepts a per-sample function beside a read without a pixel form: it
                 // reads where Vulkan evaluates it for the sample, which the module notes.
                 (DEPTH | CENTROID, Ok(p)) => {
-                    validate(&p, &dev, &what);
+                    check_stages(&p, &dev, &what);
                     assert!(noted(&p), "{what}");
                     let ext = ext_insts(fragment_words(&p));
                     assert!(!ext.contains(&INTERPOLATE_AT_OFFSET), "{what}: {ext:?}");
@@ -354,7 +322,7 @@ fn multisampled_fragments_read_the_pixel_center_or_are_refused() {
                 // The function that writes memory runs as the device runs it, at pixel rate, and
                 // reads its position and center varying as a pixel-rate function does.
                 (COUNTER, Ok(p)) => {
-                    validate(&p, &dev, &what);
+                    check_stages(&p, &dev, &what);
                     let ext = ext_insts(fragment_words(&p));
                     assert!(ext.contains(&FLOOR), "{what}: {ext:?}");
                     assert_eq!(
@@ -387,17 +355,15 @@ fn multisampled_fragments_read_the_pixel_center_or_are_refused() {
 /// too, where the device has the pixel form: Vulkan evaluates an undecorated input at an
 /// implementation-defined position in the pixel, Metal at its center. `stage_io_fragment` at four
 /// samples reads them through `InterpolateAtOffset` on every committed profile with interpolation
-/// functions, requiring the centered offset's property; at one sample nowhere. (`roadmap-2022` and
-/// `vk12-floor` lack the pipeline's depth format.)
+/// functions, requiring the centered offset's property; at one sample nowhere. (A
+/// floor lacks the pipeline's depth format.)
 #[test]
 fn a_pixel_rate_center_varying_reads_the_pixel_center_where_the_device_has_the_form() {
-    let Some(lib) = library("stage_io") else {
-        return;
-    };
+    let lib = library("stage_io");
     let mut with_form = 0usize;
     let mut without_form = Vec::new();
     for stem in stems() {
-        let dev = Device::from_queries(description(&stem)).expect("device");
+        let dev = Device::from_queries(description(&stem).expect("description")).expect("device");
         for samples in [1, 4] {
             let what = format!("{stem} at {samples}");
             let p = match dev
@@ -412,7 +378,7 @@ fn a_pixel_rate_center_varying_reads_the_pixel_center_where_the_device_has_the_f
                 }
                 other => other.unwrap_or_else(|e| panic!("{what}: {e}")),
             };
-            validate(&p, &dev, &what);
+            check_stages(&p, &dev, &what);
             let form = samples == 4 && pixel_form(&dev);
             assert_eq!(
                 ext_insts(fragment_words(&p)).contains(&INTERPOLATE_AT_OFFSET),
@@ -449,17 +415,15 @@ fn a_pixel_rate_center_varying_reads_the_pixel_center_where_the_device_has_the_f
 /// pixel forms, note nothing.
 #[test]
 fn a_pixel_rate_read_at_an_unstated_position_is_noted() {
-    let Some(lib) = fixture() else { return };
-    let Some(stage_io) = library("stage_io") else {
-        return;
-    };
+    let lib = fixture();
+    let stage_io = library("stage_io");
     for stem in ["moltenvk-m3", "amd-780m-radv"] {
-        let dev = Device::from_queries(description(stem)).expect("device");
+        let dev = Device::from_queries(description(stem).expect("description")).expect("device");
         for samples in [1, 4] {
             let p = dev
                 .compile_render_pipeline(&stage_io_render(&stage_io, samples), &Budget::standard())
                 .unwrap_or_else(|e| panic!("{stem} at {samples}: {e}"));
-            validate(&p, &dev, stem);
+            check_stages(&p, &dev, stem);
             assert_eq!(noted(&p), samples == 4, "{stem} at {samples}");
             assert_eq!(
                 ext_insts(fragment_words(&p)).contains(&INTERPOLATE_AT_OFFSET),
@@ -486,17 +450,15 @@ fn a_pixel_rate_read_at_an_unstated_position_is_noted() {
 /// the read.
 #[test]
 fn programmable_blending_beside_position_w_compiles_noted() {
-    let Some(lib) = library("multisample_fetch") else {
-        return;
-    };
+    let lib = library("multisample_fetch");
     let mut compiled = Vec::new();
     for stem in stems() {
-        let dev = Device::from_queries(description(&stem)).expect("device");
+        let dev = Device::from_queries(description(&stem).expect("description")).expect("device");
         let what = format!("{stem} {FETCH_DEPTH}");
         let d = render_after(&lib, FETCH_VERTEX, FETCH_DEPTH, 4);
         match dev.compile_render_pipeline(&d, &Budget::standard()) {
             Ok(p) => {
-                validate(&p, &dev, &what);
+                check_stages(&p, &dev, &what);
                 assert!(noted(&p), "{what}");
                 compiled.push(stem);
             }
@@ -512,7 +474,7 @@ fn programmable_blending_beside_position_w_compiles_noted() {
     }
     for stem in [
         "amd-780m-radv",
-        "intel-uhd770-rpls-anv",
+        "intel-irisxe-rplp-anv",
         "nvidia-rtx5080-laptop",
     ] {
         assert!(compiled.iter().any(|s| s == stem), "{stem}: {compiled:?}");
@@ -525,11 +487,11 @@ fn programmable_blending_beside_position_w_compiles_noted() {
 /// on `moltenvk-m3`.
 #[test]
 fn the_interface_states_the_pixel_reads() {
-    let Some(lib) = fixture() else { return };
+    let lib = fixture();
     let mut multisampled = LoweringInputs::new();
     multisampled.multisampled = true;
     for stem in ["lavapipe", "moltenvk-m3"] {
-        let dev = Device::from_queries(description(stem)).expect("device");
+        let dev = Device::from_queries(description(stem).expect("description")).expect("device");
         // (function, reads z or w, reads a center varying)
         for (fragment, depth, center) in [
             (CENTER, false, true),
@@ -566,10 +528,10 @@ fn the_interface_states_the_pixel_reads() {
 /// `MultisamplePosition`, rather than being refused.
 #[test]
 fn a_center_varying_at_sample_rate_needs_the_interpolation_functions() {
-    let Some(lib) = fixture() else { return };
+    let lib = fixture();
     let feature = VkFeature::ShaderSampleRateInterpolationFunctions;
     for withheld in [true, false] {
-        let mut desc = description("moltenvk-m3");
+        let mut desc = description("moltenvk-m3").expect("description");
         if withheld {
             assert!(desc.features.remove(&feature));
         }
@@ -579,7 +541,7 @@ fn a_center_varying_at_sample_rate_needs_the_interpolation_functions() {
             let four = dev.compile_render_pipeline(&render(&lib, fragment, 4), &Budget::standard());
             if !withheld {
                 let p = four.unwrap_or_else(|e| panic!("{what}: {e}"));
-                validate(&p, &dev, &what);
+                check_stages(&p, &dev, &what);
                 assert!(p.requirements.features.contains(&feature), "{what}");
                 assert!(
                     p.requirements
@@ -595,7 +557,7 @@ fn a_center_varying_at_sample_rate_needs_the_interpolation_functions() {
                 }
             } else if fragment == COUNTER {
                 let p = four.unwrap_or_else(|e| panic!("{what}: {e}"));
-                validate(&p, &dev, &what);
+                check_stages(&p, &dev, &what);
                 assert!(!p.requirements.features.contains(&feature), "{what}");
                 assert!(noted(&p), "{what}");
             } else {
@@ -608,7 +570,7 @@ fn a_center_varying_at_sample_rate_needs_the_interpolation_functions() {
             let p = dev
                 .compile_render_pipeline(&render(&lib, fragment, 1), &Budget::standard())
                 .unwrap_or_else(|e| panic!("{what}: {e}"));
-            validate(&p, &dev, &what);
+            check_stages(&p, &dev, &what);
             assert!(!p.requirements.features.contains(&feature), "{what}");
             assert!(
                 !p.requirements
@@ -616,6 +578,48 @@ fn a_center_varying_at_sample_rate_needs_the_interpolation_functions() {
                     .contains(&VkProperty::InterpolateAtOffsetCentered),
                 "{what}"
             );
+        }
+    }
+}
+
+/// The sample count as Metal 2.0 compiles it, a call without the later operand, is the same code.
+#[test]
+fn the_sample_count_reads_alike_without_its_operand() {
+    let code = |fixture: &str| {
+        let bc = llvm_assemble(&engine_dir().join(format!("{fixture}.ll")));
+        let p = profile("moltenvk-m3").expect("profile");
+        let (_, m) = typed_module(&bc, fixture, &p).unwrap_or_else(|e| panic!("{fixture}: {e}"));
+        format!("{:?}", m.blocks())
+    };
+    assert_eq!(code("sample_count_metal20"), code("spc_num_samples"));
+}
+
+/// `get_sample_position()` reads the words the consumer pushes for the pass's samples, 16 bytes,
+/// and states the fact they answer, on each profile; the SPIR-V is valid there. A function that
+/// asks for the sample count alone pushes none. The call of a library for macOS 10.12, which has
+/// one operand, reads the same words.
+#[test]
+fn a_sample_position_reads_the_pushed_words() {
+    let bitcode = |fixture: &str| llvm_assemble(&engine_dir().join(format!("{fixture}.ll")));
+    for (fixture, entry, reads) in [
+        ("sample_position_reads", "sample_position_reads", true),
+        (
+            "../shader_programs/old_sample_positions",
+            "sample_position_reads",
+            true,
+        ),
+        ("spc_num_samples", "spc_num_samples", false),
+    ] {
+        let bc = bitcode(fixture);
+        for stem in ["moltenvk-m3", "runtime-floor", "amd-780m-radv"] {
+            let what = format!("{fixture} on {stem}");
+            let p = profile(stem).expect("profile");
+            let a = compile(&bc, entry, &p).unwrap_or_else(|e| panic!("{what}: {e}"));
+            link_and_validate(&a, &p).unwrap_or_else(|e| panic!("{what}: {e}"));
+            let pushed = (a.interface.push.fields.iter())
+                .find(|f| f.field == PushField::SamplePositions)
+                .map(|f| f.size);
+            assert_eq!(pushed, reads.then_some(16), "{what}");
         }
     }
 }

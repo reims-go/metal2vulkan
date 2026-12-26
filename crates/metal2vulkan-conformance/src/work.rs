@@ -24,6 +24,8 @@
 //! make comes back as the runtime's typed refusal, and the suite reads the venue's honest gap out
 //! of that refusal rather than out of a device name.
 
+use metal2vulkan::metal::TextureSwizzleChannels;
+
 /// A rectangle of a texture: an origin and a size, in texels, with depth so a case can state a
 /// region of no images.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -156,10 +158,30 @@ impl TextureSpec {
         self
     }
 
+    /// The same texture as an array of `cubes` cubes, `side` texels a face.
+    #[must_use]
+    pub const fn cube_array(mut self, side: u64, cubes: u64) -> Self {
+        self.kind = TextureKind::CubeArray;
+        self.width = side;
+        self.height = side;
+        self.slices = cubes;
+        self
+    }
+
+    /// The same texture as an array of `slices` rows of texels.
+    #[must_use]
+    pub const fn line_array(mut self, slices: u64) -> Self {
+        self.kind = TextureKind::Type1DArray;
+        self.height = 1;
+        self.slices = slices;
+        self
+    }
+
     /// The slices a copy may name: a cube's six faces, otherwise the array length.
     pub const fn faces(&self) -> u64 {
         match self.kind {
             TextureKind::Cube => 6,
+            TextureKind::CubeArray => 6 * self.slices,
             _ => self.slices,
         }
     }
@@ -205,11 +227,16 @@ impl TextureSpec {
 /// Which kind of texture a spec names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TextureKind {
+    /// One row of texels; its height is 1.
+    Type1D,
+    Type1DArray,
     Type2D,
     Type2DArray,
     /// A cube of six faces, each `width` by `height`. Its faces are the slices a copy names, and
     /// its `arrayLength` is 1.
     Cube,
+    /// An array of `arrayLength` cubes, each of six faces: face `f` of cube `c` is slice `6 c + f`.
+    CubeArray,
     /// A 3D texture of `depth` images, whose levels halve the depth as well as the width and the
     /// height.
     Type3D,
@@ -308,6 +335,22 @@ pub enum Resource {
         spec: TextureSpec,
         offset: u64,
     },
+    /// A placement heap that holds a texture of each of `specs`, one behind the other: each starts
+    /// at the first offset past the one before it that its size query's alignment takes
+    /// ([`packed`]), and the heap ends where the last one's queried size does.
+    ///
+    /// The sizes are each side's own answers, so the offsets differ from side to side and the
+    /// texels do not: a texture that reaches past its queried size writes its neighbour's.
+    PackedHeap {
+        specs: &'static [TextureSpec],
+        storage: Storage,
+    },
+    /// The texture `specs[at]` of the [`Resource::PackedHeap`] `heap`, at its place there.
+    PackedTexture {
+        heap: usize,
+        specs: &'static [TextureSpec],
+        at: usize,
+    },
     /// A texture over `buffer`'s bytes from `offset`, its rows `bytes_per_row` apart.
     TextureOverBuffer {
         buffer: usize,
@@ -325,7 +368,7 @@ pub enum Resource {
     /// reads ([`Step::ReadEvent`]). It holds no memory a command reaches.
     SharedEvent,
     /// A view of `texture` in `format`, over `level_count` levels from `level` and `slice_count`
-    /// slices from `slice`, as a 2D multisample texture where `flatten`.
+    /// slices from `slice`, of the texture type `kind`, or of the texture's own where it is `None`.
     ///
     /// The ranges are stated rather than assumed because the two families that view a texture mean
     /// opposite things by one: a per-sample read-back wants one slice of one level, while a
@@ -338,8 +381,31 @@ pub enum Resource {
         level_count: u64,
         slice: u64,
         slice_count: u64,
-        flatten: bool,
+        kind: Option<TextureKind>,
     },
+    /// A view of every level and slice of `texture`, of its own type and `format`, each channel
+    /// read from the one `swizzle` names (`newTextureViewWithPixelFormat:` `textureType:` `levels:`
+    /// `slices:` `swizzle:`).
+    Swizzled {
+        texture: usize,
+        format: u32,
+        swizzle: TextureSwizzleChannels,
+    },
+}
+
+/// Where a [`Resource::PackedHeap`] places textures of the queried `sizes`, each a size and an
+/// alignment: their offsets, and the heap's own size.
+pub fn packed(sizes: &[(u64, u64)]) -> (Vec<u64>, u64) {
+    let mut end = 0u64;
+    let offsets = sizes
+        .iter()
+        .map(|&(size, align)| {
+            let offset = end.next_multiple_of(align.max(1));
+            end = offset + size;
+            offset
+        })
+        .collect();
+    (offsets, end)
 }
 
 /// One step of a case's program.
@@ -611,11 +677,20 @@ pub enum Step {
     /// takes the call only with no encoder open: the event takes `value` once the commands before
     /// it complete.
     SignalEvent { event: usize, value: u64 },
+    /// `encodeWaitForEvent:value:` of the command buffer, after its blit encoder is closed: the
+    /// commands behind it wait until the event holds `value`. A program signals every value it
+    /// waits for, from the other of the two command buffers a [`Step::Commit`] commits
+    /// ([`Step::OtherQueue`]) or before that commit, so no command buffer waits for ever.
+    WaitEvent { event: usize, value: u64 },
+    /// Set the open command buffer aside, its blit encoder closed, and encode the steps up to the
+    /// next [`Step::Commit`] into a command buffer of a queue made for it. The commit commits
+    /// both, the one set aside first, and then waits for both.
+    OtherQueue,
     /// The host's read of a shared event's `signaledValue` at this step, which answers a read: the
     /// value as eight little-endian bytes.
     ReadEvent { event: usize },
-    /// Close the blit encoder, commit the command buffer and wait for it: its status is recorded
-    /// and every read-back the steps before it asked for is answered.
+    /// Close the blit encoder, commit the command buffer (and the one a [`Step::OtherQueue`] set
+    /// aside, ahead of it) and wait for it: its status is recorded and every read-back the steps before it asked for is answered.
     Commit,
 }
 

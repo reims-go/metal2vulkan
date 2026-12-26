@@ -42,9 +42,12 @@
 //! - zeroes every primitive's indices, a line or triangle mesh's in its staged words (below)
 //!   (Metal's unwritten index reads 0, so a slot whose indices were not all written draws only
 //!   if the indices it holds make a primitive), clears every
-//!   primitive's `CullPrimitiveEXT`, and gives every primitive its slot number as its
+//!   primitive's `CullPrimitiveEXT`, which every mesh entry has (it culls the slots past the
+//!   count, known only after the body), and gives every primitive its slot number as its
 //!   `PrimitiveId` (Metal's fragment `[[primitive_id]]` where the mesh function writes none: the
-//!   primitive's slot in its threadgroup, culled slots keeping their numbers), each invocation
+//!   primitive's slot in its threadgroup, culled slots keeping their numbers), which an entry
+//!   whose pipeline's fragment function does not read it leaves out, `set_primitive_id` with it
+//!   (`LoweringInputs::unread_primitive_id`), each invocation
 //!   taking every `N`-th slot from its own index, `N` the workgroup's invocations (the stated
 //!   maximum's, `lower::dispatch`, Metal's threads and those past them alike);
 //! - zeroes the primitive count, a workgroup word ([`Declared::count`]), which
@@ -77,7 +80,12 @@
 //! primitive, index or clip distance outside the declared arrays is not stored (Metal does not
 //! define it; Vulkan's out-of-bounds output store is undefined behavior). `set_point_size` stores
 //! a size past Metal's largest point, 511 pixels, as 511 and one not greater than 0 as 1.0, as a
-//! vertex function's `[[point_size]]` is stored (`stage_io::metal_point_size`). Vertex data and
+//! vertex function's `[[point_size]]` is stored (`stage_io::metal_point_size`). A point of a size
+//! not greater than 0 draws nothing, as an Apple M3 Max draws one of size 0 or NaN: a point mesh
+//! whose sizes are not all constants above 0 has one clip distance past its own
+//! ([`MeshPlan::point_clip`]), which `set_point_size` stores at its vertex, -1 where the point draws
+//! nothing and 0 where it draws. The position cannot say it, as a vertex function's does: threads
+//! set a vertex's size and position in any order. Vertex data and
 //! primitive data are user outputs keyed by their field's user key (a fragment input with the same
 //! key reads them, the Metal linking rule); primitive data is decorated `PerPrimitiveEXT` and
 //! listed as `IoRole::PrimitiveVarying`.
@@ -112,16 +120,16 @@ use crate::lower::sync::barrier::{memory_model, semantics};
 use crate::lower::sync::memory_model::coherence;
 use crate::memory::arena::{self, WorkgroupLimit};
 use crate::memory::leaf::Coherence;
-use crate::pipeline::facts::RuntimeFact;
+use crate::pipeline::interface::MeshOutputShape;
 use crate::pipeline::stage_io::{IoNumeric, IoRole, IoType, IoVariable, StageBuiltin};
 use crate::pipeline::sym::{AirUserKey, PushField, Stage, VaryingKey};
-use crate::spirv::builder::constructs::{ArmEnd, ArmFn, LoopFn, LoopSpec};
+use crate::spirv::builder::constructs::{ArmEnd, ArmFn};
 use crate::spirv::builder::{FunctionBuilder, ModuleBuilder};
 use crate::spirv::error::BResult;
 use crate::spirv::ids::{FuncId, GlobalId, TypeId, Value as SValue};
 use crate::spirv::ir::{
-    BinOp, ConstBits, Constant, ExecMode, GlslOp, IoDecor, IoDir, MemAccess, MemoryOrder, Scope,
-    StorageClass, Type,
+    BinOp, Constant, ExecMode, GlslOp, IoDecor, IoDir, MemAccess, MemoryOrder, Scope, StorageClass,
+    Type,
 };
 use crate::spv::BuiltIn as B;
 use std::borrow::Cow;
@@ -169,15 +177,12 @@ impl Element {
     fn spirv_type(self, mb: &mut ModuleBuilder) -> BResult<TypeId> {
         let scalar = |mb: &mut ModuleBuilder, n: IoNumeric| -> BResult<TypeId> {
             match n {
-                IoNumeric::Float => mb.ty(Type::Float { width: 32 }),
+                IoNumeric::Float => mb.f32_ty(),
                 IoNumeric::Sint => mb.ty(Type::Int {
                     width: 32,
                     signed: true,
                 }),
-                _ => mb.ty(Type::Int {
-                    width: 32,
-                    signed: false,
-                }),
+                _ => mb.uint_ty(32),
             }
         };
         match self {
@@ -188,7 +193,7 @@ impl Element {
             }
             Element::Bool => mb.ty(Type::Bool),
             Element::Floats(n) => {
-                let elem = mb.ty(Type::Float { width: 32 })?;
+                let elem = mb.f32_ty()?;
                 array(mb, elem, n)
             }
         }
@@ -223,11 +228,16 @@ pub struct MeshPlan {
     pub grid_limits: Option<([u32; 3], u32)>,
     /// A mesh function's output shape.
     pub mesh: Option<MeshShape>,
-    /// A mesh function's output arrays, in declaration order: [`CULLED`] and [`PRIMITIVE_ID`]
-    /// first, then what its operations write.
+    /// A mesh function's output arrays, in declaration order: [`CULLED`] first, then its
+    /// `PrimitiveId` where it has one, then what its operations write.
     pub outputs: Vec<Output>,
     /// A point mesh whose vertex type has no `point_size`: it draws nothing (the module docs).
     pub unsized_points: bool,
+    /// The element of the clip distances that drops a point whose size is not greater than 0, the
+    /// one past the function's own (the module docs); `None` where no size of the entry can be
+    /// that, where nothing draws points, and where the function's own take every one the device
+    /// has.
+    pub point_clip: Option<u32>,
     /// An object or mesh function's payload arena's bytes (`arena::payload_bytes` of
     /// [`payload_extent`]), `None` without a payload (`StageInterface::payload`).
     pub payload: Option<u32>,
@@ -238,8 +248,6 @@ pub struct MeshPlan {
 
 /// The index in [`MeshPlan::outputs`] of every mesh entry's `CullPrimitiveEXT`.
 pub const CULLED: usize = 0;
-/// The index in [`MeshPlan::outputs`] of every mesh entry's `PrimitiveId`.
-pub const PRIMITIVE_ID: usize = 1;
 
 impl MeshPlan {
     /// The index of an output equal to `o`, adding it when there is none.
@@ -251,6 +259,30 @@ impl MeshPlan {
                 self.outputs.len() - 1
             }
         }
+    }
+
+    /// The mesh entry's declared vertices and primitives and the locations its built-in outputs
+    /// take at each (`StageInterface::mesh_outputs`): one each, and an array of clip distances one
+    /// for each element, as Vulkan's location assignment rules give an array.
+    pub fn output_shape(&self) -> Option<MeshOutputShape> {
+        let shape = self.mesh?;
+        let locations = |per_primitive: bool| {
+            (self.outputs.iter())
+                .filter(|o| {
+                    o.per_primitive == per_primitive && matches!(o.kind, OutputKind::Builtin(_))
+                })
+                .map(|o| match o.element {
+                    Element::Floats(n) => n,
+                    Element::Num { .. } | Element::Bool => 1,
+                })
+                .sum::<u32>()
+        };
+        Some(MeshOutputShape {
+            vertices: shape.vertices,
+            primitives: shape.primitives,
+            vertex_builtins: locations(false),
+            primitive_builtins: locations(true),
+        })
     }
 
     /// The index of builtin output `b`, if the plan has it.
@@ -270,7 +302,15 @@ pub enum MeshStrategy {
     /// vertex or primitive data, culled, primitive id): the output's index in
     /// [`MeshPlan::outputs`].
     Element { output: usize },
-    /// `set_clip_distance(vertex, index, value)`: element `index` of the vertex's clip distances.
+    /// `set_point_size` of a point mesh with a [`MeshPlan::point_clip`]: the vertex's size
+    /// (`output`) and its element `index` of the clip distances (`clip`), which drops a point whose
+    /// size is not greater than 0.
+    PointSize {
+        output: usize,
+        clip: usize,
+        index: u32,
+    },
+    /// `set_clip_distance(index, vertex, value)`: element `index` of the vertex's clip distances.
     ClipDistance { output: usize, count: u32 },
     /// `set_render_target_array_index` or `set_viewport_array_index`: the primitive's `Layer` or
     /// `ViewportIndex` builtin (`output`) holds the index where it is below the `u32` push field
@@ -287,6 +327,9 @@ pub enum MeshStrategy {
     /// A write to a field its function-constant predicate gates off: Metal's mesh type has no
     /// such field, and the write stores nothing.
     GatedOff,
+    /// `set_primitive_id` where the pipeline's fragment function does not read it
+    /// (`LoweringInputs::unread_primitive_id`): the entry has no `PrimitiveId`.
+    Unread,
 }
 
 impl FamilyStrategy for MeshStrategy {
@@ -294,20 +337,24 @@ impl FamilyStrategy for MeshStrategy {
         Cow::Borrowed(match self {
             MeshStrategy::Grid => "mesh.grid",
             MeshStrategy::Element { .. } => "mesh.element",
+            MeshStrategy::PointSize { .. } => "mesh.point_size",
             MeshStrategy::ClipDistance { .. } => "mesh.clip_distance",
             MeshStrategy::TargetIndex { .. } => "mesh.target_index",
             MeshStrategy::Indices { lanes: 1 } => "mesh.index",
             MeshStrategy::Indices { .. } => "mesh.indices",
             MeshStrategy::Count => "mesh.count",
             MeshStrategy::GatedOff => "mesh.gated_off",
+            MeshStrategy::Unread => "mesh.unread",
         })
     }
 
     fn words(&self) -> u32 {
         match self {
-            MeshStrategy::GatedOff => 0,
+            MeshStrategy::GatedOff | MeshStrategy::Unread => 0,
             MeshStrategy::Grid | MeshStrategy::Count => 8,
             MeshStrategy::Element { .. } => 32,
+            // Two element stores and the select of the distance.
+            MeshStrategy::PointSize { .. } => 80,
             MeshStrategy::ClipDistance { .. } => 40,
             // Two element stores, the push word's load, and the compare and select.
             MeshStrategy::TargetIndex { .. } => 88,
@@ -408,8 +455,8 @@ fn staged_index_bytes(cx: &SelectCx<'_>) -> u64 {
 
 /// The workgroup memory limit of a `stage` entry on `profile` ([`arena::workgroup_limit`]), with
 /// its payload arena's bytes where it has a payload of `payload` bytes (`arena::payload_bytes`):
-/// an object or mesh entry's workgroup memory and payload share a limit. The binder
-/// checks an object function's arena with the encoder's lengths against it
+/// an object or mesh entry's workgroup memory and payload share a limit. The consumer is to check
+/// an object function's arena with the encoder's lengths against it
 /// (`RuntimeFact::ObjectThreadgroupArena`).
 pub fn stage_workgroup_limit(
     stage: Stage,
@@ -428,18 +475,7 @@ pub fn stage_workgroup_limit(
 /// (the function's own workgroup memory joins that check where it is planned).
 pub fn check_payload(cx: &SelectCx<'_>, size: u64) -> Result<(), Error> {
     let bytes = arena::payload_bytes(size);
-    let available = cx.profile.fields().limits.mesh.max_task_payload_size;
-    if bytes > u64::from(available) {
-        return Err(Unsupported::needs(
-            Feature::MeshShading,
-            Capability::Limit {
-                limit: VkLimit::MaxTaskPayloadSize,
-                required: bytes,
-                available: u64::from(available),
-            },
-        )
-        .into());
-    }
+    (cx.profile).within(Feature::MeshShading, VkLimit::MaxTaskPayloadSize, bytes)?;
     workgroup_limit(cx).check(0)
 }
 
@@ -448,8 +484,7 @@ pub fn check_payload(cx: &SelectCx<'_>, size: u64) -> Result<(), Error> {
 /// answers Metal's threadgroup of each draw, the region's nominal size within its workgroup of the
 /// stated maximum (`lower::dispatch`'s threadgroups at the stated maximum), and a partial
 /// threadgroup of a `drawMeshThreads`, or of a `dispatchThreads`, as Metal runs it, with the
-/// threads left (`lower::dispatch`'s partial threadgroups;
-/// `RuntimeFact::PartialObjectThreadgroups`, `RuntimeFact::PartialThreadgroups`). Its invocations
+/// threads left (`lower::dispatch`'s partial threadgroups). Its invocations
 /// past them return before the body where the body holds no workgroup barrier; where it holds
 /// one, the body is walked predicated from its threadgroup's threads
 /// (`simd::divergent::barriers`, `Predication::partial_groups`), so they walk to each barrier
@@ -457,22 +492,15 @@ pub fn check_payload(cx: &SelectCx<'_>, size: u64) -> Result<(), Error> {
 /// after the returns, and a walked invocation's fetch reads a grid thread's element
 /// (`lower::stage_io::stage_in`). A cooperative imageblock slice write (`texture::cooperative`) is
 /// one of the walk's synchronizations: Metal's threads write the slice's cells among them, and
-/// every invocation reaches its barrier. A tile function and one with compute derivatives (whose
-/// quads a returned lane would leave partial) are refused the kernel's input,
+/// every invocation reaches its barrier. A tile function is refused the kernel's input,
 /// `Unsupported{PartialThreadgroups, NotImplemented}` naming the structure
 /// (`PartialThreadgroupsCause`). Called before the push fields are placed.
 pub fn plan_partial_groups(cx: &mut SelectCx<'_>) -> Result<(), Error> {
     match cx.stage {
         Stage::Object | Stage::Mesh => {}
         Stage::Kernel if cx.inputs.partial_threadgroups => {
-            let cause = if crate::lower::access::tile::is_tile(cx) {
-                Some(PartialThreadgroupsCause::TileFunction)
-            } else if cx.families.barrier.compute_derivatives {
-                Some(PartialThreadgroupsCause::ComputeDerivatives)
-            } else {
-                None
-            };
-            if let Some(cause) = cause {
+            if crate::lower::access::tile::is_tile(cx) {
+                let cause = PartialThreadgroupsCause::TileFunction;
                 return Err(Unsupported::partial_threadgroups(cause).into());
             }
         }
@@ -485,8 +513,8 @@ pub fn plan_partial_groups(cx: &mut SelectCx<'_>) -> Result<(), Error> {
 
 /// Plan the entry: an object or mesh function needs `VK_EXT_mesh_shader` and every one of
 /// [`FEATURES`] enabled (`Unsupported{MeshShading}` naming the missing ones); a mesh function's
-/// shape, its always-declared outputs ([`CULLED`],
-/// [`PRIMITIVE_ID`]). Nothing for any other stage.
+/// shape, its [`CULLED`] output, and its `PrimitiveId` but under
+/// `LoweringInputs::unread_primitive_id`. Nothing for any other stage.
 pub fn plan_entry(cx: &mut SelectCx<'_>) -> Result<(), Error> {
     if !matches!(cx.stage, Stage::Object | Stage::Mesh) {
         return Ok(());
@@ -516,30 +544,11 @@ pub fn plan_entry(cx: &mut SelectCx<'_>) -> Result<(), Error> {
     }
     // `OutputVertices` and `OutputPrimitivesEXT` are the type's `NV` and `NP`, each within the
     // device's limit.
-    let limits = &cx.profile.fields().limits.mesh;
-    for (limit, required, available) in [
-        (
-            VkLimit::MaxMeshOutputVertices,
-            shape.vertices,
-            limits.max_mesh_output_vertices,
-        ),
-        (
-            VkLimit::MaxMeshOutputPrimitives,
-            shape.primitives,
-            limits.max_mesh_output_primitives,
-        ),
+    for (limit, required) in [
+        (VkLimit::MaxMeshOutputVertices, shape.vertices),
+        (VkLimit::MaxMeshOutputPrimitives, shape.primitives),
     ] {
-        if required > available {
-            return Err(Unsupported::needs(
-                Feature::MeshShading,
-                Capability::Limit {
-                    limit,
-                    required: u64::from(required),
-                    available: u64::from(available),
-                },
-            )
-            .into());
-        }
+        (cx.profile).within(Feature::MeshShading, limit, u64::from(required))?;
     }
     let point_size = out
         .vertex
@@ -555,7 +564,12 @@ pub fn plan_entry(cx: &mut SelectCx<'_>) -> Result<(), Error> {
     if staged_index_bytes(cx) > 0 {
         workgroup_limit(cx).check(0)?;
     }
+    let point_clip = match point_size && shape.topology == MeshTopology::Point {
+        true => point_clip(cx, out),
+        false => None,
+    };
     let plan = &mut cx.families.mesh;
+    plan.point_clip = point_clip;
     plan.mesh = Some(shape);
     plan.unsized_points = shape.topology == MeshTopology::Point && !point_size;
     let culled = plan.output(Output {
@@ -563,16 +577,19 @@ pub fn plan_entry(cx: &mut SelectCx<'_>) -> Result<(), Error> {
         element: Element::Bool,
         per_primitive: true,
     });
-    let id = plan.output(Output {
-        kind: OutputKind::Builtin(B::PrimitiveId),
-        element: uint(1),
-        per_primitive: true,
-    });
-    if (culled, id) != (CULLED, PRIMITIVE_ID) {
+    if culled != CULLED {
         return Err(cx.invariant("the mesh outputs were planned twice"));
     }
+    if !cx.inputs.unread_primitive_id {
+        plan.output(Output {
+            kind: OutputKind::Builtin(B::PrimitiveId),
+            element: uint(1),
+            per_primitive: true,
+        });
+        contract(cx, StageBuiltin::PrimitiveId);
+    }
     // A point mesh writes `PointSize` for each vertex: its own, or 1.0 where it draws nothing.
-    if plan.unsized_points {
+    if cx.families.mesh.unsized_points {
         size_output(cx);
     }
     Ok(())
@@ -583,6 +600,58 @@ fn uint(lanes: u8) -> Element {
         numeric: IoNumeric::Uint,
         lanes,
     }
+}
+
+/// The clip distances mesh type `out` declares, 0 without any or with them gated off.
+fn own_clip_distances(out: &MeshOutputs) -> u32 {
+    (out.vertex.iter())
+        .find_map(|f| match f.role {
+            MeshFieldRole::ClipDistance { array_size } if !f.gated_off => {
+                Some(array_size.unwrap_or(1))
+            }
+            _ => None,
+        })
+        .unwrap_or(0)
+}
+
+/// [`MeshPlan::point_clip`] of a point mesh of type `out` whose vertices have a size.
+fn point_clip(cx: &SelectCx<'_>, out: &MeshOutputs) -> Option<u32> {
+    let above_zero = |size: Option<&Value>| {
+        let Some(Value::Const(size)) = size else {
+            return false;
+        };
+        match cx.entry.module.consts().get(*size).map(|c| &c.value) {
+            Some(Const::Float(bits)) => f32::from_bits(*bits as u32) > 0.0,
+            _ => false,
+        }
+    };
+    let may_drop = cx.body.insts.iter().any(|(_, inst)| match &inst.kind {
+        InstKind::Call(call) => {
+            matches!(
+                call.callee,
+                Callee::Air {
+                    op: AirIntrinsic::Mesh(MeshOp::PointSize),
+                    ..
+                }
+            ) && !above_zero(call.args.get(2))
+        }
+        _ => false,
+    });
+    let p = cx.profile.fields();
+    let own = own_clip_distances(out);
+    (may_drop && p.fragment.clip_distance && own < p.limits.max_clip_distances).then_some(own)
+}
+
+/// The per-vertex clip distances of a mesh function whose type declares `own`, with the one that
+/// drops a point ([`MeshPlan::point_clip`]) past them.
+fn clip_output(cx: &mut SelectCx<'_>, own: u32) -> usize {
+    let count = cx.families.mesh.point_clip.map_or(own, |at| at + 1);
+    contract(cx, StageBuiltin::ClipDistance { count });
+    cx.families.mesh.output(Output {
+        kind: OutputKind::Builtin(B::ClipDistance),
+        element: Element::Floats(count),
+        per_primitive: false,
+    })
 }
 
 /// The per-vertex `PointSize` output.
@@ -614,15 +683,6 @@ pub fn select_param(cx: &mut SelectCx<'_>, b: &ParamBinding) -> Result<(), Error
             Ok(())
         }
         _ => Err(cx.invariant("a mesh handle outside its stage")),
-    }
-}
-
-/// The integer constant `v`.
-fn const_u32(cx: &SelectCx<'_>, v: Value) -> Option<u32> {
-    let Value::Const(c) = v else { return None };
-    match cx.entry.module.consts().get(c)?.value {
-        Const::Int(b) => u32::try_from(b).ok(),
-        _ => None,
     }
 }
 
@@ -740,9 +800,6 @@ fn target_index(cx: &mut SelectCx<'_>, which: TargetIndex) -> Result<MeshStrateg
                 )
                 .into());
             }
-            cx.facts.insert(RuntimeFact::RenderTargetArrayLength {
-                layer_dropped: false,
-            });
             (
                 B::Layer,
                 StageBuiltin::Layer,
@@ -759,7 +816,6 @@ fn target_index(cx: &mut SelectCx<'_>, which: TargetIndex) -> Result<MeshStrateg
                 )
                 .into());
             }
-            cx.facts.insert(RuntimeFact::ViewportCount);
             (
                 B::ViewportIndex,
                 StageBuiltin::ViewportIndex,
@@ -877,9 +933,17 @@ pub fn select(cx: &mut SelectCx<'_>, _at: InstId, inst: &Inst) -> Result<MeshStr
                 output: builtin(cx, B::Position, float(4), false),
             }
         }
-        MeshOp::PointSize => MeshStrategy::Element {
-            output: size_output(cx),
-        },
+        MeshOp::PointSize => {
+            let output = size_output(cx);
+            match cx.families.mesh.point_clip {
+                Some(index) => MeshStrategy::PointSize {
+                    output,
+                    clip: clip_output(cx, own_clip_distances(out)),
+                    index,
+                },
+                None => MeshStrategy::Element { output },
+            }
+        }
         MeshOp::ClipDistance => {
             let count = out.vertex.iter().find_map(|f| match f.role {
                 MeshFieldRole::ClipDistance { array_size } => Some(array_size.unwrap_or(1)),
@@ -895,27 +959,22 @@ pub fn select(cx: &mut SelectCx<'_>, _at: InstId, inst: &Inst) -> Result<MeshStr
                 )
                 .into());
             }
-            let max = cx.profile.fields().limits.max_clip_distances;
-            if count > max {
-                return Err(Unsupported::needs(
-                    Feature::ClipDistance,
-                    Capability::Limit {
-                        limit: VkLimit::MaxClipDistances,
-                        required: u64::from(count),
-                        available: u64::from(max),
-                    },
-                )
-                .into());
-            }
-            contract(cx, StageBuiltin::ClipDistance { count });
+            cx.profile.within(
+                Feature::ClipDistance,
+                VkLimit::MaxClipDistances,
+                u64::from(count),
+            )?;
             MeshStrategy::ClipDistance {
-                output: builtin(cx, B::ClipDistance, Element::Floats(count), false),
+                output: clip_output(cx, count),
                 count,
             }
         }
         MeshOp::VertexData(ty) | MeshOp::PrimitiveData(ty) => {
             let per_primitive = matches!(op, MeshOp::PrimitiveData(_));
-            let slot = call.args.get(1).and_then(|v| const_u32(cx, *v));
+            let slot = call
+                .args
+                .get(1)
+                .and_then(|v| u32::try_from(cx.entry.module.int(*v)?).ok());
             let Some(slot) = slot else {
                 return Err(not_lowered());
             };
@@ -933,8 +992,9 @@ pub fn select(cx: &mut SelectCx<'_>, _at: InstId, inst: &Inst) -> Result<MeshStr
         MeshOp::Indices(n @ (2 | 4)) => MeshStrategy::Indices { lanes: *n },
         MeshOp::Indices(_) => return Err(cx.invariant("an index vector of another length")),
         MeshOp::PrimitiveCulled => MeshStrategy::Element { output: CULLED },
-        MeshOp::PrimitiveId => MeshStrategy::Element {
-            output: PRIMITIVE_ID,
+        MeshOp::PrimitiveId => match cx.families.mesh.builtin(B::PrimitiveId) {
+            Some(output) => MeshStrategy::Element { output },
+            None => MeshStrategy::Unread,
         },
         MeshOp::RenderTargetArrayIndex(_) => target_index(cx, TargetIndex::Layer)?,
         MeshOp::ViewportArrayIndex(_) => target_index(cx, TargetIndex::Viewport)?,
@@ -958,20 +1018,10 @@ pub struct Declared {
     pub staged: Option<GlobalId>,
 }
 
-fn u32_ty(mb: &mut ModuleBuilder) -> BResult<TypeId> {
-    mb.ty(Type::Int {
-        width: 32,
-        signed: false,
-    })
-}
-
 /// `[elem; n]`, unstrided.
 fn array(mb: &mut ModuleBuilder, elem: TypeId, n: u32) -> BResult<TypeId> {
-    let u32_ = u32_ty(mb)?;
-    let len = mb.constant(Constant::Scalar {
-        ty: u32_,
-        bits: ConstBits(u64::from(n)),
-    })?;
+    let u32_ = mb.uint_ty(32)?;
+    let len = mb.scalar_const(u32_, u64::from(n))?;
     mb.ty(Type::Array {
         elem,
         len,
@@ -988,7 +1038,7 @@ pub fn declare(
     let mp = &plan.families.mesh;
     let mut d = Declared::default();
     if mp.object {
-        let u32_ = u32_ty(mb)?;
+        let u32_ = mb.uint_ty(32)?;
         let uvec3 = mb.ty(Type::Vector { elem: u32_, len: 3 })?;
         d.grid = Some(mb.plain_global(StorageClass::Workgroup, uvec3, None)?);
     }
@@ -1039,7 +1089,7 @@ pub fn declare(
             mb.invariant(*g)?;
         }
     }
-    let u32_ = u32_ty(mb)?;
+    let u32_ = mb.uint_ty(32)?;
     let (index, b) = match shape.topology {
         MeshTopology::Point => (u32_, B::PrimitivePointIndicesEXT),
         MeshTopology::Line => (
@@ -1087,11 +1137,6 @@ fn arg(
     cx.operand(fb, id)
 }
 
-fn k32(fb: &mut FunctionBuilder<'_>, n: u32) -> BResult<SValue> {
-    let c = fb.u32_const(n)?;
-    fb.module().const_value(c)
-}
-
 /// The memory operands of a load or (`store`) a store of one of the wrapper's workgroup words
 /// (the grid, the count, the staged indices), which other invocations read after a barrier: the
 /// function's coherence of shared memory (`NonPrivatePointer` under the Vulkan model).
@@ -1129,7 +1174,7 @@ fn store_element(
     inner: Option<SValue>,
     value: SValue,
 ) -> BResult<()> {
-    let n = k32(fb, len)?;
+    let n = fb.u32_value(len)?;
     let inside = fb.binary(BinOp::ULessThan, at, n)?;
     when(fb, cx, inside, move |fb, _| {
         let base = fb.module().global_value(g)?;
@@ -1194,7 +1239,7 @@ fn store_index(
     };
     // The index's own workgroup word, which the wrapper writes to the indices whole.
     let coherence = coherence(cx.plan);
-    let n = k32(fb, len)?;
+    let n = fb.u32_value(len)?;
     let inside = fb.binary(BinOp::ULessThan, at, n)?;
     when(fb, cx, inside, move |fb, _| {
         let base = fb.module().global_value(w)?;
@@ -1215,7 +1260,7 @@ pub fn emit(
         return Err(cx.fail(format!("{id:?} is not a mesh operation")));
     };
     match *s {
-        MeshStrategy::GatedOff => Ok(()),
+        MeshStrategy::GatedOff | MeshStrategy::Unread => Ok(()),
         MeshStrategy::Grid => {
             let Some(g) = cx.decl.families.mesh.grid else {
                 return Err(cx.fail("a mesh grid that was not declared"));
@@ -1251,11 +1296,29 @@ pub fn emit(
             };
             store_output(cx, fb, output, at, None, value)
         }
-        MeshStrategy::ClipDistance { output, count } => {
+        MeshStrategy::PointSize {
+            output,
+            clip,
+            index,
+        } => {
             let at = arg(cx, fb, args, 1)?;
-            let index = arg(cx, fb, args, 2)?;
+            let size = arg(cx, fb, args, 2)?;
+            let stored = crate::lower::stage_io::metal_point_size(fb, size)?;
+            store_output(cx, fb, output, at, None, stored)?;
+            let f32_ = fb.f32_ty()?;
+            let zero = fb.scalar_value(f32_, 0)?;
+            let outside = fb.scalar_value(f32_, u64::from((-1.0f32).to_bits()))?;
+            let positive = fb.binary(BinOp::FOrdGreaterThan, size, zero)?;
+            let distance = fb.select(positive, zero, outside)?;
+            let index = fb.u32_value(index)?;
+            store_output(cx, fb, clip, at, Some(index), distance)
+        }
+        MeshStrategy::ClipDistance { output, count } => {
+            // A distance's index precedes its vertex.
+            let index = arg(cx, fb, args, 1)?;
+            let at = arg(cx, fb, args, 2)?;
             let value = arg(cx, fb, args, 3)?;
-            let n = k32(fb, count)?;
+            let n = fb.u32_value(count)?;
             let inside = fb.binary(BinOp::ULessThan, index, n)?;
             when(fb, cx, inside, move |fb, cx| {
                 store_output(cx, fb, output, at, Some(index), value)
@@ -1267,7 +1330,7 @@ pub fn emit(
             let value = arg(cx, fb, args, 2)?;
             let n = cx.push_field(fb, count)?;
             let below = fb.binary(BinOp::ULessThan, value, n)?;
-            let zero = k32(fb, 0)?;
+            let zero = fb.u32_value(0)?;
             let selected = fb.select(below, value, zero)?;
             store_output(cx, fb, output, at, None, selected)?;
             store_output(cx, fb, raw, at, None, value)
@@ -1279,11 +1342,11 @@ pub fn emit(
                 return store_index(cx, fb, at, value);
             }
             // `set_indices` writes at the index rounded down to a multiple of its length.
-            let mask = k32(fb, !(lanes - 1))?;
+            let mask = fb.u32_value(!(lanes - 1))?;
             let first = fb.binary(BinOp::BitwiseAnd, at, mask)?;
             for j in 0..lanes {
                 let lane = fb.composite_extract(value, &[j])?;
-                let off = k32(fb, j)?;
+                let off = fb.u32_value(j)?;
                 let at = fb.binary(BinOp::IAdd, first, off)?;
                 store_index(cx, fb, at, lane)?;
             }
@@ -1294,7 +1357,7 @@ pub fn emit(
 
 /// The open block's workgroup barrier over threadgroup memory, which also orders the mesh
 /// outputs' writes, as GLSL's `barrier()` in a mesh shader does.
-fn barrier(cx: &EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> BResult<()> {
+pub(crate) fn barrier(cx: &EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> BResult<()> {
     let flags = MemFlags {
         threadgroup: true,
         ..Default::default()
@@ -1303,26 +1366,23 @@ fn barrier(cx: &EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> BResult<()> {
     fb.control_barrier(Scope::Workgroup, Scope::Workgroup, sem)
 }
 
-/// The mesh grid an object function launches for the grid `g` it set: `g` where it lies within
-/// [`MeshPlan::grid_limits`], and none past them. Those are Metal's limits on a mesh grid
+/// The mesh grid launched for grid `g`, which an object function set or a draw names: `g` where it
+/// lies within the limits (`count` along each axis, `total` in all), and none past them. Those are Metal's limits on a mesh grid
 /// (`bind::METAL_MESH_GRID_AXIS` along an axis, `bind::METAL_MESH_GRID_TOTAL` in all: past them
 /// Metal launches no mesh threadgroup from the object threadgroup, measured on the M3 Max), held
 /// within the device's mesh limits where the stages are native (`maxMeshWorkGroupCount` on each
 /// axis, `maxMeshWorkGroupTotalCount` in all), which Vulkan requires of every grid a task shader
 /// emits.
-fn bounded_grid(
-    cx: &mut EmitCx<'_>,
+pub(crate) fn bounded_grid(
     fb: &mut FunctionBuilder<'_>,
     g: [SValue; 3],
+    (count, total): ([u32; 3], u32),
 ) -> BResult<[SValue; 3]> {
-    let Some((count, total)) = cx.plan.families.mesh.grid_limits else {
-        return Err(cx.fail("an object wrapper without its grid limits"));
-    };
-    let one = k32(fb, 1)?;
+    let one = fb.u32_value(1)?;
     let [x, y, z] = g;
     // `x·y ≤ total` as `x ≤ total / max(y, 1)`, then `x·y·z ≤ total` as `x·y ≤ total / max(z,
     // 1)`: the product compared wraps only where the first test fails.
-    let total = k32(fb, total)?;
+    let total = fb.u32_value(total)?;
     let ny = fb.glsl(GlslOp::UMax, &[y, one])?;
     let room = fb.binary(BinOp::UDiv, total, ny)?;
     let mut all = fb.binary(BinOp::ULessThanEqual, x, room)?;
@@ -1332,11 +1392,11 @@ fn bounded_grid(
     let c = fb.binary(BinOp::ULessThanEqual, xy, room)?;
     all = fb.binary(BinOp::LogicalAnd, all, c)?;
     for (v, max) in g.into_iter().zip(count) {
-        let max = k32(fb, max)?;
+        let max = fb.u32_value(max)?;
         let c = fb.binary(BinOp::ULessThanEqual, v, max)?;
         all = fb.binary(BinOp::LogicalAnd, all, c)?;
     }
-    let zero = k32(fb, 0)?;
+    let zero = fb.u32_value(0)?;
     Ok([
         fb.select(all, x, zero)?,
         fb.select(all, y, zero)?,
@@ -1364,43 +1424,6 @@ pub fn wraps(plan: &MeshPlan) -> bool {
     plan.object || plan.mesh.is_some()
 }
 
-/// Run `each(k)` for `k = lin, lin + n, ...` below `limit`.
-fn strided<'c>(
-    cx: &mut EmitCx<'c>,
-    fb: &mut FunctionBuilder<'_>,
-    (lin, n): (SValue, SValue),
-    limit: u32,
-    each: impl FnOnce(&mut FunctionBuilder<'_>, &mut EmitCx<'c>, SValue) -> BResult<()> + 'c,
-) -> BResult<()> {
-    let u = u32_ty(fb.module())?;
-    let limit = k32(fb, limit)?;
-    let var = fb.local_var(u, None)?;
-    let counter = fb.var_ptr(var)?;
-    fb.store(counter, lin, MemAccess::default())?;
-    let body: LoopFn<'_, EmitCx<'c>> = Box::new(move |fb, cx, lc| {
-        let k = fb.load(counter, MemAccess::default())?;
-        let done = fb.binary(BinOp::UGreaterThanEqual, k, limit)?;
-        let exit: ArmFn<'_, EmitCx<'c>> = Box::new(move |fb, _| {
-            lc.break_(fb)?;
-            Ok(ArmEnd::Exits)
-        });
-        fb.if_(cx, done, exit, None)?;
-        let next = fb.binary(BinOp::IAdd, k, n)?;
-        fb.store(counter, next, MemAccess::default())?;
-        each(fb, cx, k)
-    });
-    fb.loop_(cx, LoopSpec::default(), body)
-}
-
-/// A constant of `ty` with `bits`, as a value.
-fn konst(fb: &mut FunctionBuilder<'_>, ty: TypeId, bits: u64) -> BResult<SValue> {
-    let c = fb.module().constant(Constant::Scalar {
-        ty,
-        bits: ConstBits(bits),
-    })?;
-    fb.module().const_value(c)
-}
-
 /// The entry-wrapper hook: an object function's body between zeroing its grid and launching the
 /// grid it stored, a mesh function's between initializing its outputs and culling the slots past
 /// its count (the module docs); any other function's body is its entry.
@@ -1413,14 +1436,14 @@ pub fn wrap_entry(cx: &mut EmitCx<'_>, mb: &mut ModuleBuilder, body: FuncId) -> 
     let void = mb.ty(Type::Void)?;
     let mut fb = mb.function(void)?;
     let lin = builtin(cx, &mut fb, KernelBuiltin::ThreadIndexInThreadgroup)?;
-    let zero = k32(&mut fb, 0)?;
+    let zero = fb.u32_value(0)?;
     let first = fb.binary(BinOp::IEqual, lin, zero)?;
     let coherence = coherence(cx.plan);
     if object {
         let Some(g) = cx.decl.families.mesh.grid else {
             return Err(cx.fail("an object wrapper without its grid"));
         };
-        let u32_ = u32_ty(fb.module())?;
+        let u32_ = fb.uint_ty(32)?;
         let uvec3 = fb.module().ty(Type::Vector { elem: u32_, len: 3 })?;
         let none = fb.composite_construct(uvec3, &[zero, zero, zero])?;
         when(&mut fb, cx, first, move |fb, _| {
@@ -1435,7 +1458,10 @@ pub fn wrap_entry(cx: &mut EmitCx<'_>, mb: &mut ModuleBuilder, body: FuncId) -> 
         let access = word_access(coherence, &mut fb, false)?;
         let grid = fb.load(p, access)?;
         let [x, y, z] = [0, 1, 2].map(|i| fb.composite_extract(grid, &[i]));
-        let [x, y, z] = bounded_grid(cx, &mut fb, [x?, y?, z?])?;
+        let Some(limits) = mp.grid_limits else {
+            return Err(cx.fail("an object wrapper without its grid limits"));
+        };
+        let [x, y, z] = bounded_grid(&mut fb, [x?, y?, z?], limits)?;
         let payload = cx.decl.families.access.local.payload.and_then(|d| d.global);
         fb.emit_mesh_tasks(x, y, z, payload)?;
         return fb.finish();
@@ -1448,15 +1474,17 @@ pub fn wrap_entry(cx: &mut EmitCx<'_>, mb: &mut ModuleBuilder, body: FuncId) -> 
         return Err(cx.fail("a mesh wrapper without its indices or count"));
     };
     let culled = d.outputs.get(CULLED).copied();
-    let ids = d.outputs.get(PRIMITIVE_ID).copied();
+    let ids = (cx.plan.families.mesh)
+        .builtin(B::PrimitiveId)
+        .and_then(|i| d.outputs.get(i).copied());
     let sizes = if cx.plan.families.mesh.unsized_points {
         let i = cx.plan.families.mesh.builtin(B::PointSize);
         i.and_then(|i| d.outputs.get(i).copied())
     } else {
         None
     };
-    let (Some(culled), Some(ids)) = (culled, ids) else {
-        return Err(cx.fail("a mesh wrapper without its culled flags or primitive ids"));
+    let Some(culled) = culled else {
+        return Err(cx.fail("a mesh wrapper without its culled flags"));
     };
     // Every invocation of the workgroup runs the wrapper, those past Metal's threads at the stated
     // maximum too (`lower::dispatch`), so each takes every `N`-th slot, `N` the workgroup's.
@@ -1470,15 +1498,15 @@ pub fn wrap_entry(cx: &mut EmitCx<'_>, mb: &mut ModuleBuilder, body: FuncId) -> 
     let [tx, ty, tz] = [0, 1, 2].map(|i| fb.composite_extract(threads, &[i]));
     let txy = fb.binary(BinOp::IMul, tx?, ty?)?;
     let n = fb.binary(BinOp::IMul, txy, tz?)?;
-    let nv = k32(&mut fb, shape.vertices)?;
-    let np = k32(&mut fb, shape.primitives)?;
+    let nv = fb.u32_value(shape.vertices)?;
+    let np = fb.u32_value(shape.primitives)?;
     fb.set_mesh_outputs(nv, np)?;
     let bool_ = fb.module().ty(Type::Bool)?;
-    let (no, yes) = (konst(&mut fb, bool_, 0)?, konst(&mut fb, bool_, 1)?);
+    let (no, yes) = (fb.scalar_value(bool_, 0)?, fb.scalar_value(bool_, 1)?);
     let index_ty = match shape.per_primitive() {
-        1 => u32_ty(fb.module())?,
+        1 => fb.uint_ty(32)?,
         k => {
-            let u32_ = u32_ty(fb.module())?;
+            let u32_ = fb.uint_ty(32)?;
             fb.module().ty(Type::Vector {
                 elem: u32_,
                 len: k as u8,
@@ -1491,10 +1519,11 @@ pub fn wrap_entry(cx: &mut EmitCx<'_>, mb: &mut ModuleBuilder, body: FuncId) -> 
     // point mesh's are zeroed in place.
     let staged = d.staged;
     let k = shape.per_primitive();
-    let kk = k32(&mut fb, k)?;
-    strided(cx, &mut fb, (lin, n), shape.primitives, move |fb, _, p| {
+    let kk = fb.u32_value(k)?;
+    fb.strided(cx, (lin, n), np, move |fb, _, p| {
         let unstaged = staged.is_none().then_some((indices, none));
-        for (g, v) in unstaged.into_iter().chain([(culled, no), (ids, p)]) {
+        let ids = ids.map(|ids| (ids, p));
+        for (g, v) in unstaged.into_iter().chain([(culled, no)]).chain(ids) {
             let base = fb.module().global_value(g)?;
             let ptr = fb.access_chain(base, &[p])?;
             fb.store(ptr, v, MemAccess::default())?;
@@ -1502,7 +1531,7 @@ pub fn wrap_entry(cx: &mut EmitCx<'_>, mb: &mut ModuleBuilder, body: FuncId) -> 
         if let Some(w) = staged {
             let at = fb.binary(BinOp::IMul, p, kk)?;
             for j in 0..k {
-                let off = k32(fb, j)?;
+                let off = fb.u32_value(j)?;
                 let at = fb.binary(BinOp::IAdd, at, off)?;
                 let base = fb.module().global_value(w)?;
                 let ptr = fb.access_chain(base, &[at])?;
@@ -1513,9 +1542,9 @@ pub fn wrap_entry(cx: &mut EmitCx<'_>, mb: &mut ModuleBuilder, body: FuncId) -> 
         Ok(())
     })?;
     if let Some(g) = sizes {
-        let f32_ = fb.module().ty(Type::Float { width: 32 })?;
-        let one = konst(&mut fb, f32_, u64::from(1f32.to_bits()))?;
-        strided(cx, &mut fb, (lin, n), shape.vertices, move |fb, _, v| {
+        let f32_ = fb.f32_ty()?;
+        let one = fb.scalar_value(f32_, u64::from(1f32.to_bits()))?;
+        fb.strided(cx, (lin, n), nv, move |fb, _, v| {
             let base = fb.module().global_value(g)?;
             let ptr = fb.access_chain(base, &[v])?;
             fb.store(ptr, one, MemAccess::default())
@@ -1537,13 +1566,13 @@ pub fn wrap_entry(cx: &mut EmitCx<'_>, mb: &mut ModuleBuilder, body: FuncId) -> 
         let access = word_access(coherence, &mut fb, false)?;
         fb.load(p, access)?
     };
-    strided(cx, &mut fb, (lin, n), shape.primitives, move |fb, cx, p| {
+    fb.strided(cx, (lin, n), np, move |fb, cx, p| {
         if let Some(w) = staged {
             // The primitive's staged indices, written whole.
             let at = fb.binary(BinOp::IMul, p, kk)?;
             let mut words = Vec::new();
             for j in 0..k {
-                let off = k32(fb, j)?;
+                let off = fb.u32_value(j)?;
                 let at = fb.binary(BinOp::IAdd, at, off)?;
                 let base = fb.module().global_value(w)?;
                 let ptr = fb.access_chain(base, &[at])?;

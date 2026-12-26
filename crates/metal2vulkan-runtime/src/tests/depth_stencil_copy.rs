@@ -19,13 +19,11 @@
 //!   region, the textures in `TRANSFER_SRC_OPTIMAL` and `TRANSFER_DST_OPTIMAL` between two, in
 //!   `GENERAL` within one; the overlapping copy is more than one command, in slabs. Each run
 //!   prints the formats, aspects and layouts recorded.
-//!
-//! `llvm-as` assembles the fixture; without it the 24-bit run skips visibly.
 
-use crate::tests::command::on_device::{each_device, finished};
-use crate::tests::draw::on_device::Buffers;
-use crate::tests::labels::Label;
+use crate::tests::command::on_device::{each_device, ran};
+use crate::tests::draw::on_device::{bytes_of, Buffers};
 use crate::tests::layouts::{image_copies, Recording};
+use crate::tests::skips::skipped;
 use crate::texture::TextureObject;
 use crate::{
     BlitOption, Buffer, BufferLayout, CommandBuffer, ComputePipelineDescriptor,
@@ -36,7 +34,7 @@ use crate::{
 use ash::vk::{self, Handle};
 use metal2vulkan::device::FormatUsage;
 use metal2vulkan::vk::{Format, ImageAspectFlags, ImageLayout};
-use metal2vulkan_devtools::{engine_dir, llvm_assemble, AssembleError};
+use metal2vulkan_devtools::{engine_dir, llvm_assemble};
 
 /// A region's first texel and its size.
 type Area = ([u32; 2], [u32; 2]);
@@ -116,13 +114,6 @@ fn depths(count: usize) -> Vec<f32> {
 /// The stencil bytes a buffer writes.
 fn stencils(count: usize) -> Vec<u8> {
     (0..count).map(|i| (i * 37 + 11) as u8).collect()
-}
-
-/// A Shared buffer's bytes, as the host reads them.
-fn read(buffer: &Buffer) -> Vec<u8> {
-    let contents = buffer.contents().expect("a Shared buffer");
-    // SAFETY: the buffer is alive, `length` bytes long, and no GPU work uses it.
-    unsafe { std::slice::from_raw_parts(contents.as_ptr(), buffer.length() as usize) }.to_vec()
 }
 
 /// The 32-bit words of `bytes`.
@@ -214,13 +205,9 @@ fn copied(
         Err(error) => {
             let profile = device.core().translator.profile();
             let held = |usage| profile.supports_format(Format::D24_UNORM_S8_UINT, usage);
-            println!(
-                "SKIPPED: {name}: {:?}: {error}; the format query: D24_UNORM_S8_UINT depth-stencil \
-                 attachment {}, sampled image {}",
-                run.format,
+            skipped(name, format_args!("{:?}: {error}; the format query: D24_UNORM_S8_UINT depth-stencil attachment {}, sampled image {}", run.format,
                 held(FormatUsage::DepthStencilAttachment),
-                held(FormatUsage::SampledImage)
-            );
+                held(FormatUsage::SampledImage)));
             return;
         }
     };
@@ -344,16 +331,14 @@ fn copied(
             texels as u32,
         );
     }
-    command_buffer.commit().expect("a commit");
-    finished(name, &command_buffer);
-    assert_eq!(command_buffer.error(), None, "{name}");
+    ran(name, &command_buffer);
 
     // The model: the clears, as the kernel read them where it reads, then the buffers' writes.
     let w = width as usize;
     let cleared = |n: usize| {
         let (depth, stencil) = CLEARS[n];
         let depth = match kernel {
-            Some(_) => words(&read(&depth_outs[n])),
+            Some(_) => words(&bytes_of(&depth_outs[n])),
             None => vec![(depth as f32).to_bits(); texels],
         };
         Planes {
@@ -383,8 +368,8 @@ fn copied(
     for (n, what) in ["the source", "the destination"].into_iter().enumerate() {
         let got = Planes {
             width: w,
-            depth: words(&read(&depth_outs[2 + n])),
-            stencil: read(&stencil_outs[n]),
+            depth: words(&bytes_of(&depth_outs[2 + n])),
+            stencil: bytes_of(&stencil_outs[n]),
         };
         exact(
             name,
@@ -412,7 +397,7 @@ fn copied(
         .collect();
     let aspects = vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL;
     // Under unified image layouts every copy names both images at home, in the general layout.
-    let between = match device.core().unified_layouts {
+    let between = match device.core().capabilities.unified_layouts {
         true => [vk::ImageLayout::GENERAL; 2],
         false => [
             vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
@@ -470,23 +455,14 @@ fn copied(
 
 #[test]
 fn every_device_copies_both_aspects_of_a_depth_and_stencil_texture() {
-    let library = match llvm_assemble(&engine_dir().join("depth_fill.ll")) {
-        Ok(bitcode) => Some(Library::from_air(&bitcode).expect("the library")),
-        Err(AssembleError::Missing(why)) => {
-            println!("SKIPPED: the 24-bit run: {why}");
-            None
-        }
-        Err(error) => panic!("depth_fill.ll: {error:?}"),
-    };
+    let library = Library::from_air(&llvm_assemble(&engine_dir().join("depth_fill.ll")))
+        .expect("the library");
     let _recording = Recording::start();
-    each_device(Label::DepthStencilCopy, |name, _, device| {
+    each_device(|name, _, device| {
         let first = IndexClass::Texture.range().start;
         let _grant = (device.grant_indices(IndexClass::Texture, first, 4))
             .unwrap_or_else(|error| panic!("{name}: {error}"));
         copied(name, &device, &D32S8, None, first);
-        let Some(library) = &library else {
-            return;
-        };
         let function = library.function("depth_fill_read").expect("the kernel");
         let descriptor = ComputePipelineDescriptor::new(StageSource::Function(
             FunctionDescriptor::new(function),

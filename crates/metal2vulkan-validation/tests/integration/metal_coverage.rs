@@ -2,18 +2,18 @@
 //! docs/METAL-COVERAGE.md) names only counterparts that exist.
 //!
 //! Each row is a public item of the macOS SDK's Metal headers, by name. An implemented row names
-//! its counterpart in the runtime (`metal2vulkan-runtime/src`) or the translator (`src`, `air/src`):
-//! a type (`Type`), a method or associated item (`Type::name`), or a field (`Type.name`), or
-//! several of these, comma-separated. This test reads those sources and holds every counterpart
-//! to a public item of that name: the type declared `pub`, a method `pub fn` inside an `impl` of
-//! the type, a field
-//! `pub` inside the type's struct. A renamed or removed counterpart fails here until the table
-//! says so. It also holds the table's vocabulary (status, size) and the generated document's
-//! totals to the table. `coverage.py --sdk` checks the table's names against the SDK on a Mac.
+//! its counterpart in the runtime (`metal2vulkan-runtime`) or the translator (`metal2vulkan`, with
+//! the front end it re-exports): a type (`Type`), a method or associated constant (`Type::name`),
+//! or a field (`Type.name`), or several of these, comma-separated. This test looks each up in the
+//! published surface, `crates/metal2vulkan/tests/api_signatures.tsv`, which that crate's own test
+//! holds to the sources. A renamed or removed counterpart fails here until the table says so. So
+//! does an item of the crates that a row's note names, in backquotes, whatever the row's status.
+//! `coverage.py --check` holds the table's vocabulary and the generated document to the table, and
+//! `coverage.py --sdk`, on a Mac, the table's names to the SDK.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// The repository root.
 fn root() -> PathBuf {
@@ -37,207 +37,113 @@ fn rows() -> Vec<BTreeMap<String, String>> {
         .collect()
 }
 
-/// Every `.rs` file under `dir`, with comments blanked (so a brace or name in a comment counts
-/// for nothing).
-fn sources(dir: &Path, out: &mut Vec<String>) {
-    let mut entries: Vec<_> = fs::read_dir(dir)
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .collect();
-    entries.sort();
-    for path in entries {
-        if path.is_dir() {
-            sources(&path, out);
-        } else if path.extension().is_some_and(|e| e == "rs") {
-            out.push(uncommented(&fs::read_to_string(&path).unwrap()));
-        }
-    }
-}
-
-/// `text` with `//` comments removed, line by line (a `//` inside a string literal is rare
-/// enough in declarations to ignore).
-fn uncommented(text: &str) -> String {
-    text.lines()
-        .map(|line| match line.find("//") {
-            Some(at) => &line[..at],
-            None => line,
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-/// The text of the brace block that opens at or after `from` in `text`.
-fn block(text: &str, from: usize) -> &str {
-    let Some(open) = text[from..].find('{').map(|i| from + i) else {
-        return "";
-    };
-    let mut depth = 0usize;
-    for (i, c) in text[open..].char_indices() {
-        match c {
-            '{' => depth += 1,
-            '}' => {
-                depth -= 1;
-                if depth == 0 {
-                    return &text[open..open + i + 1];
-                }
-            }
-            _ => {}
-        }
-    }
-    &text[open..]
-}
-
-/// Whether `text` holds `word` as a whole identifier at `at`.
-fn ident_at(text: &str, at: usize, word: &str) -> bool {
-    let ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
-    text[at..].starts_with(word)
-        && !text[..at].ends_with(ident)
-        && !text[at + word.len()..].starts_with(ident)
-}
-
-/// Every position of `word` as a whole identifier in `text`.
-fn positions<'a>(text: &'a str, word: &'a str) -> impl Iterator<Item = usize> + 'a {
-    text.match_indices(word)
-        .map(|(at, _)| at)
-        .filter(move |&at| ident_at(text, at, word))
-}
-
-/// Whether a file declares type `ty` public.
-fn declares(text: &str, ty: &str) -> bool {
-    ["pub struct ", "pub enum ", "pub trait ", "pub type "]
-        .iter()
-        .any(|kw| {
-            text.match_indices(kw)
-                .any(|(at, _)| ident_at(text, at + kw.len(), ty))
-        })
-}
-
-/// The bodies of `impl` blocks of `ty` in `text`: `impl Ty`, `impl<..> Ty<..>`, `impl Trait for
-/// Ty`.
-fn impls<'a>(text: &'a str, ty: &str) -> Vec<&'a str> {
-    let mut out = Vec::new();
-    for (at, _) in text.match_indices("impl") {
-        if !ident_at(text, at, "impl") {
+/// The items `crates` publish, each written as a counterpart names it: `Type`, `Type::name` or
+/// `Type.name`.
+fn published(crates: &[&str]) -> HashSet<String> {
+    let table = root().join("crates/metal2vulkan/tests/api_signatures.tsv");
+    let text = fs::read_to_string(table).unwrap();
+    let mut items = HashSet::new();
+    for line in text.lines().filter(|line| !line.starts_with('#')) {
+        let mut fields = line.split('\t');
+        let (kind, key) = (fields.next().unwrap(), fields.next().unwrap());
+        let segments: Vec<&str> = key.split("::").collect();
+        if !crates.contains(&segments[0]) {
             continue;
         }
-        let Some(open) = text[at..].find('{').map(|i| at + i) else {
-            continue;
+        // How many of the key's last segments the counterpart's spelling takes.
+        let named = match kind {
+            "struct" | "enum" | "trait" | "type" | "macro-decl" | "field" => 1,
+            "method" | "assoc-const" => 2,
+            _ => continue,
         };
-        let header = &text[at..open];
-        if header.contains(';') {
-            continue;
-        }
-        // The implemented type is the header's last path segment before its generics, after
-        // `for` where there is one.
-        let target = header.rsplit(" for ").next().unwrap_or(header);
-        let target = target.trim_start_matches("impl");
-        let target = target.split(" where ").next().unwrap_or(target);
-        let ends_with_ty = positions(target, ty).any(|p| {
-            let rest = target[p + ty.len()..].trim_start();
-            rest.is_empty() || rest.starts_with('<')
-        });
-        if ends_with_ty {
-            out.push(block(text, at));
+        items.insert(segments[segments.len() - named..].join("::"));
+    }
+    items
+}
+
+/// The items of the published crates that `note` names between backquotes: a path (`Type::name`), a
+/// type's member (`Type.name`) or a name with an underscore, which no name of Metal's headers has.
+/// What follows a `(` is dropped. Metal's own names, and a word that may be either's, are not here.
+fn named_in(note: &str) -> impl Iterator<Item = &str> {
+    let word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    (note.split('`').skip(1).step_by(2))
+        .map(|name| name.split('(').next().unwrap_or(name))
+        .filter(move |name| {
+            let path = name.contains("::");
+            let member = (name.split_once('.')).is_some_and(|(ty, member)| {
+                ty.starts_with(|c: char| c.is_ascii_uppercase()) && member.chars().all(word)
+            });
+            path || member || (name.contains('_') && name.chars().all(word))
+        })
+}
+
+/// Every item of the published crates a row's note names exists: a path or a member as it is
+/// written, a bare name as the last part of some item's.
+#[test]
+fn every_item_a_note_of_the_coverage_map_names_exists() {
+    let table = root().join("crates/metal2vulkan/tests/api_signatures.tsv");
+    let text = fs::read_to_string(table).unwrap();
+    let mut items = HashSet::new();
+    for line in text.lines().filter(|line| !line.starts_with('#')) {
+        let key = line.split('\t').nth(1).unwrap();
+        let segments: Vec<&str> = key.split("::").collect();
+        let last = segments[segments.len() - 1];
+        items.insert(segments[segments.len().saturating_sub(2)..].join("::"));
+        items.insert(last.to_owned());
+        items.insert(last.rsplit('.').next().unwrap_or(last).to_owned());
+    }
+    let mut stale = Vec::new();
+    let mut names = 0;
+    for row in rows() {
+        for name in named_in(&row["note"]) {
+            names += 1;
+            if !items.contains(name) {
+                stale.push(format!("{} {}: `{name}`", row["container"], row["name"]));
+            }
         }
     }
-    out
+    assert!(
+        names > 0,
+        "no note names an item: the notes are no longer read"
+    );
+    assert!(
+        stale.is_empty(),
+        "items the coverage map's notes name that the published surface lacks:\n{}",
+        stale.join("\n")
+    );
 }
 
-/// Whether the sources hold `name` as an associated item of `ty` (`pub fn`, `pub const`).
-fn has_item(files: &[String], ty: &str, name: &str) -> bool {
-    files.iter().any(|text| {
-        impls(text, ty).iter().any(|body| {
-            ["pub fn ", "pub const fn ", "pub unsafe fn ", "pub const "]
-                .iter()
-                .any(|kw| {
-                    body.match_indices(kw)
-                        .any(|(at, _)| ident_at(body, at + kw.len(), name))
-                })
-        })
-    })
-}
-
-/// Whether the sources hold `name` as a public field of struct `ty`.
-fn has_field(files: &[String], ty: &str, name: &str) -> bool {
-    files.iter().any(|text| {
-        text.match_indices("pub struct ")
-            .filter(|(at, _)| ident_at(text, at + "pub struct ".len(), ty))
-            .any(|(at, _)| {
-                let body = block(text, at);
-                body.match_indices("pub ").any(|(f, _)| {
-                    ident_at(body, f + 4, name)
-                        && body[f + 4 + name.len()..].trim_start().starts_with(':')
-                })
-            })
-    })
-}
-
-/// Every implemented row's counterpart exists in its crate's sources, and every row is well
-/// formed.
+/// Every implemented row's counterpart is an item its crate publishes.
 #[test]
 fn every_counterpart_the_coverage_map_names_exists() {
-    let root = root();
-    let mut runtime = Vec::new();
-    sources(&root.join("crates/metal2vulkan-runtime/src"), &mut runtime);
-    let mut translator = Vec::new();
-    sources(&root.join("crates/metal2vulkan/src"), &mut translator);
-    sources(&root.join("crates/metal2vulkan-air/src"), &mut translator);
+    let runtime = published(&["metal2vulkan-runtime"]);
+    let translator = published(&["metal2vulkan", "metal2vulkan-air"]);
     let mut missing = Vec::new();
     for row in rows() {
+        if row["status"] != "I" {
+            continue;
+        }
         let what = format!("{} {}", row["container"], row["name"]);
-        match row["status"].as_str() {
-            "I" => {
-                let files = match row["crate"].as_str() {
-                    "runtime" => &runtime,
-                    "translator" => &translator,
-                    other => panic!("{what}: crate {other:?}"),
-                };
-                let counterpart = row["counterpart"].as_str();
-                let found = counterpart.split(", ").all(|piece| {
-                    if let Some((ty, name)) = piece.split_once("::") {
-                        has_item(files, ty, name)
-                    } else if let Some((ty, name)) = piece.split_once('.') {
-                        has_field(files, ty, name)
-                    } else {
-                        files.iter().any(|text| declares(text, piece))
-                    }
-                });
-                if !found {
-                    missing.push(format!("{what}: {} {counterpart}", row["crate"]));
-                }
-            }
-            "M" => assert!(
-                ["S", "M", "L", "XL"].contains(&row["size"].as_str()) && !row["group"].is_empty(),
-                "{what}: a missing row needs a size and a group"
-            ),
-            "O" => assert!(!row["note"].is_empty(), "{what}: out of scope says why"),
-            other => panic!("{what}: status {other:?}"),
+        let items = match row["crate"].as_str() {
+            "runtime" => &runtime,
+            "translator" => &translator,
+            other => panic!("{what}: crate {other:?}"),
+        };
+        let counterpart = row["counterpart"].as_str();
+        let found = counterpart.split(", ").all(|piece| items.contains(piece));
+        if !found {
+            missing.push(format!("{what}: {} {counterpart}", row["crate"]));
         }
     }
     assert!(
         missing.is_empty(),
-        "counterparts the coverage map names that the sources lack:\n{}",
+        "counterparts the coverage map names that the published surface lacks:\n{}",
         missing.join("\n")
     );
 }
 
-/// docs/METAL-COVERAGE.md's totals are the table's (`coverage.py` writes it).
+/// The table is well formed and docs/METAL-COVERAGE.md is what it writes.
 #[test]
-fn the_coverage_documents_totals_are_the_tables() {
-    let rows = rows();
-    let doc = fs::read_to_string(root().join("docs/METAL-COVERAGE.md")).unwrap();
-    for (status, name) in [
-        ("I", "implemented"),
-        ("M", "missing"),
-        ("O", "out of scope"),
-    ] {
-        let count = rows.iter().filter(|r| r["status"] == status).count();
-        let line = format!("| {name} | {count} |");
-        assert!(
-            doc.contains(&line),
-            "docs/METAL-COVERAGE.md lacks `{line}`: run scripts/metal-coverage/coverage.py"
-        );
-    }
-    let all = format!("| all | {} |", rows.len());
-    assert!(doc.contains(&all), "docs/METAL-COVERAGE.md lacks `{all}`");
+fn the_coverage_document_is_what_the_table_writes() {
+    crate::generator_scripts::python(&["scripts/metal-coverage/coverage.py", "--check"]);
 }

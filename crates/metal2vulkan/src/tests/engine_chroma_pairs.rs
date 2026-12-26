@@ -3,16 +3,12 @@
 //! a runtime sampler and gathers of texture slot 0; through a handle
 //! (`LoweringInputs::chroma_handles`), `a4_heap_sample`'s samples of an argument buffer's texture.
 //! A function lowered without them holds none of the decode.
-//!
-//! `llvm-as` assembles the fixtures; without it the tests skip visibly.
 
 use crate::lower::select::LowerInputs;
 use crate::pipeline::sym::{SlotClass, SlotRef, Stage};
-use crate::pipeline::testing::{compile_with, link_and_validate};
+use crate::pipeline::testing::{compile_with, engine_fixture, link_and_validate, spirv_insts};
 use crate::pipeline::PrecisionNote;
 use crate::spirv::testing::committed_profiles;
-
-use super::engine_mesh::fixture;
 
 /// `fpv_swizzled_reads`' texture slot.
 const SLOT: SlotRef = SlotRef {
@@ -31,9 +27,7 @@ const KERNELS: [&str; 3] = ["fpv_swz_read", "fpv_swz_sample", "fpv_swz_gather_x"
 /// kernel does not declare leaves its module as it was, word for word.
 #[test]
 fn a_slot_bound_to_a_four_two_two_texture_decodes_its_bytes() {
-    let Some(bc) = fixture("fpv_swizzled_reads") else {
-        return;
-    };
+    let bc = engine_fixture("fpv_swizzled_reads");
     let mut chroma = LowerInputs::new();
     chroma.chroma_pairs.insert(SLOT);
     let mut elsewhere = LowerInputs::new();
@@ -72,10 +66,10 @@ fn a_slot_bound_to_a_four_two_two_texture_decodes_its_bytes() {
 /// it to the module it lowers to without it, word for word.
 #[test]
 fn chroma_handles_decode_only_a_function_that_reaches_textures_through_handles() {
-    let (Some(heap), Some(slots)) = (fixture("a4_heap_sample"), fixture("fpv_swizzled_reads"))
-    else {
-        return;
-    };
+    let (heap, slots) = (
+        engine_fixture("a4_heap_sample"),
+        engine_fixture("fpv_swizzled_reads"),
+    );
     let mut handles = LowerInputs::new();
     handles.chroma_handles = true;
     let mut ran = 0;
@@ -119,9 +113,8 @@ fn sizes(words: &[u32]) -> Sizes {
         words: words.len(),
         ..Sizes::default()
     };
-    let mut at = 5;
-    while at < words.len() {
-        match words[at] & 0xffff {
+    for inst in spirv_insts(words) {
+        match inst[0] & 0xffff {
             95 => n.fetches += 1,
             87..=94 => n.samples += 1,
             137..=139 => n.remainders += 1,
@@ -130,7 +123,6 @@ fn sizes(words: &[u32]) -> Sizes {
             _ => {}
         }
         n.instructions += 1;
-        at += ((words[at] >> 16) as usize).max(1);
     }
     n
 }
@@ -147,14 +139,12 @@ fn sizes(words: &[u32]) -> Sizes {
 /// printed.
 #[test]
 fn a_four_two_two_decode_fetches_each_footprint_row_once() {
-    let (Some(slots), Some(levels), Some(mips), Some(many)) = (
-        fixture("fpv_swizzled_reads"),
-        fixture("device_level"),
-        fixture("msf_mip_levels"),
-        fixture("grd_half_many_samples"),
-    ) else {
-        return;
-    };
+    let (slots, levels, mips, many) = (
+        engine_fixture("fpv_swizzled_reads"),
+        engine_fixture("device_level"),
+        engine_fixture("msf_mip_levels"),
+        engine_fixture("grd_half_many_samples"),
+    );
     let slot = |stage, index| {
         let mut inputs = LowerInputs::new();
         inputs.chroma_pairs.insert(SlotRef {

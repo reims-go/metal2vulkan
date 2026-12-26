@@ -25,14 +25,11 @@
 //! - `one_simd_group`: threadgroups of 32 threads, `step` 1;
 //! - `max_rows_differ_by_simd_group`: `rows_attend_max`, `step` 1;
 //! - `sum_in_a_fixed_loop` and `sum_outside_every_loop`.
-//!
-//! `llvm-as` assembles the fixture; without it the tests skip visibly.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
     use crate::tests::command::on_device::each_device;
     use crate::tests::draw::on_device::{library, Buffers};
-    use crate::tests::labels::Label;
     use crate::tests::no_constexpr_samplers;
     use crate::{
         Buffer, CommandBufferStatus, ComputePipelineDescriptor, Device, DispatchType,
@@ -294,62 +291,38 @@ mod on_device {
         assert!(wrong.is_empty(), "{name}: {}", wrong.join("; "));
     }
 
-    fn each(test: Label, kernel: Kernel, step: u32, threads: u32) {
-        let Some(library) = library(&engine_dir().join("rows_attend.ll")) else {
-            return;
-        };
-        each_device(test, |name, _, device| {
-            run(name, &device, &library, kernel, step, threads)
-        });
+    fn each(kernel: Kernel, step: u32, threads: u32) {
+        let library = library(&engine_dir().join("rows_attend.ll"));
+        each_device(|name, _, device| run(name, &device, &library, kernel, step, threads));
     }
 
     #[test]
     fn rows_differ_by_simd_group() {
-        each(
-            Label::RowsAttendRowsDiffer,
-            Kernel::Rows { max: false },
-            1,
-            64,
-        );
+        each(Kernel::Rows { max: false }, 1, 64);
     }
 
     #[test]
     fn rows_equal_by_simd_group() {
-        each(
-            Label::RowsAttendRowsEqual,
-            Kernel::Rows { max: false },
-            2,
-            64,
-        );
+        each(Kernel::Rows { max: false }, 2, 64);
     }
 
     #[test]
     fn one_simd_group() {
-        each(
-            Label::RowsAttendOneSimdGroup,
-            Kernel::Rows { max: false },
-            1,
-            32,
-        );
+        each(Kernel::Rows { max: false }, 1, 32);
     }
 
     #[test]
     fn max_rows_differ_by_simd_group() {
-        each(
-            Label::RowsAttendMaxRowsDiffer,
-            Kernel::Rows { max: true },
-            1,
-            64,
-        );
+        each(Kernel::Rows { max: true }, 1, 64);
     }
 
     #[test]
     fn sum_in_a_fixed_loop() {
-        each(Label::RowsAttendSumInAFixedLoop, Kernel::FixedLoop, 1, 64);
+        each(Kernel::FixedLoop, 1, 64);
     }
 
     #[test]
     fn sum_outside_every_loop() {
-        each(Label::RowsAttendSumOutsideEveryLoop, Kernel::Lone, 1, 64);
+        each(Kernel::Lone, 1, 64);
     }
 }

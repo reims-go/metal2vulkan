@@ -3,24 +3,23 @@
 //! workgroups do not divide: under a device cfg, on every device of the cfg's kind. Such a kernel
 //! runs in workgroups of the runtime's choosing (`encoder::choose`): an image-only one
 //! (`tiles_copy`, [`Form::Square`]) in square workgroups over a grid one deep and its tile over a
-//! deeper one, any other (`tiles_mark`, [`Form::Tiled`]) in the tiles its region carries. In
-//! Metal every thread of the grid, the threadgroups times their size, runs once at its own
-//! position: the copies leave each texel inside the grid copied and every other one as the host
-//! wrote it, and the marks hold each element's position and the grid's size, with nothing past
-//! the grid written. Each test states the form its kernel took, so the path it covers is the one
-//! that ran. `llvm-as` assembles the kernels; without it the tests are skipped, visibly.
+//! deeper one, any other (`tiles_mark`, [`Form::Tiled`]) in the tiles its region carries. In Metal
+//! every thread of the grid, the threadgroups times their size, runs once at its own position: the
+//! copies leave each texel inside the grid copied and every other one as the host wrote it, and the
+//! marks hold each element's position and the grid's size, with nothing past the grid written. Each
+//! test states the form its kernel took, so the path it covers is the one that ran.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
     use crate::pipeline::Form;
-    use crate::tests::command::on_device::{each_device, finished};
-    use crate::tests::labels::Label;
+    use crate::tests::command::on_device::{dispatched, each_device};
+    use crate::tests::draw::on_device::{put, texels_of};
     use crate::{
         Buffer, ComputeCommandEncoder, ComputePipelineDescriptor, ComputePipelineState, Device,
-        DispatchType, FunctionDescriptor, HostBytes, IndexClass, Library, MemoryClass, PixelFormat,
-        Region, StageSource, Texture, TextureDescriptor, TextureType, TextureUsage,
+        FunctionDescriptor, IndexClass, Library, MemoryClass, PixelFormat, StageSource, Texture,
+        TextureDescriptor, TextureType, TextureUsage,
     };
-    use metal2vulkan_devtools::{fixtures_dir, llvm_assemble, AssembleError};
+    use metal2vulkan_devtools::{fixtures_dir, llvm_assemble};
 
     /// The 2D textures' size.
     const SIDES: [u32; 3] = [70, 45, 1];
@@ -45,16 +44,9 @@ mod on_device {
         ([4, 4, 2], [4, 4, 4]),
     ];
 
-    fn library() -> Option<Library> {
+    fn library() -> Library {
         let path = fixtures_dir().join("examples/dispatch_tiles.ll");
-        match llvm_assemble(&path) {
-            Ok(bitcode) => Some(Library::from_air(&bitcode).expect("the library")),
-            Err(AssembleError::Missing(why)) => {
-                eprintln!("SKIPPED: dispatch tiles: {why}");
-                None
-            }
-            Err(error) => panic!("{}: {error:?}", path.display()),
-        }
+        Library::from_air(&llvm_assemble(&path)).expect("the library")
     }
 
     /// The state of `f`, its main pipeline then finished, as a consumer finishes it once it has
@@ -77,7 +69,7 @@ mod on_device {
         match state.inner.compiled.form {
             Form::Square => "square",
             Form::Tiled => "tiled",
-            Form::Sized { .. } => "sized",
+            Form::Sized => "sized",
         }
     }
 
@@ -89,20 +81,10 @@ mod on_device {
         (groups, size): ([u32; 3], [u32; 3]),
         bind: impl FnOnce(&mut ComputeCommandEncoder),
     ) {
-        let queue = device.new_command_queue(1).expect("a queue");
-        let command_buffer = queue.command_buffer().expect("a command buffer");
-        let mut encoder =
-            (command_buffer.compute_command_encoder(DispatchType::Serial)).expect("an encoder");
-        encoder
-            .set_compute_pipeline_state(state)
-            .expect("the state");
-        bind(&mut encoder);
-        (encoder.dispatch_threadgroups(groups, size))
-            .unwrap_or_else(|error| panic!("{name}: {groups:?} of {size:?}: {error}"));
-        encoder.end_encoding();
-        command_buffer.commit().expect("a commit");
-        finished(name, &command_buffer);
-        assert_eq!(command_buffer.error(), None, "{name}");
+        dispatched(name, device, state, |encoder| {
+            bind(encoder);
+            encoder.dispatch_threadgroups(groups, size)
+        });
     }
 
     /// A Shared RGBA8Unorm texture of `sides` at `index` (3D where it is more than one deep),
@@ -127,20 +109,7 @@ mod on_device {
             .flat_map(|z| (0..sides[1]).flat_map(move |y| (0..sides[0]).map(move |x| (x, y, z))))
             .flat_map(|(x, y, z)| texel(x, y, z))
             .collect();
-        let row = u64::from(sides[0]) * 4;
-        let whole = Region {
-            origin: [0; 3],
-            size: sides,
-        };
-        (texture.replace_region(
-            whole,
-            0,
-            0,
-            HostBytes::from(&bytes[..]),
-            row,
-            row * u64::from(sides[1]),
-        ))
-        .unwrap_or_else(|error| panic!("{d:?}: {error}"));
+        put(&texture, 0, 0, &bytes);
         texture
     }
 
@@ -148,13 +117,7 @@ mod on_device {
     fn bytes_of(texture: &Texture, sides: [u32; 3]) -> Vec<u8> {
         let row = u64::from(sides[0]) * 4;
         let image = row * u64::from(sides[1]);
-        let mut bytes = vec![0; (image * u64::from(sides[2])) as usize];
-        let whole = Region {
-            origin: [0; 3],
-            size: sides,
-        };
-        (texture.get_bytes(&mut bytes, row, image, whole, 0, 0)).expect("the texels");
-        bytes
+        texels_of(texture, 0, 0, (image * u64::from(sides[2])) as usize)
     }
 
     /// The grid a dispatch of `groups` threadgroups of `size` launches.
@@ -195,24 +158,11 @@ mod on_device {
             TextureUsage::SHADER_WRITE,
             |_, _, _| kept,
         );
-        let row = u64::from(sides[0]) * 4;
         let all_kept: Vec<u8> = (0..sides[0] * sides[1] * sides[2])
             .flat_map(|_| kept)
             .collect();
-        let whole = Region {
-            origin: [0; 3],
-            size: sides,
-        };
         for &at in dispatches {
-            (destination.replace_region(
-                whole,
-                0,
-                0,
-                HostBytes::from(&all_kept[..]),
-                row,
-                row * u64::from(sides[1]),
-            ))
-            .unwrap_or_else(|error| panic!("{name}: {error}"));
+            put(&destination, 0, 0, &all_kept);
             dispatch(name, device, copy, at, |e| {
                 e.set_texture(Some(&source), 0).expect("the source");
                 e.set_texture(Some(&destination), 1)
@@ -326,10 +276,8 @@ mod on_device {
 
     #[test]
     fn partition_oblivious_kernels_run_every_thread_of_a_grid_their_workgroups_do_not_divide() {
-        let Some(library) = library() else {
-            return;
-        };
-        each_device(Label::DispatchTiles, |name, _, device| {
+        let library = library();
+        each_device(|name, _, device| {
             let first = IndexClass::Texture.range().start;
             (device.grant_indices(IndexClass::Texture, first, 4)).expect("a grant");
             let copy = pipeline(name, &device, &library, "tiles_copy");
@@ -365,10 +313,8 @@ mod on_device {
         use crate::Dispatch;
         use std::collections::HashSet;
 
-        let Some(library) = library() else {
-            return;
-        };
-        each_device(Label::DispatchTilesVariant, |name, _, device| {
+        let library = library();
+        each_device(|name, _, device| {
             let counters = device.counters();
             let before = counters.metrics();
             let state = pipeline(name, &device, &library, "tiles_mark");
@@ -428,10 +374,8 @@ mod on_device {
         use crate::Dispatch;
 
         const REQUIRED: [u32; 3] = [8, 8, 1];
-        let Some(library) = library() else {
-            return;
-        };
-        each_device(Label::DispatchTilesRequired, |name, _, device| {
+        let library = library();
+        each_device(|name, _, device| {
             let function = library.function("tiles_mark").expect("the function");
             let mut descriptor = ComputePipelineDescriptor::new(StageSource::Function(
                 FunctionDescriptor::new(function),

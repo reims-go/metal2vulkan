@@ -24,19 +24,19 @@
 //! the 8-bit instruction, declare no table, and note `DevicePackConversion`. The interpreter's `Pow`
 //! is one answer of Vulkan's bound (the `f64` power rounded once), not the device's, so their
 //! values are the device lanes' (the validation crate's authored cases of the same fixtures).
-//!
-//! `llvm-as` assembles the modules; without it the tests skip visibly.
+
+use std::collections::BTreeSet;
 
 use crate::air::{self, SpecRequest};
 use crate::lower::emit::emit_module;
 use crate::lower::select::{select, LowerInputs};
 use crate::lower::simd::WidestPin;
-use crate::memory::static_root::analyze_memory;
+use crate::memory::plan::analyze_memory;
 use crate::pipeline::artifact::PrecisionNote;
 use crate::pipeline::sym::{ResourceKind, ResourceSlot, Stage};
 use crate::pipeline::testing::{
-    compile, engine_dir, link_and_validate, llvm_assemble, meter, profile, typed_module,
-    AssembleError, Scratch,
+    compile, engine_dir, link_and_validate, llvm_assemble, llvm_assemble_text, meter, profile,
+    spirv_insts, typed_module,
 };
 use crate::spirv::interp::{run, Buffer, Config, Resources};
 use crate::spirv::ir::StorageClass;
@@ -149,35 +149,20 @@ fn module() -> String {
     s
 }
 
-fn assemble() -> Option<Vec<u8>> {
-    let scratch = Scratch::new("m2v-metal-math");
-    let dir = scratch.path();
-    let ll = dir.join("metal_math.ll");
-    std::fs::write(&ll, module()).expect("write");
-    let assembled = llvm_assemble(&ll);
-    match assembled {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(t)) => {
-            eprintln!("SKIPPED: {t}");
-            None
-        }
-        Err(AssembleError::Rejected(e)) => panic!("llvm-as rejected the module: {e}"),
-    }
+fn assemble() -> Vec<u8> {
+    llvm_assemble_text(&module())
 }
 
 /// The `GLSL.std.450` instruction numbers of every `OpExtInst` in `words`, and whether an
 /// `OpFDiv` occurs.
 fn ext_insts(words: &[u32]) -> (Vec<u32>, bool) {
     let (mut ext, mut div) = (Vec::new(), false);
-    let mut i = 5;
-    while i < words.len() {
-        let (len, op) = ((words[i] >> 16) as usize, words[i] & 0xFFFF);
-        assert!(len > 0 && i + len <= words.len(), "malformed module");
+    for inst in spirv_insts(words) {
+        let op = inst[0] & 0xFFFF;
         if op == crate::spv::Op::ExtInst as u32 {
-            ext.push(words[i + 4]);
+            ext.push(inst[4]);
         }
         div |= op == crate::spv::Op::FDiv as u32;
-        i += len;
     }
     (ext, div)
 }
@@ -198,11 +183,12 @@ fn interpret(bitcode: &[u8], entry: &str, stem: &str) -> u32 {
         &spec,
         &memory,
         &p,
-        (&LowerInputs::new(), WidestPin::Weighed),
+        (&LowerInputs::new(), &BTreeSet::new(), WidestPin::Weighed),
         &mut m,
     )
     .expect("select");
-    let module = emit_module(&spec, &plan, &mut m).expect("emit").module;
+    let mut module = emit_module(&spec, &plan, &mut m).expect("emit").module;
+    module.rederive().expect("the module's records");
     let res = Resources {
         buffers: vec![Buffer {
             slot: Some(ResourceSlot {
@@ -225,9 +211,7 @@ fn interpret(bitcode: &[u8], entry: &str, stem: &str) -> u32 {
 
 #[test]
 fn metal_math_variants_select_their_forms() {
-    let Some(bitcode) = assemble() else {
-        return;
-    };
+    let bitcode = assemble();
     for stem in PROFILES {
         let p = profile(stem).expect("profile");
         for k in &KERNELS {
@@ -277,14 +261,7 @@ fn metal_math_variants_select_their_forms() {
 /// (no initialized `Private` variable), and records `DevicePackConversion`.
 #[test]
 fn srgb_fixtures_take_the_transfer_by_the_devices_pow() {
-    let assembled = |stem: &str| match llvm_assemble(&engine_dir().join(format!("{stem}.ll"))) {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(t)) => {
-            eprintln!("SKIPPED: {t}");
-            None
-        }
-        Err(AssembleError::Rejected(e)) => panic!("llvm-as rejected {stem}: {e}"),
-    };
+    let assembled = |stem: &str| Some(llvm_assemble(&engine_dir().join(format!("{stem}.ll"))));
     let (Some(decode_bc), Some(encode_bc)) = (
         assembled("a1_srgb_decode_all_bytes"),
         assembled("a1_srgb_encode_sweep"),

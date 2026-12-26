@@ -4,21 +4,7 @@
 
 use super::*;
 use crate::abi::{Builtin, Stage};
-use crate::ir::{InstKind, Type, TypeId};
-
-/// A call of the `air.*` intrinsic `name` of type `ret(params)`.
-fn air_call(
-    f: &mut FunctionBuilder<'_>,
-    name: &str,
-    ret: TypeId,
-    params: &[TypeId],
-    args: &[Value],
-) -> Value {
-    let ty = f.module().fn_ty(ret, params);
-    let decl = f.module().declare(name, ty);
-    let op = AirIntrinsic::parse(name).unwrap_or_else(|| panic!("{name}"));
-    call(f, ret, Callee::Air { decl, op }, args)
-}
+use crate::ir::{InstKind, Type};
 
 /// `kernel k(device i32* out [[buffer(0)]])` storing the `i32` sum `body` computes to `out`.
 fn entry(body: impl FnOnce(&mut FunctionBuilder<'_>) -> Value) -> Entry {
@@ -85,13 +71,7 @@ fn global_builtin_reads_become_builtin_parameters() {
         let y = air_call(f, "air.get_local_size.i32", i32t, &[i32t], &[one]);
         let z = air_call(f, "air.get_local_size.i32", i32t, &[i32t], &[two]);
         let x = air_call(f, "air.get_global_id.i16", i16t, &[i16t], &[zero16]);
-        let x = f.push(
-            i32t,
-            InstKind::Cast {
-                op: CastOp::ZExt,
-                v: x,
-            },
-        );
+        let x = f.push(i32t, InstKind::cast(CastOp::ZExt, x));
         let l = air_call(f, "air.get_local_linear_id.i32", i32t, &[], &[]);
         let yz = f.bin(BinOp::Add, y, z);
         let xl = f.bin(BinOp::Add, x, l);
@@ -187,4 +167,25 @@ fn a_fragment_s_global_quad_lane_read_stays_a_call() {
         "{roles:?}"
     );
     assert_eq!(calls_left(&kernel), 0);
+}
+
+/// `threads_per_simdgroup` as a global variable is the constant 32 before anything lowers it, in a
+/// kernel and in a fragment function: what the size decides folds with it, and no call is left.
+#[test]
+fn a_simdgroup_s_size_is_a_constant() {
+    for fragment in [false, true] {
+        let e = entry_in(fragment, |f| {
+            let i32t = f.module().int(32);
+            let i16t = f.module().int(16);
+            let one = f.module().const_int(i32t, 1);
+            let size = air_call(f, "air.get_simdgroup_size.i32", i32t, &[], &[]);
+            let short = air_call(f, "air.get_simdgroup_size.i16", i16t, &[], &[]);
+            let short = f.push(i32t, InstKind::cast(CastOp::ZExt, short));
+            let less = f.bin(BinOp::Sub, short, one);
+            f.bin(BinOp::Mul, size, less)
+        });
+        let text = body_text(&e);
+        assert!(text.contains("store i32 992"), "{text}");
+        assert!(!text.contains("call"), "{text}");
+    }
 }

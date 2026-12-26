@@ -107,7 +107,7 @@ pub enum TypeRule {
     MixedLayout,
     /// A `Block` struct nested inside another aggregate other than a descriptor array.
     NestedBlock,
-    /// `bool` (or an opaque type) inside an explicitly laid-out aggregate.
+    /// `bool`, a matrix or an opaque type inside an explicitly laid-out aggregate.
     NotLayoutable,
     /// The pointee is not allowed in the pointer's storage class.
     PointeeForClass(StorageClass),
@@ -129,10 +129,6 @@ pub enum LayoutViolation {
     Misaligned { offset: u32, align: u32 },
     /// The member starts before the end (and required padding) of the previous one.
     Overlap { offset: u32, min: u32 },
-    /// A matrix member without a matrix stride, or a non-matrix member with one.
-    MatrixStridePresence,
-    /// A matrix stride that is too small or misaligned for the column.
-    MatrixStride { stride: u32 },
     /// An array stride that is too small or misaligned for the element.
     ArrayStride { stride: u32 },
     /// A nested laid-out aggregate follows a less strict rule than its container.
@@ -238,7 +234,7 @@ pub enum EntryRule {
     Signature,
     /// An execution mode that the execution model does not allow.
     ModeForModel,
-    /// Two modes of one exclusive group (depth, interlock, derivative group, local size), or the
+    /// Two modes of one exclusive group (depth, interlock, local size), or the
     /// same mode twice.
     ConflictingModes,
     /// A compute entry without a local size.
@@ -375,13 +371,8 @@ pub enum ControlRule {
     /// A loop's `exit_sel` is a variable of another function, or not of a 32-bit integer type.
     /// (An id that names no variable is `Dangling::Var`.)
     ExitSelector,
-    /// `OpKill`/`OpTerminateInvocation` outside the entry function while the entry declares an
-    /// interlock mode.
-    KillOutsideEntry(FuncId),
     /// A tangled instruction inside a switch-at-use.
     TangledInSwitchAtUse,
-    /// A switch-at-use calls a function that transitively executes a tangled instruction.
-    TangledCallInSwitchAtUse(FuncId),
     /// A switch too large to split into `OpSwitch`es within SPIR-V's limit of `(literal, label)`
     /// pairs: more chunks of arms than one `OpSwitch` carries, which no module within the word
     /// budget reaches.

@@ -60,6 +60,24 @@ impl Tests {
         (self.stencil, self.faces)
     }
 
+    /// The aspects of a pass's depth and stencil attachment a draw under the tests may write: the
+    /// depth where a fragment that passes writes it, the stencil where an operation of a face
+    /// changes it.
+    pub(crate) fn writes(&self) -> vk::ImageAspectFlags {
+        let mut writes = vk::ImageAspectFlags::empty();
+        if self.depth_test && self.depth_write {
+            writes |= vk::ImageAspectFlags::DEPTH;
+        }
+        let changes = |face: &Face| {
+            face.write_mask != 0
+                && [face.fail, face.pass, face.depth_fail] != [vk::StencilOp::KEEP; 3]
+        };
+        if self.stencil && self.faces.iter().any(changes) {
+            writes |= vk::ImageAspectFlags::STENCIL;
+        }
+        writes
+    }
+
     /// The tests of `descriptor`, by the translator's mapping.
     pub(crate) fn of(descriptor: &DepthStencilDescriptor) -> Tests {
         let state = depth_stencil_state(descriptor);
@@ -86,7 +104,7 @@ impl Tests {
 pub(crate) const EVERY_FRAGMENT: u32 = 8;
 
 /// The most draws one draw takes: its first, one per stencil bit, and its depth's.
-const MOST_DRAWS: usize = 10;
+pub(crate) const MOST_DRAWS: usize = 10;
 
 /// One of the draws a draw takes through a pipeline whose fragment function's stencil output is
 /// drawn by bits (`RuntimeFact::StencilBitDraws`, on a device without

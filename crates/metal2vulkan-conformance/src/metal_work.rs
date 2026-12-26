@@ -55,7 +55,7 @@
 
 use crate::case::{Answer, Failure};
 use crate::work::{
-    error_word, Done, Plane, Rect, Resource, Step, Storage, TextureKind, TextureSpec, Work,
+    error_word, packed, Done, Plane, Rect, Resource, Step, Storage, TextureKind, TextureSpec, Work,
 };
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, ProtocolObject, Sel};
@@ -162,6 +162,7 @@ pub fn run(
         resources: &work.resources,
         kernels,
         command_buffer: None,
+        aside: None,
         encoder: None,
         pending: Vec::new(),
         reads: vec![None; work.reads()],
@@ -220,6 +221,22 @@ fn options(storage: Storage) -> (MTLStorageMode, MTLResourceOptions) {
     crate::metal_side::storage_mode(storage)
 }
 
+/// Metal's name of a [`TextureKind`].
+fn texture_type(kind: TextureKind) -> MTLTextureType {
+    match kind {
+        TextureKind::Type1D => MTLTextureType::Type1D,
+        TextureKind::Type1DArray => MTLTextureType::Type1DArray,
+        TextureKind::Type2D => MTLTextureType::Type2D,
+        TextureKind::Type2DArray => MTLTextureType::Type2DArray,
+        TextureKind::Cube => MTLTextureType::TypeCube,
+        TextureKind::CubeArray => MTLTextureType::TypeCubeArray,
+        TextureKind::Type3D => MTLTextureType::Type3D,
+        TextureKind::Type2DMultisample => MTLTextureType::Type2DMultisample,
+        TextureKind::Type2DMultisampleArray => MTLTextureType::Type2DMultisampleArray,
+        TextureKind::TextureBuffer => MTLTextureType::TypeTextureBuffer,
+    }
+}
+
 /// The descriptor `spec` names, field for field as the runtime's side's interpreter builds it: the same
 /// usage, the same array length, levels, samples and storage, so neither side can read a shape the
 /// other does not.
@@ -255,15 +272,7 @@ fn descriptor(spec: &TextureSpec) -> Answer<Retained<MTLTextureDescriptor>> {
             false,
         )
     };
-    descriptor.setTextureType(match spec.kind {
-        TextureKind::Type2D => MTLTextureType::Type2D,
-        TextureKind::Type2DArray => MTLTextureType::Type2DArray,
-        TextureKind::Cube => MTLTextureType::TypeCube,
-        TextureKind::Type3D => MTLTextureType::Type3D,
-        TextureKind::Type2DMultisample => MTLTextureType::Type2DMultisample,
-        TextureKind::Type2DMultisampleArray => MTLTextureType::Type2DMultisampleArray,
-        TextureKind::TextureBuffer => MTLTextureType::TypeTextureBuffer,
-    });
+    descriptor.setTextureType(texture_type(spec.kind));
     // SAFETY: each setter writes one field of a descriptor this call owns; nothing reads it until
     // the texture is made.
     unsafe {
@@ -276,6 +285,18 @@ fn descriptor(spec: &TextureSpec) -> Answer<Retained<MTLTextureDescriptor>> {
     descriptor.setStorageMode(storage);
     descriptor.setAllowGPUOptimizedContents(spec.gpu_optimized);
     Ok(descriptor)
+}
+
+/// `heapTextureSizeAndAlignWithDescriptor:` of each of `specs`: its size and its alignment.
+fn heap_sizes(
+    device: &ProtocolObject<dyn MTLDevice>,
+    specs: &[TextureSpec],
+) -> Answer<Vec<(u64, u64)>> {
+    let sized = |spec: &TextureSpec| {
+        let sized = device.heapTextureSizeAndAlignWithDescriptor(&*descriptor(spec)?);
+        Ok((sized.size as u64, sized.align as u64))
+    };
+    specs.iter().map(sized).collect()
 }
 
 /// Make one resource.
@@ -360,6 +381,19 @@ fn make(
             let sized = device.heapTextureSizeAndAlignWithDescriptor(&descriptor);
             heap_of(sized.size as u64, *storage)
         }
+        Resource::PackedHeap { specs, storage } => {
+            let (_, size) = packed(&heap_sizes(device, specs)?);
+            heap_of(size, *storage)
+        }
+        Resource::PackedTexture { heap, specs, at } => {
+            let (offsets, _) = packed(&heap_sizes(device, specs)?);
+            let placed = Resource::HeapTexture {
+                heap: *heap,
+                spec: specs[*at],
+                offset: offsets[*at],
+            };
+            make(device, made, &placed)
+        }
         Resource::HeapBuffer {
             heap,
             length,
@@ -436,14 +470,10 @@ fn make(
             level_count,
             slice,
             slice_count,
-            flatten,
+            kind,
         } => {
             let held = texture_at(*texture)?;
-            let kind = if *flatten {
-                MTLTextureType::Type2DMultisample
-            } else {
-                held.textureType()
-            };
+            let kind = kind.map_or(held.textureType(), texture_type);
             let levels = objc2_foundation::NSRange::new(*level as usize, *level_count as usize);
             let slices = objc2_foundation::NSRange::new(*slice as usize, *slice_count as usize);
             // SAFETY: the view's format is of the texture's own size class, which the case states,
@@ -464,6 +494,35 @@ fn make(
             })?;
             Ok(Made::Texture(view))
         }
+        Resource::Swizzled {
+            texture,
+            format,
+            swizzle,
+        } => {
+            let held = texture_at(*texture)?;
+            let faces = match held.textureType() {
+                MTLTextureType::TypeCube | MTLTextureType::TypeCubeArray => 6,
+                _ => 1,
+            };
+            let levels = objc2_foundation::NSRange::new(0, held.mipmapLevelCount());
+            let slices = objc2_foundation::NSRange::new(0, held.arrayLength() * faces);
+            // SAFETY: the view's format is of the texture's own size class, which the case states,
+            // and the ranges are the texture's whole levels and slices.
+            let view = unsafe {
+                held.newTextureViewWithPixelFormat_textureType_levels_slices_swizzle(
+                    MTLPixelFormat(*format as usize),
+                    held.textureType(),
+                    levels,
+                    slices,
+                    crate::metal_side::swizzle_channels(*swizzle),
+                )
+            }
+            .ok_or_else(|| {
+                let problem = format!("format {format} through a swizzle returned nil");
+                Failure::named("NewTextureView", problem)
+            })?;
+            Ok(Made::Texture(view))
+        }
     }
 }
 
@@ -478,6 +537,8 @@ struct Run<'a> {
     /// The pipeline states a per-sample read-back runs, made before the program started.
     kernels: Kernels<'a>,
     command_buffer: Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>,
+    /// The command buffer a [`Step::OtherQueue`] set aside, which the next commit commits first.
+    aside: Option<Retained<ProtocolObject<dyn MTLCommandBuffer>>>,
     encoder: Option<Retained<ProtocolObject<dyn MTLBlitCommandEncoder>>>,
     /// The reads whose bytes only exist once the command buffer completed.
     pending: Vec<Pending>,
@@ -911,8 +972,7 @@ impl Run<'_> {
                     slot,
                     *texture,
                     kernel,
-                    [*width, *height],
-                    *samples,
+                    [*width, *height, *samples],
                     *texel_bytes,
                     *words,
                 )
@@ -1015,6 +1075,22 @@ impl Run<'_> {
                 let as_event: &ProtocolObject<dyn MTLEvent> = ProtocolObject::from_ref(&*event);
                 self.command_buffer()?
                     .encodeSignalEvent_value(as_event, *value);
+                Ok(())
+            }
+            Step::WaitEvent { event, value } => {
+                let event = self.shared_event(*event)?;
+                self.end_encoding();
+                let as_event: &ProtocolObject<dyn MTLEvent> = ProtocolObject::from_ref(&*event);
+                self.command_buffer()?
+                    .encodeWaitForEvent_value(as_event, *value);
+                Ok(())
+            }
+            Step::OtherQueue => {
+                self.end_encoding();
+                let other = (self.device.newCommandQueue())
+                    .and_then(|queue| queue.commandBuffer())
+                    .ok_or_else(|| Failure::named("CommandBuffer", "returned nil"))?;
+                self.aside = self.command_buffer.replace(other);
                 Ok(())
             }
             Step::ReadEvent { event } => {
@@ -1133,25 +1209,28 @@ impl Run<'_> {
         }
     }
 
-    /// Close the encoder, commit the command buffer, wait for it and record its status, error and
-    /// GPU times.
+    /// Close the encoder, commit the command buffer, behind the one set aside where there is one,
+    /// wait for each and record its status, error and GPU times.
     fn close(&mut self) -> Answer<()> {
         self.end_encoding();
-        let Some(command_buffer) = self.command_buffer.take() else {
-            return Ok(());
-        };
-        command_buffer.commit();
-        // Metal's own wait, as the probes these cases came from used. A case here encodes copies
-        // alone, so there is nothing for the GPU to spin on.
-        command_buffer.waitUntilCompleted();
-        self.statuses
-            .push(crate::metal_side::status_word(command_buffer.status()).to_owned());
-        self.errors.push(
-            (command_buffer.error())
-                .map_or_else(|| "None".to_owned(), |error| error_word(error.code())),
-        );
-        self.gpu_times
-            .push([command_buffer.GPUStartTime(), command_buffer.GPUEndTime()]);
+        let open = [self.aside.take(), self.command_buffer.take()];
+        for command_buffer in open.iter().flatten() {
+            command_buffer.commit();
+        }
+        for command_buffer in open.iter().flatten() {
+            // Metal's own wait, as the probes these cases came from used. A case here encodes
+            // copies alone, so there is nothing for the GPU to spin on, and signals every value
+            // it waits for.
+            crate::metal_side::waited(command_buffer);
+            self.statuses
+                .push(crate::metal_side::status_word(command_buffer.status()).to_owned());
+            self.errors.push(
+                (command_buffer.error())
+                    .map_or_else(|| "None".to_owned(), |error| error_word(error.code())),
+            );
+            self.gpu_times
+                .push([command_buffer.GPUStartTime(), command_buffer.GPUEndTime()]);
+        }
         let pending = std::mem::take(&mut self.pending);
         for read in pending {
             let bytes = read_buffer(&read.buffer, 0, read.length)?;
@@ -1240,14 +1319,12 @@ impl Run<'_> {
     /// words, the same grid of one thread a sample and one thread a threadgroup. A difference in
     /// any of those would make the two sides' kernels read different things, which is the shape of
     /// harness error that looks exactly like a product bug.
-    #[allow(clippy::too_many_arguments)]
     fn read_samples(
         &mut self,
         slot: usize,
         texture: usize,
         kernel: &str,
-        [width, height]: [u32; 2],
-        samples: u32,
+        [width, height, samples]: [u32; 3],
         texel_bytes: usize,
         words: usize,
     ) -> Answer<()> {

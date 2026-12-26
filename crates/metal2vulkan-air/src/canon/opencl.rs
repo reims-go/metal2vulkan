@@ -17,6 +17,12 @@
 //!   constant). The pipeline's reflection lists them after the kernel's arguments, each used.
 //! - **Indices.** Each argument bound at a buffer index sits 3 past the index its node states;
 //!   threadgroup memory (`__local`), textures and samplers keep theirs.
+//! - **Many arguments.** The AIR states a plain index for every argument however many there are,
+//!   and a slot past Metal's table of 31 is a slot here like any other, up to 1,024 arguments
+//!   (`MAX_ARGUMENTS`). Metal's own pipeline packs a kernel of 26 or more buffer-indexed arguments
+//!   into one or two buffers (the conformance crate's probe `opencl_arguments` states the rule),
+//!   which only its reflection and what the dispatcher then binds show: the kernel reads the same
+//!   arguments.
 //! - **Work-item functions.** `get_global_id(d)` is the thread's position in the grid plus the
 //!   offset in `d`, `get_global_offset(d)` the offset, `get_work_dim()` the count, and
 //!   `get_local_id`, `get_group_id`, `get_local_size`, `get_global_size` and `get_num_groups` the
@@ -73,18 +79,24 @@ use crate::abi::{
 };
 use crate::budget::Meter;
 use crate::error::{DiagName, Error};
-use crate::intrinsics::{AirIntrinsic, BarrierName, Elem, GlobalBuiltin, GlobalVar, MemFlags};
-use crate::intrinsics::{Query, Sync, TexOp, WorkItem};
+use crate::intrinsics::{AirIntrinsic, Elem, GlobalBuiltin, GlobalVar, MemFlags};
+use crate::intrinsics::{Query, Sync, TexOp, ThreadScope, WorkItem};
 use crate::ir::{
-    AddrSpace, Align, ArgIdx, BinOp, Block, Body, Call, Callee, CastOp, Const, Constant, FastMath,
-    FuncId, Idx, Inst, InstId, InstKind, IntFlags, IntPredicate, ModuleParts, Type, TypeId, Value,
+    AddrSpace, Align, ArgIdx, BinOp, Body, Call, Callee, CastOp, Const, Constant, FuncId, Idx,
+    Inst, InstKind, IntPredicate, ModuleParts, Type, TypeId, Value,
 };
 
-use super::rewrite::{append_params, invariant};
+use super::pieces::literal;
+use super::rewrite::{self, append_params, invariant, Becomes};
 
 /// How far past the index its node states a buffer-indexed argument sits: past the three hidden
 /// buffers.
 const HIDDEN_BUFFERS: u32 = 3;
+
+/// The most buffer-indexed arguments a kernel of OpenCL mode takes, so its last slot is
+/// `MAX_ARGUMENTS + 2`: as many 4-byte values as Apple's OpenCL passes a kernel
+/// (`CL_DEVICE_MAX_PARAMETER_SIZE`, 4096 bytes on an M3 Max under macOS 27.0.1).
+pub(super) const MAX_ARGUMENTS: u32 = 1024;
 
 /// The hidden buffers, in index order: their names, element types, sizes, accesses and address
 /// spaces, as the M3 Max's reflection states them.
@@ -202,12 +214,7 @@ impl Read {
 /// The OpenCL read `kind` is, with its call: a read of one of the six built-ins OpenCL C names,
 /// `get_global_offset`, `get_work_dim`, or an image format query of one of `images`.
 fn read<'k>(kind: &'k InstKind, images: &Images) -> Option<(Read, &'k Call)> {
-    let InstKind::Call(call) = kind else {
-        return None;
-    };
-    let Callee::Air { op, .. } = call.callee else {
-        return None;
-    };
+    let (_, op, call) = kind.air_call()?;
     let read = match op {
         AirIntrinsic::GlobalBuiltin(
             g @ GlobalBuiltin {
@@ -326,30 +333,12 @@ impl Sink<'_> {
             },
             m,
         )?;
-        let word = self.push(
-            i32t,
-            InstKind::Load {
-                ptr: at,
-                align: Align::from_bytes(4),
-                volatile: false,
-                atomic: None,
-                range: None,
-                speculative: false,
-            },
-            m,
-        )?;
+        let word = self.push(i32t, InstKind::load(at, Align::from_bytes(4)), m)?;
         if e == Elem::I32 {
             return Ok(word);
         }
         let to = self.elem_ty(e, m)?;
-        self.push(
-            to,
-            InstKind::Cast {
-                op: CastOp::Trunc,
-                v: word,
-            },
-            m,
-        )
+        self.push(to, InstKind::cast(CastOp::Trunc, word), m)
     }
 
     /// Read `r` of the constant dimension `c`, `call` (of result type `ty`) the original read.
@@ -377,17 +366,7 @@ impl Sink<'_> {
                     return Ok(v);
                 }
                 let offset = self.word(self.offsets, c, e, m)?;
-                self.push(
-                    ty,
-                    InstKind::BinOp {
-                        op: BinOp::Add,
-                        flags: IntFlags::NONE,
-                        fmf: FastMath::NONE,
-                        a: v,
-                        b: offset,
-                    },
-                    m,
-                )
+                self.push(ty, InstKind::bin(BinOp::Add, v, offset), m)
             }
         }
     }
@@ -396,20 +375,11 @@ impl Sink<'_> {
     fn is(&mut self, r: Read, d: Value, c: u64, m: &mut Meter) -> Result<Value, Error> {
         let i1 = self.ty(Type::Int(1), m)?;
         let b = self.int(r.elem(), c, m)?;
-        self.push(
-            i1,
-            InstKind::ICmp {
-                pred: IntPredicate::Eq,
-                a: d,
-                b,
-            },
-            m,
-        )
+        self.push(i1, InstKind::icmp(IntPredicate::Eq, d, b), m)
     }
 
     /// Read `r` (of result type `ty`) of dimension `d`, `call` the original read. A dimension no
-    /// constant names selects among the three lanes' reads, OpenCL's answer past them; the last
-    /// instruction pushed is the result, or the result is a constant and none is pushed.
+    /// constant names selects among the three lanes' reads, OpenCL's answer past them.
     fn emit(
         &mut self,
         r: Read,
@@ -434,51 +404,10 @@ impl Sink<'_> {
         ];
         let mut v = self.int(r.elem(), r.past(), m)?;
         for (lane, cmp) in lanes.into_iter().zip(is).rev() {
-            v = self.push(
-                ty,
-                InstKind::Select {
-                    c: cmp,
-                    t: lane,
-                    f: v,
-                    fmf: FastMath::NONE,
-                },
-                m,
-            )?;
+            v = self.push(ty, InstKind::select(cmp, lane, v), m)?;
         }
         Ok(v)
     }
-}
-
-/// What one instruction of the old body becomes: its read's expansion, `len` instructions whose
-/// last is its value, or (`len` 0) a constant.
-#[derive(Clone, Copy, Debug)]
-struct Expansion {
-    len: u32,
-    constant: Option<Value>,
-}
-
-/// The expansion of read `r` of dimension `d` (`call`, of result type `ty`), measured by
-/// emitting it into a scratch body.
-fn measure(
-    parts: &mut ModuleParts,
-    (offsets, table): (Value, Value),
-    (r, call, ty, d): (Read, &Call, TypeId, Dim),
-    m: &mut Meter,
-) -> Result<Expansion, Error> {
-    let mut scratch = Body::default();
-    let mut s = Sink {
-        out: &mut scratch,
-        parts,
-        offsets,
-        table,
-    };
-    let v = s.emit(r, call, ty, d, m)?;
-    let len = u32::try_from(scratch.insts.len()).map_err(|_| invariant("expansion length"))?;
-    scratch.release(m);
-    Ok(Expansion {
-        len,
-        constant: (len == 0).then_some(v),
-    })
 }
 
 /// Append the three hidden buffers to the entry `func` and make each OpenCL work-item read of its
@@ -517,7 +446,6 @@ fn rewrite(
             .checked_add(TABLE)
             .ok_or_else(|| invariant("parameter indices"))?,
     ));
-    let buffers = (offsets, table);
     if !body
         .insts
         .iter()
@@ -525,94 +453,27 @@ fn rewrite(
     {
         return Ok((body, first));
     }
-    // Each old instruction's value in the output: an expansion's last instruction, or its
-    // constant.
-    let mut result: Vec<Value> = Vec::new();
-    m.reserve(&mut result, body.insts.len())?;
-    let mut next = 0u32;
-    for (_, inst) in body.insts.iter() {
-        m.tick(1)?;
-        let e = match read(&inst.kind, images) {
-            Some((r, call)) => {
-                let d = dim(parts, r, call)?;
-                measure(parts, buffers, (r, call, inst.ty, d), m)?
+    let out = rewrite::expand(
+        &body,
+        parts,
+        |parts, out, (_, inst), renamed, m| {
+            if read(&inst.kind, images).is_none() {
+                return Ok(Becomes::Itself);
             }
-            None => Expansion {
-                len: 1,
-                constant: None,
-            },
-        };
-        next = next
-            .checked_add(e.len)
-            .ok_or_else(|| invariant("instruction ids"))?;
-        result.push(match e.constant {
-            Some(c) => c,
-            None => Value::Inst(InstId::new(next - 1)),
-        });
-    }
-    let map = |val: Value| -> Result<Value, Error> {
-        match val {
-            Value::Inst(i) => result
-                .get(i.index())
-                .copied()
-                .ok_or_else(|| invariant("an operand out of range")),
-            other => Ok(other),
-        }
-    };
-    let mut out = Body::default();
-    for (_, block) in body.blocks.iter() {
-        m.tick(1)?;
-        let start = InstId::new(u32::try_from(out.insts.len()).map_err(|_| invariant("ids"))?);
-        for i in block.inst_ids() {
-            let inst = body
-                .insts
-                .get(i)
-                .ok_or_else(|| invariant("instruction out of range"))?;
-            let mut kind = inst.kind.clone();
-            let mut failed = None;
-            kind.for_each_value_mut(|val| match map(*val) {
-                Ok(n) => *val = n,
-                Err(e) => {
-                    failed.get_or_insert(e);
-                }
-            });
-            if let Some(e) = failed {
-                return Err(e);
-            }
-            let found = read(&kind, images).map(|(r, call)| (r, call.clone()));
-            let value = match found {
-                Some((r, call)) => {
-                    let d = dim(parts, r, &call)?;
-                    let mut s = Sink {
-                        out: &mut out,
-                        parts,
-                        offsets,
-                        table,
-                    };
-                    s.emit(r, &call, inst.ty, d, m)?
-                }
-                None => {
-                    let id = out.push_inst(Inst { ty: inst.ty, kind }, m)?;
-                    Value::Inst(id)
-                }
+            let kind = renamed.kind(&inst.kind);
+            let (r, call) = read(&kind, images)
+                .ok_or_else(|| invariant("a work-item read changed with its operands"))?;
+            let d = dim(parts, r, call)?;
+            let mut s = Sink {
+                out,
+                parts,
+                offsets,
+                table,
             };
-            if result.get(i.index()) != Some(&value) {
-                return Err(invariant(
-                    "a work-item read's expansion differs from its measure",
-                ));
-            }
-        }
-        let end = InstId::new(u32::try_from(out.insts.len()).map_err(|_| invariant("ids"))?);
-        out.blocks.push(
-            Block {
-                start,
-                end,
-                name: block.name,
-            },
-            m,
-        )?;
-    }
-    m.release(result.len().saturating_mul(std::mem::size_of::<Value>()));
+            s.emit(r, call, inst.ty, d, m).map(Becomes::Value)
+        },
+        m,
+    )?;
     // The body the expansions replaced is freed.
     body.release(m);
     Ok((out, first))
@@ -633,9 +494,8 @@ pub(super) fn barriers(mut body: Body, parts: &ModuleParts, m: &mut Meter) -> Re
             decl,
             op:
                 AirIntrinsic::Sync(Sync::Barrier {
-                    name: BarrierName::Threadgroup,
                     order,
-                    scope,
+                    scope: scope @ ThreadScope::Threadgroup,
                     memory,
                     ..
                 }),
@@ -643,18 +503,13 @@ pub(super) fn barriers(mut body: Body, parts: &ModuleParts, m: &mut Meter) -> Re
         else {
             continue;
         };
-        let raw = match call.args.first() {
-            Some(Value::Const(c)) => match parts.consts.get(*c).map(|k| &k.value) {
-                Some(Const::Int(v)) => *v,
-                _ => return Err(invariant("a barrier's flags are no integer constant")),
-            },
-            _ => return Err(invariant("a barrier's flags are no constant")),
-        };
+        let raw = (call.args.first())
+            .and_then(|&v| literal(parts, v))
+            .ok_or_else(|| invariant("a barrier's flags are no integer constant"))?;
         call.callee = match MemFlags::from_cl_mem_fence_flags(raw) {
             Some(flags) => Callee::Air {
                 decl,
                 op: AirIntrinsic::Sync(Sync::Barrier {
-                    name: BarrierName::Threadgroup,
                     flags,
                     order,
                     scope,

@@ -28,7 +28,7 @@ use crate::air::error::{ContainerError, InputError, InputErrorKind, Location};
 use crate::bind::{ArgumentBufferLayout, ArgumentLayoutError};
 use crate::budget::{Budget, Meter};
 use crate::cache::Hash256;
-use crate::error::{DescriptorError, DiagName, Error, InternalError, InternalKind};
+use crate::error::{invariant, DescriptorError, DiagName, Error, Feature, Unsupported};
 use crate::metal;
 use crate::reflection::{
     FunctionConstant as ReflectedConstant, FunctionProperties, FunctionReflection,
@@ -138,6 +138,10 @@ enum EntrySource {
     /// Visible function `index` the module exports (`!air.visible`, `AirAbi::visible_functions`
     /// order): linked into pipelines, never compiled as a stage.
     Visible { index: u32 },
+    /// Intersection function `index` of the module (`!air.intersection`,
+    /// `AirAbi::intersection_functions` order): a function an intersection function table holds,
+    /// never compiled as a stage.
+    Intersection { index: u32 },
 }
 
 /// The container tags of a metallib function that its compile cross-checks, and those Metal
@@ -179,9 +183,13 @@ impl Library {
     /// Bare AIR bitcode (wrapper or raw) as a library of every entry point it declares, in the
     /// order of its AIR metadata (`!air.kernel`, `!air.vertex`, `!air.fragment`), then every
     /// visible function it exports (`!air.visible`, [`FunctionStage::Visible`]), which a pipeline
-    /// links (`FunctionDescriptor::linked`). Decodes the module once under the standard budget;
-    /// nothing decoded is retained. A metallib is refused (`Container(BadMagic)`);
-    /// [`Library::parse`] takes every form.
+    /// links (`FunctionDescriptor::linked`), then every intersection function
+    /// (`!air.intersection`, [`FunctionStage::Intersection`]), which is no stage: a pipeline of
+    /// one is `Unsupported` (`Feature::Stage(6)`), as a metallib's is. Decodes the module once
+    /// under the standard budget; nothing decoded is retained. A metallib is refused
+    /// (`Container(BadMagic)`); [`Library::parse`] takes every form. A module that defines an
+    /// intersection function with a resource, a ray payload or an argument a function constant
+    /// gates is `Unsupported` (`Feature::Stage(6)`) whole, at that argument.
     pub fn from_air(bytes: &[u8]) -> Result<Library, Error> {
         crate::pipeline::compile::guarded(|| match container::parse(bytes)? {
             Container::Module(module) => from_module(bytes, module.hash),
@@ -410,13 +418,6 @@ impl Table {
     }
 }
 
-fn invariant(detail: &str) -> Error {
-    Error::Internal(InternalError::new(
-        InternalKind::Invariant,
-        detail.to_owned(),
-    ))
-}
-
 /// The byte range of `part` inside `whole` (`part` is a subslice the container parser returned).
 fn range_in(whole: &[u8], part: &[u8]) -> Result<Range<usize>, Error> {
     let start = (part.as_ptr() as usize).wrapping_sub(whole.as_ptr() as usize);
@@ -433,12 +434,11 @@ fn range_in(whole: &[u8], part: &[u8]) -> Result<Range<usize>, Error> {
 }
 
 /// The least metallib whose content hash [`parse_hashed`] computes beside its parse. A metallib's
-/// make took 0.92 ms per MB on a Ryzen 7 7840HS (14.6 MB in 13.5 ms, 1.8 MB in 1.7 ms; the
-/// runtime's `pipeline_make_bench`, `PIPELINE-MAKE-LIBRARY`), about half of it this hash, so the
-/// overlap spares about 0.45 ms per MB: at 1 MiB some 0.47 ms, against 22 to 33 us at the median
-/// for a scoped thread's start and join on the same CPU (`PIPELINE-MAKE-THREAD`). Measured with
-/// the overlap: 14.6 MB in 8.1 to 9.3 ms. Below 1 MiB the path is the inline one: the parse, then
-/// the hash.
+/// make took 0.92 ms per MB on a Ryzen 7 7840HS (14.6 MB in 13.5 ms, 1.8 MB in 1.7 ms), about half
+/// of it this hash, so the overlap spares about 0.45 ms per MB: at 1 MiB some 0.47 ms, against 22
+/// to 33 us at the median for a scoped thread's start and join on the same CPU. Measured with the
+/// overlap: 14.6 MB in 8.1 to 9.3 ms. Below 1 MiB the path is the inline one: the parse, then the
+/// hash.
 pub(crate) const HASHED_BESIDE: usize = 1 << 20;
 
 /// `bytes` parsed (`container::parse`), and, for a metallib of at least [`HASHED_BESIDE`] bytes
@@ -498,7 +498,6 @@ fn from_metallib(ml: &container::Metallib<'_>, whole: Option<Hash256>) -> Result
                     // A value outside the known set stays unknown: compile's container
                     // cross-check refuses that function, not the whole library.
                     ty: metal::DataType::try_from(u32::from(c.data_type)).ok(),
-                    raw_flag: Some(c.flags),
                 })
                 .collect(),
             // Placed by `Library::split`.
@@ -565,10 +564,11 @@ fn from_module(bytes: &[u8], hash: Hash256) -> Result<Library, Error> {
             name: c.name.to_string(),
             index: Some(c.index),
             ty: c.data_type,
-            raw_flag: c.flag.map(u8::from),
         })
         .collect();
-    let mut functions = Vec::with_capacity(abi.entries.len() + abi.visible_functions.len());
+    let mut functions = Vec::with_capacity(
+        abi.entries.len() + abi.visible_functions.len() + abi.intersection_functions.len(),
+    );
     for (index, e) in (0u32..).zip(&abi.entries) {
         let entry = FunctionEntry {
             name: e.name.to_string(),
@@ -589,22 +589,31 @@ fn from_module(bytes: &[u8], hash: Hash256) -> Result<Library, Error> {
         };
         functions.push((entry, 0..bytes.len()));
     }
-    // The visible functions, by their symbol: the name a visible-function reference links.
-    for (index, v) in (0u32..).zip(&abi.visible_functions) {
+    // The visible functions, then the intersection functions, by their symbol: the name a
+    // visible-function reference and the linker know one by.
+    let visible = (0u32..).zip(&abi.visible_functions).map(|(index, v)| {
+        let source = EntrySource::Visible { index };
+        (v.func, FunctionStage::Visible, source)
+    });
+    let intersection = (0u32..).zip(&abi.intersection_functions).map(|(index, i)| {
+        let source = EntrySource::Intersection { index };
+        (i.func, FunctionStage::Intersection, source)
+    });
+    for (func, stage, source) in visible.chain(intersection) {
         let symbol = decoded
             .module
-            .func(v.func)
+            .func(func)
             .and_then(|f| decoded.module.symbols().get(f.name))
-            .ok_or_else(|| invariant("a visible function outside its module"))?;
+            .ok_or_else(|| invariant("a listed function outside its module"))?;
         let entry = FunctionEntry {
             name: String::from_utf8_lossy(symbol).into_owned(),
-            stage: FunctionStage::Visible,
+            stage,
             air_hash: hash,
             constants: constants.clone(),
             // Placed by `Library::split`.
             module: 0,
             bitcode: 0..0,
-            source: EntrySource::Visible { index },
+            source,
             post_tessellation: false,
         };
         functions.push((entry, 0..bytes.len()));
@@ -660,6 +669,11 @@ impl Function {
     /// function keeps with the library's table whether the library lives or not.
     pub fn library_content_hash(&self) -> &Hash256 {
         &self.module.table.content_hash
+    }
+
+    /// Which function it is, whatever holds it: its library's content hash and its index there.
+    pub(crate) fn place(&self) -> (&Hash256, u32) {
+        (&self.module.table.content_hash, self.index)
     }
 
     /// No Metal counterpart: the bitcode module that defines the function, as a pipeline links it.
@@ -764,6 +778,7 @@ impl Function {
                 tags.tessellation.as_deref(),
             ),
             EntrySource::Visible { .. } => Ok(crate::reflection::visible_properties()),
+            EntrySource::Intersection { .. } => Ok(crate::reflection::intersection_properties()),
             EntrySource::Module { index } => {
                 let bitcode = self.bitcode();
                 let mut m = Meter::new(budget);
@@ -818,14 +833,17 @@ impl Function {
         &self,
     ) -> Result<BTreeMap<String, ReflectedConstant>, Error> {
         let mut m = Meter::new(&Budget::standard());
-        self.constants_dictionary_with(|bitcode, m| Ok(crate::air::decode(bitcode, m)?), &mut m)
+        let decode = |bitcode: &[u8], m: &mut Meter| {
+            Ok(std::sync::Arc::new(crate::air::decode(bitcode, m)?))
+        };
+        self.constants_dictionary_with(decode, &mut m)
     }
 
     /// [`Function::function_constants_dictionary`] under `m`, a module function's AIR decoded by
-    /// `decode` (`pipeline::compile`'s stage entries copy a decode they keep).
+    /// `decode` (`pipeline::compile`'s stage entries share the decode they keep).
     pub(crate) fn constants_dictionary_with(
         &self,
-        decode: impl FnOnce(&[u8], &mut Meter) -> Result<crate::air::Decoded, Error>,
+        decode: impl FnOnce(&[u8], &mut Meter) -> Result<std::sync::Arc<crate::air::Decoded>, Error>,
         m: &mut Meter,
     ) -> Result<BTreeMap<String, ReflectedConstant>, Error> {
         let e = self.entry()?;
@@ -834,7 +852,9 @@ impl Function {
                 return crate::reflection::metallib_constants(&tags.constants);
             }
             _ if e.constants.is_empty() => return Ok(BTreeMap::new()),
-            EntrySource::Module { index } | EntrySource::Visible { index } => *index,
+            EntrySource::Module { index }
+            | EntrySource::Visible { index }
+            | EntrySource::Intersection { index } => *index,
         };
         let bitcode = self.bitcode();
         crate::pipeline::compile::guarded(|| {
@@ -845,11 +865,45 @@ impl Function {
                 EntrySource::Visible { .. } => {
                     i.and_then(|i| abi.visible_functions.get(i)).map(|v| v.func)
                 }
+                EntrySource::Intersection { .. } => i
+                    .and_then(|i| abi.intersection_functions.get(i))
+                    .map(|f| f.func),
                 _ => i.and_then(|i| abi.entries.get(i)).map(|ep| ep.func),
             }
             .ok_or_else(|| invariant("a library function outside its module"))?;
             crate::reflection::module_constants(&decoded.module, abi, func, &e.name, m)
         })
+    }
+
+    /// The user annotation of a visible or an intersection function, which is no stage, from its
+    /// AIR; `None` for any other function. What a dynamic library exports and a Core Image kernel
+    /// library's extern function are answered as visible functions without one.
+    pub(crate) fn linked_annotation(&self, m: &mut Meter) -> Result<Option<Option<String>>, Error> {
+        let e = self.entry()?;
+        let visible = match (&e.source, e.stage) {
+            (EntrySource::Metallib(_), FunctionStage::Exported | FunctionStage::Extern) => {
+                return Ok(Some(None))
+            }
+            (EntrySource::Metallib(_) | EntrySource::Visible { .. }, FunctionStage::Visible) => {
+                true
+            }
+            (_, FunctionStage::Intersection) => false,
+            _ => return Ok(None),
+        };
+        let decoded = crate::air::decode(self.bitcode(), m)?;
+        let abi = &decoded.abi;
+        let named = |name: &DiagName| name.to_string() == e.name;
+        let annotation = match visible {
+            true => (abi.visible_functions.iter())
+                .find(|v| named(&v.name))
+                .map(|v| &v.user_annotation),
+            false => (abi.intersection_functions.iter())
+                .find(|f| named(&f.name))
+                .map(|f| &f.user_annotation),
+        };
+        let annotation =
+            annotation.ok_or_else(|| invariant("a library function outside its module"))?;
+        Ok(Some(annotation.as_ref().map(ToString::to_string)))
     }
 
     /// Whether the function is a post-tessellation vertex function, from what the library says
@@ -910,6 +964,12 @@ impl Function {
                 index: *index,
             },
             EntrySource::Visible { .. } => FunctionSource::Visible,
+            // As `AirAbi::check_container` refuses a metallib's.
+            EntrySource::Intersection { .. } => {
+                return Err(Unsupported::not_implemented(Feature::Stage(6))
+                    .naming(DiagName::new(e.name.as_str()))
+                    .into())
+            }
         })
     }
 }
@@ -952,11 +1012,6 @@ pub struct FunctionConstant {
     /// or raw module, whose AIR metadata spells the type only as an MSL name, and for a `CNST`
     /// value outside the known set.
     pub ty: Option<metal::DataType>,
-    /// The raw flag byte of the `CNST` entry, which states Metal's `MTLFunctionConstant.required`
-    /// (1 true, 0 false, as measured: [`Function::function_constants_dictionary`]), or the
-    /// optional fifth operand of the AIR metadata entry (0 or 1), whose meaning is open: recorded,
-    /// never interpreted.
-    pub raw_flag: Option<u8>,
 }
 
 /// Function-constant values supplied with a function (`MTLFunctionConstantValues`), by index or by
@@ -967,8 +1022,8 @@ pub struct FunctionConstant {
 /// Metal makes too, its own reads of the constant varying from read to read (docs/API.md,
 /// "Accepted differences"). Metal makes no pipeline state of a function made by
 /// `newFunctionWithName:` whose function declares a constant: its creation ends the process
-/// ([`FunctionDescriptor::needs_specialization`](crate::pipeline::FunctionDescriptor::needs_specialization)),
-/// and the runtime refuses it as Metal does.
+/// ([`FunctionDescriptor::needs_specialization`](crate::pipeline::FunctionDescriptor::needs_specialization));
+/// the runtime does not ask it and makes the state (docs/API.md, "Accepted differences").
 #[non_exhaustive]
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -1002,7 +1057,8 @@ impl FunctionConstantValues {
 }
 
 /// One function-constant value: its Metal data type and its bytes, exactly as Metal's
-/// `setConstantValue:type:` takes them. Whether the bytes fit the type and the declared constant is
+/// `setConstantValue:type:` takes them: a value of three components may hold the fourth's room
+/// too, as its type does in Metal's memory. Whether the bytes fit the type and the declared constant is
 /// checked at compile (`DescriptorError::FunctionConstantType`).
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -1024,6 +1080,13 @@ impl FunctionConstantValue {
 
 #[cfg(test)]
 impl Function {
+    /// Whether the function's module is still held, by this function or anything else: asked after
+    /// the function is dropped, whether something kept it.
+    pub(crate) fn module_held(&self) -> impl Fn() -> bool {
+        let module = Arc::downgrade(&self.module);
+        move || module.strong_count() > 0
+    }
+
     /// Synthetic vertex [`Function`] carrying `name` and `air_hash` without bitcode parsing, for
     /// offline cache unit tests on hosts without `llvm-as`.
     pub(crate) fn synthetic(name: &str, air_hash: Hash256) -> Function {

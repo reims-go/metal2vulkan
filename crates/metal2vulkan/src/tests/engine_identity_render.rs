@@ -19,23 +19,22 @@
 //!   instance at rate 2 without the divisor feature is refused as `Unsupported{VertexStepRate}`,
 //!   needing `vertexAttributeInstanceRateDivisor`; with it, the layout is an instance-rate binding
 //!   of divisor 2 whether or not the device reports `supportsNonZeroFirstInstance`, and at a rate
-//!   past `maxVertexAttribDivisor` it is refused naming the limit. The de-indexed form pulls both
-//!   layouts through their slots' pushed addresses at the layouts' pushed strides
-//!   (`VertexBufferStride`); the private list form stays refused.
+//!   past `maxVertexAttribDivisor` it is refused naming the limit. The pulled variant
+//!   (`VariantKey::pulled_attributes`) pulls both layouts through their slots' pushed addresses at
+//!   the layouts' pushed strides (`VertexBufferStride`).
 //!
 //! - On `Device::from_queries`' profile of lavapipe, which enables `shaderOutputLayer`, a vertex
 //!   function that writes `[[render_target_array_index]]` (the owned fixture `engine/rt6_layered`'s
 //!   `rt6_layered_vertex`, which reads it from `constant` memory at its instance) compiles in its
-//!   one form: it pushes the pass's length (`RenderTargetArrayLength`) in its window, depends on
-//!   `RuntimeFact::RenderTargetArrayLength` with no dropped layer, and declares `Layer`.
+//!   one form: it pushes the pass's length (`RenderTargetArrayLength`) in its window, and declares
+//!   `Layer`.
 //! - On `Device::from_queries`' profile of lavapipe, which enables `multiViewport` and
 //!   `shaderOutputViewportIndex`, a vertex function that writes `[[viewport_array_index]]` (the
 //!   owned fixture `engine/rt6_viewports`'s `rt6_select`, which selects its instance's viewport)
 //!   compiles in its one form: it pushes the draw's viewport count (`ViewportCount`) in its window,
-//!   depends on `RuntimeFact::ViewportCount`, and stores `ViewportIndex` under
-//!   `shaderOutputViewportIndex`.
+//!   and stores `ViewportIndex` under `shaderOutputViewportIndex`.
 //!
-//! `llvm-as` assembles the fixture; a missing tool skips visibly. No GPU is used.
+//! No GPU is used.
 
 use crate::budget::Budget;
 use crate::device::requirements::VkFeature;
@@ -48,10 +47,9 @@ use crate::pipeline::descriptor::{
     ColorAttachmentDescriptor, FunctionDescriptor, RenderPipelineDescriptor, StageSource,
     VertexAttributeDescriptor, VertexBufferLayoutDescriptor, VertexDescriptor,
 };
-use crate::pipeline::facts::RuntimeFact;
 use crate::pipeline::interface::PushLoc;
 use crate::pipeline::sym::{PushField, SlotClass, SlotRef, Stage};
-use crate::pipeline::testing::{description, engine_dir, llvm_assemble, AssembleError};
+use crate::pipeline::testing::{description, engine_dir, llvm_assemble};
 use crate::pipeline::vertex::VertexStride;
 use crate::spirv::testing::check_words_valid;
 use crate::vk;
@@ -59,17 +57,10 @@ use crate::vk;
 /// Profiles with `bufferDeviceAddress` and `shaderInt64`.
 const PROFILES: [&str; 2] = ["lavapipe", "moltenvk-m3"];
 
-/// The fixture's library, or `None` (printed) where `llvm-as` is missing.
-fn library() -> Option<Library> {
+/// The fixture's library.
+fn library() -> Library {
     let ll = engine_dir().join("../examples/runtime_examples.ll");
-    match llvm_assemble(&ll) {
-        Ok(bitcode) => Some(Library::from_air(&bitcode).expect("the library")),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(e) => panic!("{}: {e:?}", ll.display()),
-    }
+    Library::from_air(&llvm_assemble(&ll)).expect("the library")
 }
 
 /// `colored_vertex` and `colored_fragment` into one `BGRA8Unorm` attachment.
@@ -91,14 +82,7 @@ fn descriptor(library: &Library) -> RenderPipelineDescriptor {
 #[test]
 fn from_queries_pushes_the_pass_s_length_to_a_vertex_function_that_writes_its_slice() {
     let ll = engine_dir().join("rt6_layered.ll");
-    let library = match llvm_assemble(&ll) {
-        Ok(bitcode) => Library::from_air(&bitcode).expect("the library"),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            return;
-        }
-        Err(e) => panic!("{}: {e:?}", ll.display()),
-    };
+    let library = Library::from_air(&llvm_assemble(&ll)).expect("the library");
     let function = |name| {
         StageSource::Function(FunctionDescriptor::new(
             library.function(name).expect("the function"),
@@ -123,13 +107,6 @@ fn from_queries_pushes_the_pass_s_length_to_a_vertex_function_that_writes_its_sl
         "the vertex function pushes the pass's length in its window"
     );
     assert!(
-        (p.dependencies.iter()).any(|dependency| dependency.fact
-            == RuntimeFact::RenderTargetArrayLength {
-                layer_dropped: false
-            }),
-        "the vertex function depends on the length, its layer kept"
-    );
-    assert!(
         p.graphics.declares_layer,
         "the vertex function declares Layer"
     );
@@ -141,9 +118,7 @@ fn from_queries_pushes_the_pass_s_length_to_a_vertex_function_that_writes_its_sl
 
 #[test]
 fn from_queries_lowers_a_vertex_function_over_its_pushed_buffer_addresses() {
-    let Some(library) = library() else {
-        return;
-    };
+    let library = library();
     let d = descriptor(&library);
     for stem in PROFILES {
         let desc = description(stem).unwrap_or_else(|e| panic!("{e}"));
@@ -193,9 +168,7 @@ fn from_queries_lowers_a_vertex_function_over_its_pushed_buffer_addresses() {
 
 #[test]
 fn from_queries_pushes_a_render_pipeline_dense_by_link() {
-    let Some(library) = library() else {
-        return;
-    };
+    let library = library();
     let mut d = descriptor(&library);
     d.fragment = Some(StageSource::Function(FunctionDescriptor::new(
         library.function("sampled_fragment").expect("the function"),
@@ -265,17 +238,10 @@ fn from_queries_pushes_a_render_pipeline_dense_by_link() {
     }
 }
 
-/// `icb_merged_attributes`' library, or `None` (printed) where `llvm-as` is missing.
-fn ima_library() -> Option<Library> {
+/// `icb_merged_attributes`' library.
+fn ima_library() -> Library {
     let ll = engine_dir().join("icb_merged_attributes.ll");
-    match llvm_assemble(&ll) {
-        Ok(bitcode) => Some(Library::from_air(&bitcode).expect("the library")),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(e) => panic!("{}: {e:?}", ll.display()),
-    }
+    Library::from_air(&llvm_assemble(&ll)).expect("the library")
 }
 
 /// `ima_vertex` and `ima_fragment` into one `RGBA32Uint` attachment: attribute 0 a `float2` in
@@ -334,9 +300,7 @@ fn divisor_device(stem: &str, nonzero: bool) -> Device {
 /// instance at rate 2 is refused by the divisor feature it needs.
 #[test]
 fn from_queries_fetches_every_attribute_in_fixed_function() {
-    let Some(library) = ima_library() else {
-        return;
-    };
+    let library = ima_library();
     let d = ima_descriptor(&library);
     for stem in PROFILES {
         let device = fixed_function_device(stem);
@@ -386,9 +350,7 @@ fn from_queries_fetches_every_attribute_in_fixed_function() {
 /// is refused naming the limit.
 #[test]
 fn from_queries_divides_an_instance_step_where_the_divisor_feature_is_enabled() {
-    let Some(library) = ima_library() else {
-        return;
-    };
+    let library = ima_library();
     let stepped = |rate| {
         let mut d = ima_descriptor(&library);
         let layouts = &mut d.vertex_descriptor.as_mut().expect("the layouts").layouts;
@@ -443,9 +405,7 @@ fn from_queries_divides_an_instance_step_where_the_divisor_feature_is_enabled() 
 /// constant step's attribute in the shader.
 #[test]
 fn from_queries_fetches_a_constant_step_at_vertex_rate_with_stride_zero() {
-    let Some(library) = ima_library() else {
-        return;
-    };
+    let library = ima_library();
     let mut d = ima_descriptor(&library);
     let layouts = &mut d.vertex_descriptor.as_mut().expect("the layouts").layouts;
     let layout = layouts.get_mut(&1).expect("layout 1");
@@ -489,54 +449,35 @@ fn from_queries_fetches_a_constant_step_at_vertex_rate_with_stride_zero() {
     );
 }
 
-/// Under the identity domains with no buffer robustness, the de-indexed form's key, whose fragment
-/// function here reads no primitive ID and so whose draw's indices the vertex function does not
-/// read, pulls both of `ima_vertex`'s layouts (every attribute, item 7 of
-/// `pipeline::link::vertex`): the vertex function reads each through the slot's pushed device
-/// address at the layout's pushed stride (`PushField::VertexBufferStride`, the descriptor's 8 and
-/// 4 static strides), with no bind offset and no descriptor; both modules L3-valid. Before the
-/// fetch read a source through its own address it was `Unsupported{IdentityDomains}`. The private
-/// list form, which reads the draw's raw indices at `PushField::CaptureIndexAddress`, stays
-/// `Unsupported{IdentityDomains}`.
+/// Under the identity domains with no buffer robustness, the pulled variant's key pulls both of
+/// `ima_vertex`'s layouts (every attribute, item 7 of `pipeline::link::vertex`): the vertex
+/// function reads each through the slot's pushed device address at the layout's pushed stride
+/// (`PushField::VertexBufferStride`, the descriptor's 8 and 4 static strides), with no bind offset
+/// and no descriptor; both modules L3-valid.
 #[test]
-fn from_queries_pulls_the_de_indexed_form_s_layouts_at_their_pushed_strides() {
+fn from_queries_pulls_the_pulled_variant_s_layouts_at_their_pushed_strides() {
     use crate::cache::VariantKey;
-    let Some(library) = ima_library() else {
-        return;
-    };
+    let library = ima_library();
     let d = ima_descriptor(&library);
-    let mut de_indexed = VariantKey::new();
-    de_indexed.primitive_id_indices = Some(crate::metal::IndexType::UInt16);
-    let mut private_list = VariantKey::new();
-    private_list.private_list = true;
+    let mut key = VariantKey::new();
+    key.pulled_attributes = true;
     for stem in PROFILES {
         let device = fixed_function_device(stem);
-        let form = "de-indexed";
-        let p = (device.compile_render_variant(&d, &de_indexed, &Budget::standard()))
+        let form = "pulled";
+        let p = (device.compile_render_variant(&d, &key, &Budget::standard()))
             .unwrap_or_else(|e| panic!("{stem}: the {form} form: {e:?}"));
         let pulled = [
             (0, 0, VertexStride::Static(8)),
             (1, 1, VertexStride::Static(4)),
         ];
         pulls_at_pushed_strides(stem, form, &device, &p, &pulled, &[]);
-        match device.compile_render_variant(&d, &private_list, &Budget::standard()) {
-            Err(Error::Unsupported(u)) => assert_eq!(
-                (u.feature, u.needs),
-                (Feature::IdentityDomains, Needs::NotImplemented),
-                "{stem}: the private list form"
-            ),
-            other => panic!(
-                "{stem}: the private list form: {:?}",
-                other.map(|_| "compiled")
-            ),
-        }
     }
 }
 
 /// `p`, compiled on `device` (profile `stem`) in `form`, pulls `want_pulled` (attribute, layout,
 /// stride) and fetches `want_fetched` in fixed function, reading each pulled layout through its
-/// slot's pushed address at its pushed stride, with no bind offset, no index read, every field in
-/// the push range and no descriptor; both modules L3-valid.
+/// slot's pushed address at its pushed stride, with no bind offset, every field in the push range
+/// and no descriptor; both modules L3-valid.
 fn pulls_at_pushed_strides(
     stem: &str,
     form: &str,
@@ -564,10 +505,6 @@ fn pulls_at_pushed_strides(
             "{stem}: {form}: buffer {layout}'s address pushed: {fields:?}"
         );
     }
-    assert!(
-        !fields.contains(&PushField::CaptureIndexAddress),
-        "{stem}: {form}: no index read: {fields:?}"
-    );
     assert!(
         !fields
             .iter()
@@ -597,14 +534,7 @@ fn pulls_at_pushed_strides(
 #[test]
 fn from_queries_pushes_the_viewport_count_to_a_vertex_function_that_selects_its_viewport() {
     let ll = engine_dir().join("rt6_viewports.ll");
-    let library = match llvm_assemble(&ll) {
-        Ok(bitcode) => Library::from_air(&bitcode).expect("the library"),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            return;
-        }
-        Err(e) => panic!("{}: {e:?}", ll.display()),
-    };
+    let library = Library::from_air(&llvm_assemble(&ll)).expect("the library");
     let function = |name| {
         StageSource::Function(FunctionDescriptor::new(
             library.function(name).expect("the function"),
@@ -629,10 +559,6 @@ fn from_queries_pushes_the_viewport_count_to_a_vertex_function_that_selects_its_
         (vertex.fields.iter())
             .any(|f| f.field == PushField::ViewportCount && matches!(f.loc, PushLoc::Push { .. })),
         "the vertex function pushes the draw's viewport count in its window"
-    );
-    assert!(
-        (p.dependencies.iter()).any(|dependency| dependency.fact == RuntimeFact::ViewportCount),
-        "the vertex function depends on the viewport count"
     );
     assert!(
         p.graphics.writes_viewport_index

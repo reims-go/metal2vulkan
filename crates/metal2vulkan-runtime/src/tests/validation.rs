@@ -20,15 +20,16 @@
 //! On a machine that has no layer, [`UNVALIDATED`] (`METAL2VULKAN_TEST_UNVALIDATED=1`, off by
 //! default) runs the device tests without it: [`instance`] then enables nothing and checks that
 //! every device lists no validation tool, no layer writes a log for the guard to check, and the
-//! process says once on its standard error that the run is unvalidated. The test of the layer's
-//! log itself skips.
+//! process says once on its standard error that the run is unvalidated. The tests of the layer's
+//! log itself skip.
 //!
 //! Where the job names a driver library in `M2V_DIRECT_DRIVER` (the Mesa Mac driver on the M3),
 //! [`instance`] loads it itself and gives it to the loader alone, through
 //! [`Instance::with_drivers`], as a consumer that ships its driver does; elsewhere the loader finds
 //! the drivers the job's `VK_DRIVER_FILES` names.
 //!
-//! Also here: a deliberately invalid call, which its log holds exactly.
+//! Also here: a deliberately invalid call and a deliberate hazard, each of which its log holds
+//! exactly.
 
 use crate::device::Teardowns;
 use crate::tests::devices_of_the_cfgs_kind;
@@ -193,17 +194,17 @@ pub(crate) fn bare(extensions: &[&CStr]) -> Instance {
     made.unwrap_or_else(|error| panic!("{}: an instance at the floor: {error}", test_name()))
 }
 
-/// An instance without the layer, for test `test`, whose count the layer's own work would join
-/// (the instructions or the locks a call executes): [`bare`] in a process that enabled no layer.
+/// An instance without the layer, for a test whose count the layer's own work would join (the
+/// instructions or the locks a call executes): [`bare`] in a process that enabled no layer.
 /// The test fails where a device of the cfg's kind lists a validation tool active.
-pub(crate) fn unlayered(test: &str) -> Instance {
+pub(crate) fn unlayered() -> Instance {
     let instance = bare(&[]);
     for (name, physical) in devices_of_the_cfgs_kind(&instance) {
         let tool = validation_tool(&instance, &name, physical.raw());
         assert!(
             tool.is_none(),
-            "{test}: {name} lists {tool:?} active: the count is the runtime's and the driver's, \
-             without the layer"
+            "{name} lists {tool:?} active: the count is the runtime's and the driver's, without \
+             the layer"
         );
     }
     instance
@@ -295,7 +296,7 @@ pub(crate) fn validation_tool(
 }
 
 /// The test this thread runs: libtest names its thread after it.
-fn test_name() -> String {
+pub(crate) fn test_name() -> String {
     thread::current().name().unwrap_or("a test").to_owned()
 }
 
@@ -461,6 +462,9 @@ mod on_device {
     use super::{instance, unvalidated, validation_tool, UNVALIDATED};
     use crate::device::lock;
     use crate::tests::devices_of_the_cfgs_kind;
+    use crate::tests::skips::skipped;
+    #[cfg(debug_assertions)]
+    use crate::{buffer::BufferObject, MemoryClass};
     use crate::{Device, DeviceOptions};
     use ash::vk;
     use std::sync::{Arc, Barrier};
@@ -480,7 +484,7 @@ mod on_device {
     #[test]
     fn every_device_logs_a_deliberately_invalid_call_once() {
         if unvalidated() {
-            println!("SKIPPED: {UNVALIDATED}=1: no layer logs the invalid call");
+            skipped(UNVALIDATED, "no layer logs the invalid call");
             return;
         }
         let instance = instance(&[]).expecting(&["VUID-VkSamplerCreateInfo-maxLod-01973"]);
@@ -499,6 +503,55 @@ mod on_device {
         if let Ok(sampler) = made {
             // SAFETY: the sampler is the device's, unused.
             unsafe { device.core().device.destroy_sampler(sampler, None) };
+        }
+    }
+
+    /// Two fills of one range of a buffer with no barrier between them are a hazard only the
+    /// layer's synchronization validation reports (`SYNC-HAZARD-WRITE-AFTER-WRITE`), which
+    /// [`ready`](super::ready) turns on through a variable the layer says nothing of where it does
+    /// not know it: the test's log holds exactly that message, so a layer whose synchronization
+    /// validation is off fails here, not only finds no hazard elsewhere. The layer reports it as
+    /// the second fill is recorded, on the first device of the cfg's kind; the command buffer is
+    /// never submitted. In an unoptimised build alone, as the setting is. Skipped under
+    /// [`UNVALIDATED`]: no layer would log the hazard.
+    #[cfg(debug_assertions)]
+    #[test]
+    fn the_layer_reports_a_deliberate_hazard_once() {
+        if unvalidated() {
+            skipped(UNVALIDATED, "no layer logs the hazard");
+            return;
+        }
+        let instance = instance(&[]).expecting(&["SYNC-HAZARD-WRITE-AFTER-WRITE"]);
+        let devices = devices_of_the_cfgs_kind(&instance);
+        let (name, physical) = &devices[0];
+        let device = Device::new(physical, DeviceOptions::default())
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+        let block = (device.take_block(MemoryClass::Private, 1 << 16))
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+        let buffer = (device.new_buffer(block.id, 0, 1 << 16, None)).expect("a buffer");
+        let (target, offset) = buffer.device_range();
+        let raw = device.raw();
+        let pool = vk::CommandPoolCreateInfo::default().queue_family_index(raw.queue_family_index);
+        // SAFETY: the family is the device's.
+        let pool = unsafe { raw.device.create_command_pool(&pool, None) }.expect("a pool");
+        let allocate = vk::CommandBufferAllocateInfo::default()
+            .command_pool(pool)
+            .level(vk::CommandBufferLevel::PRIMARY)
+            .command_buffer_count(1);
+        // SAFETY: the pool is live, and the buffer is held until the pool goes. The fills race on
+        // purpose; nothing runs them, as the command buffer is never submitted.
+        unsafe {
+            let command = raw
+                .device
+                .allocate_command_buffers(&allocate)
+                .expect("a command buffer")[0];
+            raw.device
+                .begin_command_buffer(command, &vk::CommandBufferBeginInfo::default())
+                .expect("a begin");
+            raw.device.cmd_fill_buffer(command, target, offset, 256, 1);
+            raw.device.cmd_fill_buffer(command, target, offset, 256, 2);
+            raw.device.end_command_buffer(command).expect("an end");
+            raw.device.destroy_command_pool(pool, None);
         }
     }
 

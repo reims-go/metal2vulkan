@@ -6,12 +6,10 @@
 //! - a dma-buf's `BGRA8Unorm` plane of 64 by 64, rendered and read, asked once for the listed
 //!   modifiers of each count of memory planes, is in place as an image of one of them, the
 //!   driver's choice, which the export names with each of its memory planes, printed (offset and
-//!   row pitch as the driver laid them); its buffer is the bytes of a linear plane, read through
-//!   a blit, and `Gap::TiledSurfaceBuffer` for any other modifier; a second
-//!   device of the same physical device stands in for the other API and imports the dma-buf as an
-//!   image of the export's modifier and memory planes: it reads what rt wrote by
-//!   `Texture::replace_region`, and rt reads by `Texture::get_bytes` what it wrote, texel for texel
-//!   both ways;
+//!   row pitch as the driver laid them); a second device of the same physical device stands in for
+//!   the other API and imports the dma-buf as an image of the export's modifier and memory planes:
+//!   it reads what rt wrote by `Texture::replace_region`, and rt reads by `Texture::get_bytes` what
+//!   it wrote, texel for texel both ways;
 //! - modifiers the device does not list leave the surface the form it takes with none, the
 //!   export's modifier `DRM_FORMAT_MOD_LINEAR`;
 //! - modifiers with another handle than a dma-buf, or with two planes, are
@@ -21,23 +19,24 @@
 //!   sibling where every modifier asked samples that format, and one at the index a view of
 //!   another texture held, which a draw samples as the plane's; a view in each of three formats
 //!   of the texel's size is made, or `Gap::TextureView` of `SurfacePixelFormat` where the image
-//!   does not list it, never another answer.
+//!   does not list it, never another answer;
+//! - the other API may access a surface once the completed handler of rt's command buffer that
+//!   wrote it runs, with no fence of the runtime's: the stand-in, started by the handler's word,
+//!   reads rt's write exactly.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 pub(crate) mod on_device {
     use crate::buffer::BufferObject;
-    use crate::tests::command::on_device::{each_device, finished};
+    use crate::tests::command::on_device::{each_device, finished, ran, PATIENCE};
     use crate::tests::devices_of_the_cfgs_kind;
-    use crate::tests::draw::on_device::{
-        descriptor, examples, pass, read, run, target, vertices, Buffers, CONSTEXPR, SIDE,
-    };
-    use crate::tests::labels::Label;
+    use crate::tests::draw::on_device::{descriptor, examples, CONSTEXPR, SIDE};
+    use crate::tests::in_place_views::on_device::sampled;
+    use crate::tests::skips::skipped;
     use crate::tests::surface::on_device::{bytes_of, fill, shared};
     use crate::{
         BufferLayout, CommandQueue, Device, Error, ExportHandle, Gap, HostBytes, IndexClass,
-        PixelFormat, PlaneLayout, PlaneSpec, PrimitiveType, Refusal, Region, RenderPipelineState,
-        SurfaceForm, SurfaceSpec, Texture, TextureDescriptor, TexturePlace, TextureType,
-        TextureUsage, TextureViewKind,
+        PixelFormat, PlaneLayout, PlaneSpec, Refusal, Region, SurfaceForm, SurfaceSpec,
+        TextureDescriptor, TexturePlace, TextureType, TextureUsage, TextureViewKind,
     };
     use ash::vk;
     use std::os::fd::{AsRawFd, IntoRawFd};
@@ -111,7 +110,7 @@ pub(crate) mod on_device {
     }
 
     /// A one-plane dma-buf spec's plane of `format`, `width` by `height` and `usage`, with no index.
-    pub(crate) fn plane(format: PixelFormat, side: [u32; 2], usage: TextureUsage) -> PlaneSpec {
+    fn plane(format: PixelFormat, side: [u32; 2], usage: TextureUsage) -> PlaneSpec {
         let mut descriptor = TextureDescriptor::new(TextureType::Type2D, format, side[0], side[1]);
         descriptor.usage = usage;
         PlaneSpec {
@@ -122,7 +121,7 @@ pub(crate) mod on_device {
     }
 
     /// Picture `seed`'s 4-byte texels, `width` by `height`, packed.
-    pub(crate) fn picture(seed: u8, [width, height]: [u32; 2]) -> Vec<u8> {
+    fn picture(seed: u8, [width, height]: [u32; 2]) -> Vec<u8> {
         (0..height)
             .flat_map(|y| (0..width).map(move |x| (x, y)))
             .flat_map(|(x, y)| {
@@ -146,7 +145,7 @@ pub(crate) mod on_device {
 
     /// Where `got` differs from `want`, both packed 4-byte texels `width` wide: how many texels
     /// differ, whether `got` is all zero, and the first that differs, at its place.
-    pub(crate) fn differ(got: &[u8], want: &[u8], width: u32) -> Option<String> {
+    fn differ(got: &[u8], want: &[u8], width: u32) -> Option<String> {
         let texels = |bytes: &[u8]| bytes.chunks(4).map(<[u8]>::to_vec).collect::<Vec<_>>();
         let (got_texels, want_texels) = (texels(got), texels(want));
         let wrong: Vec<usize> = (0..want_texels.len())
@@ -169,18 +168,18 @@ pub(crate) mod on_device {
     /// The other API: a second device of the same physical device, its queue, and its image over
     /// the surface's dma-buf, of the export's modifier at its memory planes
     /// (`VkImageDrmFormatModifierExplicitCreateInfoEXT`), on an import dedicated to it.
-    pub(crate) struct StandIn {
-        pub(crate) device: Device,
+    struct StandIn {
+        device: Device,
         queue: CommandQueue,
-        pub(crate) image: vk::Image,
+        image: vk::Image,
         memory: vk::DeviceMemory,
-        pub(crate) side: [u32; 2],
+        side: [u32; 2],
     }
 
     impl StandIn {
         /// The stand-in of `device`'s physical device, importing `fd` of `size` bytes and memory
         /// type `memory_type` as an image of `format` and `side`, of `modifier` at `planes`.
-        pub(crate) fn new(
+        fn new(
             name: &str,
             instance: &crate::Instance,
             device: &Device,
@@ -273,7 +272,7 @@ pub(crate) mod on_device {
 
         /// A barrier of the whole image between the foreign queue family and the stand-in's, in
         /// the general layout: its acquire, or where `release`, its release.
-        pub(crate) fn hand(&self, release: bool) -> vk::ImageMemoryBarrier2<'static> {
+        fn hand(&self, release: bool) -> vk::ImageMemoryBarrier2<'static> {
             let own = self.device.raw().queue_family_index;
             let foreign = vk::QUEUE_FAMILY_FOREIGN_EXT;
             let all = vk::PipelineStageFlags2::ALL_COMMANDS;
@@ -304,9 +303,11 @@ pub(crate) mod on_device {
             }
         }
 
-        /// The copy of the whole image to or from bytes packed at `offset`.
-        pub(crate) fn region(&self, offset: u64) -> vk::BufferImageCopy {
-            vk::BufferImageCopy {
+        /// Acquires the image, copies it into `bytes` (`into`) or `bytes` into it, packed, and
+        /// releases it.
+        fn copy(&self, name: &str, bytes: &crate::Buffer, into: bool) {
+            let (buffer, offset) = bytes.device_range();
+            let region = [vk::BufferImageCopy {
                 buffer_offset: offset,
                 buffer_row_length: 0,
                 buffer_image_height: 0,
@@ -322,14 +323,7 @@ pub(crate) mod on_device {
                     height: self.side[1],
                     depth: 1,
                 },
-            }
-        }
-
-        /// Acquires the image, copies it into `bytes` (`into`) or `bytes` into it, packed, and
-        /// releases it.
-        pub(crate) fn copy(&self, name: &str, bytes: &crate::Buffer, into: bool) {
-            let (buffer, offset) = bytes.device_range();
-            let region = [self.region(offset)];
+            }];
             let (acquire, release) = ([self.hand(false)], [self.hand(true)]);
             let image = self.image;
             let command_buffer = self.queue.command_buffer().expect("a command buffer");
@@ -356,9 +350,7 @@ pub(crate) mod on_device {
                 }
             }))
             .unwrap_or_else(|error| panic!("{name}: the stand-in's copy: {error}"));
-            command_buffer.commit().expect("a commit");
-            finished(name, &command_buffer);
-            assert_eq!(command_buffer.error(), None, "{name}");
+            ran(name, &command_buffer);
         }
     }
 
@@ -376,16 +368,16 @@ pub(crate) mod on_device {
     /// A dma-buf's rendered and read `BGRA8Unorm` plane, of the modifiers the device lists, is in
     /// place as an image of one of them, which the export names with each of its memory planes;
     /// its texels cross both ways between rt and a stand-in that imports it as an image of that
-    /// modifier, and its buffer is a linear plane's bytes or `Gap::TiledSurfaceBuffer`. The
+    /// modifier. The
     /// modifiers of each count of memory planes among those asked are asked alone, so a device
     /// that lists modifiers of two and three memory planes (a DCC modifier's metadata planes
     /// beside its colour, on RADV) crosses texels through one of each, whatever order its driver
     /// chooses in.
     #[test]
     fn every_device_makes_a_dma_buf_plane_of_a_modifier_it_lists_in_place() {
-        each_device(Label::SurfaceModifierPlane, |name, instance, device| {
+        each_device(|name, instance, device| {
             if !offers(&device) {
-                println!("surface-modifier-plane: {name}: no dma-buf with the modifier extension");
+                skipped(name, "no dma-buf with the modifier extension");
                 return;
             }
             let listed = listed(&device, vk::Format::B8G8R8A8_UNORM);
@@ -402,6 +394,83 @@ pub(crate) mod on_device {
                     .collect();
                 crossed(name, instance, &device, &listed, &alone);
             }
+        });
+    }
+
+    /// The other API may access a surface once the completed handler of rt's command buffer that
+    /// wrote it runs, with no fence of the runtime's: the stand-in's read, started by the
+    /// handler's word alone, reads rt's write exactly.
+    #[test]
+    fn every_device_hands_a_surface_over_by_the_time_its_writers_completed_handler_runs() {
+        each_device(|name, instance, device| {
+            if !offers(&device) {
+                skipped(name, "no dma-buf with the modifier extension");
+                return;
+            }
+            let format = vk::Format::B8G8R8A8_UNORM;
+            let side = [64, 64];
+            let usage = TextureUsage::RENDER_TARGET | TextureUsage::SHADER_READ;
+            let asked = asked(&listed(&device, format));
+            let planes = [plane(PixelFormat::BGRA8Unorm, side, usage)];
+            let mut spec = SurfaceSpec::new(ExportHandle::DmaBuf, &planes);
+            spec.modifiers = &asked;
+            let (surface, export) = (device.new_exported_surface(&spec))
+                .unwrap_or_else(|error| panic!("{name}: the surface: {error}"));
+            (surface.wait_until_ready())
+                .unwrap_or_else(|error| panic!("{name}: the ready wait: {error}"));
+            let modifier = export.modifier.expect("a dma-buf's modifier");
+            let laid = export.planes.clone();
+            let handle = (export.export.handle, export.export.size);
+            let stand_in = StandIn::new(
+                name,
+                instance,
+                &device,
+                (handle.0, handle.1, export.export.memory_type),
+                (format, side),
+                (modifier, &laid),
+            );
+            let queue = device.new_command_queue(4).expect("a queue");
+            let row = u64::from(side[0]) * 4;
+            let len = row * u64::from(side[1]);
+            let (_source_block, source) = shared(&device, len);
+            let (_out_block, out) = shared(&stand_in.device, len);
+            let len = len as usize;
+            let written = picture(5, side);
+            fill(&source, |bytes| bytes[..len].copy_from_slice(&written));
+            let command_buffer = queue.command_buffer().expect("a command buffer");
+            let mut encoder = command_buffer.blit_command_encoder().expect("an encoder");
+            let packed = BufferLayout {
+                offset: 0,
+                bytes_per_row: row,
+                bytes_per_image: 0,
+            };
+            (encoder.copy_from_buffer(
+                &source,
+                packed,
+                [side[0], side[1], 1],
+                &surface.planes()[0],
+                TexturePlace::default(),
+            ))
+            .unwrap_or_else(|error| panic!("{name}: rt's write: {error}"));
+            encoder.end_encoding();
+            let (done, completed) = std::sync::mpsc::channel::<()>();
+            (command_buffer.add_completed_handler(move |_| {
+                let _ = done.send(());
+            }))
+            .expect("a completed handler");
+            command_buffer.commit().expect("a commit");
+            (completed.recv_timeout(PATIENCE)).expect("rt's completed handler");
+            stand_in.copy(name, &out, true);
+            assert_eq!(command_buffer.error(), None, "{name}: rt's write");
+            assert_eq!(
+                differ(&bytes_of(&out)[..len], &written, side[0]),
+                None,
+                "{name}: the other API reads rt's write once rt's completed handler ran"
+            );
+            println!(
+                "surface-modifier-hand-over: {name}: the stand-in, started from rt's completed \
+                 handler, read picture 5 exactly"
+            );
         });
     }
 
@@ -477,36 +546,6 @@ pub(crate) mod on_device {
             None,
             "{name}: rt reads back what it wrote"
         );
-        // The buffer: a linear plane's bytes, at the export's layout; no buffer otherwise.
-        let first_plane = export.planes[0];
-        match (modifier, surface.buffer()) {
-            (LINEAR, Ok(buffer)) => {
-                let (_block, out) = shared(device, buffer.length());
-                let command_buffer = queue.command_buffer().expect("a command buffer");
-                let mut encoder = command_buffer.blit_command_encoder().expect("an encoder");
-                (encoder.copy_from_buffer_to_buffer(&buffer, 0, &out, 0, buffer.length()))
-                    .unwrap_or_else(|error| panic!("{name}: the buffer's copy: {error}"));
-                encoder.end_encoding();
-                command_buffer.commit().expect("a commit");
-                finished(name, &command_buffer);
-                let bytes = bytes_of(&out);
-                let rows: Vec<u8> = (0..u64::from(side[1]))
-                    .flat_map(|y| {
-                        let at = (first_plane.offset + y * first_plane.row_pitch) as usize;
-                        bytes[at..at + row as usize].to_vec()
-                    })
-                    .collect();
-                assert!(rows == first, "{name}: the buffer holds the plane's rows");
-            }
-            (LINEAR, Err(error)) => panic!("{name}: a linear plane's buffer: {error}"),
-            (_, Err(Error::Unsupported(Gap::TiledSurfaceBuffer { modifier: m }))) => {
-                assert_eq!(m, modifier, "{name}: the gap names the modifier");
-            }
-            (_, answer) => {
-                let answer = answer.map(|_| ());
-                panic!("{name}: a tiled plane's buffer: {answer:?}")
-            }
-        }
         let planes = export.planes.clone();
         let handle = (export.export.handle, export.export.size);
         let stand_in = StandIn::new(
@@ -550,9 +589,9 @@ pub(crate) mod on_device {
     /// and the export names `DRM_FORMAT_MOD_LINEAR`.
     #[test]
     fn modifiers_the_device_does_not_list_leave_a_surface_the_form_it_takes_with_none() {
-        each_device(Label::SurfaceModifierUnheld, |name, _, device| {
+        each_device(|name, _, device| {
             if !offers(&device) {
-                println!("surface-modifier-unheld: {name}: no dma-buf with the modifier extension");
+                skipped(name, "no dma-buf with the modifier extension");
                 return;
             }
             let listed = listed(&device, vk::Format::B8G8R8A8_UNORM);
@@ -591,7 +630,7 @@ pub(crate) mod on_device {
     /// `Refusal::SurfaceModifiers`, whatever the device exports.
     #[test]
     fn modifiers_of_another_handle_or_of_two_planes_are_refused() {
-        each_device(Label::SurfaceModifierRefused, |name, _, device| {
+        each_device(|name, _, device| {
             let usage = TextureUsage::SHADER_READ;
             let one = [plane(PixelFormat::R8Unorm, [64, 64], usage)];
             let two = [one[0], plane(PixelFormat::RG8Unorm, [32, 32], usage)];
@@ -617,31 +656,6 @@ pub(crate) mod on_device {
         });
     }
 
-    /// What a draw sampling `view` writes into an `RGBA8Unorm` target of its size, packed.
-    fn sampled(
-        name: &str,
-        device: &Device,
-        queue: &CommandQueue,
-        state: &RenderPipelineState,
-        view: &Texture,
-    ) -> Vec<u8> {
-        let mut buffers = Buffers::new(device);
-        let (positions, colors) = vertices(device, &mut buffers);
-        let color = target(device, PixelFormat::RGBA8Unorm, TextureUsage::RENDER_TARGET);
-        let command_buffer = queue.command_buffer().expect("a command buffer");
-        let mut encoder = (command_buffer.render_command_encoder(&pass(&color, None)))
-            .unwrap_or_else(|error| panic!("{name}: {error}"));
-        let draw = |result: Result<(), Error>| result.unwrap_or_else(|e| panic!("{name}: {e}"));
-        draw(encoder.set_render_pipeline_state(state));
-        draw(encoder.set_vertex_buffer(Some(&positions), 0, 0));
-        draw(encoder.set_vertex_buffer(Some(&colors), 0, 1));
-        draw(encoder.set_fragment_texture(Some(view), 0));
-        draw(encoder.draw_primitives(PrimitiveType::Triangle, 3, 3, 1, 0));
-        encoder.end_encoding();
-        run(name, &command_buffer);
-        read(&color, 4)
-    }
-
     /// A dma-buf plane of the device's modifiers made with no index takes views as a surface
     /// plane in place does: in its own format at a granted index, which a draw samples; in its
     /// sRGB sibling where every modifier asked samples it; at an index another texture's view
@@ -649,13 +663,11 @@ pub(crate) mod on_device {
     /// `SurfacePixelFormat`.
     #[test]
     fn every_device_views_a_modifier_plane_made_with_no_index() {
-        let Some(library) = examples() else {
-            return;
-        };
+        let library = examples();
         let sd = descriptor(&library, "sampled_fragment", PixelFormat::RGBA8Unorm);
-        each_device(Label::SurfaceModifierViews, |name, _, device| {
+        each_device(|name, _, device| {
             if !offers(&device) {
-                println!("surface-modifier-views: {name}: no dma-buf with the modifier extension");
+                skipped(name, "no dma-buf with the modifier extension");
                 return;
             }
             (device.grant_indices(IndexClass::Texture, FIRST, 8))

@@ -8,14 +8,12 @@
 //! `bw_vertex` (engine `bary_weights`) places a triangle whose three vertices have clip-space `w`
 //! of 1, 2 and 4, so the perspective-correct weights (`bw_perspective`) and the linear ones
 //! (`bw_linear`) differ at every drawn pixel; each writes its three weights.
-//!
-//! `llvm-as` assembles the functions; without it the test skips visibly.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
     use crate::tests::command::on_device::each_device;
-    use crate::tests::draw::on_device::{floats, library, pass, read, run, target, Buffers, SIDE};
-    use crate::tests::labels::Label;
+    use crate::tests::command::on_device::ran;
+    use crate::tests::draw::on_device::{floats, library, pass, read, target, Buffers, SIDE};
     use crate::{
         ColorAttachmentDescriptor, Error, FunctionDescriptor, PixelFormat, PrimitiveType,
         RenderPipelineDescriptor, StageSource, TextureUsage,
@@ -55,9 +53,7 @@ mod on_device {
     /// device names no barycentric extension.
     #[test]
     fn every_device_reads_metal_s_weights_where_it_offers_barycentrics() {
-        let Some(weights_library) = library(&engine_dir().join("bary_weights.ll")) else {
-            return;
-        };
+        let weights_library = library(&engine_dir().join("bary_weights.ll"));
         let function = |name| {
             StageSource::Function(FunctionDescriptor::new(
                 weights_library.function(name).expect("the function"),
@@ -72,7 +68,7 @@ mod on_device {
         let clip: Vec<f32> = (CORNERS.iter().zip(W))
             .flat_map(|(&[x, y], w)| [x * w, y * w, 0.0, w].map(|v| v as f32))
             .collect();
-        each_device(Label::Barycentrics, |name, _, device| {
+        each_device(|name, _, device| {
             // The device names the extension only where device creation enabled its feature, and
             // the translator's profile has the feature exactly there.
             let listed = (device.extensions().iter())
@@ -123,7 +119,7 @@ mod on_device {
                 ok(encoder.set_vertex_buffer(Some(&positions), 0, 0));
                 ok(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
                 encoder.end_encoding();
-                run(name, &command_buffer);
+                ran(name, &command_buffer);
                 let texels = read(&color, 16);
                 for y in 0..SIDE {
                     for x in 0..SIDE {

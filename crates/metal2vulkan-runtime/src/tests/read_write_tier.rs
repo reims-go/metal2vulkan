@@ -21,22 +21,19 @@
 //! read without a format: `BGRA8Unorm` and `BGR10A2Unorm` where the device does not store them),
 //! and is `Gap::StorageElement` at the dispatch everywhere else: such a read is outside Vulkan's
 //! valid usage (`VUID-vkCmdDispatch-OpTypeImage-07028`).
-//!
-//! `llvm-as` assembles the kernels; without it the tests skip visibly.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
-    use crate::tests::command::on_device::{each_device, finished, Arena};
-    use crate::tests::labels::Label;
+    use crate::tests::command::on_device::{each_device, ran, Arena};
+    use crate::tests::draw::on_device::{put, texels_of};
     use crate::texture::TextureObject;
     use crate::{
         ComputePipelineDescriptor, ComputePipelineState, DispatchType, Error, FunctionDescriptor,
-        Gap, IndexClass, Library, NumberedSampler, PixelFormat, ReadWriteTextureTier, Region,
-        StageSource, StorageElementCase, TextureBacking, TextureDescriptor, TextureType,
-        TextureUsage,
+        Gap, IndexClass, Library, NumberedSampler, PixelFormat, ReadWriteTextureTier, StageSource,
+        StorageElementCase, TextureBacking, TextureDescriptor, TextureType, TextureUsage,
     };
     use metal2vulkan::vk;
-    use metal2vulkan_devtools::{llvm_assemble_text, AssembleError};
+    use metal2vulkan_devtools::llvm_assemble_text;
 
     /// The texture's side: 16 texels, one threadgroup of 4 by 4, and a read-back of 256 bytes.
     const SIDE: u32 = 4;
@@ -239,24 +236,15 @@ declare void @air.write_texture_2d.s.v4i32(ptr addrspace(1), <2 x i32>, <4 x i32
         }
     }
 
-    /// The library, or None where `llvm-as` is missing.
-    fn library() -> Option<Library> {
-        match llvm_assemble_text(KERNELS) {
-            Ok(bitcode) => Some(Library::from_air(&bitcode).expect("the library")),
-            Err(AssembleError::Missing(why)) => {
-                eprintln!("SKIPPED: {why}");
-                None
-            }
-            Err(error) => panic!("the read-write tier kernels: {error:?}"),
-        }
+    /// The library.
+    fn library() -> Library {
+        Library::from_air(&llvm_assemble_text(KERNELS)).expect("the library")
     }
 
     #[test]
     fn every_device_reads_and_writes_each_format_of_read_write_tier_2() {
-        let Some(library) = library() else {
-            return;
-        };
-        each_device(Label::ReadWriteTier, |name, _, device| {
+        let library = library();
+        each_device(|name, _, device| {
             assert_eq!(
                 device.read_write_texture_support(),
                 ReadWriteTextureTier::Tier2,
@@ -309,20 +297,7 @@ declare void @air.write_texture_2d.s.v4i32(ptr addrspace(1), <2 x i32>, <4 x i32
                 d.usage = TextureUsage::SHADER_READ | TextureUsage::SHADER_WRITE;
                 let texture = (device.new_texture(&d, Some(1 + at as u32)))
                     .unwrap_or_else(|error| panic!("{name}: {format:?}: {error}"));
-                let whole = Region {
-                    origin: [0; 3],
-                    size: [SIDE, SIDE, 1],
-                };
-                let row = (SIDE as usize * texel_bytes) as u64;
-                (texture.replace_region(
-                    whole,
-                    0,
-                    0,
-                    crate::HostBytes::from(&bytes[..]),
-                    row,
-                    row * u64::from(SIDE),
-                ))
-                .unwrap_or_else(|error| panic!("{name}: {format:?}: {error}"));
+                put(&texture, 0, 0, &bytes);
                 let out = arena.buffer();
                 let state = &(kernels.iter())
                     .find(|(entry, _)| *entry == kind.kernel())
@@ -339,17 +314,13 @@ declare void @air.write_texture_2d.s.v4i32(ptr addrspace(1), <2 x i32>, <4 x i32
                 (encoder.dispatch_threadgroups([1, 1, 1], [SIDE, SIDE, 1]))
                     .unwrap_or_else(|error| panic!("{name}: {format:?}: {error}"));
                 encoder.end_encoding();
-                command_buffer.commit().expect("a commit");
-                finished(name, &command_buffer);
-                assert_eq!(command_buffer.error(), None, "{name}: {format:?}");
+                ran(&format!("{name}: {format:?}"), &command_buffer);
                 let contents = out.contents().expect("a Shared buffer");
                 // SAFETY: the dispatch that wrote the buffer's 256 bytes completed, and its writes
                 // reach the host.
                 let words =
                     unsafe { std::slice::from_raw_parts(contents.as_ptr().cast::<u32>(), 4 * 16) };
-                let mut after = vec![0u8; bytes.len()];
-                (texture.get_bytes(&mut after, row, row * u64::from(SIDE), whole, 0, 0))
-                    .unwrap_or_else(|error| panic!("{name}: {format:?}: {error}"));
+                let after = texels_of(&texture, 0, 0, bytes.len());
                 let one = match kind {
                     Kind::F32 | Kind::F16 | Kind::Unorm8 => 1.0f32.to_bits(),
                     _ => 1,
@@ -418,10 +389,8 @@ declare void @air.write_texture_2d.s.v4i32(ptr addrspace(1), <2 x i32>, <4 x i32
 
     #[test]
     fn every_device_refuses_a_storage_read_its_device_cannot_make_without_a_format() {
-        let Some(library) = library() else {
-            return;
-        };
-        each_device(Label::ReadWriteBeyond, |name, _, device| {
+        let library = library();
+        each_device(|name, _, device| {
             let function = library.function("rw_tier_f").expect("the kernel");
             let descriptor = ComputePipelineDescriptor::new(StageSource::Function(
                 FunctionDescriptor::new(function),
@@ -464,9 +433,7 @@ declare void @air.write_texture_2d.s.v4i32(ptr addrspace(1), <2 x i32>, <4 x i32
                 encoder.set_buffer(Some(&out), 0, 0).expect("out");
                 let dispatched = encoder.dispatch_threadgroups([1, 1, 1], [SIDE, SIDE, 1]);
                 encoder.end_encoding();
-                command_buffer.commit().expect("a commit");
-                finished(name, &command_buffer);
-                assert_eq!(command_buffer.error(), None, "{name}: {format:?}");
+                ran(&format!("{name}: {format:?}"), &command_buffer);
                 match (reads, dispatched) {
                     (true, Ok(())) => read.push(format),
                     (

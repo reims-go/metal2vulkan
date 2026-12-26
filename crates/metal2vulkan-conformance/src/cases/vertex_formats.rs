@@ -160,13 +160,13 @@ use crate::case::{
     call, drawn_or_refused, made, pipeline_or_refused, refused_leg, Abort, Case, Failure, Handle,
     Input, MetalSource, Side,
 };
-use crate::fixture::{Fixture, METAL_TEXT, RUNTIME_TEXT};
+use crate::fixture::Fixture;
 use crate::recording::ShaderRef;
 use crate::render::{
     RenderPass, RenderPipelineSpec, RenderStep, RenderWork, StageFunction, VertexAttribute,
     VertexBufferLayout, VertexLayout, VertexStride,
 };
-use crate::transcript::{ByteLayout, Digest, Element, Gaps, Node, Observed, Region, Sites, Value};
+use crate::transcript::{ByteLayout, Element, Gaps, Node, Observed, Sites, Value};
 use metal2vulkan::metal::{PrimitiveType, VertexFormat, VertexStepFunction};
 
 /// The fixture both entry points live in, shared with `integer-vertex-attributes`: its two
@@ -231,20 +231,7 @@ fn records() -> Vec<u8> {
 /// The layout one format's answer is read under: one row of the layout per row of the records, one
 /// element per component, so a diff names the row and the component inside it.
 fn answer_layout() -> ByteLayout {
-    ByteLayout {
-        region: Region::Buffer {
-            offset: 0,
-            length: u64::from(ANSWER_BYTES),
-        },
-        element: Element::F32,
-        row_offset: 0,
-        row_elements: 4,
-        row_pitch: ROW_BYTES,
-        rows: ROWS as u32,
-        image_pitch: ANSWER_BYTES,
-        images: 1,
-        gaps: Gaps::Compared,
-    }
+    ByteLayout::rows(ROWS as u32, Element::F32, 4, ROW_BYTES, Gaps::Compared)
 }
 
 // ---- The cases ---------------------------------------------------------------------------------
@@ -352,28 +339,13 @@ impl Case for VertexFormats {
     }
 
     fn shaders(&self) -> Result<Vec<ShaderRef>, String> {
-        let mut shaders = Vec::new();
-        for extension in [RUNTIME_TEXT, METAL_TEXT] {
-            shaders.push(ShaderRef {
-                fixture: format!("{FIXTURE}{extension}"),
-                entry: self.sweep.entry().to_owned(),
-                source_sha256: crate::sha256_hex(self.fixture().text(extension)?.as_bytes()),
-            });
-        }
-        Ok(shaders)
+        self.fixture().shaders(&[self.sweep.entry()])
     }
 
     fn inputs(&self) -> Result<Vec<Input>, String> {
         let fixture = self.fixture();
-        let mut inputs = vec![
-            Input {
-                name: "air".to_owned(),
-                digest: Digest::sha256(fixture.text(RUNTIME_TEXT)?.as_bytes()),
-            },
-            Input {
-                name: "air-typed".to_owned(),
-                digest: Digest::sha256(fixture.text(METAL_TEXT)?.as_bytes()),
-            },
+        let mut inputs = fixture.inputs()?;
+        inputs.extend([
             // The records are the whole input table: every code every row fetches, and the filler
             // that says a fetch read past its own components.
             Input::bytes("records", &records()),
@@ -383,7 +355,7 @@ impl Case for VertexFormats {
                 "answers",
                 &vec![FILLER; formats().len() * ANSWER_BYTES as usize],
             ),
-        ];
+        ]);
         // One fingerprint over every pipeline, which are generated from the format list and the
         // sweep: a format added, a slot moved or a step changed moves the whole table.
         let mut pipelines = Vec::new();
@@ -404,11 +376,7 @@ impl Case for VertexFormats {
     }
 
     fn run(&self, side: &mut dyn Side, sites: &mut Sites) -> Result<(), Abort> {
-        let loaded = self.fixture().loaded().map_err(|why| Abort {
-            at: "library".to_owned(),
-            failure: Failure::named("FixtureNotRead", why),
-        })?;
-        let library = made(sites, "library", side.library(&loaded.source()))?;
+        let library = self.fixture().library(side, sites, "library")?;
         let records = made(sites, "buffer/records", side.buffer(&records()))?;
         let formats = formats();
         let out = made(
@@ -875,8 +843,7 @@ mod tests {
             recorded(case, VertexFormat::UChar4Normalized),
             recorded(case, VertexFormat::UChar4NormalizedBGRA),
         ) else {
-            println!("{}: no recording in the tree yet", case.name());
-            return;
+            panic!("{}: no recording in the tree", case.name());
         };
         assert_eq!(rgba.len(), ROWS);
         let mut differ = Vec::new();
@@ -919,9 +886,7 @@ mod tests {
             if !signed_normalized(held.coding) {
                 continue;
             }
-            let Some(rows) = recorded(case, format) else {
-                continue;
-            };
+            let rows = recorded(case, format).expect("Metal's recording");
             let pair = minus_one_rows(held.coding).expect("a signed coding names its pair");
             for row in pair {
                 checked += 1;
@@ -934,10 +899,7 @@ mod tests {
                 }
             }
         }
-        if checked == 0 {
-            println!("{}: no recording in the tree yet", case.name());
-            return;
-        }
+        assert!(checked > 0, "{}: no recording in the tree", case.name());
         assert!(
             differ.is_empty(),
             "{} signed normalized reading(s) of {checked} are not -1.0: {}",
@@ -961,10 +923,11 @@ mod tests {
                 held.push((format, rows));
             }
         }
-        if held.is_empty() {
-            println!("{}: no recording in the tree yet", case.name());
-            return;
-        }
+        assert!(
+            !held.is_empty(),
+            "{}: no recording in the tree",
+            case.name()
+        );
         let mut same = Vec::new();
         for (at, (one, left)) in held.iter().enumerate() {
             for (other, right) in &held[at + 1..] {
@@ -1004,10 +967,7 @@ mod tests {
     #[test]
     fn halfs_specials_are_metals_own_widening() {
         let case = &all()[0];
-        let Some(rows) = recorded(case, VertexFormat::Half) else {
-            println!("{}: no recording in the tree yet", case.name());
-            return;
-        };
+        let rows = recorded(case, VertexFormat::Half).expect("Metal's recording");
         let list = codes(Coding::Half);
         let mut differ = Vec::new();
         let mut canonicalized = 0usize;
@@ -1054,10 +1014,7 @@ mod tests {
     #[test]
     fn floats_specials_reach_the_shader_as_the_bytes_they_were() {
         let case = &all()[0];
-        let Some(rows) = recorded(case, VertexFormat::Float) else {
-            println!("{}: no recording in the tree yet", case.name());
-            return;
-        };
+        let rows = recorded(case, VertexFormat::Float).expect("Metal's recording");
         let list = codes(Coding::Single);
         let mut differ = Vec::new();
         for (row, held) in rows.iter().enumerate() {
@@ -1145,10 +1102,10 @@ mod tests {
                 }
             }
         }
-        if compared == 0 {
-            println!("no recording of both step functions in the tree yet");
-            return;
-        }
+        assert!(
+            compared > 0,
+            "no recording of both step functions in the tree"
+        );
         for line in differ.iter().take(20) {
             println!("INSTANCE-STEP-DIFFERS: {line}");
         }
@@ -1185,10 +1142,10 @@ mod tests {
                 differ.push(format.name());
             }
         }
-        if compared == 0 {
-            println!("no recording of both step functions in the tree yet");
-            return;
-        }
+        assert!(
+            compared > 0,
+            "no recording of both step functions in the tree"
+        );
         assert!(
             differ.is_empty(),
             "{} format(s) of {compared} differ between the two step functions: {}",

@@ -6,17 +6,13 @@
 //! The function's own blend over an ordered read of the attachment is not built, so on every
 //! committed profile `rt6_samples`' `half4` and `float4` fills under premultiplied source-over and
 //! one plus one, `xrb_dual`'s second-source blends and a write mask of some of the channels are
-//! refused `NotImplemented(FramebufferFetch)`; a blend into an `_sRGB` twin of Apple's
+//! refused `NotImplemented(Format)`, naming `FormatCause::ExtendedRangeBlend`; a blend into an `_sRGB` twin of Apple's
 //! extended-range forms, which Metal's tile holds as `half`, is refused (`blended_pipelines`). No
 //! GPU is used.
-//!
-//! `llvm-as` assembles the fixtures; a missing tool skips visibly.
-
-use std::path::Path;
 
 use crate::budget::Budget;
-use crate::device::{Device, DeviceDescription, DeviceProfile};
-use crate::error::{DescriptorError, Error, Feature, MetalAnswer, Needs};
+use crate::device::{Device, DeviceProfile};
+use crate::error::{Cause, DescriptorError, Error, Feature, FormatCause, MetalAnswer, Needs};
 use crate::library::Library;
 use crate::metal::{BlendFactor, ColorWriteMask, PixelFormat};
 use crate::pipeline::artifact::RenderPipeline;
@@ -25,21 +21,14 @@ use crate::pipeline::descriptor::{
 };
 use crate::pipeline::link::RenderLinkInputs;
 use crate::pipeline::lower_inputs::LoweringInputs;
-use crate::pipeline::testing::{compile_with, engine_dir, fragment_inputs, AssembleError};
+use crate::pipeline::testing::{compile_with, device, engine_dir, fragment_inputs};
 use crate::spirv::testing::committed_profiles;
 
-/// Fixture `stem` assembled; `None` (skipped) without `llvm-as`.
-fn assembled(stem: &str) -> Option<Vec<u8>> {
+/// Fixture `stem` assembled.
+fn assembled(stem: &str) -> Vec<u8> {
     let text =
         std::fs::read_to_string(engine_dir().join(format!("{stem}.ll"))).expect("the fixture");
-    match metal2vulkan_devtools::llvm_assemble_text(&text) {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected {stem}: {why}"),
-    }
+    metal2vulkan_devtools::llvm_assemble_text(&text)
 }
 
 /// The padded 10-bit formats.
@@ -109,16 +98,6 @@ fn state(
     fragment_inputs(&r, p)
 }
 
-/// The device of committed profile `stem`.
-fn device(stem: &str) -> Device {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../metal2vulkan-validation/profiles")
-        .join(format!("{stem}.json"));
-    let text = std::fs::read_to_string(path).expect("profile");
-    let desc = DeviceDescription::from_khronos_json(&text, None).expect("description");
-    Device::from_queries(desc).expect("device")
-}
-
 /// Whether `e` is a refusal the device's lack of a capability makes, whatever the blend.
 fn device_gap(e: &Error) -> bool {
     matches!(e, Error::Unsupported(u) if u.needs != Needs::NotImplemented)
@@ -144,13 +123,11 @@ fn pipeline(
     dev.compile_render_pipeline(&d, &Budget::standard())
 }
 
-/// A blend into a padded attachment is refused `NotImplemented(FramebufferFetch)` on every
+/// A blend into a padded attachment is refused by `FormatCause::ExtendedRangeBlend` on every
 /// committed profile, under every blend and mask here (the module docs).
 #[test]
 fn a_blend_into_a_padded_attachment_is_refused_on_every_device() {
-    let (Some(fills), Some(dual)) = (assembled("rt6_samples"), assembled("xrb_dual")) else {
-        return;
-    };
+    let (fills, dual) = (assembled("rt6_samples"), assembled("xrb_dual"));
     // Each function, its vertex function, and the blends it takes.
     let entries: [(&[u8], &str, &str, &[Factors]); 4] = [
         (
@@ -184,8 +161,12 @@ fn a_blend_into_a_padded_attachment_is_refused_on_every_device() {
                             pipeline(&dev, (bc, vertex, fragment), attachment(pf, factors, mask));
                         match made.map(drop) {
                             Err(Error::Unsupported(u)) => assert_eq!(
-                                (u.feature, u.needs),
-                                (Feature::FramebufferFetch, Needs::NotImplemented),
+                                (u.feature, u.needs, u.cause),
+                                (
+                                    Feature::Format,
+                                    Needs::NotImplemented,
+                                    Some(Cause::Format(FormatCause::ExtendedRangeBlend))
+                                ),
                                 "{what}"
                             ),
                             other => panic!("{what}: {other:?}"),
@@ -208,9 +189,7 @@ fn a_blend_into_a_padded_attachment_is_refused_on_every_device() {
 /// unblended is made where the device makes the attachment (the negative control).
 #[test]
 fn a_blend_into_a_bfloat_attachment_is_metals_pipeline_error() {
-    let Some(fills) = assembled("rt6_samples") else {
-        return;
-    };
+    let fills = assembled("rt6_samples");
     let invalid = Error::InvalidDescriptor(DescriptorError::ColorAttachment {
         index: 0,
         metal: MetalAnswer::EndsProcess,

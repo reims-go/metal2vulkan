@@ -721,15 +721,7 @@ impl Case for VertexAttachmentRead {
         let name = self.row.fixture();
         let fixture = Fixture::new(name);
         let entry = self.row.entries();
-        let mut shaders = Vec::new();
-        for extension in [RUNTIME_TEXT, METAL_TEXT] {
-            shaders.push(ShaderRef {
-                fixture: format!("{name}{extension}"),
-                entry: entry.clone(),
-                source_sha256: crate::sha256_hex(fixture.text(extension)?.as_bytes()),
-            });
-        }
-        Ok(shaders)
+        fixture.shaders(&[&entry])
     }
 
     fn inputs(&self) -> Result<Vec<Input>, String> {
@@ -1158,10 +1150,7 @@ mod tests {
     #[test]
     fn metal_keeps_each_write_in_the_target() {
         for row in &ROWS {
-            let Ok(recording) = crate::recording::read(row.case) else {
-                println!("{}: no recording in the tree yet", row.case);
-                continue;
-            };
+            let recording = crate::recording::read(row.case).unwrap_or_else(|e| panic!("{e}"));
             let want = texel_rows(&target_after(row), SIDE);
             for answer in &recording.answers {
                 for outcome in &answer.outcomes {

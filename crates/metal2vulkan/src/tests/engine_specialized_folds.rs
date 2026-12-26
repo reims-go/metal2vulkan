@@ -14,8 +14,7 @@
 //!   widened constant's.
 //!
 //! The fragment functions sample and compute in `float`: those operations stay in the module, and
-//! each pair records the same precision notes. `llvm-as` assembles the fixtures; without it the
-//! tests skip visibly.
+//! each pair records the same precision notes.
 
 use crate::device::Device;
 use crate::library::{FunctionConstantValue, FunctionConstantValues, Library};
@@ -23,22 +22,10 @@ use crate::metal::DataType;
 use crate::metal::PixelFormat;
 use crate::pipeline::artifact::PrecisionNote;
 use crate::pipeline::descriptor::{ColorAttachmentDescriptor, RenderPipelineDescriptor};
-use crate::pipeline::testing::AssembleError;
-use crate::pipeline::testing::{description, engine_dir, link_standalone, llvm_assemble};
+use crate::pipeline::testing::{description, engine_fixture, link_standalone};
 use crate::pipeline::{FunctionDescriptor, LoweringInputs, StageSource};
 use crate::vk;
 use crate::Budget;
-
-fn fixture(stem: &str) -> Option<Vec<u8>> {
-    match llvm_assemble(&engine_dir().join(format!("{stem}.ll"))) {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected {stem}.ll: {why}"),
-    }
-}
 
 fn device() -> Device {
     let description = description("nvidia-rtx5080-laptop").expect("committed description");
@@ -64,8 +51,8 @@ fn with(constants: &[(u32, FunctionConstantValue)]) -> FunctionConstantValues {
 }
 
 /// The kernel `k` of `fold_static_init_widen` compiled with `constants`: its words, linked alone.
-fn kernel(constants: &[(u32, FunctionConstantValue)]) -> Option<Vec<u32>> {
-    let bitcode = fixture("fold_static_init_widen")?;
+fn kernel(constants: &[(u32, FunctionConstantValue)]) -> Vec<u32> {
+    let bitcode = engine_fixture("fold_static_init_widen");
     let library = Library::from_air(&bitcode).expect("library");
     let mut descriptor = FunctionDescriptor::new(library.function("k").expect("entry"));
     descriptor.constants = with(constants);
@@ -76,7 +63,7 @@ fn kernel(constants: &[(u32, FunctionConstantValue)]) -> Option<Vec<u32>> {
     let words = link_standalone(compiled.artifact(), device.profile())
         .unwrap_or_else(|e| panic!("k: {e}"))
         .1;
-    Some(words)
+    words
 }
 
 /// The render pipeline of the fixture `stem`'s `vertex` and `fragment` (compiled with
@@ -85,8 +72,8 @@ fn fragment(
     stem: &str,
     (vertex, fragment): (&str, &str),
     constants: &[(u32, FunctionConstantValue)],
-) -> Option<(usize, Vec<PrecisionNote>)> {
-    let bitcode = fixture(stem)?;
+) -> (usize, Vec<PrecisionNote>) {
+    let bitcode = engine_fixture(stem);
     let library = Library::from_air(&bitcode).expect("library");
     let function = |name| FunctionDescriptor::new(library.function(name).expect("entry"));
     let mut shaded = function(fragment);
@@ -102,7 +89,7 @@ fn fragment(
         .iter()
         .find(|s| s.stage == vk::ShaderStage::FRAGMENT)
         .expect("a fragment stage");
-    Some((stage.spirv.len(), stage.precision_notes.clone()))
+    (stage.spirv.len(), stage.precision_notes.clone())
 }
 
 /// `struct_words` is within an eighth of `direct_words`.
@@ -137,12 +124,8 @@ fn configuration() -> Vec<(u32, FunctionConstantValue)> {
 #[test]
 fn a_configuration_struct_folds_to_the_direct_reads() {
     let constants = configuration();
-    let Some((direct, direct_notes)) = fragment("fold_config_direct", ENTRIES, &constants) else {
-        return;
-    };
-    let Some((folded, notes)) = fragment("fold_config_struct", ENTRIES, &constants) else {
-        return;
-    };
+    let (direct, direct_notes) = fragment("fold_config_direct", ENTRIES, &constants);
+    let (folded, notes) = fragment("fold_config_struct", ENTRIES, &constants);
     eprintln!("config: struct {} words, direct {}", folded, direct);
     assert!(
         near(folded, direct),
@@ -164,12 +147,8 @@ fn a_loop_over_a_constant_vector_folds_to_its_baked_form() {
         (5, value(DataType::UInt, 4, &[0])),
         (6, value(DataType::UInt4, 4, &[0x03_02_01, 0, 0, 0])),
     ];
-    let Some((baked, baked_notes)) = fragment("fold_loop_extract_baked", UBER, &[]) else {
-        return;
-    };
-    let Some((folded, notes)) = fragment("fold_loop_extract", UBER, &constants) else {
-        return;
-    };
+    let (baked, baked_notes) = fragment("fold_loop_extract_baked", UBER, &[]);
+    let (folded, notes) = fragment("fold_loop_extract", UBER, &constants);
     eprintln!("loop: specialized {} words, baked {}", folded, baked);
     assert!(
         near(folded, baked),
@@ -189,12 +168,8 @@ fn a_static_initializer_widening_a_vector_constant_compiles() {
         ];
         kernel(&constants)
     };
-    let Some(a) = widened([1, 200, 3, 255], 7) else {
-        return;
-    };
-    let Some(b) = widened([1, 200, 3, 254], 7) else {
-        return;
-    };
+    let a = widened([1, 200, 3, 255], 7);
+    let b = widened([1, 200, 3, 254], 7);
     // The widened lanes are the module's constants: another value is other words.
     assert_ne!(a, b);
 }

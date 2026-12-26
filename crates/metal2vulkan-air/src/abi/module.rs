@@ -2,14 +2,15 @@
 
 use super::args::Cx;
 use super::md::{
-    abi_error, diag, kept_bytes, kept_diag, node_ops, saw, saw_str, tok, Ops, Site, Tok,
+    abi_error, diag, kept_bytes, kept_diag, node_ops, saw, saw_str, tok, EntryHead, Ops, Site, Tok,
 };
 use super::sampler::decode_global;
 use super::structs::Structs;
 use super::{
-    AirAbi, Builtin, CompileOptions, EntryPoint, FunctionConstantDecl, GlobalBinding,
-    LanguageVersion, LinkageSignature, LinkageSignatureKind, ModuleLimits, ParamRole, PatchInfo,
-    PatchKind, Stage, StaticSampler, Version, VisibleFunctionRef, VisibleSymbol, VisibleTarget,
+    AirAbi, Builtin, CompileOptions, EntryPoint, ExternalInitialization, FunctionConstantDecl,
+    GlobalBinding, LanguageVersion, LinkageSignature, LinkageSignatureKind, ModuleLimits,
+    ParamRole, PatchInfo, PatchKind, Stage, StaticSampler, Version, VisibleFunctionRef,
+    VisibleSymbol, VisibleTarget,
 };
 use crate::bitcode::PointeeTable;
 use crate::budget::Meter;
@@ -31,8 +32,10 @@ enum Named {
     FunctionConstants,
     SamplerStates,
     GlobalBindings,
+    ExternalInitializations,
     VisibleFunctionReferences,
     Visible,
+    Intersection,
     CoreImage,
     Signature,
     SourceFileName,
@@ -57,10 +60,15 @@ const NAMED: &[(&str, Named)] = &[
     ("air.sampler_states", Named::SamplerStates),
     ("air.global_bindings", Named::GlobalBindings),
     (
+        "air.external_initializations",
+        Named::ExternalInitializations,
+    ),
+    (
         "air.visible_function_references",
         Named::VisibleFunctionReferences,
     ),
     ("air.visible", Named::Visible),
+    (super::intersection::LIST, Named::Intersection),
     (super::core_image::LIST, Named::CoreImage),
     ("air.signature", Named::Signature),
     ("air.source_file_name", Named::SourceFileName),
@@ -106,8 +114,10 @@ pub(super) fn decode(
         function_constants: Vec::new(),
         static_samplers: Vec::new(),
         global_bindings: Vec::new(),
+        external_initializations: Vec::new(),
         visible_function_refs: Vec::new(),
         visible_functions: Vec::new(),
+        intersection_functions: Vec::new(),
         core_image_kernels: Vec::new(),
         linkage_signature: None,
         structs: Vec::new(),
@@ -126,18 +136,20 @@ pub(super) fn decode(
     for &(kind, ops) in &lists {
         let site = Site::module();
         match kind {
-            Named::Version => abi.air_version = Some(version(m, single(ops, &site)?, &site)?),
+            Named::Version => {
+                let read = |id| version(Ops::node(m, id, site.clone())?, "air.version");
+                abi.air_version = Some(stated(ops, &site, "air.version", cx.meter, read)?);
+            }
             Named::LanguageVersion => {
-                let mut n = Ops::node(m, single(ops, &site)?, site.clone())?;
-                if n.string(Some("air.language_version"))? != b"Metal" {
-                    return Err(site.err(AbiError::BadValue, Some("air.language_version")));
-                }
-                abi.language = Some(LanguageVersion(Version {
-                    major: n.u32(None)?,
-                    minor: n.u32(None)?,
-                    patch: n.u32(None)?,
-                }));
-                n.finish()?;
+                let key = "air.language_version";
+                let read = |id| {
+                    let mut n = Ops::node(m, id, site.clone())?;
+                    if n.string(Some(key))? != b"Metal" {
+                        return Err(site.err(AbiError::BadValue, Some(key)));
+                    }
+                    version(n, key).map(LanguageVersion)
+                };
+                abi.language = Some(stated(ops, &site, key, cx.meter, read)?);
             }
             Named::CompileOptions => abi.compile = compile_options(m, ops, &site, cx.meter)?,
             Named::ModuleFlags => {
@@ -222,6 +234,15 @@ pub(super) fn decode(
                         .push(global_binding(&mut cx, id, &site)?);
                 }
             }
+            Named::ExternalInitializations => {
+                cx.meter
+                    .reserve(&mut abi.external_initializations, ops.len())?;
+                for &id in ops {
+                    cx.meter.tick(1)?;
+                    abi.external_initializations
+                        .push(external_initialization(m, id, &site, cx.meter)?);
+                }
+            }
             Named::VisibleFunctionReferences => {
                 cx.meter
                     .reserve(&mut abi.visible_function_refs, ops.len())?;
@@ -251,15 +272,25 @@ pub(super) fn decode(
                         .push(super::visible::function(m, id, cx.meter)?);
                 }
             }
+            Named::Intersection => {
+                cx.meter
+                    .reserve(&mut abi.intersection_functions, ops.len())?;
+                for &id in ops {
+                    abi.intersection_functions
+                        .push(super::intersection::function(m, id, cx.meter)?);
+                }
+            }
             Named::CoreImage => {
                 cx.meter.reserve(&mut abi.core_image_kernels, ops.len())?;
                 for &id in ops {
                     abi.core_image_kernels
-                        .push(super::core_image::kernel(m, id, cx.meter)?);
+                        .push(super::core_image::kernel(&mut cx, id)?);
                 }
             }
             Named::Signature => {
-                abi.linkage_signature = Some(signature(m, single(ops, &site)?, &site)?);
+                let read = |id| signature(m, id, &site);
+                let signature = stated(ops, &site, "air.signature", cx.meter, read)?;
+                abi.linkage_signature = Some(signature);
             }
         }
     }
@@ -301,17 +332,31 @@ fn strings(
     Ok(())
 }
 
-/// The one node of a single-node list.
-fn single(ops: &[MdId], site: &Site) -> Result<MdId, Error> {
-    match ops {
-        [one] => Ok(*one),
-        _ => Err(site.err(AbiError::BadValue, None)),
+/// What the list `key` states, each of its nodes read by `read`. A module Metal links at run time
+/// merges its modules' lists, so a list may state its value once for each: a repeat states nothing
+/// new. Two values, or a list without a node, are refused: the format gives neither precedence.
+fn stated<T: PartialEq>(
+    ops: &[MdId],
+    site: &Site,
+    key: &'static str,
+    meter: &mut Meter,
+    read: impl Fn(MdId) -> Result<T, Error>,
+) -> Result<T, Error> {
+    let bad = || site.err(AbiError::BadValue, Some(key));
+    let (&first, rest) = ops.split_first().ok_or_else(bad)?;
+    let value = read(first)?;
+    for &id in rest {
+        meter.tick(1)?;
+        if read(id)? != value {
+            return Err(bad());
+        }
     }
+    Ok(value)
 }
 
-fn version(m: &Module, id: MdId, site: &Site) -> Result<Version, Error> {
-    let key = Some("air.version");
-    let mut n = Ops::node(m, id, site.clone())?;
+/// The three numbers of a version, the rest of node `n` of the list `key`.
+fn version(mut n: Ops<'_>, key: &'static str) -> Result<Version, Error> {
+    let key = Some(key);
     let v = Version {
         major: n.u32(key)?,
         minor: n.u32(key)?,
@@ -399,7 +444,8 @@ fn plain_signature(n: &mut Ops<'_>, site: &Site) -> Result<LinkageSignature, Err
 /// decoded, and returned with whether `agx.allow_mismatched_component_counts` (an integer, 0 or
 /// 1, stated at most once) is 1, which the module's vertex and mesh functions carry
 /// (`EntryPoint::mismatched_component_counts`, which says what it changes). `wchar_size`,
-/// `frame-pointer`, `SDK Version`, and debug info's `Dwarf Version` and `Debug Info Version` are
+/// `frame-pointer`, `SDK Version`, `PIC Level` (an integer: code compiled to run at any address,
+/// where AIR holds no address), and debug info's `Dwarf Version` and `Debug Info Version` are
 /// LLVM's and carry nothing the translation reads, and neither do `irc.version_major`,
 /// `irc.version_minor` and `irc.version_patch` (integers), each stated once: their shapes are
 /// checked and nothing is kept (a measured render pipeline linked the same whatever they state).
@@ -453,6 +499,11 @@ fn module_flags(
             | b"Dwarf Version"
             | b"Debug Info Version" => {
                 n.next(key)?;
+                n.finish()?;
+                continue;
+            }
+            b"PIC Level" => {
+                n.u32(key)?;
                 n.finish()?;
                 continue;
             }
@@ -537,6 +588,38 @@ fn global_binding(cx: &mut Cx<'_, '_>, id: MdId, site: &Site) -> Result<GlobalBi
     cx.global_binding(node, global)
 }
 
+/// `!{!"air.externally_initialized", ptr @g, !"<type>", !"<name>"}`: a program-scope constant that
+/// takes its value from outside the module. The global states the same of itself
+/// (`externally_initialized`).
+fn external_initialization(
+    m: &Module,
+    id: MdId,
+    site: &Site,
+    meter: &mut Meter,
+) -> Result<ExternalInitialization, Error> {
+    let key = Some("air.external_initializations");
+    let mut n = Ops::node(m, id, site.clone())?;
+    let tag = n.string(key)?;
+    if tag != b"air.externally_initialized" {
+        return Err(site.unknown(key, saw_str(tag)));
+    }
+    let global = n.global(key)?;
+    let type_name = n.diag(key, meter)?;
+    let name = n.diag(key, meter)?;
+    n.finish()?;
+    let given = m
+        .global(global)
+        .is_some_and(|g| g.space == AddrSpace::Constant && g.constant && g.externally_initialized);
+    if !given {
+        return Err(site.err(AbiError::BadValue, key));
+    }
+    Ok(ExternalInitialization {
+        global,
+        type_name,
+        name,
+    })
+}
+
 /// An entry node: `!{ptr @fn, !outputs, !inputs, <stage attribute>...}`, of a module whose
 /// `agx.allow_mismatched_component_counts` is 1 where `mismatched`, which a vertex or mesh
 /// function carries.
@@ -546,26 +629,16 @@ fn entry(
     id: MdId,
     mismatched: bool,
 ) -> Result<EntryPoint, Error> {
-    cx.meter.tick(1)?;
     let m = cx.m;
-    let module_site = Site::module();
-    let mut n = Ops::node(m, id, module_site.clone())?;
-    let func = match n.next(None)? {
-        Tok::Func(f) => f,
-        _ => return Err(module_site.err(AbiError::BadValue, None)),
-    };
-    let name = m
-        .func(func)
-        .and_then(|f| m.symbols().get(f.name))
-        .ok_or_else(|| module_site.err(AbiError::BadValue, None))?;
-    let name = kept_diag(name, cx.meter)?;
-    let site = Site {
-        entry: Some(name.clone()),
-        arg: None,
-    };
-    n.site = site.clone();
-    let outputs_node = n.child(None)?;
-    let inputs_node = n.child(None)?;
+    let list = NAMED.iter().find(|(_, k)| *k == stage).map(|&(s, _)| s);
+    let EntryHead {
+        func,
+        name,
+        site,
+        outputs: output_ids,
+        inputs: input_ids,
+        rest: mut n,
+    } = EntryHead::read(m, id, (list, None), cx.meter)?;
     let mut stage = match stage {
         Named::Kernel => Stage::Kernel {
             max_total_threads: None,
@@ -582,14 +655,15 @@ fn entry(
         Named::Mesh => Stage::Mesh {
             max_total_threads: None,
         },
-        _ => return Err(module_site.err(AbiError::BadValue, None)),
+        _ => return Err(Site::module().err(AbiError::BadValue, list)),
     };
     let mut user_annotation = None;
+    let mut hints = KernelHints::default();
     while !n.is_done() {
-        stage_attribute(m, &mut n, &mut stage, &mut user_annotation, &site, cx.meter)?;
+        if !kernel_hint(m, &mut n, &stage, &mut hints, &site)? {
+            stage_attribute(m, &mut n, &mut stage, &mut user_annotation, &site, cx.meter)?;
+        }
     }
-    let output_ids = node_ops(m, outputs_node).ok_or_else(|| site.err(AbiError::BadValue, None))?;
-    let input_ids = node_ops(m, inputs_node).ok_or_else(|| site.err(AbiError::BadValue, None))?;
     // Kernels, object and mesh functions return nothing: a mesh function's outputs are its
     // `air.mesh` argument.
     if matches!(
@@ -600,7 +674,7 @@ fn entry(
         return Err(site.err(AbiError::SignatureMismatch, None));
     }
     let mut outputs = Vec::new();
-    cx.meter.reserve(&mut outputs, output_ids.len())?;
+    cx.meter.reserve_exact(&mut outputs, output_ids.len())?;
     for (field, &op) in output_ids.iter().enumerate() {
         let op = op.ok_or_else(|| site.err(AbiError::BadValue, None))?;
         let field = u32::try_from(field).map_err(|_| site.err(AbiError::BadValue, None))?;
@@ -613,7 +687,7 @@ fn entry(
         _ => &[],
     };
     let mut params = Vec::new();
-    cx.meter.reserve(&mut params, input_ids.len())?;
+    cx.meter.reserve_exact(&mut params, input_ids.len())?;
     for &op in input_ids {
         let op = op.ok_or_else(|| site.err(AbiError::BadValue, None))?;
         params.push(cx.param(op, &name, &stage, types, func)?);
@@ -642,6 +716,58 @@ fn entry(
         mismatched_component_counts: mismatched
             && matches!(stage, Stage::Vertex { .. } | Stage::Mesh { .. }),
     })
+}
+
+/// The OpenCL C hints a kernel stated, each at most once.
+#[derive(Default)]
+struct KernelHints {
+    size: bool,
+    vector: bool,
+}
+
+/// Reads the next trailing entry attribute where it is one of a kernel's OpenCL C hints, and
+/// answers whether it was: `!{"air.work_group_size_hint", i32 X, i32 Y, i32 Z}`
+/// (`work_group_size_hint(X, Y, Z)`) or `!{"air.vec_type_hint", !"float4"}`
+/// (`vec_type_hint(float4)`), as Apple's OpenCL compiler writes them. OpenCL C defines both as
+/// hints to the compiler, which change nothing the kernel computes, and Metal's pipeline answers the
+/// same with them as without (its reflection, `maxTotalThreadsPerThreadgroup` and
+/// `threadExecutionWidth`, on an M3 Max: the conformance crate's probe `opencl_kernel_forms`), so
+/// nothing keeps them. A hint of another shape is refused, and one stated twice is `BadValue`.
+fn kernel_hint(
+    m: &Module,
+    n: &mut Ops<'_>,
+    stage: &Stage,
+    hints: &mut KernelHints,
+    site: &Site,
+) -> Result<bool, Error> {
+    let Some(Tok::Node(id)) = n.peek().filter(|_| matches!(stage, Stage::Kernel { .. })) else {
+        return Ok(false);
+    };
+    let named = (node_ops(m, id).and_then(|ops| ops.first().copied())).and_then(|op| tok(m, op));
+    let (key, stated) = match named {
+        Some(Tok::Str(b"air.work_group_size_hint")) => {
+            (Some("air.work_group_size_hint"), &mut hints.size)
+        }
+        Some(Tok::Str(b"air.vec_type_hint")) => (Some("air.vec_type_hint"), &mut hints.vector),
+        _ => return Ok(false),
+    };
+    n.next(None)?;
+    let mut a = Ops::node(m, id, site.clone())?;
+    a.string(key)?;
+    if key == Some("air.vec_type_hint") {
+        if a.string(key)?.is_empty() {
+            return Err(site.err(AbiError::BadValue, key));
+        }
+    } else {
+        for _ in 0..3 {
+            a.u32(key)?;
+        }
+    }
+    a.finish()?;
+    if std::mem::replace(stated, true) {
+        return Err(site.err(AbiError::BadValue, key));
+    }
+    Ok(true)
 }
 
 /// One trailing entry attribute: `!{"air.max_work_group_size", i32 N}` (kernel, object, mesh),

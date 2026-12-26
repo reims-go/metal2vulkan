@@ -31,7 +31,7 @@
 //! reads garbage where they have left). So on every device the entry reads each sample-qualified
 //! varying at every sample a pipeline of the device may have before the loop, where the whole quad
 //! runs, into a `Private` array (`stage_io::read_at_every_sample`), and each pass reads its
-//! sample's element. A device may answer a perspective varying's read at a sample with the pixel
+//! sample's element; so with an interpolant the body reads at a sample (`super::interpolate`). A device may answer a perspective varying's read at a sample with the pixel
 //! center's value extrapolated along the quad's derivatives (RADV does), its own interpolation,
 //! which the module records on every device (`PrecisionNote::ExtrapolatedInterpolation`).
 //!
@@ -63,19 +63,18 @@ use crate::air::abi::{
 };
 use crate::air::ir::{ArgIdx, Body, Value};
 use crate::device::requirements::VkFeature;
-use crate::error::{Error, InternalError, InternalKind};
+use crate::error::{invariant, Error};
 use crate::lower::arith::legal::form_on;
 use crate::lower::emit::FamilyDecls;
 use crate::lower::select::{Plan, SelectCx};
 use crate::pipeline::artifact::PrecisionNote;
-use crate::pipeline::facts::RuntimeFact;
 use crate::pipeline::stage_io::{CoverageLoop, CoverageLoopRefusal};
 use crate::pipeline::sym::Stage;
 use crate::spirv::builder::constructs::{ArmEnd, LoopCtx, LoopSpec};
 use crate::spirv::builder::{FunctionBuilder, ModuleBuilder};
 use crate::spirv::error::BResult;
 use crate::spirv::ids::{FuncId, GlobalId};
-use crate::spirv::ir::{BinOp, ConstBits, Constant, GlslOp, MemAccess, StorageClass, Type};
+use crate::spirv::ir::{BinOp, GlslOp, MemAccess, StorageClass, Type};
 
 /// The fragment family's plan for a function that reads `[[sample_mask]]` and that Metal runs
 /// once per covered sample.
@@ -87,13 +86,10 @@ pub struct CoveragePlan {
     /// Why the function cannot loop, as far as its interface shows before its body is selected:
     /// its early tests, its attachments, or the device's interpolation functions.
     pub refusal: Option<CoverageLoopRefusal>,
-    /// Where the looping function reads a sample-qualified varying: the most samples a pipeline of
-    /// the device may have, at each of which the entry reads every such varying before the loop.
+    /// Where the looping function reads a sample-qualified varying, or an interpolant at a sample:
+    /// the most samples a pipeline of the device may have, at each of which the entry reads every
+    /// such varying and interpolant before the loop.
     pub samples_before_loop: Option<u32>,
-}
-
-fn invariant(msg: &'static str) -> Error {
-    Error::Internal(InternalError::new(InternalKind::Invariant, msg))
 }
 
 /// Whether the body reads argument `param`.
@@ -198,11 +194,7 @@ pub(super) fn plan(cx: &mut SelectCx<'_>) -> Result<(), Error> {
             attachment: crate::air::abi::AbiInt::Const(color),
             index: 0,
             ..
-        } => cx
-            .inputs
-            .color_writes
-            .get(&color)
-            .is_some_and(|rs| rs.iter().flatten().any(|r| r.is_float_blend())),
+        } => cx.inputs.held(color).blends_float(),
         _ => false,
     });
     let attachments = super::rog::declared(cx)
@@ -228,10 +220,6 @@ pub(super) fn plan(cx: &mut SelectCx<'_>) -> Result<(), Error> {
         cx.precision.insert(PrecisionNote::LoopedSampleOutputs);
     }
     let samples_before_loop = (looped && sample_varying).then(|| most_samples(&p.limits));
-    if samples_before_loop.is_some() {
-        // The entry reads the varyings at the pipeline's samples, by its count.
-        cx.facts.insert(RuntimeFact::SampleCount);
-    }
     cx.families.fragment.coverage = Some(CoveragePlan {
         looped,
         refusal,
@@ -291,17 +279,11 @@ pub(super) fn finish(cx: &mut SelectCx<'_>) -> Result<(), Error> {
 
 /// Declare the `Private u32` the loop hands each pass its sample index in.
 pub(super) fn declare(mb: &mut ModuleBuilder, plan: &Plan) -> BResult<Option<GlobalId>> {
-    if !plan.families.fragment.coverage.is_some_and(|c| c.looped) {
+    if !super::loops(plan) {
         return Ok(None);
     }
-    let u32_ = mb.ty(Type::Int {
-        width: 32,
-        signed: false,
-    })?;
-    let zero = mb.constant(Constant::Scalar {
-        ty: u32_,
-        bits: ConstBits(0),
-    })?;
+    let u32_ = mb.uint_ty(32)?;
+    let zero = mb.scalar_const(u32_, 0)?;
     mb.plain_global(StorageClass::Private, u32_, Some(zero))
         .map(Some)
 }
@@ -320,10 +302,7 @@ pub(super) fn wrap(
         ));
     };
     let void = mb.ty(Type::Void)?;
-    let u32_ = mb.ty(Type::Int {
-        width: 32,
-        signed: false,
-    })?;
+    let u32_ = mb.uint_ty(32)?;
     let mut fb = mb.function(void)?;
     // The coverage, also stored in the copy the body reads it from.
     let covered = super::load_coverage(&mut fb, plan, decl)?
@@ -331,6 +310,8 @@ pub(super) fn wrap(
     // Where the driver's interpolation needs the whole quad, the sample-qualified varyings at
     // every sample, before the quad's helpers leave the loop.
     crate::lower::stage_io::read_at_every_sample(&mut fb, plan, decl)?;
+    // And the planes of the interpolants it reads at an offset.
+    crate::lower::stage_io::read_planes(&mut fb, &plan.families.stage_io, &decl.stage_io)?;
     let kept = match super::sample_mask_output(plan) {
         Some(i) => Some(decl.stage_io.globals.get(i).copied().ok_or_else(|| {
             invariant("a looping fragment function's sample mask output without its variable")
@@ -353,10 +334,8 @@ fn emit_loop(
     body: FuncId,
     out: Option<GlobalId>,
 ) -> BResult<()> {
-    let zero = fb.u32_const(0)?;
-    let zero = fb.module().const_value(zero)?;
-    let one = fb.u32_const(1)?;
-    let one = fb.module().const_value(one)?;
+    let zero = fb.u32_value(0)?;
+    let one = fb.u32_value(1)?;
     let rest = fb.local_var(u32_, None)?;
     let rest = fb.var_ptr(rest)?;
     fb.store(rest, covered, MemAccess::default())?;

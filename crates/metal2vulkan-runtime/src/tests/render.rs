@@ -6,37 +6,27 @@
 //!   shares the first's compiled content, which the device's map of contents holds beside its
 //!   compute kernels. Another colour format, a blended attachment, or a stencil attachment with a
 //!   second colour attachment is another content.
-//! - Filled past a cap of 2, the map holds 2 render contents and forgets the least recently used,
-//!   which lives while a state holds it and goes once that state does; a forgotten content
-//!   compiles again, and one the map holds does not.
+//! - A content whose render pass object the driver fails to make is no content alive: the gauge
+//!   stays as it was, and the next state of that descriptor makes it.
 //! - More than one sample is refused by kind, making no `VkPipeline`.
-//! - A fragment function that reads its `[[sample_id]]` makes its state, on the floor's
-//!   `sampleRateShading`.
 //! - A device on a cache directory a device before it used lowers nothing at creation: both
 //!   lowerings are read from the directory, and the triangle class's `VkPipeline` is made from
 //!   its file; the first device writes one pipeline file for each `VkPipeline` it made, and the
 //!   second writes nothing.
-//! - A device on a cache directory a device before it made a render content in takes the content
-//!   by its record, reading the two lowerings it names and specializing neither function; with
-//!   the record removed it specializes both, and a record whose lowering was removed is stale,
-//!   counted. Each kind of input that changes a lowering (the library's content, the function, its
-//!   constant values, a field its specialization reads, and the device profile where the host has
-//!   two devices of the cfg's kind), changed once, misses the record, and a record of another
-//!   content under a content's name is no record of it.
-//! - A fragment function made for two colour formats whose writes lower to the same words
-//!   (`BGRA8Unorm`'s and `RGBA16Float`'s) lowers once: a device on the cache directory of a device
-//!   that made the first format's state reads the lowering for the second's. Each state keeps its
-//!   own format's notes.
-//!
-//! `llvm-as` assembles the fixtures; without it a test skips visibly.
+//! - A new content's vertex function is planned by its lowering alone, no plan before it asking
+//!   where its push fields end, but for a state whose private sample mask drops a sample.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
     use crate::cache::{hex, read_record};
-    use crate::tests::command::on_device::{each_device, within};
+    use crate::tests::command::on_device::{
+        each_device, each_device_with, push_window_128, within,
+    };
+    use crate::tests::draw::on_device::descriptor;
     use crate::tests::draw::on_device::{forms, ABSENT_READ};
-    use crate::tests::labels::Label;
-    use crate::tests::{devices_of_the_cfgs_kind, keeps_a_blob, keeps_creations};
+    use crate::tests::extended_range::on_device::coded;
+    use crate::tests::skips::skipped;
+    use crate::tests::{devices_of_the_cfgs_kind, keeps_creations, keeps_parts};
     use crate::{
         ColorAttachmentDescriptor, Device, DeviceOptions, Error, FunctionDescriptor, Gap, Gauges,
         Library, Metrics, PhysicalDevice, PixelFormat, RenderPipelineDescriptor,
@@ -52,46 +42,20 @@ mod on_device {
         StageEntries, VertexAttributeDescriptor, VertexBufferLayoutDescriptor, VertexDescriptor,
     };
     use metal2vulkan::Budget;
-    use metal2vulkan_devtools::{fixtures_dir, llvm_assemble, llvm_assemble_text, AssembleError};
+    use metal2vulkan_devtools::{fixtures_dir, llvm_assemble, llvm_assemble_text};
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::time::SystemTime;
 
-    /// The fixture `examples/runtime_examples.ll`'s library, or None where `llvm-as` is missing.
-    fn library() -> Option<Library> {
+    /// The fixture `examples/runtime_examples.ll`'s library.
+    fn library() -> Library {
         library_of("examples/runtime_examples.ll")
     }
 
-    /// The library of the fixture at `fixture` under the fixtures directory, or None where
-    /// `llvm-as` is missing.
-    fn library_of(fixture: &str) -> Option<Library> {
+    /// The library of the fixture at `fixture` under the fixtures directory.
+    fn library_of(fixture: &str) -> Library {
         let ll = fixtures_dir().join(fixture);
-        match llvm_assemble(&ll) {
-            Ok(bitcode) => Some(Library::from_air(&bitcode).expect("the library")),
-            Err(AssembleError::Missing(why)) => {
-                eprintln!("SKIPPED: {why}");
-                None
-            }
-            Err(error) => panic!("{}: {error:?}", ll.display()),
-        }
-    }
-
-    /// `colored_vertex` with the fragment function `fragment`, drawing into one colour attachment
-    /// of `color`.
-    fn descriptor(
-        library: &Library,
-        fragment: &str,
-        color: PixelFormat,
-    ) -> RenderPipelineDescriptor {
-        let function = |name| {
-            StageSource::Function(FunctionDescriptor::new(
-                library.function(name).expect("the function"),
-            ))
-        };
-        let mut d = RenderPipelineDescriptor::new(function("colored_vertex"));
-        d.fragment = Some(function(fragment));
-        d.color_attachments[0] = Some(ColorAttachmentDescriptor::new(color));
-        d
+        Library::from_air(&llvm_assemble(&ll)).expect("the library")
     }
 
     /// The state of `d` on `device`, its main pipelines then finished, as a consumer finishes
@@ -121,9 +85,7 @@ mod on_device {
     /// refuses the function on every device.
     #[test]
     fn every_device_makes_a_state_whose_fragment_reads_its_sample() {
-        let Some(library) = library_of("engine/rt6_samples.ll") else {
-            return;
-        };
+        let library = library_of("engine/rt6_samples.ll");
         let function = |name| {
             StageSource::Function(FunctionDescriptor::new(
                 library.function(name).expect("the function"),
@@ -132,7 +94,7 @@ mod on_device {
         let mut d = RenderPipelineDescriptor::new(function("rt6_fill_vertex"));
         d.fragment = Some(function("rt6_fill_rgba16float"));
         d.color_attachments[0] = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA16Float));
-        each_device(Label::RenderSampleId, |name, _, device| {
+        each_device(|name, _, device| {
             let counters = device.counters();
             let before = counters.metrics();
             let made_state = state(name, &device, &d);
@@ -152,9 +114,7 @@ mod on_device {
     /// alone is no draw input the encoder does not supply.
     #[test]
     fn every_device_makes_a_post_process_state_of_two_stage_in_buffers_and_bool_constants() {
-        let Some(library) = library_of("engine/dic_post_process.ll") else {
-            return;
-        };
+        let library = library_of("engine/dic_post_process.ll");
         let bool_of = |on: bool| FunctionConstantValue::new(DataType::Bool, [u8::from(on)]);
         let constants = FunctionConstantValues::defaults()
             .with_index(0, bool_of(false))
@@ -180,7 +140,7 @@ mod on_device {
             (vertex.layouts).insert(buffer, VertexBufferLayoutDescriptor::new(Some(stride)));
         }
         d.vertex_descriptor = Some(vertex);
-        each_device(Label::RenderPostProcess, |name, _, device| {
+        each_device(|name, _, device| {
             match device.new_render_pipeline_state(&d, crate::tests::no_constexpr_samplers) {
                 Ok(made_state) => drop(made_state),
                 Err(error) => panic!("{name}: {error:?}"),
@@ -190,9 +150,7 @@ mod on_device {
 
     #[test]
     fn every_device_shares_a_render_content_among_its_states() {
-        let Some(library) = library() else {
-            return;
-        };
+        let library = library();
         let first = descriptor(&library, "colored_fragment", PixelFormat::BGRA8Unorm);
         let mut blended = first.clone();
         if let Some(color) = &mut blended.color_attachments[0] {
@@ -212,7 +170,7 @@ mod on_device {
             ("blended", blended),
             ("a stencil attachment and two colours", stencil),
         ];
-        each_device(Label::RenderShared, |name, _, device| {
+        each_device(|name, _, device| {
             let counters = device.counters();
             let gauges = counters.gauges();
             let before = counters.metrics();
@@ -269,16 +227,14 @@ mod on_device {
     /// forgotten compiles again, and one the map holds does not.
     #[test]
     fn every_device_bounds_its_render_contents_and_frees_a_forgotten_one_with_its_last_state() {
-        let Some(library) = library() else {
-            return;
-        };
+        let library = library();
         let [one, two, three] = [
             PixelFormat::BGRA8Unorm,
             PixelFormat::RGBA8Unorm,
             PixelFormat::RGBA16Float,
         ]
         .map(|color| descriptor(&library, "colored_fragment", color));
-        each_device(Label::RenderPastCap, |name, _, device| {
+        each_device(|name, _, device| {
             device.core().kernels.set_cap(2);
             let counters = device.counters();
             let gauges = || {
@@ -322,11 +278,41 @@ mod on_device {
         });
     }
 
+    /// A state whose content fails to be made, as the driver has no memory for one of its render
+    /// pass objects, leaves the gauge of contents alive as it was; the state made again counts
+    /// one, which goes with the device. Each device runs through the view without the attachment
+    /// feedback loop, whose contents alone take render pass objects.
+    #[test]
+    fn every_device_without_the_loop_counts_no_content_whose_make_failed() {
+        let library = library();
+        let d = descriptor(&library, "colored_fragment", PixelFormat::BGRA8Unorm);
+        let view = || DeviceOptions {
+            without: crate::floor::ATTACHMENT_READ_EXTENSIONS,
+            ..DeviceOptions::default()
+        };
+        each_device_with(view, |name, _, device| {
+            let counters = device.counters();
+            let contents = || counters.gauges().render_contents;
+            let failing = &device.core().stands.fail_render_passes;
+            failing.store(1, std::sync::atomic::Ordering::Relaxed);
+            match device.new_render_pipeline_state(&d, crate::tests::no_constexpr_samplers) {
+                Err(Error::Vulkan { call, .. }) => {
+                    assert_eq!(call, "vkCreateRenderPass2", "{name}: the call that failed")
+                }
+                Err(error) => panic!("{name}: {error}"),
+                Ok(_) => panic!("{name}: made"),
+            }
+            assert_eq!(contents(), 0, "{name}: no content was made");
+            let made_state = state(name, &device, &d);
+            assert_eq!(contents(), 1, "{name}: the content made again");
+            drop(made_state);
+            println!("{name}: a content whose render pass object failed is not counted");
+        });
+    }
+
     #[test]
     fn every_device_refuses_what_it_does_not_build_by_kind() {
-        let Some(library) = library() else {
-            return;
-        };
+        let library = library();
         let plain = descriptor(&library, "colored_fragment", PixelFormat::BGRA8Unorm);
         let mut samples = plain.clone();
         samples.raster_sample_count = 3;
@@ -341,7 +327,7 @@ mod on_device {
                 RenderPipelineKind::DepthStencilFormats,
             ),
         ];
-        each_device(Label::RenderRefused, |name, _, device| {
+        each_device(|name, _, device| {
             let counters = device.counters();
             for (case, d, kind) in &cases {
                 let before = counters.metrics().pipelines_created;
@@ -363,8 +349,41 @@ mod on_device {
         });
     }
 
-    /// The pipeline cache blobs in `dir`, by name, with their lengths and times.
-    fn blobs(dir: &Path) -> Vec<(String, u64, SystemTime)> {
+    /// A new content plans its vertex function once, in its lowering, which answers where the
+    /// fragment function's push fields start: the translator's entries count no plan made for that
+    /// answer alone. A state whose private sample mask drops a sample lowers its fragment function
+    /// to learn how the mask applies before its vertex function is lowered, so it makes one such
+    /// plan. Each makes the two functions' lowerings.
+    #[test]
+    fn every_device_plans_a_new_content_s_vertex_function_once() {
+        let library = library();
+        let plain = descriptor(&library, "colored_fragment", PixelFormat::BGRA8Unorm);
+        let mut masked = plain.clone();
+        masked.raster_sample_count = 4;
+        masked.private.sample_mask = 0b0101;
+        each_device(|name, _, device| {
+            let counters = device.counters();
+            for (what, d, want) in [("plain", &plain, 0), ("masked", &masked, 1)] {
+                let (before, _) = device.core().entries.push_ends();
+                let lowered = counters.metrics().translations;
+                let made = state(name, &device, d);
+                let (after, _) = device.core().entries.push_ends();
+                assert_eq!(
+                    after - before,
+                    want,
+                    "{name}: {what}: the vertex function's plans beside its lowering's"
+                );
+                assert!(
+                    counters.metrics().translations - lowered >= 1,
+                    "{name}: {what}: a new content lowers"
+                );
+                drop(made);
+            }
+        });
+    }
+
+    /// The pipeline cache parts in `dir`, by name, with their lengths and times.
+    fn cache_parts(dir: &Path) -> Vec<(String, u64, SystemTime)> {
         let mut all = Vec::new();
         for file in std::fs::read_dir(dir).into_iter().flatten().flatten() {
             let name = file.file_name().to_string_lossy().into_owned();
@@ -379,9 +398,7 @@ mod on_device {
 
     #[test]
     fn every_device_takes_a_render_content_a_device_before_it_made_from_the_cache_directory() {
-        let Some(library) = library() else {
-            return;
-        };
+        let library = library();
         let d = descriptor(&library, "colored_fragment", PixelFormat::BGRA8Unorm);
         let instance = crate::tests::validation::instance(&[]);
         let devices = devices_of_the_cfgs_kind(&instance);
@@ -398,7 +415,7 @@ mod on_device {
                 };
                 let device = Device::new(physical, options)
                     .unwrap_or_else(|error| panic!("{name}: {error}"));
-                let kept = keeps_a_blob(name, &device);
+                let kept = keeps_parts(name, &device);
                 let counters = device.counters();
                 let made = state(name, &device, &d);
                 let metrics = counters.metrics();
@@ -417,24 +434,140 @@ mod on_device {
                 drop(device);
                 // The teardown ends once the reaper wrote what it was given.
                 within("the teardown", || counters.gauges() == Gauges::default());
-                let files = blobs(&dir);
+                let files = cache_parts(&dir);
                 if round == 0 {
                     let want = usize::from(kept && keeps);
                     assert_eq!(
                         files.len(),
                         want,
-                        "{name}: the device's pipeline cache blob"
+                        "{name}: the device's pipeline cache part"
                     );
                     first = files;
                 } else {
                     let written = counters.metrics().cache_bytes_written;
                     assert_eq!(written, 0, "{name}: the second device writes nothing");
-                    assert_eq!(files, first, "{name}: the blob as it was");
+                    assert_eq!(files, first, "{name}: the part as it was");
                 }
             }
             let _ = std::fs::remove_dir_all(&dir);
             println!("{name}: a second device lowers nothing and writes nothing");
         }
+    }
+
+    /// A content that differs in one half alone from one that a device before made takes the
+    /// other half's library from the cache directory: the back one behind another vertex function,
+    /// the front one before another colour format. A library's key in the pipeline cache names the
+    /// stages and the states of its half. The parts' bound is a byte, so the first device's
+    /// libraries are in a full part, and what the second one makes through it is listed nowhere
+    /// else: the second lists fewer pipelines there than on an empty directory. The driver's cache
+    /// hits would not tell, as Mesa's common runtime answers one for what its own disk cache held.
+    #[test]
+    fn every_device_finds_the_library_of_the_half_two_contents_share() {
+        let library = library();
+        let made = descriptor(&library, "colored_fragment", PixelFormat::BGRA8Unorm);
+        let mut vertex = made.clone();
+        vertex.vertex = StageSource::Function(FunctionDescriptor::new(
+            library.function("sized_vertex").expect("the function"),
+        ));
+        let format = descriptor(&library, "colored_fragment", PixelFormat::RGBA16Float);
+        let instance = crate::tests::validation::instance(&[]);
+        let devices = devices_of_the_cfgs_kind(&instance);
+        assert!(!devices.is_empty(), "no device of this cfg's kind");
+        for (name, physical) in &devices {
+            let dir = std::env::temp_dir().join(format!("m2v-rt-halves-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            // The pipelines listed in the directory's parts once a device made `of` and ended.
+            let listed = |of: &RenderPipelineDescriptor| {
+                crate::cache::Caches::bound_next(1, crate::cache::PIPELINE_CACHE_BOUND);
+                let device = on_directory(name, physical, &dir);
+                within("the seed", || device.core().caches.is_seeded());
+                let header = device.core().caches.header().expect("the header");
+                drop(state(name, &device, of));
+                torn_down(device);
+                (parts_in(&dir).iter())
+                    .filter_map(|part| crate::cache::read_keys(part, &header))
+                    .map(|(keys, _)| keys.len())
+                    .sum::<usize>()
+            };
+            let probe = on_directory(name, physical, &dir);
+            let libraries = probe.core().capabilities.pipeline_libraries;
+            let keeps = keeps_parts(name, &probe)
+                && keeps_creations(name, physical, |device| drop(state(name, device, &made)));
+            torn_down(probe);
+            let _ = std::fs::remove_dir_all(&dir);
+            if !keeps || !libraries {
+                skipped(name, "no libraries, or a pipeline cache that keeps none");
+                continue;
+            }
+            for (what, other) in [("vertex function", &vertex), ("colour format", &format)] {
+                let alone = listed(other);
+                let _ = std::fs::remove_dir_all(&dir);
+                let first = listed(&made);
+                let behind = listed(other) - first;
+                let _ = std::fs::remove_dir_all(&dir);
+                assert!(
+                    (1..alone).contains(&behind),
+                    "{name}: another {what}: {behind} listed behind the content, {alone} alone"
+                );
+                println!("cache parts: {name}: another {what}: {behind} listed, {alone} alone");
+            }
+        }
+    }
+
+    /// A run that makes nothing new writes nothing, though each part is full: contents with a
+    /// fragment function and without one, whose back library takes no stage: RADV keeps an entry
+    /// for it in the cache, and ANV never answers that the cache held it. The second device writes
+    /// no part, and may write the list of the parts, where the first one's teardown wrote a part it
+    /// had not yet found full; the third writes nothing.
+    #[test]
+    fn every_device_writes_nothing_where_full_parts_hold_what_it_makes() {
+        let library = library();
+        let drawn = descriptor(&library, "colored_fragment", PixelFormat::BGRA8Unorm);
+        let mut depth_only = drawn.clone();
+        depth_only.fragment = None;
+        depth_only.color_attachments[0] = None;
+        depth_only.depth_format = Some(PixelFormat::Depth32Float);
+        let instance = crate::tests::validation::instance(&[]);
+        let devices = devices_of_the_cfgs_kind(&instance);
+        assert!(!devices.is_empty(), "no device of this cfg's kind");
+        for (name, physical) in &devices {
+            let dir = std::env::temp_dir().join(format!("m2v-rt-nothing-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let mut parts = Vec::new();
+            for round in 0..3 {
+                crate::cache::Caches::bound_next(1, crate::cache::PIPELINE_CACHE_BOUND);
+                let device = on_directory(name, physical, &dir);
+                within("the seed", || device.core().caches.is_seeded());
+                let states = [&drawn, &depth_only].map(|d| state(name, &device, d));
+                let counters = device.counters();
+                drop(states);
+                torn_down(device);
+                let written = counters.metrics().cache_bytes_written;
+                assert!(
+                    round == 1 || (written == 0) == (round == 2),
+                    "{name}: device {round} wrote {written} bytes"
+                );
+                let left = parts_in(&dir);
+                assert!(
+                    round == 0 || left == parts,
+                    "{name}: device {round} wrote a part: {left:?} after {parts:?}"
+                );
+                parts = left;
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+            println!("cache parts: {name}: the third device writes nothing");
+        }
+    }
+
+    /// The files of the pipeline cache's parts in the cache directory `dir`, by path.
+    fn parts_in(dir: &Path) -> Vec<PathBuf> {
+        let files = std::fs::read_dir(dir).into_iter().flatten().flatten();
+        let part = |file: &PathBuf| {
+            (file.file_name()).is_some_and(|n| n.to_string_lossy().starts_with("pipelines-"))
+        };
+        let mut parts: Vec<_> = files.map(|file| file.path()).filter(part).collect();
+        parts.sort();
+        parts
     }
 
     /// The files of kind `kind` (`renders`, the records, or `translations`, the lowerings) under
@@ -477,20 +610,18 @@ mod on_device {
         within("the teardown", || counters.gauges() == Gauges::default());
     }
 
-    /// A device on a cache directory a device before it made a render content in takes the
-    /// content by its record: it reads the two lowerings the record names, and reads neither
-    /// function's AIR (the translator's stage entries count no read of a stage, to specialize it
-    /// or for a plain answer). The negative control: with the record removed, a device reads the
-    /// same two lowerings but reads both functions' AIR again, and keeps the record again. A record
-    /// whose fragment lowering was removed is stale, counted, and the device lowers that function
-    /// again and reads the vertex function's lowering. The record names the lowerings of the
-    /// translator's keys of the content (`Device::render_variant_key`), whose fragment inputs start
-    /// its push fields at the vertex function's end, as the lowering does.
+    /// A device on a cache directory a device before it made a render content in takes the content
+    /// by its record: it reads the two lowerings the record names, and reads neither function's
+    /// AIR (the translator's stage entries count no stage specialized). The negative control: with
+    /// the record removed, a device reads the same two lowerings but reads both functions' AIR
+    /// again, and keeps the record again. A record whose fragment lowering was removed is stale,
+    /// counted, and the device lowers that function again and reads the vertex function's
+    /// lowering. The record names the lowerings of the translator's keys of the content
+    /// (`Device::render_variant_key`), whose fragment inputs start its push fields at the vertex
+    /// function's end, as the lowering does.
     #[test]
     fn every_device_takes_a_render_content_by_its_record_without_specializing() {
-        let Some(library) = library() else {
-            return;
-        };
+        let library = library();
         let d = descriptor(&library, "colored_fragment", PixelFormat::BGRA8Unorm);
         let instance = crate::tests::validation::instance(&[]);
         let devices = devices_of_the_cfgs_kind(&instance);
@@ -520,6 +651,9 @@ mod on_device {
                         .expect("the fragment's lowering removed");
                 }
                 let device = on_directory(name, physical, &dir);
+                // The content of a state made while a texture whose codes need the map lives: the
+                // translator's default lowering.
+                let coded = coded(name, &device);
                 key = Some(content(&device, &d));
                 let counters = device.counters();
                 let (read_before, _) = device.core().entries.counts();
@@ -548,7 +682,10 @@ mod on_device {
                     // As the device keys its render contents: without the loop, under the input
                     // attachments' variant.
                     let mut variant = VariantKey::new();
-                    variant.input_attachments = !device.core().feedback_loop;
+                    let capabilities = &device.core().capabilities;
+                    if !capabilities.feedback_loop {
+                        variant.input_attachments = capabilities.in_place_colors as u8;
+                    }
                     let keys = (device.core().translator).render_variant_key(
                         &d,
                         &variant,
@@ -562,6 +699,7 @@ mod on_device {
                     );
                     assert_eq!(names, want, "{name}: the record names the keys' lowerings");
                 }
+                drop(coded);
                 torn_down(device);
                 let records = kept_files(&dir, "renders").len();
                 assert_eq!(records, 1, "{name}: device {round} leaves one record");
@@ -580,27 +718,17 @@ mod on_device {
     /// content's compile show the change reaches a lowering's key, and the base content, made
     /// first on the second device, reads its record, so the record is there to miss. The base
     /// content's record copied over the record of the constant's content is no record of it. The
-    /// device profile is the fifth kind: where the host has two devices of the cfg's kind whose
-    /// profiles differ, the second misses the first's record of the base descriptor; with one, that
-    /// part skips visibly. The translator's semantics and format versions are in every record,
-    /// which `a_record_reads_only_as_its_own_content_s` reads, and the semantics version in every
-    /// key of the translator's.
+    /// device profile is the fifth kind: the same device, its translator reading a push window of
+    /// 128 bytes in place of its own ([`push_window_128`]), misses its own profile's record of the
+    /// base descriptor and makes a lowering. The translator's semantics and format versions are in
+    /// every record, which `a_record_reads_only_as_its_own_content_s` reads, and the semantics
+    /// version in every key of the translator's.
     #[test]
     fn every_device_misses_a_record_for_each_kind_of_input_that_changes_a_lowering() {
-        let Some(examples) = library() else {
-            return;
-        };
-        let assemble = |text: &str| match llvm_assemble_text(text) {
-            Ok(bitcode) => Some(Library::from_air(&bitcode).expect("the library")),
-            Err(AssembleError::Missing(why)) => {
-                eprintln!("SKIPPED: {why}");
-                None
-            }
-            Err(error) => panic!("the fragment: {error:?}"),
-        };
-        let Some(gated) = assemble(ABSENT_READ) else {
-            return;
-        };
+        let examples = library();
+        let assemble =
+            |text: &str| Library::from_air(&llvm_assemble_text(text)).expect("the library");
+        let gated = assemble(ABSENT_READ);
         let added =
             "<float 0.000000e+00, float 1.000000e+00, float 0.000000e+00, float 0.000000e+00>";
         let moved = added.replace("float 1.000000e+00", "float 2.000000e+00");
@@ -609,9 +737,7 @@ mod on_device {
             1,
             "the constant the fragment adds"
         );
-        let Some(moved) = assemble(&ABSENT_READ.replace(added, &moved)) else {
-            return;
-        };
+        let moved = assemble(&ABSENT_READ.replace(added, &moved));
         let fragment = |library: &Library, has_t: u8| {
             let function = library.function("absent_read_fragment");
             let mut f = FunctionDescriptor::new(function.expect("the function"));
@@ -656,16 +782,11 @@ mod on_device {
         let instance = crate::tests::validation::instance(&[]);
         let devices = devices_of_the_cfgs_kind(&instance);
         assert!(!devices.is_empty(), "no device of this cfg's kind");
-        let dir_of = |n: usize| {
-            let dir = format!("m2v-rt-records-{}-{n}", std::process::id());
-            std::env::temp_dir().join(dir)
-        };
-        let mut contents = Vec::new();
-        for (n, (name, physical)) in devices.iter().enumerate() {
-            let dir = dir_of(n);
+        let dir = std::env::temp_dir().join(format!("m2v-rt-records-{}", std::process::id()));
+        for (name, physical) in &devices {
             let _ = std::fs::remove_dir_all(&dir);
             let first = on_directory(name, physical, &dir);
-            contents.push(content(&first, &base));
+            let own = content(&first, &base);
             drop(state(name, &first, &base));
             let base_keys: (FunctionCompileKey, Option<FunctionCompileKey>) = keys(&first, &base);
             torn_down(first);
@@ -699,48 +820,52 @@ mod on_device {
                 );
             }
             torn_down(device);
-            println!("{name}: each kind of input changed once misses the record");
-        }
-        // The device profile: each other device of the cfg's kind on the first's directory, which
-        // holds the first's record of the base content.
-        let first_name = &devices[0].0;
-        let mut others = 0;
-        for ((name, physical), content) in devices.iter().zip(&contents).skip(1) {
-            if *content == contents[0] {
-                println!("{name}: the profile of {first_name}");
-                continue;
-            }
-            let device = on_directory(name, physical, &dir_of(0));
+            // The device profile: the same device read with a smaller push window, on the directory
+            // that holds the base content's record.
+            let options = DeviceOptions {
+                pipeline_cache_dir: Some(dir.clone()),
+                ..push_window_128()
+            };
+            let device =
+                Device::new(physical, options).unwrap_or_else(|error| panic!("{name}: {error}"));
+            assert_ne!(
+                content(&device, &base),
+                own,
+                "{name}: another profile's content"
+            );
             let counters = device.counters();
             drop(state(name, &device, &base));
             let m = counters.metrics();
             let counted = (m.render_records_read, m.render_records_stale);
-            assert_eq!(counted, (0, 0), "{name}: no record of {first_name}'s");
+            assert_eq!(counted, (0, 0), "{name}: no record of another profile's");
+            assert!(
+                m.translations > 0,
+                "{name}: another profile's lowering made"
+            );
             torn_down(device);
-            others += 1;
+            println!("{name}: each kind of input changed once misses the record");
         }
-        if others == 0 {
-            println!("SKIPPED: the device profile: one profile among this cfg's devices");
-        }
-        for n in 0..devices.len() {
-            let _ = std::fs::remove_dir_all(dir_of(n));
-        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A fragment function made for two colour formats whose writes lower to the same words
-    /// lowers once: `colored_fragment`'s `float4` into `BGRA8Unorm` and into `RGBA16Float`, each
-    /// stored by the device's conversion at Metal's default rounding. A device on the cache
-    /// directory of a device that made the `BGRA8Unorm` state reads the fragment function's
-    /// lowering for the `RGBA16Float` one and lowers none (`Metrics::fragment_lowerings`). Each
-    /// state keeps its own format's notes: the half-float attachment stores the output's NaN as
-    /// the device encodes it (`PrecisionNote::DeviceNanEncoding`), the 8-bit one stores none, and
-    /// both convert by the device's rule (`PrecisionNote::DeviceColorConversion`).
+    /// A fragment function made for colour formats whose writes lower to the same words lowers
+    /// once: `colored_fragment`'s `float4` into `BGRA8Unorm`, into `RGBA16Float`, into `R8Unorm`,
+    /// which holds one of its channels, and into an unblended `R32Float`, which stores that channel
+    /// as written, at Metal's default rounding. A device on the cache directory of a device that made the `BGRA8Unorm` state reads
+    /// the fragment function's lowering for each other one and lowers none
+    /// (`Metrics::fragment_lowerings`). Each state keeps its own format's notes: the half-float
+    /// attachment stores the output's NaN as the device encodes it
+    /// (`PrecisionNote::DeviceNanEncoding`), the others store none, and all but the 32-bit one
+    /// convert by the device's rule (`PrecisionNote::DeviceColorConversion`).
     #[test]
-    fn a_fragment_function_lowers_once_for_two_formats_of_the_same_words() {
-        let Some(library) = library() else {
-            return;
-        };
-        let formats = [PixelFormat::BGRA8Unorm, PixelFormat::RGBA16Float];
+    fn a_fragment_function_lowers_once_for_formats_of_the_same_words() {
+        let library = library();
+        let formats = [
+            PixelFormat::BGRA8Unorm,
+            PixelFormat::RGBA16Float,
+            PixelFormat::R8Unorm,
+            PixelFormat::R32Float,
+        ];
         let ds = formats.map(|format| descriptor(&library, "colored_fragment", format));
         let instance = crate::tests::validation::instance(&[]);
         let devices = devices_of_the_cfgs_kind(&instance);
@@ -765,13 +890,17 @@ mod on_device {
             let _ = std::fs::remove_dir_all(&dir);
             assert_eq!(
                 lowerings,
-                [1, 0],
+                [1, 0, 0, 0],
                 "{name}: the fragment lowerings for {formats:?}"
             );
-            assert_eq!(nans, [false, true], "{name}: DeviceNanEncoding by format");
+            assert_eq!(
+                nans,
+                [false, true, false, false],
+                "{name}: DeviceNanEncoding by format"
+            );
             assert_eq!(
                 converted,
-                [true, true],
+                [true, true, true, false],
                 "{name}: DeviceColorConversion by format"
             );
             println!("{name}: one fragment lowering for {formats:?}, each format's notes");

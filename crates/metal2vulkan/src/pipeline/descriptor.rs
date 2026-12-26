@@ -302,8 +302,9 @@ pub struct LinkedFunction {
     pub specialized: bool,
     /// The function was made compiled to a binary (`MTLFunctionOptionCompileToBinary`), as
     /// Metal requires of a function in `binary_functions` and of a binary function added to a
-    /// made pipeline state; the runtime checks it, refusing one that is not as Metal does. The
-    /// translation links the function's AIR either way, so it is not part of any key.
+    /// made pipeline state. The runtime refuses an added one that is not, as Metal does, and
+    /// links one in `binary_functions` all the same, where Metal makes no state. The translation
+    /// links the function's AIR either way, so it is not part of any key.
     pub precompiled: bool,
 }
 
@@ -430,7 +431,7 @@ pub struct RenderPipelineDescriptor {
     pub fragment_buffers: BTreeMap<u32, metal::Mutability>,
     /// `textureWriteRoundingMode` (Apple SPI): how the fragment function's `float` outputs to
     /// half-float color attachments round. A `Function` fragment stage compiles under it
-    /// (`LoweringInputs::color_writes`).
+    /// (`HeldColor::rules`).
     pub texture_write_rounding_mode: metal::TextureWriteRoundingMode,
     /// Metal's private fixed-function state of OpenGL on Metal ([`PrivateRenderState`]): Apple
     /// SPI of `MTLRenderPipelineDescriptor`, Metal's defaults until set.
@@ -644,7 +645,10 @@ pub struct ComputePipelineDescriptor {
     pub max_call_stack_depth: u32,
     /// `requiredThreadsPerThreadgroup`: `None` for Metal's zero size, no requirement. A dispatch
     /// of another threadgroup size runs at the size it gives, as plain Metal runs it (Metal's API
-    /// validation stops it; measured on an M3 Max, `compute_pipeline_limits.m`). The
+    /// validation stops it; measured on an M3 Max, `compute_pipeline_limits.m`). One with an
+    /// axis of 0, of more than 1024 threads or of more than the descriptor's maximum is refused, as
+    /// Metal's descriptor validation ends the process at it
+    /// ([`ComputePipelineProblem`](crate::error::ComputePipelineProblem)). The
     /// compiled pipeline does not depend on it, so it is not part of the key, and its
     /// `metal_info` answers the kernel's limit. The runtime's state answers the size's threads as
     /// its `maxTotalThreadsPerThreadgroup`, as Metal's state does.
@@ -838,8 +842,8 @@ pub struct TileRenderPipelineDescriptor {
     /// index of `simdgroup · 32 + lane`. Metal's API validation stops a dispatch whose threads per
     /// tile are not the tile. The tile function compiles under it
     /// (`LoweringInputs::threadgroup_size_matches_tile_size`), and the dispatch still runs the
-    /// threadgroup it gives (`Dispatch::Threadgroups`), which the binder checks against the shapes
-    /// whose layout is measured.
+    /// threadgroup it gives (`Dispatch::Threadgroups`), which the consumer is to hold to the shapes
+    /// whose layout is measured (both sides even, or the single thread).
     pub threadgroup_size_matches_tile_size: bool,
     /// `maxTotalThreadsPerThreadgroup`: `None` for Metal's 0 (the pipeline's own maximum). It
     /// limits the compiled pipeline's `metal_info.max_total_threads_per_threadgroup`, as a compute

@@ -4,32 +4,32 @@
 //! The owned fixture `engine/stage_io`'s render pipeline, its color 0 in `ARGB8Unorm`, goes
 //! through `Device::compile_render_pipeline` on every committed profile:
 //! - the fragment function writes its `float4` color rotated (an `OpVectorShuffle` of lanes 3, 0,
-//!   1, 2) and records the attachment (`StageIo::rotated_colors`);
+//!   1, 2) and records the attachment (`ColorForm::Rotated`);
 //! - link gives the attachment `R8G8B8A8_UNORM` and the descriptor's write mask rotated;
 //! - a blend the image answers in place keeps Vulkan's factors of it; one whose color factors
 //!   read Metal's source alpha (`One` or `SourceAlpha` over `OneMinusSourceAlpha`) reads a second
-//!   output of copies of it (`StageIo::rotated_factors`, an output of index 1 the function's
+//!   output of copies of it (`HeldColor::factors`, an output of index 1 the function's
 //!   last shuffle fills) through Vulkan's `SRC1` factors where the device blends dual-source and
 //!   the function writes no more attachments than its dual-source limit, else names the feature
 //!   or the limit; one no Vulkan factor gives is refused on every device
-//!   (`NotImplemented(FramebufferFetch)`: the function's own blend over an ordered read of the
-//!   texel is not built); alpha to coverage over the image is refused `NotImplemented(Format)` at
-//!   the attachment;
+//!   (`FormatCause::RotatedBlend`: the function's own blend over an ordered read of the
+//!   texel is not built); alpha to coverage over the image is refused at the attachment
+//!   (`FormatCause::RotatedCoverage`);
 //! - a blend not exact by construction records `PrecisionNote::RotatedBlendRounding`.
 //!
-//! No GPU is used. `llvm-as` assembles the fixture; a missing tool skips visibly.
+//! No GPU is used.
 
 use crate::budget::Budget;
 use crate::device::requirements::{VkFeature, VkLimit};
 use crate::device::{Device, DeviceDescription};
-use crate::error::{Attachment, Capability, Error, Feature, Needs};
+use crate::error::{Attachment, Capability, Cause, Error, Feature, FormatCause, Needs};
 use crate::library::Library;
 use crate::metal::{BlendFactor, BlendOperation, ColorWriteMask, PixelFormat, VertexFormat};
 use crate::pipeline::descriptor::{
     ColorAttachmentDescriptor, VertexAttributeDescriptor, VertexBufferLayoutDescriptor,
     VertexDescriptor,
 };
-use crate::pipeline::testing::{engine_dir, llvm_assemble, AssembleError};
+use crate::pipeline::testing::{engine_dir, llvm_assemble, spirv_insts};
 use crate::pipeline::{
     FunctionDescriptor, PrecisionNote, RenderPipeline, RenderPipelineDescriptor, StageSource,
 };
@@ -37,8 +37,7 @@ use crate::vk;
 
 /// Every committed profile as a device from `Device::from_queries`, by stem.
 fn devices() -> Vec<(String, Device)> {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../metal2vulkan-validation/profiles");
+    let dir = metal2vulkan_devtools::profiles_dir();
     let mut out = Vec::new();
     for entry in std::fs::read_dir(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display())) {
         let path = entry.expect("profile directory entry").path();
@@ -58,15 +57,8 @@ fn devices() -> Vec<(String, Device)> {
     out
 }
 
-fn fixture() -> Option<Vec<u8>> {
-    match llvm_assemble(&engine_dir().join("stage_io.ll")) {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected stage_io: {why}"),
-    }
+fn fixture() -> Vec<u8> {
+    llvm_assemble(&engine_dir().join("stage_io.ll"))
 }
 
 /// `stage_io`'s vertex and fragment functions, color 0 of `color`, color 2 `RGBA32Uint` where
@@ -113,16 +105,10 @@ fn fragment_instructions(pipeline: &RenderPipeline, op: crate::spv::Op) -> Vec<V
         .filter(|s| s.stage == vk::ShaderStage::FRAGMENT)
     {
         let words = &s.spirv;
-        let mut at = 5;
-        while at < words.len() {
-            let count = (words[at] >> 16) as usize;
-            if count == 0 {
-                break;
+        for inst in spirv_insts(words) {
+            if inst[0] & 0xffff == op as u32 {
+                out.push(inst[1..].to_vec());
             }
-            if words[at] & 0xffff == op as u32 {
-                out.push(words[at + 1..at + count].to_vec());
-            }
-            at += count;
         }
     }
     out
@@ -180,9 +166,7 @@ fn blended(
 
 #[test]
 fn argb8_attachments_take_the_output_mask_and_blend_rotated() {
-    let Some(bc) = fixture() else {
-        return;
-    };
+    let bc = fixture();
     let mut checked = 0;
     for (stem, dev) in devices() {
         let compile = |c, color2| {
@@ -284,11 +268,20 @@ fn argb8_attachments_take_the_output_mask_and_blend_rotated() {
                 Err(e) => panic!("{stem}: {c:?} beside color 2: {e}"),
             }
         }
+        // The blend color's own channels: the constants rotated, for the whole pipeline.
+        let color = blended(F::BlendColor, F::OneMinusBlendColor, O::Add, O::Add);
+        let mut d = descriptor(&bc, color, true);
+        let made = (dev.compile_render_pipeline(&d, &Budget::standard()))
+            .unwrap_or_else(|e| panic!("{stem}: {e}"));
+        assert!(made.graphics.rotated_blend_color, "{stem}");
+        d.color_attachments[0] = Some(blended(F::BlendAlpha, F::Zero, O::Add, O::Add));
+        let made = (dev.compile_render_pipeline(&d, &Budget::standard()))
+            .unwrap_or_else(|e| panic!("{stem}: {e}"));
+        assert!(!made.graphics.rotated_blend_color, "{stem}");
         // Blends no Vulkan factor gives on the image: the function's own blend over an ordered read
         // of the texel is not built, refused on every device.
         for c in [
             blended(F::DestinationAlpha, F::Zero, O::Add, O::Add),
-            blended(F::BlendColor, F::Zero, O::Add, O::Add),
             blended(F::One, F::One, O::Add, O::Subtract),
             blended(F::One, F::One, O::Min, O::Max),
         ] {
@@ -296,8 +289,12 @@ fn argb8_attachments_take_the_output_mask_and_blend_rotated() {
             match dev.compile_render_pipeline(&d, &Budget::standard()) {
                 Err(Error::Unsupported(u)) => {
                     assert_eq!(
-                        (u.feature, &u.needs),
-                        (Feature::FramebufferFetch, &Needs::NotImplemented),
+                        (u.feature, &u.needs, u.cause),
+                        (
+                            Feature::Format,
+                            &Needs::NotImplemented,
+                            Some(Cause::Format(FormatCause::RotatedBlend))
+                        ),
                         "{stem}: {c:?}"
                     );
                     let at = u.location.as_ref().and_then(|l| l.attachment());
@@ -318,8 +315,12 @@ fn argb8_attachments_take_the_output_mask_and_blend_rotated() {
                 // The refusal names the attachment's pixel format.
                 assert_eq!(u.attachment_format, Some(PixelFormat::ARGB8Unorm), "{stem}");
                 assert_eq!(
-                    (u.feature, u.needs),
-                    (Feature::Format, Needs::NotImplemented)
+                    (u.feature, u.needs, u.cause),
+                    (
+                        Feature::Format,
+                        Needs::NotImplemented,
+                        Some(Cause::Format(FormatCause::RotatedCoverage))
+                    )
                 );
                 let at = u.location.as_ref().and_then(|l| l.attachment());
                 assert_eq!(at, Some(Attachment::Color(0)), "{stem}");

@@ -10,21 +10,18 @@
 //! from Metal: one module per stitched function, each carrying the stitching signature
 //! (`!air.signature`) that describes the graph it was made from. The kernels compute on the CPU
 //! interpreter; no GPU is used.
-//!
-//! `llvm-as` assembles the modules; a missing tool skips visibly.
 
 use metal2vulkan_devtools::stitched::{self, Graph, PROBE_GRAPHS};
 
 use crate::budget::{Budget, SPIRV_WORDS};
-use crate::device::{Device, DeviceDescription};
 use crate::error::Error;
 use crate::library::{FunctionConstantValues, FunctionStage, Library};
 use crate::lower::select::LowerInputs;
 use crate::pipeline::compile::{compile_bitcode_linked, EntryRef, LinkedSource};
 use crate::pipeline::sym::{ResourceKind, ResourceSlot, Stage};
 use crate::pipeline::testing::{
-    engine_dir, link_and_validate, llvm_assemble, llvm_assemble_text, meter, profile,
-    typed_module_linked, AssembleError,
+    device, engine_dir, link_and_validate, llvm_assemble, llvm_assemble_text, meter, profile,
+    typed_module_linked,
 };
 use crate::pipeline::{
     ComputePipelineDescriptor, FunctionDescriptor, LinkedFunction, LinkedFunctions, StageSource,
@@ -35,37 +32,14 @@ use crate::spirv::testing::committed_profiles;
 /// The kernel of the caller fixture that calls each of [`PROBE_GRAPHS`].
 const KERNELS: [&str; 2] = ["stitch_caller", "stitch_caller4"];
 
-/// The bitcode `assembled` gives, or `None` (skipped) without `llvm-as`.
-fn assembled(what: &str, assembled: Result<Vec<u8>, AssembleError>) -> Option<Vec<u8>> {
-    match assembled {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected {what}: {why}"),
-    }
-}
-
 /// The caller fixture's bitcode and each stitched function's module, in [`PROBE_GRAPHS`]'s order.
-fn fixtures() -> Option<(Vec<u8>, Vec<Vec<u8>>)> {
-    let caller = assembled(
-        "stitched_caller",
-        llvm_assemble(&engine_dir().join("stitched_caller.ll")),
-    )?;
+fn fixtures() -> (Vec<u8>, Vec<Vec<u8>>) {
+    let caller = llvm_assemble(&engine_dir().join("stitched_caller.ll"));
     let modules = PROBE_GRAPHS
         .iter()
-        .map(|g: &Graph<'_>| assembled(g.name, llvm_assemble_text(&stitched::module(g))))
-        .collect::<Option<Vec<_>>>()?;
-    Some((caller, modules))
-}
-
-fn device() -> Device {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../metal2vulkan-validation/profiles/moltenvk-m3.json");
-    let text = std::fs::read_to_string(path).expect("profile");
-    let desc = DeviceDescription::from_khronos_json(&text, None).expect("description");
-    Device::from_queries(desc).expect("device")
+        .map(|g: &Graph<'_>| llvm_assemble_text(&stitched::module(g)))
+        .collect();
+    (caller, modules)
 }
 
 /// The stitched library holds `fused` and `fused4` as visible functions, each in its own module,
@@ -73,9 +47,7 @@ fn device() -> Device {
 /// `privateFunctions` and in `functions` alike (the probe's `private`, `functions` and `deep`).
 #[test]
 fn a_stitched_function_links_privately_or_not() {
-    let Some((caller, modules)) = fixtures() else {
-        return;
-    };
+    let (caller, modules) = fixtures();
     let named: Vec<(&str, &[u8])> = PROBE_GRAPHS
         .iter()
         .zip(&modules)
@@ -83,7 +55,7 @@ fn a_stitched_function_links_privately_or_not() {
         .collect();
     let stitched = Library::from_metallib(&stitched::library(&named)).expect("stitched library");
     let caller = Library::from_air(&caller).expect("caller library");
-    let dev = device();
+    let dev = device("moltenvk-m3");
     for (kernel, g) in KERNELS.iter().zip(&PROBE_GRAPHS) {
         let f = stitched.function(g.name).expect("stitched function");
         assert_eq!(f.info().stage, FunctionStage::Visible, "{}", g.name);
@@ -143,9 +115,7 @@ fn word(caller: &[u8], kernel: &str, (name, module): (&str, &[u8]), input: [f32;
 /// Metal's 20 and `fused4` its 25, and on other inputs what the graph computes.
 #[test]
 fn a_stitched_function_computes_its_graph() {
-    let Some((caller, modules)) = fixtures() else {
-        return;
-    };
+    let (caller, modules) = fixtures();
     let fused = |[a, b, c, _]: [f32; 4]| (a + b) * c;
     let fused4 = |[a, b, c, d]: [f32; 4]| (a + b) * c + d;
     let graphs: [fn([f32; 4]) -> f32; 2] = [fused, fused4];
@@ -171,9 +141,7 @@ fn a_stitched_function_computes_its_graph() {
 /// Each kernel linking its stitched function passes L3 on every committed profile.
 #[test]
 fn a_kernel_linking_a_stitched_function_validates_on_every_profile() {
-    let Some((caller, modules)) = fixtures() else {
-        return;
-    };
+    let (caller, modules) = fixtures();
     let none = FunctionConstantValues::defaults();
     for (stem, p) in committed_profiles().expect("profiles") {
         for (i, (kernel, g)) in KERNELS.iter().zip(&PROBE_GRAPHS).enumerate() {

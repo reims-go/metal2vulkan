@@ -2,8 +2,8 @@
 //!
 //! [`FunctionBuilder::glsl`] checks each instruction's operand contract from the `GLSL.std.450`
 //! specification: float-only operations take 16- or 32-bit floats, and 64-bit floats only where the
-//! specification permits them (not the trigonometric, exponential, logarithmic, `Pow`, `Atan2`,
-//! `Radians`, or `Degrees` families); `FindILsb`/`FindSMsb`/`FindUMsb` take 32-bit integers;
+//! specification permits them (not the trigonometric, exponential, logarithmic, `Pow` or `Atan2`
+//! families); `FindILsb`/`FindUMsb` take 32-bit integers;
 //! operands that share a type must be the same type. Errors are [`BuildError::ExtOperand`].
 
 use crate::spirv::builder::function::FunctionBuilder;
@@ -14,7 +14,7 @@ use crate::spirv::ir::{Contraction, GlslOp, Inst, StorageClass, Type};
 
 impl FunctionBuilder<'_> {
     /// A `GLSL.std.450` instruction `op` on `args`, with its result type derived from the
-    /// operands (e.g. `Length` gives the component type, `ModfStruct` a `struct { T, T }`,
+    /// operands (e.g. `Length` gives the component type, `FrexpStruct` a `struct { T, int }`,
     /// the packs a `u32`, the interpolations the pointee of their `Input` pointer).
     pub fn glsl(&mut self, op: GlslOp, args: &[Value]) -> BResult<Value> {
         self.glsl_with(op, args, Contraction::Allowed)
@@ -44,11 +44,8 @@ impl FunctionBuilder<'_> {
             | GlslOp::Ceil
             | GlslOp::Fract
             | GlslOp::Sqrt
-            | GlslOp::InverseSqrt
-            | GlslOp::Normalize => self.glsl_same(op, args, 1, Num::is_float, true)?.ty,
-            GlslOp::Radians
-            | GlslOp::Degrees
-            | GlslOp::Sin
+            | GlslOp::InverseSqrt => self.glsl_same(op, args, 1, Num::is_float, true)?.ty,
+            GlslOp::Sin
             | GlslOp::Cos
             | GlslOp::Tan
             | GlslOp::Asin
@@ -65,20 +62,14 @@ impl FunctionBuilder<'_> {
             | GlslOp::Exp2
             | GlslOp::Log2 => self.glsl_same(op, args, 1, Num::is_float, false)?.ty,
             GlslOp::Atan2 | GlslOp::Pow => self.glsl_same(op, args, 2, Num::is_float, false)?.ty,
-            GlslOp::FMin
-            | GlslOp::FMax
-            | GlslOp::NMin
-            | GlslOp::NMax
-            | GlslOp::Step
-            | GlslOp::Reflect => self.glsl_same(op, args, 2, Num::is_float, true)?.ty,
-            GlslOp::FClamp
-            | GlslOp::NClamp
-            | GlslOp::FMix
-            | GlslOp::SmoothStep
-            | GlslOp::Fma
-            | GlslOp::FaceForward => self.glsl_same(op, args, 3, Num::is_float, true)?.ty,
-            GlslOp::SAbs | GlslOp::SSign => self.glsl_same(op, args, 1, Num::is_int, true)?.ty,
-            GlslOp::FindILsb | GlslOp::FindSMsb | GlslOp::FindUMsb => {
+            GlslOp::FMin | GlslOp::FMax | GlslOp::NMin | GlslOp::NMax => {
+                self.glsl_same(op, args, 2, Num::is_float, true)?.ty
+            }
+            GlslOp::FClamp | GlslOp::NClamp | GlslOp::FMix | GlslOp::Fma => {
+                self.glsl_same(op, args, 3, Num::is_float, true)?.ty
+            }
+            GlslOp::SAbs => self.glsl_same(op, args, 1, Num::is_int, true)?.ty,
+            GlslOp::FindILsb | GlslOp::FindUMsb => {
                 let x = self.glsl_same(op, args, 1, Num::is_int, true)?;
                 if x.width != 32 {
                     return Err(e(OperandRule::Width(0)));
@@ -90,24 +81,6 @@ impl FunctionBuilder<'_> {
             }
             GlslOp::UClamp | GlslOp::SClamp => self.glsl_same(op, args, 3, Num::is_int, true)?.ty,
             GlslOp::Length => self.glsl_same(op, args, 1, Num::is_float, true)?.elem,
-            GlslOp::Distance => self.glsl_same(op, args, 2, Num::is_float, true)?.elem,
-            GlslOp::Cross => {
-                let x = self.glsl_same(op, args, 2, Num::is_float, true)?;
-                if x.n != 3 {
-                    return Err(e(OperandRule::Category(0)));
-                }
-                x.ty
-            }
-            GlslOp::Refract => {
-                let [i, n, eta] = args else {
-                    return Err(e(OperandRule::Arity));
-                };
-                let x = self.glsl_same(op, &[*i, *n], 2, Num::is_float, true)?;
-                if self.value_ty(*eta)? != x.elem {
-                    return Err(e(OperandRule::Mismatch(2)));
-                }
-                x.ty
-            }
             GlslOp::Ldexp => {
                 let [x, exp] = args else {
                     return Err(e(OperandRule::Arity));
@@ -119,43 +92,20 @@ impl FunctionBuilder<'_> {
                 }
                 x.ty
             }
-            GlslOp::ModfStruct | GlslOp::FrexpStruct => {
+            GlslOp::FrexpStruct => {
                 let [a] = args else {
                     return Err(e(OperandRule::Arity));
                 };
                 let x = self.glsl_float(op, 0, *a, true)?;
-                let second = if op == GlslOp::ModfStruct {
-                    x.ty
-                } else {
-                    let i32_ty = self.module().ty(Type::Int {
-                        width: 32,
-                        signed: true,
-                    })?;
-                    self.vec_of(i32_ty, x.n)?
-                };
+                let i32_ty = self.module().ty(Type::Int {
+                    width: 32,
+                    signed: true,
+                })?;
+                let exponent = self.vec_of(i32_ty, x.n)?;
                 self.module().ty(Type::Struct {
-                    members: [x.ty, second].into(),
+                    members: [x.ty, exponent].into(),
                     layout: None,
                 })?
-            }
-            GlslOp::Determinant | GlslOp::MatrixInverse => {
-                let [m] = args else {
-                    return Err(e(OperandRule::Arity));
-                };
-                let ty = self.value_ty(*m)?;
-                let (col, cols) = match self.mb().types().get(ty)? {
-                    Type::Matrix { col, cols } => (*col, *cols),
-                    _ => return Err(e(OperandRule::Category(0))),
-                };
-                let c = self.num_of(col)?.ok_or(e(OperandRule::Category(0)))?;
-                if c.n != cols {
-                    return Err(e(OperandRule::Category(0)));
-                }
-                if op == GlslOp::Determinant {
-                    c.elem
-                } else {
-                    ty
-                }
             }
             GlslOp::PackSnorm4x8
             | GlslOp::PackUnorm4x8

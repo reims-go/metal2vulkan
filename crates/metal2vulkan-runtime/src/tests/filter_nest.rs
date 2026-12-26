@@ -9,25 +9,23 @@
 //! sums, the nearest filter's, and the cache directory keeps the operand's and the switch's
 //! lowerings apart. Through a nearest pixel sampler that clamps to zero the run-time offsets move
 //! each sample's texel centre. Outside the texture each sample contributes zero.
-//!
-//! `llvm-as` assembles the kernels; without it the test skips visibly.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
     use crate::floor::MAINTENANCE8;
     use crate::tests::command::on_device::{
-        each_device, each_device_with, finished, within, Arena,
+        dispatched, each_device, each_device_with, within, Arena,
     };
     use crate::tests::devices_of_the_cfgs_kind;
-    use crate::tests::labels::Label;
+    use crate::tests::draw::on_device::put;
     use crate::{
-        ComputePipelineDescriptor, Device, DeviceOptions, DispatchType, FunctionDescriptor, Gauges,
-        IndexClass, Library, NumberedSampler, PixelFormat, Region, StageSource, TextureDescriptor,
-        TextureType, TextureUsage,
+        ComputePipelineDescriptor, Device, DeviceOptions, FunctionDescriptor, Gauges, IndexClass,
+        Library, NumberedSampler, PixelFormat, StageSource, TextureDescriptor, TextureType,
+        TextureUsage,
     };
     use metal2vulkan::device::{DeviceDescription, VkFeature};
     use metal2vulkan::Budget;
-    use metal2vulkan_devtools::{llvm_assemble_text, AssembleError};
+    use metal2vulkan_devtools::llvm_assemble_text;
     use std::collections::BTreeMap;
 
     /// SPIR-V's `OpSwitch`.
@@ -119,16 +117,9 @@ declare {{ <4 x float>, i8 }} @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr
         )
     }
 
-    /// The kernel's library, or None where `llvm-as` is missing.
-    fn library(x_end: &str, pixel: bool) -> Option<Library> {
-        match llvm_assemble_text(&kernel(x_end, pixel)) {
-            Ok(bitcode) => Some(Library::from_air(&bitcode).expect("the library")),
-            Err(AssembleError::Missing(why)) => {
-                eprintln!("SKIPPED: {why}");
-                None
-            }
-            Err(error) => panic!("filter_nest: {error:?}"),
-        }
+    /// The kernel's library.
+    fn library(x_end: &str, pixel: bool) -> Library {
+        Library::from_air(&llvm_assemble_text(&kernel(x_end, pixel))).expect("the library")
     }
 
     /// The 64 sums `library`'s kernel writes on `device`, sampling the test's texture at `index`.
@@ -153,13 +144,7 @@ declare {{ <4 x float>, i8 }} @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr
         let texels: Vec<u8> = (0..SIDE)
             .flat_map(|y| (0..SIDE).flat_map(move |x| [red(x, y), 0, 0, 255]))
             .collect();
-        let whole = Region {
-            origin: [0; 3],
-            size: [SIDE, SIDE, 1],
-        };
-        let (row, image) = (u64::from(SIDE * 4), u64::from(SIDE * SIDE * 4));
-        (texture.replace_region(whole, 0, 0, crate::HostBytes::from(&texels[..]), row, image))
-            .unwrap_or_else(|error| panic!("{name}: {error}"));
+        put(&texture, 0, 0, &texels);
         let mut arena = Arena::new(device);
         let (offs, out) = (arena.buffer(), arena.buffer());
         let end = 2i32.to_le_bytes();
@@ -170,22 +155,12 @@ declare {{ <4 x float>, i8 }} @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr
             end.as_ptr()
                 .copy_to_nonoverlapping(contents.as_ptr(), end.len())
         };
-        let queue = device.new_command_queue(1).expect("a queue");
-        let command_buffer = queue.command_buffer().expect("a command buffer");
-        let mut encoder =
-            (command_buffer.compute_command_encoder(DispatchType::Serial)).expect("an encoder");
-        encoder
-            .set_compute_pipeline_state(&state)
-            .expect("the state");
-        encoder.set_texture(Some(&texture), 0).expect("the texture");
-        encoder.set_buffer(Some(&offs), 0, 0).expect("offs");
-        encoder.set_buffer(Some(&out), 0, 1).expect("out");
-        (encoder.dispatch_threads([SIDE * SIDE, 1, 1], [SIDE, 1, 1]))
-            .unwrap_or_else(|error| panic!("{name}: {error}"));
-        encoder.end_encoding();
-        command_buffer.commit().expect("a commit");
-        finished(name, &command_buffer);
-        assert_eq!(command_buffer.error(), None, "{name}");
+        dispatched(name, device, &state, |encoder| {
+            encoder.set_texture(Some(&texture), 0)?;
+            encoder.set_buffer(Some(&offs), 0, 0)?;
+            encoder.set_buffer(Some(&out), 0, 1)?;
+            encoder.dispatch_threads([SIDE * SIDE, 1, 1], [SIDE, 1, 1])
+        });
         let contents = out.contents().expect("a Shared buffer");
         // SAFETY: the dispatch that wrote the buffer completed, and its writes reach the host.
         let words = unsafe { std::slice::from_raw_parts(contents.as_ptr().cast::<u32>(), 64) };
@@ -226,11 +201,9 @@ declare {{ <4 x float>, i8 }} @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr
     /// kernel takes the switch, and writes the same sums as the operand.
     #[test]
     fn every_device_samples_a_filter_nest_alike_unrolled_by_operand_and_switched() {
-        let (Some(decided), Some(loaded)) = (library("2", false), library("%end", false)) else {
-            return;
-        };
+        let (decided, loaded) = (library("2", false), library("%end", false));
         let mut dynamic = BTreeMap::new();
-        each_device(Label::FilterNest, |name, _, device| {
+        each_device(|name, _, device| {
             let _textures = (device.grant_indices(IndexClass::Texture, 1, 2))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             let _samplers = (device.grant_indices(IndexClass::Sampler, CONSTEXPR, 1))
@@ -275,7 +248,7 @@ declare {{ <4 x float>, i8 }} @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr
             described: Some(no_offset_operand),
             ..DeviceOptions::default()
         };
-        each_device_with(Label::FilterNestSwitched, options, |name, _, device| {
+        each_device_with(options, |name, _, device| {
             let _textures = (device.grant_indices(IndexClass::Texture, 2, 1))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             let _samplers = (device.grant_indices(IndexClass::Sampler, CONSTEXPR, 1))
@@ -299,21 +272,13 @@ declare {{ <4 x float>, i8 }} @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr
     /// adding nothing.
     #[test]
     fn every_device_moves_a_pixel_sampler_s_texel_by_a_run_time_offset() {
-        let Some(loaded) = library("%end", true) else {
-            return;
-        };
-        for (label, described) in [
-            (Label::FilterNestPixel, None),
-            (
-                Label::FilterNestPixelSwitched,
-                Some(no_offset_operand as fn(_) -> _),
-            ),
-        ] {
+        let loaded = library("%end", true);
+        for described in [None, Some(no_offset_operand as fn(_) -> _)] {
             let options = || DeviceOptions {
                 described,
                 ..DeviceOptions::default()
             };
-            each_device_with(label, options, |name, _, device| {
+            each_device_with(options, |name, _, device| {
                 let _textures = (device.grant_indices(IndexClass::Texture, 3, 1))
                     .unwrap_or_else(|error| panic!("{name}: {error}"));
                 let _samplers = (device.grant_indices(IndexClass::Sampler, CONSTEXPR, 1))
@@ -348,9 +313,7 @@ declare {{ <4 x float>, i8 }} @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr
     /// default one loads the switch's.
     #[test]
     fn every_device_keeps_the_operand_s_and_the_switch_s_lowerings_apart() {
-        let Some(loaded) = library("%end", false) else {
-            return;
-        };
+        let loaded = library("%end", false);
         let instance = crate::tests::validation::instance(&[]);
         let devices = devices_of_the_cfgs_kind(&instance);
         assert!(!devices.is_empty(), "no device of this cfg's kind");

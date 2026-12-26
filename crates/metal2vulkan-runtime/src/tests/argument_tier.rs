@@ -10,6 +10,8 @@
 //!   reads through;
 //! - pointer indexing, and an argument buffer that points at others: `ab_indexed`'s thread `g`
 //!   reads the texture of element `g` of an array of argument buffers a pointer member reaches;
+//! - a texture view an argument buffer holds, made again as a view of another texture
+//!   (`Texture::retarget_views`), which `ab_read` reads through the ID the buffer held before;
 //! - buffers behind device addresses (`ab_pointers`): `ab_sum` adds two buffers an argument
 //!   buffer's two pointer members reach, `ab_address` reads a buffer through a `gpuAddress` the
 //!   CPU wrote into a constant buffer, and `ab_slot_address` stores a slot pointer converted to an
@@ -24,32 +26,18 @@
 //! names, as tier 2's layout lets it. The floor holds every feature tier 2 rests on (buffer device addresses, and the
 //! set-1 arrays' runtime descriptor arrays, partial binding and update-after-bind of sampled and
 //! storage images), so the tier is a floor fact.
-//!
-//! `llvm-as` assembles the fixtures; without it the tests skip visibly.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 pub(crate) mod on_device {
-    use crate::tests::command::on_device::{each_device, finished};
-    use crate::tests::labels::Label;
+    use crate::tests::argument_sampling::on_device::float4s;
+    use crate::tests::command::on_device::{dispatched, dispatched_on, each_device, finished, ran};
+    use crate::tests::draw::on_device::{fixture, put, texels_of};
     use crate::{
         ArgumentBuffersTier, Block, Buffer, CommandBuffer, CommandBufferStatus, CommandQueue,
         ComputePipelineDescriptor, ComputePipelineState, Device, DispatchType, FunctionDescriptor,
-        IndexClass, Library, MemoryClass, PixelFormat, Region, Resource, ResourceUsage,
-        SharedEvent, StageSource, Texture, TextureDescriptor, TextureType, TextureUsage,
+        IndexClass, Library, MemoryClass, PixelFormat, Resource, ResourceUsage, SharedEvent,
+        StageSource, Texture, TextureDescriptor, TextureType, TextureUsage,
     };
-    use metal2vulkan_devtools::{engine_dir, llvm_assemble, AssembleError};
-
-    /// The fixture `name`'s library, or None where `llvm-as` is missing.
-    pub(crate) fn library(name: &str) -> Option<Library> {
-        match llvm_assemble(&engine_dir().join(format!("{name}.ll"))) {
-            Ok(bitcode) => Some(Library::from_air(&bitcode).expect("the library")),
-            Err(AssembleError::Missing(why)) => {
-                eprintln!("SKIPPED: {why}");
-                None
-            }
-            Err(error) => panic!("{name}.ll: {error:?}"),
-        }
-    }
 
     /// The state of `entry`, each texture read's sampler at index 0.
     pub(crate) fn state(
@@ -95,16 +83,6 @@ pub(crate) mod on_device {
         }
     }
 
-    /// The `count` float4s at the start of `buffer`, read once its writer completed.
-    fn float4s(buffer: &Buffer, count: usize) -> Vec<[f32; 4]> {
-        let contents = buffer.contents().expect("a Shared buffer");
-        // SAFETY: the work that wrote the buffer completed, and its writes reach the host; the
-        // buffer holds at least `count` float4s.
-        let floats =
-            unsafe { std::slice::from_raw_parts(contents.as_ptr().cast::<f32>(), 4 * count) };
-        floats.chunks(4).map(|c| [c[0], c[1], c[2], c[3]]).collect()
-    }
-
     /// The bytes of `values`.
     fn bytes(values: &[[f32; 4]]) -> Vec<u8> {
         values
@@ -122,33 +100,14 @@ pub(crate) mod on_device {
         d.usage = TextureUsage::SHADER_READ | TextureUsage::SHADER_WRITE;
         let texture =
             (device.new_texture(&d, Some(index))).unwrap_or_else(|error| panic!("{name}: {error}"));
-        let row = u64::from(side) * 16;
-        (texture.replace_region(
-            whole(side),
-            0,
-            0,
-            crate::HostBytes::from(&bytes(texels)[..]),
-            row,
-            row * u64::from(side),
-        ))
-        .unwrap_or_else(|error| panic!("{name}: {error}"));
+        put(&texture, 0, 0, &bytes(texels)[..]);
         texture
     }
 
-    /// The region of a `side` by `side` texture.
-    fn whole(side: u32) -> Region {
-        Region {
-            origin: [0; 3],
-            size: [side, side, 1],
-        }
-    }
-
     /// The texels of a `side` by `side` `RGBA32Float` texture.
-    fn texels(name: &str, texture: &Texture, side: u32) -> Vec<[f32; 4]> {
+    fn texels(texture: &Texture, side: u32) -> Vec<[f32; 4]> {
         let row = u64::from(side) * 16;
-        let mut read = vec![0u8; (row * u64::from(side)) as usize];
-        (texture.get_bytes(&mut read, row, row * u64::from(side), whole(side), 0, 0))
-            .unwrap_or_else(|error| panic!("{name}: {error}"));
+        let read = texels_of(texture, 0, 0, (row * u64::from(side)) as usize);
         (read.chunks(16))
             .map(|t| {
                 let f = |at: usize| f32::from_le_bytes(t[at..at + 4].try_into().expect("4 bytes"));
@@ -169,10 +128,8 @@ pub(crate) mod on_device {
     /// former's texels, then writes `color[0]` into it and `color[1]` into the latter.
     #[test]
     fn every_device_reads_and_writes_the_writable_textures_an_argument_buffer_holds() {
-        let Some(library) = library("a8r_buffers") else {
-            return;
-        };
-        each_device(Label::ArgumentTierWritable, |name, _, device| {
+        let library = fixture("a8r_buffers");
+        each_device(|name, _, device| {
             assert_eq!(
                 device.argument_buffers_support(),
                 ArgumentBuffersTier::Tier2,
@@ -207,9 +164,7 @@ pub(crate) mod on_device {
             (encoder.dispatch_threadgroups([1, 1, 1], [2, 2, 1]))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             encoder.end_encoding();
-            command_buffer.commit().expect("a commit");
-            finished(name, &command_buffer);
-            assert_eq!(command_buffer.error(), None, "{name}");
+            ran(name, &command_buffer);
             let read = float4s(&out, 10);
             for (texel, want) in TEXELS.iter().enumerate() {
                 let (x, y) = (texel % 2, texel / 2);
@@ -220,15 +175,11 @@ pub(crate) mod on_device {
                 );
             }
             assert_eq!(
-                texels(name, &rw, 2),
+                texels(&rw, 2),
                 [color[0]; 4],
                 "{name}: the read_write member"
             );
-            assert_eq!(
-                texels(name, &w, 2),
-                [color[1]; 4],
-                "{name}: the write member"
-            );
+            assert_eq!(texels(&w, 2), [color[1]; 4], "{name}: the write member");
             drop((rw, w, command_buffer));
             println!("{name}: an argument buffer's read_write and write textures read and wrote");
         });
@@ -238,10 +189,8 @@ pub(crate) mod on_device {
     /// dispatch reads the texture through the copy.
     #[test]
     fn every_device_reads_through_an_argument_buffer_the_gpu_wrote() {
-        let Some(library) = library("ab_tier2") else {
-            return;
-        };
-        each_device(Label::ArgumentTierGpuWritten, |name, _, device| {
+        let library = fixture("ab_tier2");
+        each_device(|name, _, device| {
             let copy = state(name, &device, &library, "ab_copy");
             let read = state(name, &device, &library, "ab_read");
             let _grant = (device.grant_indices(IndexClass::Texture, 1, 1))
@@ -268,12 +217,52 @@ pub(crate) mod on_device {
             (encoder.dispatch_threadgroups([1, 1, 1], [1, 1, 1]))
                 .unwrap_or_else(|error| panic!("{name}: the read: {error}"));
             encoder.end_encoding();
-            command_buffer.commit().expect("a commit");
-            finished(name, &command_buffer);
-            assert_eq!(command_buffer.error(), None, "{name}");
+            ran(name, &command_buffer);
             assert_eq!(float4s(&out, 1), [TEXELS[0]], "{name}");
             drop((texture, command_buffer));
             println!("{name}: a texture read through an argument buffer a kernel wrote");
+        });
+    }
+
+    /// An argument buffer holds the resource ID of a texture view, and a kernel reads the view's
+    /// texture through it. Once that has retired the view is made again as one of another texture:
+    /// it has the ID the buffer holds, and the same dispatch reads the other texture's texel.
+    #[test]
+    fn every_device_reads_another_texture_through_the_held_id_of_a_retargeted_view() {
+        let library = fixture("ab_tier2");
+        each_device(|name, _, device| {
+            let read = state(name, &device, &library, "ab_read");
+            let _grant = (device.grant_indices(IndexClass::Texture, 1, 3))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let from = texture(name, &device, 1, 1, &TEXELS[..1]);
+            let onto = texture(name, &device, 1, 2, &TEXELS[1..2]);
+            let (format, kind) = (PixelFormat::RGBA32Float, TextureType::Type2D);
+            let view = (from.new_texture_view(format, kind, 0..1, 0..1, Some(3)))
+                .unwrap_or_else(|error| panic!("{name}: a view: {error}"));
+            let mut shared = Shared::new(&device);
+            let held = shared.of(&device, &view.gpu_resource_id().to_bits().to_le_bytes());
+            let out = shared.of(&device, &[0; 16]);
+            let queue = device.new_command_queue(1).expect("a queue");
+            let texel = |view: &Texture| {
+                dispatched_on(name, &queue, &read, |encoder| {
+                    encoder.set_buffer(Some(&held), 0, 0)?;
+                    encoder.set_buffer(Some(&out), 0, 1)?;
+                    encoder.use_resource(Resource::Texture(view), ResourceUsage::READ)?;
+                    encoder.dispatch_threadgroups([1, 1, 1], [1, 1, 1])
+                });
+                float4s(&out, 1)
+            };
+            assert_eq!(texel(&view), [TEXELS[0]], "{name}: the view as made");
+            let again = (Texture::retarget_views(&[&view], &onto))
+                .unwrap_or_else(|error| panic!("{name}: the view made again: {error}"));
+            assert_eq!(
+                again[0].gpu_resource_id().to_bits(),
+                view.gpu_resource_id().to_bits(),
+                "{name}: the ID"
+            );
+            drop((view, from));
+            assert_eq!(texel(&again[0]), [TEXELS[1]], "{name}: the other's texel");
+            println!("{name}: a held ID read another texture once its view was retargeted");
         });
     }
 
@@ -281,10 +270,8 @@ pub(crate) mod on_device {
     /// reads the texture through it.
     #[test]
     fn every_device_reads_through_a_private_argument_buffer() {
-        let Some(library) = library("ab_tier2") else {
-            return;
-        };
-        each_device(Label::ArgumentTierPrivate, |name, _, device| {
+        let library = fixture("ab_tier2");
+        each_device(|name, _, device| {
             let read = state(name, &device, &library, "ab_read");
             let _grant = (device.grant_indices(IndexClass::Texture, 1, 1))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
@@ -317,9 +304,7 @@ pub(crate) mod on_device {
             (encoder.dispatch_threadgroups([1, 1, 1], [1, 1, 1]))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             encoder.end_encoding();
-            command_buffer.commit().expect("a commit");
-            finished(name, &command_buffer);
-            assert_eq!(command_buffer.error(), None, "{name}");
+            ran(name, &command_buffer);
             assert_eq!(float4s(&out, 1), [TEXELS[1]], "{name}");
             drop((texture, held, command_buffer));
             println!("{name}: a texture read through a Private argument buffer");
@@ -331,10 +316,8 @@ pub(crate) mod on_device {
     /// (`ab_indexed`).
     #[test]
     fn every_device_reads_the_texture_an_argument_buffer_a_pointer_member_reaches_holds() {
-        let Some(library) = library("ab_tier2") else {
-            return;
-        };
-        each_device(Label::ArgumentTierIndexed, |name, _, device| {
+        let library = fixture("ab_tier2");
+        each_device(|name, _, device| {
             let read = state(name, &device, &library, "ab_indexed");
             let _grant = (device.grant_indices(IndexClass::Texture, 1, 4))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
@@ -364,9 +347,7 @@ pub(crate) mod on_device {
             (encoder.dispatch_threadgroups([1, 1, 1], [4, 1, 1]))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             encoder.end_encoding();
-            command_buffer.commit().expect("a commit");
-            finished(name, &command_buffer);
-            assert_eq!(command_buffer.error(), None, "{name}");
+            ran(name, &command_buffer);
             assert_eq!(float4s(&out, 4), TEXELS, "{name}");
             drop((textures, command_buffer));
             println!("{name}: the textures argument buffers a pointer member reaches hold, read");
@@ -398,26 +379,15 @@ pub(crate) mod on_device {
         bound: [&Buffer; 2],
         used: &[&Buffer],
     ) {
-        let queue = device.new_command_queue(1).expect("a queue");
-        let command_buffer = queue.command_buffer().expect("a command buffer");
-        let mut encoder =
-            (command_buffer.compute_command_encoder(DispatchType::Serial)).expect("an encoder");
-        encoder.set_compute_pipeline_state(state).expect("a state");
-        for (index, buffer) in (0..).zip(bound) {
-            encoder
-                .set_buffer(Some(buffer), 0, index)
-                .expect("a buffer");
-        }
-        for buffer in used {
-            (encoder.use_resource(Resource::Buffer(buffer), ResourceUsage::READ))
-                .expect("a buffer");
-        }
-        (encoder.dispatch_threadgroups([2, 1, 1], [THREADS / 2, 1, 1]))
-            .unwrap_or_else(|error| panic!("{name}: {error}"));
-        encoder.end_encoding();
-        command_buffer.commit().expect("a commit");
-        finished(name, &command_buffer);
-        assert_eq!(command_buffer.error(), None, "{name}");
+        dispatched(name, device, state, |encoder| {
+            for (index, buffer) in (0..).zip(bound) {
+                encoder.set_buffer(Some(buffer), 0, index)?;
+            }
+            for buffer in used {
+                encoder.use_resource(Resource::Buffer(buffer), ResourceUsage::READ)?;
+            }
+            encoder.dispatch_threadgroups([2, 1, 1], [THREADS / 2, 1, 1])
+        });
     }
 
     /// An argument buffer whose two pointer members, as an argument encoder writes them at index
@@ -425,10 +395,8 @@ pub(crate) mod on_device {
     /// `i` stores `a[i] + b[i]` (`ab_sum`).
     #[test]
     fn every_device_sums_the_buffers_an_argument_buffers_pointer_members_reach() {
-        let Some(library) = library("ab_pointers") else {
-            return;
-        };
-        each_device(Label::ArgumentTierPointerMembers, |name, _, device| {
+        let library = fixture("ab_pointers");
+        each_device(|name, _, device| {
             let sum = state(name, &device, &library, "ab_sum");
             let mut shared = Shared::new(&device);
             let a = shared.of(&device, &u32_bytes((0..THREADS).map(|k| 0x1000 + k)));
@@ -455,10 +423,8 @@ pub(crate) mod on_device {
     /// thread `i` stores the word `i` past that address (`ab_address`).
     #[test]
     fn every_device_reads_a_buffer_through_a_gpu_address_the_cpu_wrote() {
-        let Some(library) = library("ab_pointers") else {
-            return;
-        };
-        each_device(Label::ArgumentTierStoredAddress, |name, _, device| {
+        let library = fixture("ab_pointers");
+        each_device(|name, _, device| {
             let read = state(name, &device, &library, "ab_address");
             let mut shared = Shared::new(&device);
             let read_from = shared.of(
@@ -480,18 +446,15 @@ pub(crate) mod on_device {
     /// buffer whose bytes the CPU wrote (`ab_address`), by a command buffer that waits on an event
     /// first and names nothing of it. Its block's last handle drops right after the commit, and
     /// the event is set past twice the idle age. The allocation's free waits for that command
-    /// buffer (`crate::memory::Wait`): it completes with no error, and the read sees the bytes the
+    /// buffer (`crate::reaching`): it completes with no error, and the read sees the bytes the
     /// buffer held.
     #[cfg(any(m2v_cpu_icd, all(m2v_gpu, m2v_gpu_hazards)))]
     #[test]
     fn every_device_keeps_memory_read_by_address_alone_past_its_release_until_the_read_retires() {
         use crate::tests::command::on_device::shared_event;
-        use crate::tests::labels::Label;
         const LEN: u64 = 17 << 20;
-        let Some(library) = library("ab_pointers") else {
-            return;
-        };
-        each_device(Label::ArgumentTierIdleFree, |name, _, device| {
+        let library = fixture("ab_pointers");
+        each_device(|name, _, device| {
             let read = state(name, &device, &library, "ab_address");
             let block = (device.take_block(MemoryClass::Shared, LEN)).expect("a block of its own");
             let far = (device.new_buffer(block.id, 0, LEN, Some(0))).expect("its buffer");
@@ -545,7 +508,7 @@ pub(crate) mod on_device {
     }
 
     /// Records on `queue`, uncommitted, a command buffer that may reach past what it keeps
-    /// (`crate::command::Unbound::Pipeline`): it waits for `event` to reach 1, then
+    /// (`crate::command::Gpu::unbound`): it waits for `event` to reach 1, then
     /// [`reach_by_address`], whose buffer it returns beside it.
     fn reaching(
         name: &str,
@@ -562,7 +525,7 @@ pub(crate) mod on_device {
 
     /// Encodes in `command_buffer` a dispatch of `read`, `ab_address`'s state, that reads a buffer
     /// through a `gpuAddress` the CPU wrote, which no encoder call names, so the command buffer
-    /// may reach past what it keeps (`crate::command::Unbound::Pipeline`). Returns the buffer it
+    /// may reach past what it keeps (`crate::command::Gpu::unbound`). Returns the buffer it
     /// writes, `ab_address`'s answer once it completes ([`read_by_address`]).
     pub(crate) fn reach_by_address(
         name: &str,
@@ -588,7 +551,7 @@ pub(crate) mod on_device {
     /// Encodes in `command_buffer` a dispatch of `read`, `ab_address`'s state, that reads the
     /// [`THREADS`] words at device address `address`, which the program wrote into a buffer and no
     /// encoder call names, so the command buffer may reach past what it keeps
-    /// (`crate::command::Unbound::Pipeline`). Returns the buffer it writes the words to.
+    /// (`crate::command::Gpu::unbound`). Returns the buffer it writes the words to.
     pub(crate) fn read_through(
         name: &str,
         device: &Device,
@@ -625,7 +588,7 @@ pub(crate) mod on_device {
     /// Encodes in `command_buffer` a dispatch of `read`, `ab_tier2`'s `ab_read` state, that reads
     /// texel (0, 0) of the texture whose resource ID's bits are `id`, which the program wrote into
     /// an argument buffer and no encoder call names, so the command buffer may reach past what it
-    /// keeps (`crate::command::Unbound::Pipeline`). Returns the buffer it writes the texel to.
+    /// keeps (`crate::command::Gpu::unbound`). Returns the buffer it writes the texel to.
     pub(crate) fn read_texture_through(
         name: &str,
         device: &Device,
@@ -710,7 +673,7 @@ pub(crate) mod on_device {
     }
 
     /// A release under work committed before it that may reach past what it keeps waits for that
-    /// work (`crate::memory::Wait`): a command buffer that waits on an event and then reads a
+    /// work (`crate::reaching`): a command buffer that waits on an event and then reads a
     /// buffer through a stored address ([`reaching`]), committed before the last handles of a
     /// 17 MiB Shared block (an allocation of its own) and of a texture at an index drop, holds
     /// both, though it names neither. Past twice the idle age and the idle events the allocation is
@@ -724,10 +687,8 @@ pub(crate) mod on_device {
     #[test]
     fn every_device_holds_a_release_until_the_work_committed_before_it_retires() {
         use crate::tests::command::on_device::{shared_event, within};
-        let Some(library) = library("ab_pointers") else {
-            return;
-        };
-        each_device(Label::ArgumentTierHeldRelease, |name, _, device| {
+        let library = fixture("ab_pointers");
+        each_device(|name, _, device| {
             let counters = device.counters();
             let read = state(name, &device, &library, "ab_address");
             let _grant = (device.grant_indices(IndexClass::Texture, 1, 1))
@@ -738,7 +699,7 @@ pub(crate) mod on_device {
             let (command_buffer, out) = reaching(name, &device, &read, &queue, &event);
             command_buffer.commit().expect("a commit");
             assert_eq!(
-                device.core().pool.unbound_in_flight(),
+                device.core().pool.reaching.in_flight(),
                 1,
                 "{name}: the command buffer in flight that reaches past what it keeps"
             );
@@ -793,10 +754,8 @@ pub(crate) mod on_device {
     #[test]
     fn every_device_counts_a_command_buffer_held_unsubmitted_and_the_releases_behind_it() {
         use crate::tests::command::on_device::{shared_event, within};
-        let Some(library) = library("ab_pointers") else {
-            return;
-        };
-        each_device(Label::ArgumentTierUnsubmitted, |name, _, device| {
+        let library = fixture("ab_pointers");
+        each_device(|name, _, device| {
             let counters = device.counters();
             let read = state(name, &device, &library, "ab_address");
             let _grant = (device.grant_indices(IndexClass::Texture, 1, 1))
@@ -838,7 +797,7 @@ pub(crate) mod on_device {
     }
 
     /// A release waits for no command buffer in flight that cannot reach what it frees
-    /// (`crate::memory::Wait`). A command buffer that only waits on an event keeps nothing and
+    /// (`crate::reaching`). A command buffer that only waits on an event keeps nothing and
     /// runs no pipeline. It is committed before the last handles drop of a 17 MiB Shared block (an
     /// allocation of its own) and of a texture at an index. With the event unset, an ask to free
     /// every idle allocation now frees the block's allocation, and the index is vacated: the
@@ -850,7 +809,7 @@ pub(crate) mod on_device {
     #[test]
     fn every_device_frees_a_release_under_work_that_cannot_reach_it() {
         use crate::tests::command::on_device::{shared_event, within};
-        each_device(Label::ArgumentTierUnreachedRelease, |name, _, device| {
+        each_device(|name, _, device| {
             let counters = device.counters();
             let _grant = (device.grant_indices(IndexClass::Texture, 1, 1))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
@@ -862,7 +821,7 @@ pub(crate) mod on_device {
             command_buffer.commit().expect("a commit");
             let unblock = Unblock(&event);
             assert_eq!(
-                device.core().pool.unbound_in_flight(),
+                device.core().pool.reaching.in_flight(),
                 0,
                 "{name}: a command buffer in flight that reaches past what it keeps"
             );
@@ -903,7 +862,7 @@ pub(crate) mod on_device {
     }
 
     /// A release waits for the command buffers committed before it that may reach past what they
-    /// keep, and for no other (`crate::memory::Wait`). On one queue a command buffer that only
+    /// keep, and for no other (`crate::reaching`). On one queue a command buffer that only
     /// waits on an event is committed; on another, after it, one that waits on a second event and
     /// then reads a buffer through a stored address ([`reaching`]). The last handles of a 17 MiB
     /// Shared block (an allocation of its own) and of a texture at an index then drop. With both
@@ -918,10 +877,8 @@ pub(crate) mod on_device {
     #[test]
     fn every_device_holds_a_release_for_the_reaching_work_committed_before_it_alone() {
         use crate::tests::command::on_device::{shared_event, within};
-        let Some(library) = library("ab_pointers") else {
-            return;
-        };
-        each_device(Label::ArgumentTierReachingRelease, |name, _, device| {
+        let library = fixture("ab_pointers");
+        each_device(|name, _, device| {
             let counters = device.counters();
             let read = state(name, &device, &library, "ab_address");
             let _grant = (device.grant_indices(IndexClass::Texture, 1, 1))
@@ -983,22 +940,20 @@ pub(crate) mod on_device {
         });
     }
 
-    /// A release waits for no command buffer committed after it (`crate::memory::Wait`): a
+    /// A release waits for no command buffer committed after it (`crate::reaching`): a
     /// texture at an index is released under a command buffer that may reach past what it keeps
     /// ([`reaching`]), which waits on an event; the event is then set, and that command buffer
     /// completes. A second such command buffer, committed after, is held between its close and
-    /// its submission by its scheduled handler, so the last submission made is the second's and
+    /// its submission at a gate (`GateAt::Submitting`), so the last submission made is the second's and
     /// cannot complete. The release's mark then answers a submission already complete, the
     /// first's, and the texture goes while the second is held. The order is forced: the first
     /// goes only once the event is set, the second is committed only once the first completed,
-    /// and both checks run while the second's handler waits.
+    /// and both checks run while the second stands at the gate.
     #[test]
     fn every_device_frees_a_release_whose_own_commits_completed_under_a_later_submission() {
         use crate::tests::command::on_device::{shared_event, within, PATIENCE};
-        let Some(library) = library("ab_pointers") else {
-            return;
-        };
-        each_device(Label::ArgumentTierReleaseBeforeLater, |name, _, device| {
+        let library = fixture("ab_pointers");
+        each_device(|name, _, device| {
             let (counters, core) = (device.counters(), device.core());
             let read = state(name, &device, &library, "ab_address");
             let _grant = (device.grant_indices(IndexClass::Texture, 1, 1))
@@ -1011,35 +966,28 @@ pub(crate) mod on_device {
             let queue = device.new_command_queue(2).expect("a queue");
             let (first, first_out) = reaching(name, &device, &read, &queue, &event);
             first.commit().expect("a commit");
-            let mark = core.pool.unbound_commits();
+            let (list, noted) = (&core.pool.reaching, core.pool.reaching.noted());
             let live = counters.gauges().textures;
             drop(texture);
             let waiting = counters.gauges().releases_waiting;
             assert!(waiting >= 1, "{name}: {waiting} releases waiting");
-            assert_eq!(
-                core.work.settled(mark),
-                None,
-                "{name}: the mark before its commit went"
+            assert!(
+                !list.over(noted) && list.unsubmitted(noted),
+                "{name}: the wait before its commit went"
             );
             event.set_signaled_value(1);
             finished(name, &first);
             read_by_address(name, &first, &first_out);
-            // The second's scheduled handler holds the submit thread past its close until `go`
-            // drops.
+            // The gate holds the submit thread past the second's close until `go` drops.
             let (entered, inside) = std::sync::mpsc::channel::<()>();
             let (go, held) = std::sync::mpsc::channel::<()>();
             let (second, second_out) = reaching(name, &device, &read, &queue, &event);
-            (second.add_scheduled_handler(move |_| {
-                let _ = entered.send(());
-                let _ = held.recv();
-            }))
-            .expect("a scheduled handler");
+            (core.pool).gate(crate::memory::GateAt::Submitting, (entered, held));
             second.commit().expect("a commit");
-            (inside.recv_timeout(PATIENCE)).expect("the second's scheduled handler");
-            let (answer, completed) = (core.work.settled(mark), core.done.completed());
+            (inside.recv_timeout(PATIENCE)).expect("the second at its gate");
             assert!(
-                answer.is_some_and(|progress| progress <= completed),
-                "{name}: the mark answers {answer:?}, with {completed} completed"
+                list.over(noted) && !list.over(list.noted()),
+                "{name}: the wait over, with the second in flight"
             );
             within("the release under the later submission", || {
                 let gauges = counters.gauges();
@@ -1058,30 +1006,18 @@ pub(crate) mod on_device {
     /// `4 i`.
     #[test]
     fn every_device_answers_a_slot_pointer_converted_to_an_integer_as_its_gpu_address() {
-        let Some(library) = library("ab_pointers") else {
-            return;
-        };
-        each_device(Label::ArgumentTierSlotAddress, |name, _, device| {
+        let library = fixture("ab_pointers");
+        each_device(|name, _, device| {
             let convert = state(name, &device, &library, "ab_slot_address");
             let mut shared = Shared::new(&device);
             let elements: Vec<u32> = (0..THREADS + 4).map(|k| 0x500 + 7 * k).collect();
             let buf = shared.of(&device, &u32_bytes(elements.iter().copied()));
             let out = shared.of(&device, &vec![0; 8 * THREADS as usize]);
-            let queue = device.new_command_queue(1).expect("a queue");
-            let command_buffer = queue.command_buffer().expect("a command buffer");
-            let mut encoder =
-                (command_buffer.compute_command_encoder(DispatchType::Serial)).expect("an encoder");
-            encoder
-                .set_compute_pipeline_state(&convert)
-                .expect("a state");
-            encoder.set_buffer(Some(&buf), 16, 0).expect("buf");
-            encoder.set_buffer(Some(&out), 0, 1).expect("out");
-            (encoder.dispatch_threadgroups([2, 1, 1], [THREADS / 2, 1, 1]))
-                .unwrap_or_else(|error| panic!("{name}: {error}"));
-            encoder.end_encoding();
-            command_buffer.commit().expect("a commit");
-            finished(name, &command_buffer);
-            assert_eq!(command_buffer.error(), None, "{name}");
+            dispatched(name, &device, &convert, |encoder| {
+                encoder.set_buffer(Some(&buf), 16, 0)?;
+                encoder.set_buffer(Some(&out), 0, 1)?;
+                encoder.dispatch_threadgroups([2, 1, 1], [THREADS / 2, 1, 1])
+            });
             let want: Vec<u64> = (0..u64::from(THREADS))
                 .map(|i| buf.gpu_address() + 16 + 4 * i)
                 .collect();

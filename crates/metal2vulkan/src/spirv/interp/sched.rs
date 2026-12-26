@@ -28,10 +28,10 @@ use crate::spirv::ir::{
 };
 
 use super::eval::{self, Flow};
+use super::group;
 use super::layout;
 use super::memory::{MemoryKind, Region, Shared};
 use super::value::{Ptr, Root, Tys, Val};
-use super::{deriv, group};
 use super::{
     malformed, BarrierRule, Config, IResult, InterpError, InvocationStats, Order, Outcome,
     Resources, Site, TrapKind, Unmodelled,
@@ -547,7 +547,6 @@ impl Lane {
                     Cow::Owned(Val::P(Ptr {
                         root: Root::Lane((f.arena_mark + k) as u32),
                         off: 0,
-                        ms: None,
                     }))
                 })
                 .ok_or_else(|| malformed(format!("variable {var:?} of another function"))),
@@ -591,11 +590,7 @@ impl Lane {
             Some(GRoot::Missing(e)) => return Err(e.clone()),
             None => return Err(malformed(format!("global {g:?}"))),
         };
-        Ok(Ptr {
-            root,
-            off: 0,
-            ms: None,
-        })
+        Ok(Ptr { root, off: 0 })
     }
 
     /// Set the current frame's value `v`.
@@ -731,7 +726,7 @@ impl Lane {
 }
 
 fn zeroed(t: &Tys<'_>, ty: TypeId) -> IResult<Vec<u8>> {
-    let n = layout::size(t, ty, None)?;
+    let n = layout::size(t, ty)?;
     let n = usize::try_from(n).map_err(|_| Unmodelled::Type(ty).err())?;
     Ok(vec![0; n])
 }
@@ -1014,27 +1009,6 @@ impl Workgroup<'_, '_> {
                 }
                 Ok(())
             }
-            Inst::Derivative { op, a } => {
-                let res = node
-                    .result
-                    .ok_or_else(|| malformed("a derivative without a result"))?;
-                let mut lanes = Vec::with_capacity(tangle.len());
-                for i in tangle {
-                    lanes.push(self.lanes.get(*i).ok_or_else(|| malformed("lane"))?);
-                }
-                let (lead_gid, lead_site) = lanes
-                    .first()
-                    .map(|l| (l.global, l.site()))
-                    .ok_or_else(|| malformed("empty tangle"))?;
-                let out = deriv::exec(self.p, *op, *a, &lanes)
-                    .map_err(|e| e.locate(lead_gid, lead_site))?;
-                for (i, v) in tangle.iter().zip(out) {
-                    let l = self.lanes.get_mut(*i).ok_or_else(|| malformed("lane"))?;
-                    l.set(self.p, res, v)?;
-                    l.top_mut()?.inst += 1;
-                }
-                Ok(())
-            }
             Inst::ControlBarrier { exec, .. } => match exec.scope {
                 Scope::Workgroup => {
                     for i in tangle {
@@ -1192,7 +1166,7 @@ pub(super) fn run(
         bufs,
         push: Region::new(
             MemoryKind::PushConstant,
-            super::tail_push(m, res.push),
+            super::tail_push(m, super::size_push(m, &images, res.push)),
             false,
         ),
         images,
@@ -1216,7 +1190,7 @@ pub(super) fn run(
             if g.class != StorageClass::Workgroup {
                 continue;
             }
-            let size = layout::size(&p.t, g.pointee, None)?;
+            let size = layout::size(&p.t, g.pointee)?;
             let size = usize::try_from(size).map_err(|_| Unmodelled::Type(g.pointee).err())?;
             let region = match g.init {
                 Some(c) => {

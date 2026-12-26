@@ -16,8 +16,8 @@ use super::{
 };
 use crate::bitcode::PointeeTable;
 use crate::budget::Meter;
-use crate::error::Error;
 use crate::error::{AbiError, DiagName};
+use crate::error::{Error, Feature, Unsupported};
 use crate::ir::{AddrSpace, FuncId, GlobalId, MdId, Module, Type, TypeId, TypeLayouts};
 
 /// The decoder state shared by every node: the module, the meter, the layout arena, and the two
@@ -295,6 +295,11 @@ impl Node {
         })
     }
 
+    /// Whether the node is a pointer to a buffer's bytes, so the layout it names is its pointee's.
+    pub(super) fn points(&self) -> bool {
+        matches!(self.role, Key::Buffer | Key::IndirectBuffer)
+    }
+
     /// The site of this node's diagnostics (and of the layouts it names).
     pub(super) fn site(&self) -> &Site {
         &self.site
@@ -330,14 +335,20 @@ impl<'m> Cx<'m, '_> {
     ) -> Result<ParamBinding, Error> {
         let node = self.node(id, Context::Input, entry)?;
         let param = node.index.unwrap_or_default();
-        let pointer = types
-            .get(param as usize)
-            .and_then(|&ty| match self.m.types().get(ty) {
-                Some(Type::Ptr { space }) => Some(*space),
-                _ => None,
-            });
         // The parameter's pointee holds the layout's members as fields ([`MemberSpace`]).
         let holder = self.pointees.param(func, param as usize);
+        let space = |ty| match self.m.types().get(ty) {
+            Some(Type::Ptr { space }) => Some(*space),
+            _ => None,
+        };
+        let pointer = match types.get(param as usize).and_then(|&ty| space(ty)) {
+            // An `array_ref` of buffers, a thread-space pointer to their pointers: its elements'
+            // space, where the module states what it points to.
+            Some(AddrSpace::Thread) => (holder.map(|ty| strip_arrays(self.m, ty)))
+                .and_then(space)
+                .or(Some(AddrSpace::Thread)),
+            pointer => pointer,
+        };
         let layouts = node.layouts(|id, site| Structs::get(self, id, site, holder))?;
         let role = self.role(
             &node,
@@ -477,11 +488,11 @@ impl<'m> Cx<'m, '_> {
             }
             Context::Output => None,
         };
-        let mut role = key(&mut ops)?;
+        let mut role = key_of(&mut ops)?;
         let mut predicate = None;
         if role == Key::FunctionConstant && cx != Context::Indirect {
             predicate = Some(self.predicate(&mut ops)?);
-            role = key(&mut ops)?;
+            role = key_of(&mut ops)?;
         }
         let mut node = Node {
             index,
@@ -557,6 +568,17 @@ impl<'m> Cx<'m, '_> {
         Ok(Predicate { global, name })
     }
 
+    /// The predicate a member's node opens with, where it has one.
+    fn leading_predicate(&mut self, ops: &mut Ops<'m>) -> Result<Option<Predicate>, Error> {
+        match ops.peek() {
+            Some(Tok::Str(s)) if Key::parse(s) == Some(Key::FunctionConstant) => {
+                key_of(ops)?;
+                self.predicate(ops).map(Some)
+            }
+            _ => Ok(None),
+        }
+    }
+
     /// Read attributes until the node ends. A `vertex_input`, `stage_in` or `patch_input` node's
     /// location, and a patch control-point field's, may be followed by its attribute's user key:
     /// `generated(..)` where a Metal compiler writes one (AIR 2.2 from macOS 13's compiler for a
@@ -568,7 +590,7 @@ impl<'m> Cx<'m, '_> {
     fn attrs(&mut self, ops: &mut Ops<'m>, a: &mut Attrs, attribute: bool) -> Result<(), Error> {
         while !ops.is_done() {
             self.meter.tick(1)?;
-            let k = key(ops)?;
+            let k = key_of(ops)?;
             if a.has(k) {
                 return Err(ops.site.err(AbiError::BadValue, Some(k.name())));
             }
@@ -616,7 +638,7 @@ impl<'m> Cx<'m, '_> {
                 Key::ClipDistanceArraySize => a.clip_array_size = Some(ops.u32(name)?),
                 Key::PostDepthCoverage => a.post_depth_coverage = true,
                 Key::DepthQualifier => {
-                    a.depth = Some(match key(ops)? {
+                    a.depth = Some(match key_of(ops)? {
                         Key::Any => DepthQualifier::Any,
                         Key::Less => DepthQualifier::Less,
                         Key::Greater => DepthQualifier::Greater,
@@ -632,7 +654,8 @@ impl<'m> Cx<'m, '_> {
     }
 
     /// The role of an input or argument-buffer node; `pointer` is the address space of an input's
-    /// parameter where its IR type is a pointer.
+    /// parameter where its IR type is a pointer, and of its elements where it is an `array_ref` of
+    /// pointers whose type the module states.
     fn role(
         &mut self,
         n: &Node,
@@ -651,8 +674,8 @@ impl<'m> Cx<'m, '_> {
             a.allow(meter, site, &[])?;
             Ok(ParamRole::Builtin(b))
         };
-        let object = |meter: &mut Meter, allowed: &[Key]| -> Result<ObjectArg, Error> {
-            a.allow(meter, site, &[allowed, ACCESS])?;
+        let object = |meter: &mut Meter| -> Result<ObjectArg, Error> {
+            a.allow(meter, site, &[&[Key::LocationIndex], ACCESS])?;
             Ok(ObjectArg {
                 location: a.location(site)?,
                 access: a.access,
@@ -670,8 +693,9 @@ impl<'m> Cx<'m, '_> {
                     // An older compiler's buffer node states no address space (the AIR 2.2 of
                     // macOS 13's system libraries): the parameter's pointer type is the only
                     // carrier, and a node that states one must state that one
-                    // (`check::role_type`), so it is the same answer. A thread-space pointer is an
-                    // `array_ref` of buffers, whose type does not carry its elements' space, so it
+                    // (`check::role_type`), so it is the same answer. An `array_ref` of buffers is
+                    // a thread-space pointer to theirs, whose space the parameter's pointee
+                    // carries (`Cx::param`); opaque-pointer bitcode states no pointee, so there it
                     // still needs the key.
                     (
                         None,
@@ -708,6 +732,9 @@ impl<'m> Cx<'m, '_> {
                     }
                 };
                 let space = match space {
+                    // A generic pointer an argument buffer holds is encoded, and read, as a
+                    // device pointer: `canon::generic` holds it to that space.
+                    Some(AddrSpace::Generic) if indirect => AddrSpace::Device,
                     Some(
                         s @ (AddrSpace::Device | AddrSpace::Constant | AddrSpace::Threadgroup),
                     ) => s,
@@ -793,18 +820,14 @@ impl<'m> Cx<'m, '_> {
             }
             Key::InstanceAccelerationStructure => ParamRole::AccelerationStructure {
                 kind: AccelerationStructureKind::Instance,
-                arg: object(self.meter, &[Key::LocationIndex])?,
+                arg: object(self.meter)?,
             },
             Key::PrimitiveAccelerationStructure => ParamRole::AccelerationStructure {
                 kind: AccelerationStructureKind::Primitive,
-                arg: object(self.meter, &[Key::LocationIndex])?,
+                arg: object(self.meter)?,
             },
-            Key::VisibleFunctionTable => {
-                ParamRole::FunctionTable(object(self.meter, &[Key::LocationIndex])?)
-            }
-            Key::IntersectionFunctionTable => {
-                ParamRole::IntersectionTable(object(self.meter, &[Key::LocationIndex])?)
-            }
+            Key::VisibleFunctionTable => ParamRole::FunctionTable(object(self.meter)?),
+            Key::IntersectionFunctionTable => ParamRole::IntersectionTable(object(self.meter)?),
             Key::IndirectConstant
             | Key::CommandBuffer
             | Key::ComputePipelineState
@@ -823,16 +846,12 @@ impl<'m> Cx<'m, '_> {
                             location: a.location(site)?,
                         }
                     }
-                    Key::CommandBuffer => {
-                        ParamRole::CommandBuffer(object(self.meter, &[Key::LocationIndex])?)
-                    }
+                    Key::CommandBuffer => ParamRole::CommandBuffer(object(self.meter)?),
                     Key::ComputePipelineState => {
-                        ParamRole::ComputePipelineState(object(self.meter, &[Key::LocationIndex])?)
+                        ParamRole::ComputePipelineState(object(self.meter)?)
                     }
-                    Key::RenderPipelineState => {
-                        ParamRole::RenderPipelineState(object(self.meter, &[Key::LocationIndex])?)
-                    }
-                    _ => ParamRole::DepthStencilState(object(self.meter, &[Key::LocationIndex])?),
+                    Key::RenderPipelineState => ParamRole::RenderPipelineState(object(self.meter)?),
+                    _ => ParamRole::DepthStencilState(object(self.meter)?),
                 }
             }
             Key::StageIn | Key::VertexInput | Key::PatchInput if !indirect => {
@@ -931,7 +950,11 @@ impl<'m> Cx<'m, '_> {
             Key::QuadgroupIndexInThreadgroup => {
                 builtin(self.meter, Builtin::QuadgroupIndexInThreadgroup)?
             }
-            Key::ThreadsPerSimdgroup => builtin(self.meter, Builtin::ThreadsPerSimdgroup)?,
+            // One value under two names: a compile for a Metal language version up to 2.4 states
+            // `[[thread_execution_width]]` under a key of its own, a later one as the other.
+            Key::ThreadsPerSimdgroup | Key::ThreadExecutionWidth => {
+                builtin(self.meter, Builtin::ThreadsPerSimdgroup)?
+            }
             Key::SimdgroupsPerThreadgroup => {
                 builtin(self.meter, Builtin::SimdgroupsPerThreadgroup)?
             }
@@ -943,6 +966,9 @@ impl<'m> Cx<'m, '_> {
             }
             Key::DispatchSimdgroupsPerThreadgroup => {
                 builtin(self.meter, Builtin::DispatchSimdgroupsPerThreadgroup)?
+            }
+            Key::DispatchQuadgroupsPerThreadgroup => {
+                builtin(self.meter, Builtin::DispatchQuadgroupsPerThreadgroup)?
             }
             Key::StageInGridSize => builtin(self.meter, Builtin::StageInGridSize)?,
             Key::StageInGridOrigin => builtin(self.meter, Builtin::StageInGridOrigin)?,
@@ -965,6 +991,11 @@ impl<'m> Cx<'m, '_> {
             Key::SampleMaskIn => builtin(self.meter, Builtin::SampleMaskIn)?,
             Key::RenderTargetArrayIndex => builtin(self.meter, Builtin::RenderTargetArrayIndex)?,
             Key::ViewportArrayIndex => builtin(self.meter, Builtin::ViewportArrayIndex)?,
+            Key::Tensor => {
+                return Err(Unsupported::not_implemented(Feature::Tensors)
+                    .at(site.at(Some(Key::Tensor.name())))
+                    .into())
+            }
             other => return Err(site.err(AbiError::UnknownKey, Some(other.name()))),
         })
     }
@@ -987,17 +1018,11 @@ impl<'m> Cx<'m, '_> {
         };
         f.finish()?;
         let mut fields = Vec::new();
-        self.meter.reserve(&mut fields, rest.len())?;
+        self.meter.reserve_exact(&mut fields, rest.len())?;
         for &id in rest {
             self.meter.tick(1)?;
             let mut ops = Ops::node(self.m, id, n.site.clone())?;
-            let predicate = match ops.peek() {
-                Some(Tok::Str(s)) if Key::parse(s) == Some(Key::FunctionConstant) => {
-                    key_of(&mut ops)?;
-                    Some(self.predicate(&mut ops)?)
-                }
-                _ => None,
-            };
+            let predicate = self.leading_predicate(&mut ops)?;
             let mut a = Attrs::default();
             self.attrs(&mut ops, &mut a, true)?;
             a.allow(self.meter, &n.site, &[&[Key::LocationIndex]])?;
@@ -1054,19 +1079,13 @@ impl<'m> Cx<'m, '_> {
         let ids =
             super::md::node_ops(self.m, list).ok_or_else(|| site.err(AbiError::BadValue, key))?;
         let mut fields = Vec::new();
-        self.meter.reserve(&mut fields, ids.len())?;
+        self.meter.reserve_exact(&mut fields, ids.len())?;
         for &id in ids {
             self.meter.tick(1)?;
             let id = id.ok_or_else(|| site.err(AbiError::BadValue, key))?;
             let mut ops = Ops::node(self.m, id, site.clone())?;
             // A member under `[[function_constant(..)]]` (the VFX framework's particle meshes).
-            let predicate = match ops.peek() {
-                Some(Tok::Str(s)) if Key::parse(s) == Some(Key::FunctionConstant) => {
-                    key_of(&mut ops)?;
-                    Some(self.predicate(&mut ops)?)
-                }
-                _ => None,
-            };
+            let predicate = self.leading_predicate(&mut ops)?;
             let role_key = key_of(&mut ops)?;
             let name = Some(role_key.name());
             let data = |ops: &mut Ops<'m>, meter: &mut Meter| -> Result<(u32, UserKey), Error> {
@@ -1274,6 +1293,7 @@ fn input_in_stage(role: &ParamRole, stage: &Stage) -> bool {
             | Builtin::QuadgroupsPerThreadgroup => GRIDS,
             Builtin::DispatchThreadsPerThreadgroup
             | Builtin::DispatchSimdgroupsPerThreadgroup
+            | Builtin::DispatchQuadgroupsPerThreadgroup
             | Builtin::StageInGridSize
             | Builtin::StageInGridOrigin => KERNEL,
             Builtin::ThreadIndexInSimdgroup
@@ -1335,11 +1355,6 @@ fn set<T>(slot: &mut Option<T>, v: T, ops: &Ops<'_>, k: Key) -> Result<(), Error
     }
     *slot = Some(v);
     Ok(())
-}
-
-/// The next operand as a known key.
-fn key(ops: &mut Ops<'_>) -> Result<Key, Error> {
-    key_of(ops)
 }
 
 /// The next operand as a known key; a string the ABI does not define is `UnknownKey`, naming it.

@@ -3,7 +3,7 @@
 //! and the pools the queries come from.
 //!
 //! Each `Boolean` or `Counting` mode set starts a segment, which the next mode set or the
-//! encoder's end ends. A segment counts its draws in precise occlusion queries
+//! encoder's end ends. A segment counts its draws in occlusion queries, a `Counting` one's precise
 //! (`VK_QUERY_CONTROL_PRECISE_BIT`, the floor's `occlusionQueryPrecise`), each begun in the pass's
 //! rendering before a draw and ended in the same rendering: Vulkan's query begins and ends inside
 //! one render pass instance. Its first query begins at its first draw; where the rendering ends
@@ -15,7 +15,9 @@
 //! and the reading draw begins the next, so no query spans a barrier inside the rendering. The last query ends as the segment ends; a segment with
 //! no draw begins and ends its query as it ends, which counts no sample.
 //!
-//! The segment's result is the sum of its queries' counts, which Metal's one count is. After the
+//! The segment's result is the sum of its queries' counts, which Metal's one count is; a
+//! `Boolean` segment's queries, which are not precise, each give 0 where no sample passed and else
+//! a nonzero word of the device's choice, and so does their sum. After the
 //! pass's rendering ends, once each query is available (`VK_QUERY_RESULT_WAIT_BIT`):
 //!
 //! - **In place**, a segment of one query in a pass whose `visibilityResultType` is `Reset`:
@@ -56,6 +58,13 @@ use ash::vk;
 use metal2vulkan::pipeline::{OwnKernel, VisibilityResults};
 use std::collections::HashSet;
 use std::sync::{Mutex, PoisonError};
+
+#[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+thread_local! {
+    /// For the device tests: the control flags of each occlusion query the thread began.
+    pub(crate) static BEGINS: std::cell::RefCell<Vec<vk::QueryControlFlags>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
 
 /// The queries of an occlusion query pool.
 pub(crate) const POOL_QUERIES: u32 = 256;
@@ -233,9 +242,20 @@ impl Results {
         self.taken.contains(&offset)
     }
 
-    /// Whether no mode of the encoder took an offset.
+    /// Whether no mode of the encoder started a segment in its command buffer: one started is
+    /// open, or ended to be copied, or summed.
     pub(crate) fn is_empty(&self) -> bool {
-        self.taken.is_empty()
+        self.segment.is_none() && self.copied.is_empty() && self.sums.is_none()
+    }
+
+    /// The results of an encoder that goes on in another command buffer, with no mode set
+    /// (`RenderCommandEncoder::continue_in`): none yet, every offset taken still taken.
+    pub(crate) fn continued(&self) -> Results {
+        Results {
+            accumulate: self.accumulate,
+            taken: self.taken.clone(),
+            ..Results::default()
+        }
     }
 
     /// Whether a mode's segment is open, its query to end inside the rendering
@@ -356,6 +376,25 @@ impl Results {
         building.count(Metric::VisibilityQueriesSplit);
     }
 
+    /// Has `query`'s count summed into the open segment's result, going on from what it counted:
+    /// the segment, `None` where none is open.
+    ///
+    /// Err: as [`start`](Self::start).
+    fn counts_on(
+        &mut self,
+        building: &mut Building,
+        core: &Core,
+        query: Query,
+    ) -> Result<Option<&mut Segment>, Error> {
+        let Some(segment) = &mut self.segment else {
+            return Ok(None);
+        };
+        let continued = Results::how(self.accumulate, segment.counted, true);
+        let place = (segment.offset, continued);
+        (self.sums.get_or_insert_default()).count(building, core, place, query)?;
+        Ok(Some(segment))
+    }
+
     /// Before a draw by bits whose depth draw alone the segment's query is to count
     /// (`depth_stencil::BitDraws::counted`) while a query counts ([`counting`](Self::counting)):
     /// the segment's result summed from here ([`split`](Self::split)), and `next`, its count
@@ -370,17 +409,9 @@ impl Results {
         next: Query,
     ) -> Result<(), Error> {
         self.split(building, core)?;
-        let Some(segment) = &mut self.segment else {
-            return Ok(());
-        };
-        let continued = Results::how(self.accumulate, segment.counted, true);
-        (self.sums.get_or_insert_default()).count(
-            building,
-            core,
-            (segment.offset, continued),
-            next,
-        )?;
-        segment.handed = Some(next);
+        if let Some(segment) = self.counts_on(building, core, next)? {
+            segment.handed = Some(next);
+        }
         Ok(())
     }
 
@@ -394,17 +425,9 @@ impl Results {
         core: &Core,
         query: Query,
     ) -> Result<(), Error> {
-        let Some(segment) = &mut self.segment else {
-            return Ok(());
-        };
-        let continued = Results::how(self.accumulate, segment.counted, true);
-        (self.sums.get_or_insert_default()).count(
-            building,
-            core,
-            (segment.offset, continued),
-            query,
-        )?;
-        segment.query = Some((query, false));
+        if let Some(segment) = self.counts_on(building, core, query)? {
+            segment.query = Some((query, false));
+        }
         Ok(())
     }
 
@@ -416,12 +439,13 @@ impl Results {
     pub(crate) unsafe fn draw(&mut self, device: &ash::Device, command: vk::CommandBuffer) {
         if let Some(Segment {
             query: Some((query, begun @ false)),
+            counted,
             ..
         }) = &mut self.segment
         {
             // SAFETY: by the caller; the query was reset on the host before any submission of it,
             // and no other query is active.
-            unsafe { begin(device, command, *query) };
+            unsafe { begin(device, command, *query, *counted) };
             *begun = true;
         }
     }
@@ -443,7 +467,7 @@ impl Results {
         // SAFETY: by the caller; a query no draw began is reset, and no other is active.
         unsafe {
             if !begun {
-                begin(device, command, query);
+                begin(device, command, query, segment.counted);
             }
             device.cmd_end_query(command, query.pool, query.index);
         }
@@ -486,6 +510,7 @@ impl Results {
                     flags,
                 )
             };
+            building.wrote_memory();
         }
         if let Some(sums) = &self.sums {
             // SAFETY: by the caller.
@@ -655,6 +680,7 @@ impl Sums {
                 at += COUNT * u64::from(record.count);
             }
         }
+        building.wrote_memory();
         building.barrier(command, Reach::Commands, Metric::OtherBarriers);
         for (n, page) in self.pages.iter().enumerate() {
             if n > 0 {
@@ -675,25 +701,27 @@ impl Sums {
                 }
                 device.cmd_dispatch(command, page.records.len() as u32, 1, 1);
             }
+            building.wrote_memory();
             building.count_by(Metric::VisibilityResultsSummed, page.records.len() as u64);
         }
     }
 }
 
-/// Begins `query`, precise.
+/// Begins `query`, precise for a mode that is `Counting` (`counted`): a `Boolean` mode asks
+/// whether a sample passed, which a query that is not precise answers, at the least cost the
+/// device has for it.
 ///
 /// # Safety
 ///
 /// `command` is inside a rendering, and keeps the query's pool until it retires; the query is
 /// reset, and no other occlusion query is active.
-unsafe fn begin(device: &ash::Device, command: vk::CommandBuffer, query: Query) {
-    // SAFETY: by the caller; the floor enables `occlusionQueryPrecise`.
-    unsafe {
-        device.cmd_begin_query(
-            command,
-            query.pool,
-            query.index,
-            vk::QueryControlFlags::PRECISE,
-        )
+unsafe fn begin(device: &ash::Device, command: vk::CommandBuffer, query: Query, counted: bool) {
+    let control = match counted {
+        true => vk::QueryControlFlags::PRECISE,
+        false => vk::QueryControlFlags::empty(),
     };
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    BEGINS.with(|begins| begins.borrow_mut().push(control));
+    // SAFETY: by the caller; the floor enables `occlusionQueryPrecise`.
+    unsafe { device.cmd_begin_query(command, query.pool, query.index, control) };
 }

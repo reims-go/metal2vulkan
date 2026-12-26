@@ -44,6 +44,18 @@ pub struct Upload<'a> {
     pub image_pitch: u32,
 }
 
+/// The upload of `size` texels at `origin` of a 2D texture's level 0 from rows of `row_pitch` bytes.
+pub const fn replacing(
+    origin: [u32; 2],
+    size: [u32; 2],
+    row_pitch: u32,
+    bytes: &[u8],
+) -> Upload<'_> {
+    let mut upload = Upload::level_0(size, row_pitch, size[1], bytes);
+    upload.origin = [origin[0], origin[1], 0];
+    upload
+}
+
 impl Upload<'_> {
     /// Level 0, slice 0, the whole of a 2D extent, `rows` rows of `row_pitch` bytes.
     pub const fn level_0(size: [u32; 2], row_pitch: u32, rows: u32, bytes: &[u8]) -> Upload<'_> {
@@ -83,7 +95,7 @@ impl Upload<'_> {
 
 /// What a texture is made **over**, where it is not made of memory of its own.
 ///
-/// Both forms are one Metal call that answers a texture, so they belong to
+/// Each form is one Metal call that answers a texture, so they belong to
 /// [`Side::texture`](crate::case::Side::texture) rather than to methods of their own: the
 /// descriptor a case states is the same descriptor, and what changes is which object the call is
 /// sent to. A request that names neither is `newTextureWithDescriptor:` as before.
@@ -106,6 +118,9 @@ pub enum Over {
     /// A view holds no memory, so a request that names one loads nothing: the case loads the
     /// parent and then views it, which is the order a swizzled view's answer depends on.
     View { texture: Handle },
+    /// `newTextureWithDescriptor:offset:` of a placement heap the case made: the texture's memory is
+    /// the heap's from `offset`, a multiple of the alignment Metal answers for it.
+    Heap { heap: Handle, offset: u64 },
 }
 
 /// A texture a case makes, as `MTLTextureDescriptor` describes one, with the bytes it starts from.
@@ -124,6 +139,8 @@ pub struct TextureRequest<'a> {
     pub usage: TextureUsage,
     /// Whether the storage is private; shared otherwise, so the host reads it back.
     pub private: bool,
+    /// Whether the storage is managed, where it is not private.
+    pub managed: bool,
     /// `allowGPUOptimizedContents`.
     pub gpu_optimized: bool,
     pub swizzle: TextureSwizzleChannels,
@@ -147,6 +164,7 @@ impl<'a> TextureRequest<'a> {
             slices: 1,
             usage: TextureUsage::SHADER_READ,
             private: false,
+            managed: false,
             gpu_optimized: true,
             swizzle: TextureSwizzleChannels::DEFAULT,
             over: None,
@@ -174,6 +192,7 @@ impl<'a> TextureRequest<'a> {
             slices: 1,
             usage: TextureUsage::SHADER_READ,
             private: false,
+            managed: false,
             gpu_optimized: true,
             swizzle: TextureSwizzleChannels::DEFAULT,
             over: Some(Over::Buffer {
@@ -204,6 +223,13 @@ impl<'a> TextureRequest<'a> {
     #[must_use]
     pub const fn private(mut self) -> Self {
         self.private = true;
+        self
+    }
+
+    /// The same texture in managed storage.
+    #[must_use]
+    pub const fn managed(mut self) -> Self {
+        self.managed = true;
         self
     }
 
@@ -255,7 +281,7 @@ impl<'a> TextureRequest<'a> {
         for word in [self.levels, self.slices, self.usage.as_raw()] {
             out.extend(word.to_le_bytes());
         }
-        out.push(u8::from(self.private));
+        out.push(u8::from(self.private) | u8::from(self.managed) << 1);
         out.push(u8::from(self.gpu_optimized));
         for channel in [
             self.swizzle.red,
@@ -277,6 +303,10 @@ impl<'a> TextureRequest<'a> {
                 out.extend(bytes_per_row.to_le_bytes());
             }
             Some(Over::View { texture: _ }) => out.extend(b"view-of"),
+            Some(Over::Heap { heap: _, offset }) => {
+                out.extend(b"in-heap");
+                out.extend(offset.to_le_bytes());
+            }
         }
         for upload in self.uploads {
             out.extend(upload.words());

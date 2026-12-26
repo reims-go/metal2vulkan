@@ -2,11 +2,9 @@
 //! No device is opened.
 
 use super::*;
-use crate::case::ScalarType;
 use crate::check::admission::NotSupported;
 use crate::requirement::ToolingRequirement;
 use metal2vulkan::device::{Device, DeviceDescription};
-use metal2vulkan::metal::DataType;
 use metal2vulkan::pipeline::PrecisionNote;
 
 mod argument_buffer_members;
@@ -18,50 +16,52 @@ fn device(stem: &str) -> Device {
     Device::from_queries(description).unwrap()
 }
 
-/// A noted verdict is a noted difference unless the C3 reviewed list holds its case under an
-/// answer gap the case's structure meets: then it stays a mismatch naming the gap, and so does a
-/// mismatching verdict of such a case, whose words no gap's note holds (as C3 reads a mismatch's
-/// reason from the list first). Judged over the committed list's every answer gap over a public
+/// A noted verdict is a noted difference unless the answer-gap list holds its case under a gap the
+/// case's structure meets: then it stays a mismatch naming the gap, and so does a mismatching
+/// verdict of such a case, whose words no gap's note holds. Judged over the committed list's every answer gap over a public
 /// fixture and its committed case, and a committed public case it does not hold, whose
 /// mismatching verdict is a mismatch no gap holds; a matching verdict is a match for either.
 #[test]
 fn a_difference_under_notes_is_noted_unless_an_answer_gap_holds_its_case_open() {
     let root = crate::source::corpus_root();
-    let store = CorpusStore::new(&root);
-    let list = ReviewedList::load(&ReviewedList::committed_path()).unwrap();
-    let status = |case: &AuthoredCase, verdict: Verdict| {
-        let checked = crate::check::check_case(&root, case.clone())
-            .unwrap_or_else(|errors| panic!("{}: {errors:?}", case.name));
-        difference_status(&checked, &judged(verdict, &[]), || Ok(list.clone())).unwrap()
+    let cases = CorpusStore::new(&root).read_all_cases().unwrap();
+    let list = AnswerGaps::load(&AnswerGaps::committed_path()).unwrap();
+    let check = |case: &AuthoredCase| {
+        crate::check::check_case(&root, case.clone())
+            .unwrap_or_else(|errors| panic!("{}: {errors:?}", case.name))
+    };
+    let status = |checked: &CheckedCase, verdict: Verdict| {
+        difference_status(checked, &judged(verdict, &[]), || Ok(list.clone())).unwrap()
     };
     let unexplained = (CandidateStatus::Mismatch, None);
     let mut public = 0;
-    for entry in &list.answer_gaps {
-        let case = store.find_case(&entry.case_id).unwrap().unwrap();
+    for entry in &list.entries {
+        let case = (cases.iter())
+            .find(|case| case.case_id == entry.case_id)
+            .unwrap();
         if case.public_source.is_none() {
             continue;
         }
+        let checked = check(case);
         let held = (CandidateStatus::Mismatch, Some(entry.gap));
-        assert_eq!(status(&case, Verdict::Noted), held, "{}", case.name);
-        assert_eq!(status(&case, Verdict::Mismatch), held, "{}", case.name);
+        assert_eq!(status(&checked, Verdict::Noted), held, "{}", case.name);
+        assert_eq!(status(&checked, Verdict::Mismatch), held, "{}", case.name);
         assert_eq!(
-            status(&case, Verdict::Match),
+            status(&checked, Verdict::Match),
             (CandidateStatus::Match, None)
         );
         public += 1;
     }
     assert!(public >= 5, "{public}");
-    let unheld = store
-        .read_all_cases()
-        .unwrap()
-        .into_iter()
+    let unheld = (cases.iter())
         .find(|case| {
             case.public_source.is_some() && list.holding_open(&case.case_id, |_| true).is_none()
         })
         .unwrap();
+    let checked = check(unheld);
     let difference = (CandidateStatus::NotedDifference, None);
-    assert_eq!(status(&unheld, Verdict::Noted), difference);
-    assert_eq!(status(&unheld, Verdict::Mismatch), unexplained);
+    assert_eq!(status(&checked, Verdict::Noted), difference);
+    assert_eq!(status(&checked, Verdict::Mismatch), unexplained);
 }
 
 /// A judgement of one word with `verdict`, its unexcused word (for a mismatch) reached by the
@@ -101,7 +101,7 @@ fn a_mismatch_is_held_open_by_the_gap_whose_note_reaches_every_unexcused_word() 
         .unwrap();
     let checked = crate::check::check_case(&root, case.clone())
         .unwrap_or_else(|errors| panic!("{}: {errors:?}", case.name));
-    let empty = ReviewedList::default();
+    let empty = AnswerGaps::default();
     let status = |judgement: &Judgement| {
         difference_status(&checked, judgement, || Ok(empty.clone())).unwrap()
     };
@@ -229,12 +229,21 @@ fn stage_inputs_map_onto_their_slots_descriptor_and_region() {
         regioned.stage_in_region,
         Some(StageInRegion::new(region.origin, region.size))
     );
+    // Under a dynamic stride the layout states none and the slot is bound with the input's.
+    assert!(regioned.bound_strides.is_empty());
     case.kernel_stage_inputs[0].dynamic_stride = true;
+    let dynamic = compute_case(&case, &interface).expect("a case of a dynamic stride");
+    let stride = |mapped: &ComputeCase| {
+        let layouts = &mapped.stage_input.as_ref().expect("a descriptor").layouts;
+        layouts[&fetch.slot].stride
+    };
     assert_eq!(
-        compute_case(&case, &interface),
-        Err(NotSupported::Requirements(
-            [ToolingRequirement::DynamicStageInStride].into()
-        ))
+        (stride(&regioned), stride(&dynamic)),
+        (Some(fetch.stride), None)
+    );
+    assert_eq!(
+        dynamic.bound_strides,
+        BTreeMap::from([(fetch.slot, fetch.stride)])
     );
     // A case without stage inputs binds no slot for them and sets no region.
     let plain = map_kernel(&kernel_case()).expect("a plain case");
@@ -607,17 +616,10 @@ fn the_cases_own_function_links_and_its_libraries_follow_the_stages() {
 #[test]
 fn an_observing_kernel_cases_row_compiles_the_module_its_own_dispatch_runs() {
     use crate::acceptance::{compile_pipeline, retained, AcceptancePipeline};
-    use metal2vulkan_devtools::{fixtures_dir, llvm_assemble, AssembleError};
+    use metal2vulkan_devtools::{fixtures_dir, llvm_assemble};
 
     let fixture = fixtures_dir().join("kernel_dispatch_threads_boundary_barrier.ll");
-    let bitcode = match llvm_assemble(&fixture) {
-        Ok(bitcode) => bitcode,
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            return;
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected {fixture:?}: {why}"),
-    };
+    let bitcode = llvm_assemble(&fixture);
     let mut case = map_kernel(&kernel_case()).unwrap();
     case.entry = "kernel_dispatch_threads_boundary_barrier".into();
     let threads_per_group = [8, 2, 1];
@@ -672,95 +674,11 @@ fn an_observing_kernel_cases_row_compiles_the_module_its_own_dispatch_runs() {
 }
 
 #[test]
-fn function_constant_types_map_to_metal_data_types() {
-    assert_eq!(ScalarType::F32.metal_data_type(1), Some(DataType::Float));
-    assert_eq!(ScalarType::I16.metal_data_type(3), Some(DataType::Short3));
-    assert_eq!(ScalarType::Bool.metal_data_type(4), Some(DataType::Bool4));
-    assert_eq!(ScalarType::U64.metal_data_type(2), Some(DataType::ULong2));
-    assert_eq!(ScalarType::F64.metal_data_type(1), None);
-    assert_eq!(ScalarType::U32.metal_data_type(0), None);
-    assert_eq!(ScalarType::U32.metal_data_type(5), None);
-}
-
-#[test]
-fn outputs_are_exact_ranges_of_the_bound_buffer() {
-    let buffers = BTreeMap::from([(1, vec![1, 2, 3, 4, 5])]);
-    let none = BTreeMap::new();
-    let select = |output, textures: &BTreeMap<u32, crate::literal::LiteralTexture>| {
-        select_output(
-            output,
-            &buffers,
-            &BTreeMap::new(),
-            textures,
-            &BTreeMap::new(),
-        )
-    };
-    assert_eq!(select(ComputeOutput::None, &none), Ok(vec![]));
-    let range = |binding, offset, length| ComputeOutput::Buffer {
-        binding,
-        offset,
-        length,
-    };
-    assert_eq!(select(range(1, 1, 3), &none), Ok(vec![2, 3, 4]));
-    assert!(select(range(1, 3, 3), &none).is_err());
-    assert!(select(range(0, 0, 1), &none).is_err());
-    assert!(select(range(1, u64::MAX, 2), &none).is_err());
-    let region = ComputeOutput::Texture {
-        binding: 2,
-        origin: [1, 0, 0],
-        dimensions: [2, 1, 1],
-    };
-    assert!(select(region, &none).is_err());
-    let texture = crate::literal::LiteralTexture {
-        binding: 2,
-        role: crate::case::ResourceRole::Output,
-        texture_type: crate::case::TextureType::D2,
-        format: crate::case::TextureFormat::R8Unorm,
-        dimensions: [4, 1, 1],
-        sample_count: 1,
-        bytes: vec![1, 2, 3, 4],
-        sparse: None,
-        mip_levels: 1,
-    };
-    let textures = BTreeMap::from([(2, texture)]);
-    assert_eq!(select(region, &textures), Ok(vec![2, 3]));
-
-    // An argument-buffer buffer's range, by its owner and field offset.
-    let embedded = BTreeMap::from([((1, 8), vec![9, 8, 7, 6])]);
-    let pointee = |owner, field_offset, offset, length| ComputeOutput::ArgumentBufferBuffer {
-        owner,
-        field_offset,
-        offset,
-        length,
-    };
-    let selected = |output| select_output(output, &buffers, &embedded, &none, &BTreeMap::new());
-    assert_eq!(selected(pointee(1, 8, 1, 2)), Ok(vec![8, 7]));
-    assert!(selected(pointee(1, 0, 0, 1)).is_err());
-    assert!(selected(pointee(1, 8, 3, 2)).is_err());
-
-    // An argument-buffer texture's region, by its owner and field offset.
-    let texture = crate::literal::LiteralTexture {
-        binding: 1,
-        role: crate::case::ResourceRole::Output,
-        texture_type: crate::case::TextureType::D2,
-        format: crate::case::TextureFormat::R8Unorm,
-        dimensions: [2, 2, 1],
-        sample_count: 1,
-        bytes: vec![1, 2, 3, 4],
-        sparse: None,
-        mip_levels: 1,
-    };
-    let member = BTreeMap::from([((1, 16), texture)]);
-    let region = |field_offset, origin| ComputeOutput::ArgumentBufferTexture {
-        owner: 1,
-        field_offset,
-        origin,
-        dimensions: [1, 2, 1],
-    };
-    let selected = |output| select_output(output, &buffers, &embedded, &none, &member);
-    assert_eq!(selected(region(16, [1, 0, 0])), Ok(vec![2, 4]));
-    assert!(selected(region(8, [0, 0, 0])).is_err());
-    assert!(selected(region(16, [2, 0, 0])).is_err());
+fn a_buffer_output_is_an_exact_range() {
+    let range = |offset, length| select_range(&[1, 2, 3, 4, 5], offset, length, "buffer 1");
+    assert_eq!(range(1, 3), Ok(vec![2, 3, 4]));
+    assert!(range(3, 3).is_err());
+    assert!(range(u64::MAX, 2).is_err());
 }
 
 /// `bytes` as the base64 an authored case spells.
@@ -817,7 +735,7 @@ fn arrays_and_argument_buffers_map() {
     );
     assert_eq!(
         mapped.output,
-        ComputeOutput::Buffer {
+        FunctionOutput::Buffer {
             binding: 5,
             offset: 2,
             length: 4
@@ -843,7 +761,7 @@ fn arrays_and_argument_buffers_map() {
     };
     assert_eq!(
         map_kernel(&pointee).unwrap().output,
-        ComputeOutput::ArgumentBufferBuffer {
+        FunctionOutput::ArgumentBufferBuffer {
             owner: 0,
             field_offset: 8,
             offset: 0,
@@ -937,26 +855,12 @@ fn texture_arrays_bind_each_element_at_its_slot() {
     assert!(mapped.textures[&3].format == TextureFormat::R32Uint);
     assert_eq!(
         mapped.output,
-        ComputeOutput::Texture {
+        FunctionOutput::Texture {
             binding: 3,
             origin: [0, 0, 0],
             dimensions: [1, 1, 1],
         }
     );
-    // The final element texture is the observation.
-    let mut finals = mapped.textures.clone();
-    finals.get_mut(&3).unwrap().bytes = 99u32.to_le_bytes().to_vec();
-    assert_eq!(
-        select_output(
-            mapped.output,
-            &BTreeMap::new(),
-            &BTreeMap::new(),
-            &finals,
-            &BTreeMap::new()
-        ),
-        Ok(99u32.to_le_bytes().to_vec())
-    );
-
     // The function-constant alternative: element 0 replaces the layered texture at the base.
     let mut alternative = kernel_case();
     alternative.textures.push(TextureResource {
@@ -1038,14 +942,13 @@ fn a_restricted_row_has_its_own_engine_slot() {
 }
 
 /// The committed public cases over an indirect command buffer or a pipeline state an argument
-/// buffer holds stop this executor as they are prepared, device-free, by the runtime's limits the
-/// vocabulary names: compute commands, draws other than indexed ones, inheritance other than the
-/// pipeline state's alone, commands the host encodes, and pipeline states in an argument buffer.
+/// buffer holds stop this executor as they are prepared, device-free, by the limits the vocabulary
+/// names: compute commands and pipeline states in an argument buffer, the runtime's, and render
+/// commands other than mesh draws, this executor's own.
 #[test]
 fn committed_command_buffer_and_pipeline_state_cases_refuse_by_their_requirements() {
     use ToolingRequirement::{
-        ArgumentBufferPipelineState, HostEncodedIndirectCommands, IndirectCommandInheritance,
-        IndirectComputeCommands, IndirectDrawTypes,
+        ArgumentBufferPipelineState, IndirectComputeCommands, IndirectRenderCommands,
     };
     let root = metal2vulkan_devtools::validation_dir().join("corpus");
     let cases = CorpusStore::new(&root).read_all_cases().unwrap();
@@ -1064,27 +967,23 @@ fn committed_command_buffer_and_pipeline_state_cases_refuse_by_their_requirement
         ),
         (
             "gpu-encoded-buffers-keep-the-host-encoded-dispatches",
-            vec![IndirectComputeCommands, HostEncodedIndirectCommands],
+            vec![IndirectComputeCommands],
         ),
         (
             "gpu-encoded-vertex-buffers-run-the-host-encoded-draws",
-            vec![IndirectDrawTypes, HostEncodedIndirectCommands],
+            vec![IndirectRenderCommands],
         ),
         (
             "gpu-encoded-draws-run-the-host-encoded-vertex-buffers",
-            vec![IndirectDrawTypes, HostEncodedIndirectCommands],
+            vec![IndirectRenderCommands],
         ),
         (
             "gpu-encoded-draws-run-the-inherited-vertex-buffers",
-            vec![IndirectDrawTypes, IndirectCommandInheritance],
+            vec![IndirectRenderCommands],
         ),
         (
             "patch-draws-a-kernel-encodes-at-factor-scales-and-the-host-encodes",
-            vec![
-                IndirectDrawTypes,
-                IndirectCommandInheritance,
-                HostEncodedIndirectCommands,
-            ],
+            vec![IndirectRenderCommands],
         ),
     ] {
         let case = cases
@@ -1116,10 +1015,11 @@ fn committed_command_buffer_and_pipeline_state_cases_refuse_by_their_requirement
 #[test]
 fn a_plain_draw_and_only_one_runs_through_the_runtime() {
     use super::graphics::tests::two_stage_case;
-    use super::graphics::{ColorTarget, RenderCase, RenderOutput};
+    use super::graphics::{RenderCase, RenderOutput};
     use crate::case::TextureFormat;
-    use crate::literal::LiteralDepthStencil;
-    let target = ColorTarget {
+    use crate::literal::{LiteralDepthStencil, LiteralRenderTarget};
+    let target = LiteralRenderTarget {
+        index: 0,
         format: TextureFormat::Rgba8Unorm,
         dimensions: [2, 2],
         samples: 1,
@@ -1144,19 +1044,21 @@ fn a_plain_draw_and_only_one_runs_through_the_runtime() {
             base_instance: 0,
         },
         index_buffer: Some(vec![0; 6]),
-        output: RenderOutput::None,
+        output: RenderOutput::Function(ShaderStage::Fragment, FunctionOutput::None),
         ..plain.clone()
     };
     assert!(runs_render_through_runtime(&indexed));
     let unrasterized = RenderCase {
         fragment: None,
         color_targets: BTreeMap::new(),
-        output: RenderOutput::Buffer {
-            stage: ShaderStage::Vertex,
-            binding: 0,
-            offset: 0,
-            length: 4,
-        },
+        output: RenderOutput::Function(
+            ShaderStage::Vertex,
+            FunctionOutput::Buffer {
+                binding: 0,
+                offset: 0,
+                length: 4,
+            },
+        ),
         ..plain.clone()
     };
     assert!(runs_render_through_runtime(&unrasterized));
@@ -1219,20 +1121,24 @@ fn a_plain_draw_and_only_one_runs_through_the_runtime() {
     }
     assert!(runs_render_through_runtime(&member));
     for output in [
-        RenderOutput::ArgumentBufferBuffer {
-            stage: metal2vulkan::pipeline::Stage::Fragment,
-            owner: 0,
-            field_offset: 0,
-            offset: 0,
-            length: 16,
-        },
-        RenderOutput::ArgumentBufferTexture {
-            stage: metal2vulkan::pipeline::Stage::Fragment,
-            owner: 0,
-            field_offset: 8,
-            origin: [0, 0, 0],
-            dimensions: [1, 1, 1],
-        },
+        RenderOutput::Function(
+            metal2vulkan::pipeline::Stage::Fragment,
+            FunctionOutput::ArgumentBufferBuffer {
+                owner: 0,
+                field_offset: 0,
+                offset: 0,
+                length: 16,
+            },
+        ),
+        RenderOutput::Function(
+            metal2vulkan::pipeline::Stage::Fragment,
+            FunctionOutput::ArgumentBufferTexture {
+                owner: 0,
+                field_offset: 8,
+                origin: [0, 0, 0],
+                dimensions: [1, 1, 1],
+            },
+        ),
     ] {
         let observed = RenderCase {
             output,
@@ -1290,7 +1196,7 @@ fn a_plain_draw_and_only_one_runs_through_the_runtime() {
         raster_sample_count: Some(4),
         color_targets: BTreeMap::from([(
             0,
-            ColorTarget {
+            LiteralRenderTarget {
                 samples: 4,
                 bytes: vec![0; 64],
                 ..target.clone()
@@ -1303,7 +1209,7 @@ fn a_plain_draw_and_only_one_runs_through_the_runtime() {
     for raster_sample_count in [None, Some(4)] {
         let attachmentless = RenderCase {
             color_targets: BTreeMap::new(),
-            output: RenderOutput::None,
+            output: RenderOutput::Function(ShaderStage::Fragment, FunctionOutput::None),
             raster_sample_count,
             ..plain.clone()
         };

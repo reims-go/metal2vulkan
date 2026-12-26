@@ -12,23 +12,19 @@
 //! and stores around it record none, but a `half` kernel's widening and rounding, which the module
 //! records once by the profile's own form: its rounding's note (`narrow::native_rounding`), and
 //! under the float controls `NativeHalfConversion` where the module rounds through the conversion
-//! pair (`narrow::rounds_by_conversion`) or computes `half` arithmetic on the device's 16-bit
-//! instructions (`narrow::computes_half_arithmetic`), which the test sets aside, and a module's
+//! pair (`HalfUse::rounds`) or computes `half` arithmetic on the device's 16-bit
+//! instructions (`HalfUse::arithmetic`), which the test sets aside, and a module's
 //! widening of a `half` from its bits or narrowing of one to them by the device (every profile),
-//! whose NaN's bits are the device's (`narrow::widens_bits`, `narrow::encodes_bits`,
+//! whose NaN's bits are the device's (`HalfUse::widens`, `HalfUse::encodes`,
 //! `NativeNanEncoding`), and without `shaderFloat16` its denormals too (`UnpackHalf2x16`,
 //! `PackHalf2x16`, `NativeHalfConversion`), which the test adds to the operation's notes.
-//!
-//! `llvm-as` assembles the modules; without it the test skips visibly.
 
 use crate::air::intrinsics::{AirIntrinsic, Elem, Math, NumTy, Operand};
 use crate::air::ir::{BinOp, FastMath};
 use crate::device::DeviceProfile;
 use crate::lower::arith::{float_binop_notes, float_call_notes, narrow, FloatFmt};
 use crate::pipeline::artifact::PrecisionNote;
-use crate::pipeline::testing::{
-    compile, llvm_assemble, meter, typed_module, AssembleError, Scratch,
-};
+use crate::pipeline::testing::{compile, llvm_assemble_text, meter, typed_module};
 use crate::spirv::testing::committed_profiles;
 use std::collections::BTreeSet;
 
@@ -267,22 +263,6 @@ fn module(kernels: &[Kernel]) -> String {
     s
 }
 
-fn assemble(token: &str, chunk: usize, text: &str) -> Option<Vec<u8>> {
-    let scratch = Scratch::new(&format!("m2v-float-call-notes-{token}-{chunk}"));
-    let dir = scratch.path();
-    let ll = dir.join("notes.ll");
-    std::fs::write(&ll, text).expect("write");
-    let assembled = llvm_assemble(&ll);
-    match assembled {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(t)) => {
-            eprintln!("SKIPPED: {t}");
-            None
-        }
-        Err(AssembleError::Rejected(e)) => panic!("llvm-as rejected the module: {e}"),
-    }
-}
-
 /// The first committed profile by name.
 fn first_profile() -> Vec<(String, DeviceProfile)> {
     committed_profiles()
@@ -299,10 +279,8 @@ fn exported_float_notes_are_the_ones_a_compile_records() {
     let mut compared = 0;
     for (elem, token, ll, fmt) in ELEMS {
         // A compile decodes its whole module: small modules keep the test fast.
-        for (chunk, kernels) in kernels(elem, token, ll, fmt, any).chunks(16).enumerate() {
-            let Some(bitcode) = assemble(token, chunk, &module(kernels)) else {
-                return;
-            };
+        for kernels in kernels(elem, token, ll, fmt, any).chunks(16) {
+            let bitcode = llvm_assemble_text(&module(kernels));
             for (stem, p) in &profiles {
                 for k in kernels {
                     let what = format!("{} on {stem}", k.name);
@@ -316,9 +294,6 @@ fn exported_float_notes_are_the_ones_a_compile_records() {
                         Op::Binop { op, fmt, fmf } => float_binop_notes(*op, *fmt, *fmf, p),
                     };
                     let mut want = want.unwrap_or_else(|| panic!("{what}: no exported notes"));
-                    // Every thread stores its result to the same word of `out`, a pair no barrier
-                    // orders: the kernel's accesses take the device's order, on every profile.
-                    want.insert(PrecisionNote::SimdgroupAccessOrder);
                     let a =
                         compile(&bitcode, &k.name, p).unwrap_or_else(|e| panic!("{what}: {e:?}"));
                     let mut got: BTreeSet<PrecisionNote> = a.precision.iter().copied().collect();
@@ -329,18 +304,16 @@ fn exported_float_notes_are_the_ones_a_compile_records() {
                         }
                         let (_, m) = typed_module(&bitcode, &k.name, p)
                             .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+                        let halves = narrow::HalfUse::of(&m, &mut meter())
+                            .unwrap_or_else(|e| panic!("{what}: {e:?}"));
                         // The module's rounding through the controlled conversion pair, or its
                         // `half` arithmetic on the 16-bit instructions, noted on every device.
                         let fused = form == crate::spirv::builder::QuantizeForm::Controlled
-                            && (narrow::rounds_by_conversion(&m, &mut meter())
-                                .unwrap_or_else(|e| panic!("{what}: {e:?}"))
-                                || narrow::computes_half_arithmetic(&m));
+                            && (halves.rounds || halves.arithmetic);
                         if fused && !want.contains(&PrecisionNote::NativeHalfConversion) {
                             got.remove(&PrecisionNote::NativeHalfConversion);
                         }
-                        let crosses = narrow::widens_bits(&m, &mut meter())
-                            .and_then(|w| Ok(w || narrow::encodes_bits(&m, &mut meter())?))
-                            .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+                        let crosses = halves.widens || halves.encodes;
                         // Its NaN's bits the device's.
                         if crosses {
                             want.insert(PrecisionNote::NativeNanEncoding);
@@ -442,7 +415,7 @@ fn a_float_division_is_the_devices_arithmetic_unless_it_is_metals_precise_one() 
 }
 
 /// Metal's precise `fmod`, on `float` and `half`, answers the one right value
-/// (`libm::Fun::correctly_rounded`: exact by MSL Tables 8.1 and 8.3), which its routine computes
+/// (`libm::takes_fmod`: exact by MSL Tables 8.1 and 8.3), which its routine computes
 /// on every device: it records no precision note of the function's value on any profile class, in
 /// either mode, with or without flags; a `half` one records `NativeTranscendentals` for its zero
 /// remainder's sign, its `float` remainder's, where Metal's `half` answers `+0`
@@ -513,9 +486,7 @@ fn a_signalling_float_nan_constant_records_the_devices_nan_encoding() {
         store("qnan", "float", "i32 2143290145", 4),
         store("half_snan", "half", "i16 31745", 2),
     ];
-    let Some(bc) = assemble("snan", 0, &module(&kernels)) else {
-        return;
-    };
+    let bc = llvm_assemble_text(&module(&kernels));
     for (stem, p) in first_profile() {
         for (name, noted) in [("snan", true), ("qnan", false), ("half_snan", false)] {
             let a = compile(&bc, name, &p).unwrap_or_else(|e| panic!("{name} on {stem}: {e}"));

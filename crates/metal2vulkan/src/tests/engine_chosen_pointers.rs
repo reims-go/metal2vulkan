@@ -8,7 +8,6 @@
 //! chooses. The functions are `engine/fpc_pointer_functions`', which the pipeline links;
 //! `fpc_own_*` choose among the caller's own functions and link nothing.
 //!
-//! - Every kernel compiles and passes L3 on every committed profile.
 //! - On the CPU interpreter every kernel computes what Metal does (our probes ran the fixture's own
 //!   AIR): the select, phi, loop, array, comparison and threadgroup shapes; the integer round trip,
 //!   whose bits are each function's word, the same in every thread; the table shapes, an entry
@@ -19,8 +18,6 @@
 //! - A visible function whose address a kernel takes and the pipeline does not link needs it
 //!   (`NeedsInput{LinkedFunction}`), as Metal refuses the pipeline ("unresolved visible function
 //!   reference"), and the recursion's stack is refused past `k` 8179, as Metal's is.
-//!
-//! `llvm-as` assembles the fixtures; a missing tool skips visibly.
 
 use std::collections::BTreeMap;
 
@@ -31,11 +28,9 @@ use crate::error::{DiagName, Error, Limit, RuntimeInput};
 use crate::library::FunctionConstantValues;
 use crate::lower::select::LowerInputs;
 use crate::pipeline::compile::{compile_bitcode_linked, EntryRef, LinkedSource};
-use crate::pipeline::interface::PushLoc;
-use crate::pipeline::sym::{PushField, ResourceKind, ResourceSlot, Stage};
 use crate::pipeline::testing::{
-    engine_dir, link_and_validate, llvm_assemble, meter, profile, typed_module_linked_with,
-    AssembleError,
+    buffer_slot, engine_fixture, le_words, link_and_validate, meter, profile,
+    typed_module_linked_with,
 };
 use crate::spirv::interp::{run, Buffer, Config, Resources};
 use crate::spirv::testing::committed_profiles;
@@ -55,19 +50,8 @@ const LINKED: [&str; 5] = [
 /// Threads of each dispatch, all in one threadgroup.
 const N: u32 = 40;
 
-fn fixture(stem: &str) -> Option<Vec<u8>> {
-    match llvm_assemble(&engine_dir().join(format!("{stem}.ll"))) {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected {stem}: {why}"),
-    }
-}
-
-fn fixtures() -> Option<(Vec<u8>, Vec<u8>)> {
-    Some((fixture(CALLER)?, fixture(FUNCTIONS)?))
+fn fixtures() -> (Vec<u8>, Vec<u8>) {
+    (engine_fixture(CALLER), engine_fixture(FUNCTIONS))
 }
 
 /// The functions `kernel`'s pipeline links.
@@ -117,22 +101,6 @@ fn compile(
     )
 }
 
-fn slot(index: u32) -> ResourceSlot {
-    ResourceSlot {
-        stage: Stage::Kernel,
-        kind: ResourceKind::Buffer,
-        index,
-    }
-}
-
-fn words(b: &[u8]) -> Vec<u32> {
-    b.as_chunks::<4>()
-        .0
-        .iter()
-        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect()
-}
-
 /// Run `kernel` at depth `k` on `p` over [`N`] threads in one threadgroup, buffer `i` of
 /// `buffers` at its index: every buffer's bytes after the run.
 fn dispatch(
@@ -147,20 +115,13 @@ fn dispatch(
     let (plan, m) = typed_module_linked_with(&fx.0, kernel, p, &linked, &depth(k))
         .unwrap_or_else(|e| panic!("{kernel}: {e}"));
     // Zero bind offsets, and a region the single-region dispatch does not read.
-    for f in &plan.push.fields {
-        match (f.field, f.loc) {
-            (PushField::SlotBindOffset(_) | PushField::DispatchRegion, PushLoc::Push { .. }) => {}
-            (field, _) if super::identity_harness::fills(field) => {}
-            other => panic!("{kernel}: unexpected push field {other:?}"),
-        }
-    }
-    let push = vec![0u8; plan.push.push_range.map_or(0, |(_, end)| end as usize)];
+    let push = super::identity_harness::push_block(&plan, super::identity_harness::no_region);
     let spec = BTreeMap::from(crate::pipeline::threadgroup_constants([N, 1, 1]));
     let res = Resources {
         buffers: buffers
             .iter()
             .map(|(i, bytes)| Buffer {
-                slot: Some(slot(*i)),
+                slot: Some(buffer_slot(*i)),
                 address: None,
                 bytes: bytes.clone(),
             })
@@ -258,9 +219,7 @@ fn recursed(odd: bool, n: u32, calls: u32) -> u32 {
 /// Every kernel compiles and passes L3 on every committed profile, its functions linked.
 #[test]
 fn chosen_pointer_kernels_validate_on_every_profile() {
-    let Some(fx) = fixtures() else {
-        return;
-    };
+    let fx = fixtures();
     for (stem, p) in committed_profiles().expect("profiles") {
         for kernel in SHAPES.iter().map(|&(k, _)| k).chain(OTHERS) {
             let a = match compile(&fx, kernel, linked_names(kernel), 1, &p) {
@@ -278,17 +237,15 @@ fn chosen_pointer_kernels_validate_on_every_profile() {
 /// phi's branches write their side words.
 #[test]
 fn pointers_chosen_at_run_time_call_the_functions_they_hold() {
-    let Some(fx) = fixtures() else {
-        return;
-    };
+    let fx = fixtures();
     let p = profile("moltenvk-m3").expect("profile");
     for (kernel, want) in SHAPES {
         let out = dispatch(&fx, kernel, 1, &p, &[(0, zeros()), (1, zeros())]);
         let all: Vec<u32> = (0..N).map(want).collect();
-        assert_eq!(words(&out[0])[..N as usize], all, "{kernel}");
+        assert_eq!(le_words(&out[0])[..N as usize], all, "{kernel}");
         if kernel == "fpc_phi" {
             let sides: Vec<u32> = (0..N).map(|t| 10 + t % 3).collect();
-            assert_eq!(words(&out[1])[..N as usize], sides, "{kernel} side");
+            assert_eq!(le_words(&out[1])[..N as usize], sides, "{kernel} side");
         }
     }
 }
@@ -301,15 +258,13 @@ fn pointers_chosen_at_run_time_call_the_functions_they_hold() {
 /// vary between pipelines, so only their sameness is Metal's.
 #[test]
 fn a_pointer_through_an_integer_is_its_word() {
-    let Some(fx) = fixtures() else {
-        return;
-    };
+    let fx = fixtures();
     let p = profile("moltenvk-m3").expect("profile");
     let out = dispatch(&fx, "fpc_int_back", 1, &p, &[(0, zeros()), (1, zeros())]);
     let all: Vec<u32> = (0..N)
         .map(|t| if t & 1 != 0 { dbl(t) } else { inc(t) })
         .collect();
-    assert_eq!(words(&out[0])[..N as usize], all);
+    assert_eq!(le_words(&out[0])[..N as usize], all);
     let bits: Vec<u64> = out[1]
         .as_chunks::<8>()
         .0
@@ -325,9 +280,7 @@ fn a_pointer_through_an_integer_is_its_word() {
 /// entry holding a function's handle equal to that function's address.
 #[test]
 fn table_entries_and_addresses_call_and_compare_alike() {
-    let Some(fx) = fixtures() else {
-        return;
-    };
+    let fx = fixtures();
     let p = profile("moltenvk-m3").expect("profile");
     let mut table = FunctionTableWords::new(3);
     let lib = crate::library::Library::from_air(&fx.1).expect("library");
@@ -355,7 +308,7 @@ fn table_entries_and_addresses_call_and_compare_alike() {
                 }
             })
             .collect();
-        assert_eq!(words(&out[0])[..N as usize], all, "{kernel}");
+        assert_eq!(le_words(&out[0])[..N as usize], all, "{kernel}");
     }
 }
 
@@ -366,15 +319,13 @@ fn table_entries_and_addresses_call_and_compare_alike() {
 /// the stack a call yields zero.
 #[test]
 fn recursion_through_chosen_pointers_reaches_metal_s_depth() {
-    let Some(fx) = fixtures() else {
-        return;
-    };
+    let fx = fixtures();
     let p = profile("moltenvk-m3").expect("profile");
     for k in [1, 2, 4, 8] {
         let (calls, reach) = (2 * k, 2 * k - 1);
         let depths: Vec<u8> = (0..N).flat_map(|t| (t / 2).to_le_bytes()).collect();
         let out = dispatch(&fx, "fpc_recurse", k, &p, &[(0, zeros()), (2, depths)]);
-        let got = &words(&out[0])[..N as usize];
+        let got = &le_words(&out[0])[..N as usize];
         let all: Vec<u32> = (0..N).map(|t| recursed(t & 1 != 0, t / 2, calls)).collect();
         assert_eq!(got, all, "k {k}");
         // Within the reach, the full recursion's answer.
@@ -392,9 +343,7 @@ fn recursion_through_chosen_pointers_reaches_metal_s_depth() {
 /// Metal refuses the pipeline ("unresolved visible function reference: fpc_dbl").
 #[test]
 fn an_unlinked_function_s_address_needs_it() {
-    let Some(fx) = fixtures() else {
-        return;
-    };
+    let fx = fixtures();
     let p = profile("moltenvk-m3").expect("profile");
     let needs = |symbol: &str| {
         Err(Error::NeedsInput(RuntimeInput::LinkedFunction {
@@ -416,9 +365,7 @@ fn an_unlinked_function_s_address_needs_it() {
 /// 16-byte frames, 32 bytes a depth of Metal's 261728.
 #[test]
 fn the_recursion_s_stack_is_refused_where_metal_s_is() {
-    let Some(fx) = fixtures() else {
-        return;
-    };
+    let fx = fixtures();
     let p = profile("moltenvk-m3").expect("profile");
     let refused = Err(Error::LimitExceeded(Limit::CallStackBytes));
     let names = &LINKED[3..];

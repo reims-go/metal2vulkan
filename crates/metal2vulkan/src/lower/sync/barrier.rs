@@ -9,8 +9,8 @@
 //!   whose memory scope reaches past the simdgroup (the threadgroup's, which MSL before 3.2 gives
 //!   every `simdgroup_barrier`, or the device's) is a threadgroup barrier in every respect here.
 //!   Metal's `mem_flags` order the named memories among the threads of the barrier's memory scope,
-//!   its scope operand in both forms (`Subgroup`, `Workgroup`, compute only, or `Device`, reported
-//!   to the memory-model family as a fence's is; `thread_scope_thread` orders nothing another
+//!   its scope operand in both forms (`Subgroup`, `Workgroup`, a render stage's `Subgroup` too, or
+//!   `Device`, reported to the memory-model family as a fence's is; `thread_scope_thread` orders nothing another
 //!   thread observes, a pure execution barrier). The semantics are the barrier's order with
 //!   `UniformMemory` (`mem_device`), `WorkgroupMemory` (`mem_threadgroup`, and
 //!   `mem_threadgroup_imageblock`: a kernel's explicit imageblock is staged in the threadgroup
@@ -22,9 +22,10 @@
 //!   `acq_rel`, `Acquire` or `Release` for MSL 4.1's `acquire` and `release`, and none for
 //!   `relaxed`, a pure execution barrier. A barrier that orders no memory takes its execution scope
 //!   as its memory scope. Barriers are tangled.
-//! - **Simdgroup scope in a kernel** ([`simdgroup_scope`]). A kernel's simdgroup is the subgroup,
-//!   or a 32-lane cluster of it, only in the `Direct` and `Cluster32` tiers. In the other tiers
-//!   (`Emulated`, and `NoSubgroup`/`Linear`, which pin no subgroup layout) its 32 linear threads
+//! - **Simdgroup scope in a kernel, object or mesh function** ([`simdgroup_scope`]). Its simdgroup
+//!   is the subgroup, or a 32-lane cluster of it, only in the `Direct` and `Cluster32` tiers, and in
+//!   `Direct` only where the size is pinned (not under `SimdPlan::quad_free`). Elsewhere (that form,
+//!   `Emulated`, and `NoSubgroup`/`Linear`, which pin no subgroup layout) its 32 linear threads
 //!   may span subgroups, so a simdgroup barrier or fence is emitted at `Workgroup` scope, which
 //!   orders a superset of the simdgroup's threads. In the `Emulated` tier every simdgroup barrier
 //!   is in workgroup-uniform control flow (`simd::workgroup`).
@@ -57,28 +58,29 @@
 //!   does not specify either): `OpDPdxFine`, `OpDPdyFine`, `OpFwidthFine` in fragment, since
 //!   Metal's are fine: each pixel's x derivative is its own quad row's difference and its y
 //!   derivative its own column's (measured on an M3), where an unqualified `OpDPdx` may be a coarse
-//!   one a driver reuses for the whole quad. `DerivativeControl` is core in Vulkan. A kernel's are
-//!   `OpDPdx`, `OpDPdy`, `OpFwidth` (Metal's kind there is not measured), and need
-//!   `computeDerivativeGroupLinear` and use `DerivativeGroupLinearKHR`, because Metal compute quads
-//!   are four consecutive linear threads; the kernel then depends on `LocalSizeConstraint{multiple:
-//!   4}`, and the flattened simd tiers refuse it (`ComputeDerivativesWithSimd`,
-//!   `dispatch::plan_kernel`). A vertex function has no derivatives. Derivatives are tangled.
+//!   one a driver reuses for the whole quad. `DerivativeControl` is core in Vulkan. A kernel or a
+//!   vertex function has none: Metal's compiler refuses them there. Derivatives are tangled.
+//!   A `half`'s are rounded to `half`, and its `fwidth` is the rounded sum of the magnitudes of its
+//!   two rounded derivatives, as on an M3 Max (macOS 27.0.1, `half-derivatives` of the conformance
+//!   suite).
 
 use crate::air::intrinsics::{
     AirIntrinsic, Derivative, DerivativeOp, MemFlags, MemoryOrder as AirOrder, Sync, ThreadScope,
 };
-use crate::air::ir::{Callee, Inst, InstId, InstKind, Value, ValueId};
-use crate::device::requirements::VkFeature;
+use crate::air::ir::{BinOp as AirBin, Callee, Inst, InstId, InstKind, Value, ValueId};
 use crate::device::subgroup::{OpBits, SimdClass, Tier};
-use crate::error::{Capability, Error, Feature, LowerFamily, Unsupported};
+use crate::error::{Error, Feature, LowerFamily, Unsupported};
+use crate::lower::arith::legal::{form_on, FloatFmt};
+use crate::lower::arith::{narrow, ops, Form};
 use crate::lower::emit::EmitCx;
 use crate::lower::select::{FamilyPlans, Plan, SelectCx};
 use crate::lower::strategy::{FamilyStrategy, Strategy};
-use crate::pipeline::facts::RuntimeFact;
 use crate::pipeline::sym::{PushField, Stage, SEQ_CST_FENCE_WORD};
 use crate::spirv::builder::{FunctionBuilder, ModuleBuilder};
 use crate::spirv::error::BResult;
-use crate::spirv::ir::{AtomicOp, BinOp, DerivOp, ExecMode, MemoryOrder, Scope, Semantics};
+use crate::spirv::ids::Value as SValue;
+use crate::spirv::ir::{AtomicOp, BinOp, Contraction, DerivOp, ExecMode, GlslOp, MemoryOrder};
+use crate::spirv::ir::{Scope, Semantics};
 use std::borrow::Cow;
 
 fn not_lowered() -> Error {
@@ -148,11 +150,12 @@ pub struct Fence {
     pub total: bool,
 }
 
-/// A derivative of `value`.
+/// A derivative of `value`, whose type and the result's is `form` ([`derivative`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Deriv {
     pub op: DerivOp,
     pub value: ValueId,
+    pub form: Form,
 }
 
 /// The sync::barrier strategies.
@@ -161,7 +164,7 @@ pub struct Deriv {
 pub enum BarrierStrategy {
     /// `OpControlBarrier` (threadgroup or simdgroup barrier).
     Barrier(Barrier),
-    /// `OpMemoryBarrier` (`air.atomic.fence`).
+    /// `OpMemoryBarrier` (`air.atomic.fence`, a system-scope LLVM `fence`).
     Fence(Fence),
     /// A fence that orders nothing another invocation observes: nothing is emitted.
     NoFence,
@@ -189,7 +192,7 @@ impl FamilyStrategy for BarrierStrategy {
             BarrierStrategy::Barrier(b) => 16 + TOTAL_ORDER_WORDS * u32::from(b.total),
             BarrierStrategy::Fence(f) => 12 + TOTAL_ORDER_WORDS * u32::from(f.total),
             BarrierStrategy::NoFence => 0,
-            BarrierStrategy::Derivative(_) => 4,
+            BarrierStrategy::Derivative(d) => 28 + 3 * narrow::round_words(d.form),
         }
     }
 }
@@ -197,8 +200,6 @@ impl FamilyStrategy for BarrierStrategy {
 /// The barrier family's part of the per-function plan (`select::FamilyPlans`).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct BarrierPlan {
-    /// A kernel uses derivatives (`DerivativeGroupLinearKHR`).
-    pub compute_derivatives: bool,
     /// Every threadgroup barrier. Metal requires every
     /// thread of the threadgroup to execute each, the same number of times, so its invocations
     /// reach it together wherever SPIR-V reconverges them: everywhere but a loop a back edge
@@ -209,29 +210,16 @@ pub struct BarrierPlan {
     pub fence_word: bool,
 }
 
-/// Complete the barrier family's plan: a kernel with derivatives depends on a local size that is
-/// a multiple of 4 (one derivative group of four linear invocations).
-pub fn finish(cx: &mut SelectCx<'_>) -> Result<(), Error> {
-    if cx.families.barrier.compute_derivatives {
-        cx.facts
-            .insert(RuntimeFact::LocalSizeConstraint { multiple: 4 });
-    }
-    Ok(())
-}
-
 /// The barrier family's module-scope objects (none).
 #[derive(Clone, Debug, Default)]
 pub struct Declared {}
 
-/// Add the derivative group mode of a kernel with derivatives to `modes`.
+/// Declare nothing: every barrier and fence names its scopes and semantics itself.
 pub fn declare(
     _mb: &mut ModuleBuilder,
-    plan: &Plan,
-    modes: &mut Vec<ExecMode>,
+    _plan: &Plan,
+    _modes: &mut Vec<ExecMode>,
 ) -> BResult<Declared> {
-    if plan.families.barrier.compute_derivatives {
-        modes.push(ExecMode::DerivativeGroupLinear);
-    }
     Ok(Declared::default())
 }
 
@@ -365,7 +353,9 @@ fn select_barrier(
             ThreadScope::Thread => scope,
             ThreadScope::Simdgroup => Scope::Subgroup,
             ThreadScope::Threadgroup if cx.stage.has_workgroup() => Scope::Workgroup,
-            ThreadScope::Threadgroup => return Err(tile_shading()),
+            // A render stage's simdgroup barrier, whose memory scope MSL before 3.2 writes so: the
+            // threads it covers there are its simdgroup's.
+            ThreadScope::Threadgroup => Scope::Subgroup,
             ThreadScope::Device | ThreadScope::AllDevices => {
                 // Under the Vulkan memory model it needs `vulkanMemoryModelDeviceScope`.
                 crate::lower::sync::memory_model::note_device_scope(cx);
@@ -453,12 +443,12 @@ pub fn add_to_fence_word(
     sem: Semantics,
 ) -> BResult<()> {
     let zero = cx.push_field(fb, PushField::ZeroAddress)?;
-    let offset = crate::lower::access::psb::k64(fb, SEQ_CST_FENCE_WORD)?;
+    let offset = fb.u64_value(SEQ_CST_FENCE_WORD)?;
     let address = fb.binary(BinOp::IAdd, zero, offset)?;
     let u32_ = fb.uint_ty(32)?;
     let word = fb.device_place(address, u32_)?;
-    let one = fb.u32_const(1)?;
-    let one = fb.module().const_value(one)?;
+    cx.fence_words.push(word);
+    let one = fb.u32_value(1)?;
     fb.atomic(AtomicOp::IAdd, word, Scope::Device, sem, one)?;
     Ok(())
 }
@@ -471,17 +461,8 @@ fn select_derivative(
 ) -> Result<BarrierStrategy, Error> {
     match cx.stage {
         Stage::Fragment => {}
-        Stage::Kernel => {
-            if !cx.profile.fields().images.compute_derivative_linear {
-                return Err(Unsupported::needs(
-                    Feature::ComputeDerivatives,
-                    Capability::Feature(VkFeature::ComputeDerivativeGroupLinear),
-                )
-                .into());
-            }
-            cx.families.barrier.compute_derivatives = true;
-        }
-        Stage::Vertex => {
+        // Metal's compiler refuses them.
+        Stage::Kernel | Stage::Vertex => {
             return Err(Unsupported::not_representable(Feature::ComputeDerivatives).into())
         }
         // Task and mesh derivatives (`meshAndTaskShaderDerivatives`) are not lowered.
@@ -492,41 +473,42 @@ fn select_derivative(
     let [a] = args else {
         return Err(cx.invariant("a derivative without one operand"));
     };
-    // The operand and the result share the operand's lowered representation.
+    // The operand and the result share the operand's type.
     let ty = cx
         .value_ty(*a)
         .ok_or_else(|| cx.invariant("a derivative operand without a type"))?;
-    cx.lowered_repr(*a, ty)?;
+    let form = form_on(cx.entry, cx.profile, ty)?;
     let value = cx
         .values
         .id(*a)
         .ok_or_else(|| cx.invariant("a derivative operand out of range"))?;
-    // A fragment function's derivatives are Metal's fine ones (its own row's and column's
-    // differences, measured on an M3); a kernel's keep the unqualified kind, unmeasured.
-    let fine = cx.stage == Stage::Fragment;
-    let op = match (d.op, fine) {
-        (DerivativeOp::Dfdx, true) => DerivOp::DPdxFine,
-        (DerivativeOp::Dfdy, true) => DerivOp::DPdyFine,
-        (DerivativeOp::Fwidth, true) => DerivOp::FwidthFine,
-        (DerivativeOp::Dfdx, false) => DerivOp::DPdx,
-        (DerivativeOp::Dfdy, false) => DerivOp::DPdy,
-        (DerivativeOp::Fwidth, false) => DerivOp::Fwidth,
+    // Metal's are fine: its own row's and column's differences, measured on an M3.
+    let op = match d.op {
+        DerivativeOp::Dfdx => DerivOp::DPdxFine,
+        DerivativeOp::Dfdy => DerivOp::DPdyFine,
+        DerivativeOp::Fwidth => DerivOp::FwidthFine,
     };
     cx.tangled.insert(id);
     cx.derivatives.insert(id);
-    Ok(BarrierStrategy::Derivative(Deriv { op, value }))
+    Ok(BarrierStrategy::Derivative(Deriv { op, value, form }))
 }
 
 /// The scope a barrier or fence of Metal scope `scope` is emitted at: a simdgroup scope is
-/// `Workgroup` in a kernel whose simdgroups may span subgroups (every tier but `Direct` and
-/// `Cluster32`), and the scope itself otherwise.
+/// `Workgroup` in a kernel, object or mesh function whose simdgroups may span subgroups (every tier
+/// but `Direct` at a pinned size and `Cluster32`), and the scope itself otherwise.
 pub fn simdgroup_scope(plan: &Plan, scope: Scope) -> Scope {
-    scope_on(plan.stage, plan.simd.1, scope)
+    match scope {
+        // A quad-only function executes no barrier or fence at the simdgroup's scope
+        // (`simd::quad_only`), but a barrier of its threadgroup may order the simdgroup's memory.
+        Scope::Subgroup if plan.families.simd.quad_free => Scope::Workgroup,
+        scope => scope_on(plan.stage, plan.simd.1, scope),
+    }
 }
 
-/// [`simdgroup_scope`] for a function of `stage` in simd tier `tier`, before its plan exists.
+/// [`simdgroup_scope`] for a function of `stage` in simd tier `tier`, before its plan exists: the
+/// execution scope of its barriers, which a quad-only function has none of at the simdgroup's.
 pub fn scope_on(stage: Stage, tier: Tier, scope: Scope) -> Scope {
-    let spans = stage == Stage::Kernel && !matches!(tier, Tier::Direct | Tier::Cluster32);
+    let spans = stage.has_workgroup() && !matches!(tier, Tier::Direct | Tier::Cluster32);
     if scope == Scope::Subgroup && spans {
         Scope::Workgroup
     } else {
@@ -575,7 +557,7 @@ pub fn emit(
         BarrierStrategy::NoFence => Ok(()),
         BarrierStrategy::Derivative(d) => {
             let a = cx.operand(fb, d.value)?;
-            let x = fb.derivative(d.op, a)?;
+            let x = derivative(fb, d.op, d.form, a)?;
             match cx.plan.values.inst(at) {
                 Some(v) => {
                     cx.define(v, x);
@@ -585,6 +567,31 @@ pub fn emit(
             }
         }
     }
+}
+
+/// The derivative `op` of `a`, a value of type `form`, as a value of that type: a `half`'s is
+/// rounded to a `half`, which a difference of two need not be, and its `fwidth` is the rounded sum
+/// of the magnitudes of its two rounded derivatives, as Metal computes it: the device's 16-bit sum
+/// where the module computes `half` so, which keeps its rounding on a driver that folds a
+/// conversion's round trip.
+fn derivative(fb: &mut FunctionBuilder<'_>, op: DerivOp, form: Form, a: SValue) -> BResult<SValue> {
+    let (along_x, along_y) = match op {
+        DerivOp::FwidthFine if form.is_narrow() => (DerivOp::DPdxFine, DerivOp::DPdyFine),
+        _ => {
+            let x = fb.derivative(op, a)?;
+            return narrow::round(fb, form, x);
+        }
+    };
+    let x = derivative(fb, along_x, form, a)?;
+    let x = fb.glsl(GlslOp::FAbs, &[x])?;
+    let y = derivative(fb, along_y, form, a)?;
+    let y = fb.glsl(GlslOp::FAbs, &[y])?;
+    if form.float_fmt() == Some(FloatFmt::Half) && fb.module().sixteen_bit_half() {
+        let apart = Contraction::Forbidden;
+        return ops::f16_binary(fb, AirBin::FAdd, form.lanes, apart, x, y);
+    }
+    let sum = fb.binary(BinOp::FAdd, x, y)?;
+    narrow::round(fb, form, sum)
 }
 
 #[cfg(test)]

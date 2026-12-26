@@ -10,10 +10,7 @@ use ash::vk as avk;
 use ash::vk::{Handle, TaggedStructure};
 
 use super::convert::sampler_create_info;
-use super::query::{
-    DepthClampControlFeatures, Maintenance10Properties, Maintenance8Features, ShaderFloat8Features,
-    ShaderFmaFeatures, ALL_FEATURES,
-};
+use super::query::Maintenance8Features;
 use crate::device::description::FormatProperties;
 use crate::device::profile::Independence;
 use crate::device::requirements::{ApiVersion, VkExtension, VkFeature};
@@ -34,11 +31,9 @@ struct FakeDevice {
     v12_props: avk::PhysicalDeviceVulkan12Properties<'static>,
     v13_props: avk::PhysicalDeviceVulkan13Properties<'static>,
     subgroup_size_control: avk::PhysicalDeviceSubgroupSizeControlProperties<'static>,
-    push_descriptor: avk::PhysicalDevicePushDescriptorPropertiesKHR<'static>,
     divisor_khr: avk::PhysicalDeviceVertexAttributeDivisorPropertiesKHR<'static>,
     divisor_ext: avk::PhysicalDeviceVertexAttributeDivisorPropertiesEXT<'static>,
     portability: avk::PhysicalDevicePortabilitySubsetPropertiesKHR<'static>,
-    maintenance10: Maintenance10Properties,
     acceleration_structure: avk::PhysicalDeviceAccelerationStructurePropertiesKHR<'static>,
     formats: BTreeMap<i32, avk::FormatProperties>,
     /// The bits only `VkFormatProperties3` carries, per format: `(optimal, buffer)`.
@@ -73,11 +68,9 @@ impl FakeDevice {
             v12_props: Default::default(),
             v13_props: Default::default(),
             subgroup_size_control: Default::default(),
-            push_descriptor: Default::default(),
             divisor_khr: Default::default(),
             divisor_ext: Default::default(),
             portability: Default::default(),
-            maintenance10: Default::default(),
             acceleration_structure: Default::default(),
             formats: BTreeMap::new(),
             formats3: BTreeMap::new(),
@@ -136,7 +129,6 @@ fn feature_struct_size(ty: avk::StructureType) -> usize {
         avk::PhysicalDeviceZeroInitializeWorkgroupMemoryFeatures<'static>,
         avk::PhysicalDeviceSynchronization2Features<'static>,
         avk::PhysicalDeviceMaintenance4Features<'static>,
-        avk::PhysicalDeviceShaderSubgroupRotateFeaturesKHR<'static>,
         avk::PhysicalDeviceDynamicRenderingLocalReadFeaturesKHR<'static>,
         avk::PhysicalDeviceVertexAttributeDivisorFeaturesKHR<'static>,
         avk::PhysicalDeviceMaintenance5FeaturesKHR<'static>,
@@ -144,7 +136,6 @@ fn feature_struct_size(ty: avk::StructureType) -> usize {
         avk::PhysicalDeviceShaderAtomicFloatFeaturesEXT<'static>,
         avk::PhysicalDeviceShaderAtomicFloat2FeaturesEXT<'static>,
         avk::PhysicalDeviceShaderImageAtomicInt64FeaturesEXT<'static>,
-        avk::PhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR<'static>,
         avk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR<'static>,
         avk::PhysicalDeviceShaderQuadControlFeaturesKHR<'static>,
         avk::PhysicalDeviceShaderSubgroupUniformControlFlowFeaturesKHR<'static>,
@@ -154,20 +145,11 @@ fn feature_struct_size(ty: avk::StructureType) -> usize {
         avk::PhysicalDeviceRasterizationOrderAttachmentAccessFeaturesEXT<'static>,
         avk::PhysicalDeviceExtendedDynamicStateFeaturesEXT<'static>,
         avk::PhysicalDeviceExtendedDynamicState2FeaturesEXT<'static>,
-        avk::PhysicalDeviceExtendedDynamicState3FeaturesEXT<'static>,
         avk::PhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT<'static>,
         avk::PhysicalDeviceShaderTileImageFeaturesEXT<'static>,
         Maintenance8Features,
-        ShaderFmaFeatures,
-        ShaderFloat8Features,
         avk::PhysicalDeviceBorderColorSwizzleFeaturesEXT<'static>,
-        avk::PhysicalDeviceDepthBiasControlFeaturesEXT<'static>,
-        avk::PhysicalDeviceDepthClipEnableFeaturesEXT<'static>,
-        DepthClampControlFeatures,
-        avk::PhysicalDevicePrimitiveTopologyListRestartFeaturesEXT<'static>,
-        avk::PhysicalDeviceProvokingVertexFeaturesEXT<'static>,
         avk::PhysicalDeviceLineRasterizationFeaturesEXT<'static>,
-        avk::PhysicalDeviceMultiDrawFeaturesEXT<'static>,
         avk::PhysicalDeviceRayQueryFeaturesKHR<'static>,
         avk::PhysicalDeviceMeshShaderFeaturesEXT<'static>,
         avk::PhysicalDeviceAccelerationStructureFeaturesKHR<'static>,
@@ -253,16 +235,12 @@ unsafe extern "system" fn fake_get_physical_device_properties2(
             copy_keeping_next(next, &dev.v13_props);
         } else if ty == avk::PhysicalDeviceSubgroupSizeControlProperties::STRUCTURE_TYPE {
             copy_keeping_next(next, &dev.subgroup_size_control);
-        } else if ty == avk::PhysicalDevicePushDescriptorPropertiesKHR::STRUCTURE_TYPE {
-            copy_keeping_next(next, &dev.push_descriptor);
         } else if ty == avk::PhysicalDeviceVertexAttributeDivisorPropertiesKHR::STRUCTURE_TYPE {
             copy_keeping_next(next, &dev.divisor_khr);
         } else if ty == avk::PhysicalDeviceVertexAttributeDivisorPropertiesEXT::STRUCTURE_TYPE {
             copy_keeping_next(next, &dev.divisor_ext);
         } else if ty == avk::PhysicalDevicePortabilitySubsetPropertiesKHR::STRUCTURE_TYPE {
             copy_keeping_next(next, &dev.portability);
-        } else if ty == Maintenance10Properties::STRUCTURE_TYPE {
-            copy_keeping_next(next, &dev.maintenance10);
         } else if ty == avk::PhysicalDeviceAccelerationStructurePropertiesKHR::STRUCTURE_TYPE {
             copy_keeping_next(next, &dev.acceleration_structure);
         }
@@ -431,7 +409,6 @@ const EVERY_EXTENSION: &[&CStr] = &[
     c"VK_KHR_zero_initialize_workgroup_memory",
     c"VK_KHR_synchronization2",
     c"VK_KHR_maintenance4",
-    c"VK_KHR_shader_subgroup_rotate",
     c"VK_KHR_dynamic_rendering_local_read",
     c"VK_KHR_vertex_attribute_divisor",
     c"VK_KHR_maintenance5",
@@ -440,31 +417,20 @@ const EVERY_EXTENSION: &[&CStr] = &[
     c"VK_EXT_shader_atomic_float",
     c"VK_EXT_shader_atomic_float2",
     c"VK_EXT_shader_image_atomic_int64",
-    c"VK_KHR_workgroup_memory_explicit_layout",
     c"VK_KHR_shader_maximal_reconvergence",
     c"VK_KHR_shader_quad_control",
     c"VK_KHR_shader_subgroup_uniform_control_flow",
-    c"VK_NV_compute_shader_derivatives",
     c"VK_KHR_fragment_shader_barycentric",
     c"VK_EXT_fragment_shader_interlock",
     c"VK_EXT_rasterization_order_attachment_access",
     c"VK_EXT_extended_dynamic_state",
     c"VK_EXT_extended_dynamic_state2",
-    c"VK_EXT_extended_dynamic_state3",
     c"VK_EXT_attachment_feedback_loop_layout",
     c"VK_KHR_push_descriptor",
     c"VK_KHR_maintenance8",
-    c"VK_KHR_shader_fma",
-    c"VK_EXT_shader_float8",
     c"VK_EXT_border_color_swizzle",
     c"VK_EXT_custom_border_color",
-    c"VK_EXT_depth_bias_control",
-    c"VK_EXT_depth_clip_enable",
-    c"VK_EXT_depth_clamp_control",
-    c"VK_EXT_primitive_topology_list_restart",
-    c"VK_EXT_provoking_vertex",
     c"VK_EXT_line_rasterization",
-    c"VK_EXT_multi_draw",
     c"VK_EXT_sample_locations",
     c"VK_KHR_ray_query",
     c"VK_KHR_acceleration_structure",
@@ -491,8 +457,8 @@ fn every_feature_has_a_source() {
     dev.extensions = EVERY_EXTENSION.to_vec();
     dev.all_features = true;
     let desc = dev.query().unwrap();
-    let all: BTreeSet<VkFeature> = ALL_FEATURES.iter().copied().collect();
-    assert_eq!(all.len(), ALL_FEATURES.len(), "a feature is listed twice");
+    let all: BTreeSet<VkFeature> = VkFeature::ALL.iter().copied().collect();
+    assert_eq!(all.len(), VkFeature::ALL.len(), "a feature is listed twice");
     assert_eq!(desc.features, all);
     let chain = dev.feature_chain.borrow();
     assert!(duplicates(&chain).is_empty(), "{chain:?}");
@@ -513,39 +479,16 @@ fn every_feature_has_a_source() {
         VkExtension::ExtRobustness2,
         VkExtension::KhrShaderMaximalReconvergence,
         VkExtension::KhrPushDescriptor,
-        VkExtension::KhrComputeShaderDerivatives,
         VkExtension::KhrMaintenance8,
-        VkExtension::KhrShaderFma,
         VkExtension::KhrMaintenance5,
         VkExtension::ExtBorderColorSwizzle,
         VkExtension::ExtCustomBorderColor,
-        VkExtension::ExtDepthBiasControl,
-        VkExtension::ExtDepthClipEnable,
-        VkExtension::ExtDepthClampControl,
-        VkExtension::ExtPrimitiveTopologyListRestart,
-        VkExtension::ExtProvokingVertex,
         VkExtension::ExtSampleLocations,
     ] {
         assert!(desc.extensions.contains(&ext), "{ext:?}");
     }
-    for structure in [
-        avk::PhysicalDeviceDepthClipEnableFeaturesEXT::STRUCTURE_TYPE,
-        DepthClampControlFeatures::STRUCTURE_TYPE,
-        avk::PhysicalDevicePrimitiveTopologyListRestartFeaturesEXT::STRUCTURE_TYPE,
-        avk::PhysicalDeviceProvokingVertexFeaturesEXT::STRUCTURE_TYPE,
-    ] {
-        assert!(
-            chain.contains(&structure.as_raw()),
-            "{}",
-            structure.as_raw()
-        );
-    }
-    assert!(
-        chain.contains(&avk::PhysicalDeviceDepthBiasControlFeaturesEXT::STRUCTURE_TYPE.as_raw())
-    );
     assert!(chain.contains(&avk::PhysicalDeviceMaintenance5FeaturesKHR::STRUCTURE_TYPE.as_raw()));
     assert!(chain.contains(&Maintenance8Features::STRUCTURE_TYPE.as_raw()));
-    assert!(chain.contains(&ShaderFmaFeatures::STRUCTURE_TYPE.as_raw()));
     assert!(
         chain.contains(&avk::PhysicalDeviceBorderColorSwizzleFeaturesEXT::STRUCTURE_TYPE.as_raw())
     );
@@ -577,22 +520,10 @@ fn unexposed_structures_are_never_chained() {
         VkFeature::RobustImageAccess,
         VkFeature::SubgroupSizeControl,
         VkFeature::Maintenance4,
-        VkFeature::ShaderImageFloat32AtomicAdd,
         VkFeature::ExtendedDynamicState,
         VkFeature::ExtendedDynamicState2,
-        VkFeature::ShaderSubgroupRotate,
         VkFeature::Maintenance8,
-        VkFeature::ShaderFmaFloat16,
-        VkFeature::ShaderFmaFloat32,
         VkFeature::Maintenance5,
-        VkFeature::DepthBiasControl,
-        VkFeature::FloatRepresentation,
-        VkFeature::DepthBiasExact,
-        VkFeature::DepthClipEnable,
-        VkFeature::DepthClampControl,
-        VkFeature::PrimitiveTopologyListRestart,
-        VkFeature::PrimitiveTopologyPatchListRestart,
-        VkFeature::ProvokingVertexLast,
         VkFeature::MultisampleArrayImage,
         VkFeature::ImageView2DOn3DImage,
         VkFeature::SeparateStencilMaskRef,
@@ -728,19 +659,13 @@ fn the_instance_version_caps_the_effective_version() {
     let desc = dev.query().unwrap();
     assert_eq!(desc.api_version, ApiVersion::V1_3);
     for promoted in [
-        avk::PhysicalDeviceShaderSubgroupRotateFeaturesKHR::STRUCTURE_TYPE,
         avk::PhysicalDeviceDynamicRenderingLocalReadFeaturesKHR::STRUCTURE_TYPE,
         avk::PhysicalDeviceVertexAttributeDivisorFeaturesKHR::STRUCTURE_TYPE,
         avk::PhysicalDeviceMaintenance5FeaturesKHR::STRUCTURE_TYPE,
     ] {
         assert!(!dev.feature_chain.borrow().contains(&promoted.as_raw()));
     }
-    assert!(!desc.features.contains(&VkFeature::ShaderSubgroupRotate));
     assert!(!desc.features.contains(&VkFeature::Maintenance5));
-    assert!(!dev
-        .property_chain
-        .borrow()
-        .contains(&avk::PhysicalDevicePushDescriptorPropertiesKHR::STRUCTURE_TYPE.as_raw()));
 }
 
 /// Individual members reach the matching `VkFeature` (spot checks against a hand-set structure).
@@ -750,26 +675,20 @@ fn members_map_to_their_features() {
     dev.v12_features = Some(avk::PhysicalDeviceVulkan12Features {
         shader_int8: avk::TRUE,
         scalar_block_layout: avk::TRUE,
-        sampler_filter_minmax: avk::TRUE,
         ..Default::default()
     });
     let desc = dev.query().unwrap();
     assert_eq!(
         desc.features,
-        [
-            VkFeature::ShaderInt8,
-            VkFeature::ScalarBlockLayout,
-            VkFeature::SamplerFilterMinmax
-        ]
-        .into_iter()
-        .collect()
+        [VkFeature::ShaderInt8, VkFeature::ScalarBlockLayout]
+            .into_iter()
+            .collect()
     );
 }
 
 #[test]
 fn properties_limits_and_float_controls_are_read() {
     let mut dev = FakeDevice::new(ApiVersion::V1_3);
-    dev.extensions = vec![c"VK_KHR_push_descriptor"];
     dev.props.vendor_id = 0x10de;
     dev.props.device_id = 0x2204;
     dev.props.driver_version = 7;
@@ -792,12 +711,10 @@ fn properties_limits_and_float_controls_are_read() {
     dev.v12_props.denorm_behavior_independence = avk::ShaderFloatControlsIndependence::ALL;
     dev.v12_props
         .max_descriptor_set_update_after_bind_sampled_images = 1 << 20;
-    dev.v12_props.filter_minmax_single_component_formats = avk::TRUE;
     dev.v13_props.min_subgroup_size = 32;
     dev.v13_props.max_subgroup_size = 32;
     dev.v13_props.max_compute_workgroup_subgroups = 32;
     dev.v13_props.max_buffer_size = 1 << 40;
-    dev.push_descriptor.max_push_descriptors = 32;
     let d = dev.query().unwrap();
     assert_eq!(d.api_version, ApiVersion::V1_3);
     assert_eq!(
@@ -822,7 +739,6 @@ fn properties_limits_and_float_controls_are_read() {
         AllocationLimits::new(1 << 32, 1 << 40),
         "the allocation sizes are the description's, not the profile's"
     );
-    assert_eq!(l.max_push_descriptors, 32);
     assert_eq!(
         l.max_descriptor_set_update_after_bind_sampled_images,
         1 << 20
@@ -844,7 +760,6 @@ fn properties_limits_and_float_controls_are_read() {
         d.float_controls.rounding_independence,
         Independence::Only32Bit
     );
-    assert!(d.filter_minmax_single_component_formats);
 }
 
 /// `supportsNonZeroFirstInstance` is read from the KHR divisor properties; a device exposing only
@@ -931,24 +846,6 @@ fn acceleration_structure_limits_are_read() {
         .max_per_stage_descriptor_acceleration_structures = 16;
     let d = dev.query().unwrap();
     assert_eq!(d.limits.max_per_stage_descriptor_acceleration_structures, 0);
-    assert!(!dev.property_chain.borrow().contains(&ty));
-}
-
-/// `rgba4OpaqueBlackSwizzled` is read exactly where `VK_KHR_maintenance10` is exposed (the
-/// hand-declared structure `ash 0.38` lacks); elsewhere it is false.
-#[test]
-fn rgba4_opaque_black_swizzled_is_read() {
-    let ty = Maintenance10Properties::STRUCTURE_TYPE.as_raw();
-    let mut dev = FakeDevice::new(ApiVersion::V1_2);
-    dev.extensions = vec![c"VK_KHR_maintenance10"];
-    dev.maintenance10.rgba4_opaque_black_swizzled = avk::TRUE;
-    let d = dev.query().unwrap();
-    assert!(d.rgba4_opaque_black_swizzled);
-    assert!(dev.property_chain.borrow().contains(&ty));
-    let mut dev = FakeDevice::new(ApiVersion::V1_2);
-    dev.maintenance10.rgba4_opaque_black_swizzled = avk::TRUE;
-    let d = dev.query().unwrap();
-    assert!(!d.rgba4_opaque_black_swizzled);
     assert!(!dev.property_chain.borrow().contains(&ty));
 }
 
@@ -1145,7 +1042,6 @@ fn a_queried_description_derives_a_device() {
     dev.all_features = true;
     dev.props.limits.max_compute_work_group_invocations = 1024;
     dev.props.limits.max_compute_work_group_size = [1024, 1024, 64];
-    dev.props.limits.max_compute_work_group_count = [65535; 3];
     dev.props.limits.max_push_constants_size = 256;
     dev.props.limits.max_bound_descriptor_sets = 8;
     dev.props.limits.max_storage_buffer_range = u32::MAX;
@@ -1200,7 +1096,7 @@ fn values_convert_both_ways() {
 }
 
 #[test]
-fn sampler_create_info_chains_reduction_only_when_needed() {
+fn sampler_create_info_takes_each_fact_of_the_description() {
     let desc = vk::SamplerDesc {
         mag_filter: vk::Filter::LINEAR,
         min_filter: vk::Filter::NEAREST,
@@ -1214,12 +1110,8 @@ fn sampler_create_info_chains_reduction_only_when_needed() {
         min_lod: 0.0,
         max_lod: 4.0,
         border_color: vk::BorderColor::FLOAT_OPAQUE_WHITE,
-        reduction: vk::SamplerReductionMode::WEIGHTED_AVERAGE,
-        border_components: None,
     };
-    let mut reduction = avk::SamplerReductionModeCreateInfo::default();
-    let mut border = avk::SamplerBorderColorComponentMappingCreateInfoEXT::default();
-    let info = sampler_create_info(&desc, &mut reduction, &mut border);
+    let info = sampler_create_info(&desc);
     assert!(info.p_next.is_null());
     assert_eq!(info.mag_filter.as_raw(), avk::Filter::LINEAR.as_raw());
     assert_eq!(
@@ -1235,48 +1127,14 @@ fn sampler_create_info_chains_reduction_only_when_needed() {
         (avk::TRUE, avk::CompareOp::LESS.as_raw())
     );
     assert_eq!(info.unnormalized_coordinates, avk::FALSE);
-    let min = vk::SamplerDesc {
-        reduction: vk::SamplerReductionMode::MIN,
+    let plain = vk::SamplerDesc {
         compare: None,
+        max_anisotropy: None,
         ..desc
     };
-    let mut reduction = avk::SamplerReductionModeCreateInfo::default();
-    let mut border = avk::SamplerBorderColorComponentMappingCreateInfoEXT::default();
-    let info = sampler_create_info(&min, &mut reduction, &mut border);
-    assert!(!info.p_next.is_null());
-    assert_eq!(info.compare_enable, avk::FALSE);
-    let chained = info
-        .p_next
-        .cast::<avk::SamplerReductionModeCreateInfo<'_>>();
-    // SAFETY: `p_next` points at `reduction`, alive for this scope.
-    let mode = unsafe { (*chained).reduction_mode };
-    assert_eq!(mode.as_raw(), avk::SamplerReductionMode::MIN.as_raw());
-    // A border mapping is chained with `srgb` false.
-    let argb = vk::ComponentMapping {
-        r: vk::ComponentSwizzle::A,
-        g: vk::ComponentSwizzle::R,
-        b: vk::ComponentSwizzle::G,
-        a: vk::ComponentSwizzle::B,
-    };
-    let mapped = vk::SamplerDesc {
-        border_color: vk::BorderColor::FLOAT_OPAQUE_BLACK,
-        border_components: Some(argb),
-        ..desc
-    };
-    let mut reduction = avk::SamplerReductionModeCreateInfo::default();
-    let mut border = avk::SamplerBorderColorComponentMappingCreateInfoEXT::default();
-    let info = sampler_create_info(&mapped, &mut reduction, &mut border);
-    let chained = info
-        .p_next
-        .cast::<avk::SamplerBorderColorComponentMappingCreateInfoEXT<'_>>();
-    // SAFETY: `p_next` points at `border`, alive for this scope.
-    let (s_type, components, srgb) =
-        unsafe { ((*chained).s_type, (*chained).components, (*chained).srgb) };
-    // `ash`'s types here have no `Debug`.
-    assert!(s_type == avk::StructureType::SAMPLER_BORDER_COLOR_COMPONENT_MAPPING_CREATE_INFO_EXT);
-    assert!(components.r == avk::ComponentSwizzle::A);
-    assert!(components.g == avk::ComponentSwizzle::R);
-    assert!(components.b == avk::ComponentSwizzle::G);
-    assert!(components.a == avk::ComponentSwizzle::B);
-    assert_eq!(srgb, avk::FALSE);
+    let info = sampler_create_info(&plain);
+    assert_eq!(
+        (info.compare_enable, info.anisotropy_enable),
+        (avk::FALSE, avk::FALSE)
+    );
 }

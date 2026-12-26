@@ -9,10 +9,14 @@ use crate::managed_naming::{Content, Libraries, Way, LENGTH, TARGET_SIDE};
 use metal2vulkan::metal::PixelFormat;
 use metal2vulkan_runtime as rt;
 
-/// What the venue lacks for a reader that reaches the buffer through its address alone, on a
-/// device that keeps one copy of a Managed buffer.
-const ONE_COPY: &str = "a device copy of each Managed buffer (Device::has_unified_memory false): \
-                        with one copy a reader through the address reads the buffer's own bytes";
+/// What a device that keeps one copy of a Managed buffer lacks for [`Way::Address`].
+const TWO_COPIES: &str =
+    "a device copy of each Managed buffer (Device::has_unified_memory false): \
+                          with one copy a reader through the address reads the buffer's own bytes";
+
+/// What a device that keeps two copies of a Managed buffer lacks for [`Way::AddressOneCopy`].
+const ONE_COPY: &str = "one copy of each Managed buffer (Device::has_unified_memory true): with \
+                        two a reader through the address reads what the device's copy last took";
 
 impl RtSide<'_> {
     /// [`crate::case::Side::managed_naming`] on the runtime.
@@ -21,9 +25,14 @@ impl RtSide<'_> {
         let device = &on.device;
         let of_rt = |error: rt::Error| on.failure(&error);
         let two = !device.has_unified_memory();
-        if way == Way::Address && !two {
-            let mut failure = Failure::named("OneCopy", ONE_COPY);
-            failure.lacks = Some(ONE_COPY.to_owned());
+        let lacks = match (way, two) {
+            (Way::Address, false) => Some(TWO_COPIES),
+            (Way::AddressOneCopy, true) => Some(ONE_COPY),
+            _ => None,
+        };
+        if let Some(lacks) = lacks {
+            let mut failure = Failure::named("CopiesOfAManagedBuffer", lacks);
+            failure.lacks = Some(lacks.to_owned());
             return Err(failure);
         }
         let length = LENGTH as u64;
@@ -77,7 +86,7 @@ impl RtSide<'_> {
         fill.end_encoding();
         run(&elsewhere)?;
         // 3. The reader encoded, Later written with no second name, its commit.
-        let reader = queue.command_buffer().map_err(of_rt)?;
+        let mut reader = queue.command_buffer().map_err(of_rt)?;
         // The reader's own buffers' blocks, given back once it completed.
         let mut blocks = vec![bytes, scratch_block, out_block];
         blocks.extend(copy);
@@ -86,14 +95,15 @@ impl RtSide<'_> {
                 self.slot_reader(&reader, libraries, &managed, &out)?;
                 None
             }
-            Way::Declared | Way::Address => {
+            Way::Declared | Way::Address | Way::AddressOneCopy => {
                 let (address, block) =
                     self.address_reader(&reader, way, libraries, &managed, &out)?;
                 blocks.push(block);
                 Some(address)
             }
             Way::VertexSlot => {
-                let (positions, block) = self.vertex_reader(&reader, libraries, &managed, &out)?;
+                let (positions, block) =
+                    self.vertex_reader((&queue, &mut reader), libraries, &managed, &out)?;
                 blocks.push(block);
                 Some(positions)
             }
@@ -105,6 +115,7 @@ impl RtSide<'_> {
             }
         };
         write(&managed, &Content::Later.bytes())?;
+        self.pieces_go()?;
         run(&reader)?;
         let read = match way {
             Way::VertexSlot => (TARGET_SIDE * TARGET_SIDE * 4) as usize,
@@ -113,6 +124,60 @@ impl RtSide<'_> {
         let read = read_buffer(&out, 0, read)?;
         drop((held, reader, elsewhere, queue, managed, scratch, out));
         for block in blocks {
+            device.release_block(block).map_err(of_rt)?;
+        }
+        Ok(read)
+    }
+
+    /// [`crate::case::Side::managed_first_bytes`] on the runtime: the Managed buffer is made with
+    /// all of its bytes the host's, as `newBufferWithLength:options:` leaves them the program's to
+    /// write.
+    pub(super) fn managed_first_bytes_run(&mut self, bytes: &[u8]) -> Answer<Vec<u8>> {
+        let on = self.on;
+        let device = &on.device;
+        let of_rt = |error: rt::Error| on.failure(&error);
+        let length = bytes.len() as u64;
+        let contents = (device.take_block(rt::MemoryClass::Shared, length)).map_err(of_rt)?;
+        let host = (device.new_buffer(contents.id, 0, length, None)).map_err(of_rt)?;
+        write(&host, &vec![0; bytes.len()])?;
+        let copy = match device.has_unified_memory() {
+            true => None,
+            false => Some((device.take_block(rt::MemoryClass::Private, length)).map_err(of_rt)?),
+        };
+        let at = |block: &rt::Block| (block.id, 0);
+        let managed = (device)
+            .new_managed_buffer(at(&contents), copy.as_ref().map(at), length, length)
+            .map_err(of_rt)?;
+        let out_block = (device.take_block(rt::MemoryClass::Shared, length)).map_err(of_rt)?;
+        let out = (device.new_buffer(out_block.id, 0, length, Some(0))).map_err(of_rt)?;
+        let queue = (device.new_command_queue(2)).map_err(of_rt)?;
+        let run = |command_buffer: &rt::CommandBuffer| -> Answer<()> {
+            command_buffer.commit().map_err(of_rt)?;
+            match waited_for(command_buffer, WAIT) {
+                Some(_) => match command_buffer.error() {
+                    None => Ok(()),
+                    Some(error) => Err(Failure::named("CommandBufferError", format!("{error:?}"))),
+                },
+                None => Err(Failure::named("NeverCompleted", "a command buffer")),
+            }
+        };
+        let other = queue.command_buffer().map_err(of_rt)?;
+        let mut blit = other.blit_command_encoder().map_err(of_rt)?;
+        (blit.fill_buffer(&out, 0..length, 0x5a)).map_err(of_rt)?;
+        blit.end_encoding();
+        run(&other)?;
+        write(&managed, bytes)?;
+        let reader = queue.command_buffer().map_err(of_rt)?;
+        let mut blit = reader.blit_command_encoder().map_err(of_rt)?;
+        (blit.copy_from_buffer_to_buffer(&managed, 0, &out, 0, length)).map_err(of_rt)?;
+        blit.end_encoding();
+        run(&reader)?;
+        let read = read_buffer(&out, 0, bytes.len())?;
+        drop((reader, other, queue, managed, host, out));
+        for block in [Some(contents), Some(out_block), copy]
+            .into_iter()
+            .flatten()
+        {
             device.release_block(block).map_err(of_rt)?;
         }
         Ok(read)
@@ -180,7 +245,7 @@ impl RtSide<'_> {
     /// the positions' buffer and the target, which the reader needs until it completes.
     fn vertex_reader(
         &mut self,
-        reader: &rt::CommandBuffer,
+        (queue, reader): (&rt::CommandQueue, &mut rt::CommandBuffer),
         libraries: Libraries,
         managed: &rt::Buffer,
         out: &rt::Buffer,
@@ -217,6 +282,9 @@ impl RtSide<'_> {
         encoder.set_render_pipeline_state(&state).map_err(of_rt)?;
         (encoder.set_vertex_buffer(Some(&positions), 0, 0)).map_err(of_rt)?;
         (encoder.set_vertex_buffer(Some(managed), 0, 1)).map_err(of_rt)?;
+        // The program writes the buffer behind it.
+        self.pieces_wait(true);
+        self.ahead_of_a_draw(queue, reader, &mut encoder)?;
         (encoder.draw_primitives(rt::PrimitiveType::Triangle, 0, 3, 1, 0)).map_err(of_rt)?;
         encoder.end_encoding();
         let mut blit = reader.blit_command_encoder().map_err(of_rt)?;

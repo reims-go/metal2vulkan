@@ -1,20 +1,25 @@
-//! The hasher the IR's interners key their lookup maps with.
+//! The lookup index of the IR's interners, and the hash it places values by.
 //!
-//! An interner's map answers one question — "is this type, constant or byte string already in the
-//! table?" — and its keys are the values themselves: a `Type` with its children, a `Constant` with
-//! its operands, a symbol's bytes. Nothing iterates them and no key comes from a hostile source
-//! that the table's own structural caps do not already bound, so the standard library's
-//! SipHash-1-3, which is chosen to make collisions unforgeable, buys nothing here and costs a
-//! round per eight bytes of every lookup.
+//! An interner's index answers one question — "is this type, constant or byte string already in
+//! the table?" — about the values themselves: a `Type` with its children, a `Constant` with its
+//! operands, a symbol's bytes. The table's arena holds each value once, and [`Index`] holds only
+//! ids into it. Nothing iterates an index and no value comes from a hostile source that the table's
+//! own structural caps do not already bound, so the standard library's SipHash-1-3, which is chosen
+//! to make collisions unforgeable, buys nothing here and costs a round per eight bytes of every
+//! lookup.
 //!
 //! [`FxHasher`] is the multiply-xor hash rustc uses for the same job: one rotate, one xor and one
-//! multiply per eight bytes. It is fixed, not seeded per process, so a run's bucket order is the
-//! same on every host — the standard hasher's is not, which is why no output may depend on either.
+//! multiply per eight bytes, and one rotate at the end. It is fixed, not seeded per process, so an
+//! index is laid out the same on every host. No output depends on that layout.
 //!
 //! The translator's SPIR-V interners keep their own copy (`spirv::ir::intern`): the two crates
 //! share no private module, and this one is not part of this crate's published surface.
 
-use std::hash::{BuildHasherDefault, Hasher};
+use std::hash::{Hash, Hasher};
+
+use super::id::Idx;
+use crate::budget::Meter;
+use crate::error::Error;
 
 /// The multiplier: the odd 64-bit approximation of the golden ratio, as rustc's FxHash uses.
 const K: u64 = 0x517c_c1b7_2722_0a95;
@@ -83,18 +88,129 @@ impl Hasher for FxHasher {
         self.add(v as u64);
     }
 
+    /// The state turned so that its high bits come low. A multiplication carries bits only
+    /// upward, so the state's low bits hold nothing of the last word's high ones, and a table
+    /// takes its bucket from the low bits: keys that end in a `float` constant's bits, whose low
+    /// ones are mostly zero, would share one.
     #[inline]
     fn finish(&self) -> u64 {
-        self.hash
+        self.hash.rotate_left(26)
     }
 }
 
-/// A `HashMap` keyed with [`FxHasher`]: the interners' lookup index.
-pub(crate) type FxHashMap<K, V> = std::collections::HashMap<K, V, BuildHasherDefault<FxHasher>>;
+/// The part of `value`'s hash an [`Index`] places it by.
+pub(super) fn tag(value: &(impl Hash + ?Sized)) -> u32 {
+    let mut h = FxHasher::default();
+    value.hash(&mut h);
+    h.finish() as u32
+}
+
+/// An interner's lookup index: the ids of its table's values, placed by their hash. It holds no
+/// value: the table compares the ids a lookup offers it. Two indexes are equal whatever they hold,
+/// since the table beside each decides it.
+#[derive(Clone, Debug)]
+pub(super) struct Index<I> {
+    /// The tag and id of each value, at the slot its tag names or the first free one after it. A
+    /// power of two of them, at most three quarters taken.
+    slots: Vec<Option<(u32, I)>>,
+    len: usize,
+}
+
+impl<I> Default for Index<I> {
+    fn default() -> Index<I> {
+        Index {
+            slots: Vec::new(),
+            len: 0,
+        }
+    }
+}
+
+impl<I> PartialEq for Index<I> {
+    fn eq(&self, _: &Index<I>) -> bool {
+        true
+    }
+}
+
+impl<I> Eq for Index<I> {}
+
+impl<I: Idx> Index<I> {
+    /// The slots from the one `tag` names, in the order a lookup visits them, each with its place.
+    fn probe(&self, tag: u32) -> impl Iterator<Item = (usize, Option<(u32, I)>)> + '_ {
+        let n = self.slots.len();
+        let first = tag as usize & n.saturating_sub(1);
+        let (before, from) = self.slots.split_at(first);
+        let places = (first..n).chain(0..first);
+        places.zip(from.iter().chain(before).copied())
+    }
+
+    /// The place of the value of tag `tag` that `is` names, if the index holds it.
+    fn place(&self, tag: u32, is: impl Fn(I) -> bool) -> Option<usize> {
+        self.probe(tag)
+            .take_while(|(_, slot)| slot.is_some())
+            .find(|(_, slot)| slot.is_some_and(|(t, id)| t == tag && is(id)))
+            .map(|(place, _)| place)
+    }
+
+    /// The id of the value of tag `tag` that `is` names, if the index holds it.
+    pub(super) fn find(&self, tag: u32, is: impl Fn(I) -> bool) -> Option<I> {
+        let place = self.place(tag, is)?;
+        self.slots.get(place).copied().flatten().map(|(_, id)| id)
+    }
+
+    /// Hold `id`, whose value of tag `tag` the index does not hold, charging the slots it adds to
+    /// `meter`.
+    pub(super) fn insert(&mut self, tag: u32, id: I, meter: &mut Meter) -> Result<(), Error> {
+        if (self.len + 1) * 4 > self.slots.len() * 3 {
+            let mut grown = Index::default();
+            let wider = (self.slots.len() * 2).max(16);
+            meter.reserve_exact(&mut grown.slots, wider)?;
+            meter.release(crate::budget::vec_bytes(&self.slots));
+            grown.slots.resize(wider, None);
+            for (tag, id) in self.slots.iter().copied().flatten() {
+                grown.put(tag, id);
+            }
+            *self = grown;
+        }
+        self.put(tag, id);
+        Ok(())
+    }
+
+    /// Hold `id` at the first free slot for `tag`; one is free.
+    fn put(&mut self, tag: u32, id: I) {
+        let free = self.probe(tag).find(|(_, slot)| slot.is_none());
+        if let Some(slot) = free.and_then(|(place, _)| self.slots.get_mut(place)) {
+            *slot = Some((tag, id));
+            self.len += 1;
+        }
+    }
+
+    /// Let go of the value of tag `tag` that `is` names, if the index holds it.
+    pub(super) fn remove(&mut self, tag: u32, is: impl Fn(I) -> bool) {
+        let Some(place) = self.place(tag, is) else {
+            return;
+        };
+        // The values up to the next free slot may stand where they do because this one was there.
+        let after: Vec<(u32, I)> = (self.probe(place as u32).skip(1))
+            .map_while(|(_, slot)| slot)
+            .collect();
+        let n = self.slots.len();
+        for i in 0..=after.len() {
+            if let Some(slot) = self.slots.get_mut((place + i) & n.saturating_sub(1)) {
+                *slot = None;
+                self.len -= 1;
+            }
+        }
+        for (tag, id) in after {
+            self.put(tag, id);
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
-    use super::{FxHashMap, FxHasher};
+    use super::{tag, FxHasher, Index};
+    use crate::budget::{Budget, Meter};
+    use crate::ir::{Const, Constant, TypeId};
     use std::hash::{BuildHasher, BuildHasherDefault, Hasher};
 
     /// Equal keys hash equal, which is all a map requires of a hasher, at every length through a
@@ -120,22 +236,56 @@ mod tests {
     fn the_hash_is_fixed() {
         let b: BuildHasherDefault<FxHasher> = BuildHasherDefault::default();
         assert_eq!(b.hash_one(0u64), 0);
-        assert_eq!(b.hash_one(1u64), super::K);
+        assert_eq!(b.hash_one(1u64), super::K.rotate_left(26));
         let mut h = FxHasher::default();
         h.write(b"air.buffer");
-        assert_eq!(h.finish(), 0xa3c5_22f6_ff18_5a7b);
+        assert_eq!(h.finish(), 0xdbfc_6169_ee8f_148b);
     }
 
-    /// The map behaves as a map: distinct keys stay distinct and equal keys collide.
+    /// A power of two apart from its neighbours, a value's low bits are all zero, and a table takes
+    /// its bucket from the hash's low bits: the `float` constants `k / 256` still spread over a
+    /// table of 512 buckets.
     #[test]
-    fn the_map_separates_keys() {
-        let mut m: FxHashMap<Vec<u8>, u32> = FxHashMap::default();
-        for i in 0u32..512 {
-            m.insert(i.to_le_bytes().to_vec(), i);
-        }
-        assert_eq!(m.len(), 512);
-        for i in 0u32..512 {
-            assert_eq!(m.get(i.to_le_bytes().as_slice()), Some(&i));
+    fn constants_with_equal_low_bits_take_different_buckets() {
+        let b: BuildHasherDefault<FxHasher> = BuildHasherDefault::default();
+        let buckets: std::collections::BTreeSet<u64> = (0u16..256)
+            .map(|k| {
+                let bits = u64::from((f32::from(k) / 256.0).to_bits());
+                b.hash_one(Constant {
+                    ty: TypeId::new(1),
+                    value: Const::Float(bits),
+                }) & 511
+            })
+            .collect();
+        assert!(buckets.len() > 100, "{} buckets", buckets.len());
+    }
+
+    /// The index finds each value it holds and no other, whatever slots they share, and finds the
+    /// rest after one is let go: over tags that spread and tags of four values, whose values
+    /// stand in one another's slots.
+    #[test]
+    fn the_index_finds_what_it_holds() {
+        for shared in [false, true] {
+            let tag = |i: u32| if shared { i % 4 } else { tag(&i) };
+            let mut meter = Meter::new(&Budget::standard());
+            let mut index: Index<TypeId> = Index::default();
+            for i in 0u32..256 {
+                assert_eq!(index.find(tag(i), |id| id.raw() == i), None, "{i}");
+                index.insert(tag(i), TypeId::new(i), &mut meter).unwrap();
+            }
+            assert_eq!(index.len, 256);
+            for i in 0u32..256 {
+                let found = index.find(tag(i), |id| id.raw() == i);
+                assert_eq!(found, Some(TypeId::new(i)));
+            }
+            for gone in (0u32..256).step_by(3) {
+                index.remove(tag(gone), |id| id.raw() == gone);
+                index.remove(tag(gone), |id| id.raw() == gone);
+            }
+            for i in 0u32..256 {
+                let found = index.find(tag(i), |id| id.raw() == i);
+                assert_eq!(found.is_some(), i % 3 != 0, "{i}");
+            }
         }
     }
 }

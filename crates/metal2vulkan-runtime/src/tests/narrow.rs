@@ -9,8 +9,11 @@
 //!
 //! The same holds for two more shapes of a recording's narrow masks, each as an owned function:
 //! a vertex function's `ushort` stage-in attributes, each masked at its load and then ANDed,
-//! compared unsigned or compared for equality; and a kernel's `ushort2` conversion of a `float2`
-//! (`air.convert.u.v2i16.f.v2f32`, clamped, then masked lane by lane), zero-extended.
+//! compared unsigned or compared for equality; and a kernel's `short2` conversion of a `float2`
+//! (`air.convert.s.v2i16.f.v2f32`, clamped, then masked by one vector `OpBitwiseAnd`),
+//! zero-extended. Its `ushort2` conversion of the same `float2` (`air.convert.u.v2i16.f.v2f32`)
+//! takes no mask: the clamp ends at 65535, so no bit above the width is set, and the words are
+//! zero-extended all the same.
 //!
 //! A kernel's unsigned conversions to float of `i8` and `i16` values, which the module converts as
 //! their containers' signed values (`OpConvertSToF`), answer each value on every device, where the
@@ -18,26 +21,23 @@
 //! those bits set, a wrapping add, multiply, subtract and shift left, an arithmetic shift right,
 //! a byte load, a bitcast's lanes, and a `half` result; and a converted byte load compared with a
 //! fractional threshold answers the comparison of its value.
-//!
-//! `llvm-as` assembles the functions; without it each test skips visibly.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
-    use crate::tests::command::on_device::{each_device, finished};
-    use crate::tests::draw::on_device::{pass, run, state, target, Buffers};
-    use crate::tests::labels::Label;
+    use crate::tests::command::on_device::{dispatched, each_device, ran};
+    use crate::tests::draw::on_device::{pass, state, target, Buffers};
     use crate::tests::spirv_instructions;
     use crate::{
-        ColorAttachmentDescriptor, ComputePipelineDescriptor, DispatchType, Error,
-        FunctionDescriptor, Library, MemoryClass, PixelFormat, PrimitiveType,
-        RenderPipelineDescriptor, StageSource, TextureUsage,
+        ColorAttachmentDescriptor, ComputePipelineDescriptor, Error, FunctionDescriptor, Library,
+        MemoryClass, PixelFormat, PrimitiveType, RenderPipelineDescriptor, StageSource,
+        TextureUsage,
     };
     use metal2vulkan::metal::VertexFormat;
     use metal2vulkan::pipeline::{
         VertexAttributeDescriptor, VertexBufferLayoutDescriptor, VertexDescriptor,
     };
     use metal2vulkan::Budget;
-    use metal2vulkan_devtools::{llvm_assemble_text, AssembleError};
+    use metal2vulkan_devtools::llvm_assemble_text;
 
     /// The edge values, as words: each lane reads its low 16 or 8 bits.
     const EDGES: [u32; 16] = [
@@ -186,21 +186,14 @@ entry:
     /// zero-extended on every device.
     #[test]
     fn every_device_zero_extends_a_narrow_clamped_sum() {
-        let bitcode = match llvm_assemble_text(KERNEL) {
-            Ok(bitcode) => bitcode,
-            Err(AssembleError::Missing(why)) => {
-                eprintln!("SKIPPED: {why}");
-                return;
-            }
-            Err(error) => panic!("narrow_clamps: {error:?}"),
-        };
+        let bitcode = llvm_assemble_text(KERNEL);
         let library = Library::from_air(&bitcode).expect("the library");
         let function = library.function("narrow_clamps").expect("the kernel");
         let descriptor = ComputePipelineDescriptor::new(StageSource::Function(
             FunctionDescriptor::new(function),
         ));
         let out_len = u64::from(THREADS * WORDS * 4);
-        each_device(Label::NarrowClamps, |name, _, device| {
+        each_device(|name, _, device| {
             let pipeline = (device.core().translator)
                 .compile_compute_pipeline(&descriptor, &Budget::standard())
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
@@ -225,21 +218,11 @@ entry:
             unsafe {
                 std::ptr::copy_nonoverlapping(edges.as_ptr(), contents.as_ptr(), edges.len())
             };
-            let queue = device.new_command_queue(4).expect("a queue");
-            let command_buffer = queue.command_buffer().expect("a command buffer");
-            let mut encoder = command_buffer
-                .compute_command_encoder(DispatchType::Serial)
-                .expect("an encoder");
-            encoder.set_compute_pipeline_state(&state).expect("a state");
-            encoder.set_buffer(Some(&input), 0, 0).expect("a buffer");
-            encoder.set_buffer(Some(&output), 0, 1).expect("a buffer");
-            encoder
-                .dispatch_threads([THREADS, 1, 1], [64, 1, 1])
-                .expect("a dispatch");
-            encoder.end_encoding();
-            command_buffer.commit().expect("a commit");
-            finished(name, &command_buffer);
-            assert_eq!(command_buffer.error(), None, "{name}");
+            dispatched(name, &device, &state, |encoder| {
+                encoder.set_buffer(Some(&input), 0, 0)?;
+                encoder.set_buffer(Some(&output), 0, 1)?;
+                encoder.dispatch_threads([THREADS, 1, 1], [64, 1, 1])
+            });
             let contents = output.contents().expect("a Shared buffer");
             let mut wrong = 0;
             let mut first = None;
@@ -311,14 +294,7 @@ entry:
     /// element of one buffer, and a draw of 16 points runs the function once per vertex.
     #[test]
     fn every_device_masks_a_narrow_vertex_attribute() {
-        let bitcode = match llvm_assemble_text(VERTEX) {
-            Ok(bitcode) => bitcode,
-            Err(AssembleError::Missing(why)) => {
-                eprintln!("SKIPPED: {why}");
-                return;
-            }
-            Err(error) => panic!("narrow_attributes: {error:?}"),
-        };
+        let bitcode = llvm_assemble_text(VERTEX);
         let library = Library::from_air(&bitcode).expect("the library");
         let function = library.function("narrow_attributes").expect("the function");
         let mut d =
@@ -338,7 +314,7 @@ entry:
         let elements: Vec<u8> = (0..VERTICES)
             .flat_map(|v| (0..3).flat_map(move |k| attribute(v, k).to_le_bytes()))
             .collect();
-        each_device(Label::NarrowAttributes, |name, _, device| {
+        each_device(|name, _, device| {
             let pipeline = (device.core().translator)
                 .compile_render_pipeline(&d, &Budget::standard())
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
@@ -364,7 +340,7 @@ entry:
             draw(encoder.set_vertex_buffer(Some(&attributes), 0, 1));
             draw(encoder.draw_primitives(PrimitiveType::Point, 0, VERTICES, 1, 0));
             encoder.end_encoding();
-            run(name, &command_buffer);
+            ran(name, &command_buffer);
             let contents = out.contents().expect("a Shared buffer");
             // SAFETY: the buffer holds four words per vertex, which the finished draw wrote and
             // whose writes reach the host.
@@ -383,12 +359,13 @@ entry:
     }
 
     /// The owned synthetic kernel: thread `gid` converts `in[gid]`, a `float2`, to a `ushort2`
-    /// (`air.convert.u.v2i16.f.v2f32`) and writes it zero-extended to the two words of
-    /// `out[gid]`.
+    /// (`air.convert.u.v2i16.f.v2f32`) and to a `short2` (`air.convert.s.v2i16.f.v2f32`), and
+    /// writes each zero-extended: four words of `out`, the `ushort2`'s first.
     const CONVERT: &str = r#"; Owned synthetic kernel.
 source_filename = "narrow_conversions.metal"
 
 declare <2 x i16> @air.convert.u.v2i16.f.v2f32(<2 x float>)
+declare <2 x i16> @air.convert.s.v2i16.f.v2f32(<2 x float>)
 
 define void @narrow_conversions(ptr addrspace(1) %in, ptr addrspace(1) %out, i32 %gid) {
 entry:
@@ -397,8 +374,12 @@ entry:
   %x = load <2 x float>, ptr addrspace(1) %p, align 8
   %c = call <2 x i16> @air.convert.u.v2i16.f.v2f32(<2 x float> %x)
   %z = zext <2 x i16> %c to <2 x i32>
-  %q = getelementptr inbounds <2 x i32>, ptr addrspace(1) %out, i64 %w
+  %q = getelementptr inbounds <4 x i32>, ptr addrspace(1) %out, i64 %w
   store <2 x i32> %z, ptr addrspace(1) %q, align 8
+  %s = call <2 x i16> @air.convert.s.v2i16.f.v2f32(<2 x float> %x)
+  %y = zext <2 x i16> %s to <2 x i32>
+  %r = getelementptr inbounds <2 x i32>, ptr addrspace(1) %q, i64 1
+  store <2 x i32> %y, ptr addrspace(1) %r, align 8
   ret void
 }
 
@@ -411,37 +392,36 @@ entry:
 !5 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"gid"}
 "#;
 
-    /// Values in `ushort`'s range, each exact as a `float`, fractions among them.
-    const FLOATS: [f32; 16] = [
+    /// Values in `ushort`'s range, then negative ones and ones past either range, which saturate;
+    /// each exact as a `float`, fractions among them.
+    const FLOATS: [f32; 32] = [
         0.0, 0.5, 1.0, 1.75, 3.0, 7.5, 100.0, 255.5, 256.0, 1234.75, 32767.75, 32768.0, 40000.25,
-        65000.0, 65534.5, 65535.0,
+        65000.0, 65534.5, 65535.0, -0.5, -1.0, -1.75, -2.0, -128.25, -255.5, -256.0, -32767.5,
+        -32768.0, -32769.0, -65536.0, -3.0e9, 65535.75, 65536.0, 70000.0, 3.0e9,
     ];
 
-    /// The kernel, translated, clears each converted lane's high bits by a vector mask and
-    /// answers every word, the value truncated toward zero, on every device.
+    /// The kernel, translated, clears the high bits of the `short2`'s lanes, sign-extended by the
+    /// clamp, by one vector mask, takes none for the `ushort2`, whose clamp leaves none set, and
+    /// answers every word of both, the value truncated toward zero and saturated, on every device.
     #[test]
-    fn every_device_masks_a_narrow_vector_conversion() {
-        let bitcode = match llvm_assemble_text(CONVERT) {
-            Ok(bitcode) => bitcode,
-            Err(AssembleError::Missing(why)) => {
-                eprintln!("SKIPPED: {why}");
-                return;
-            }
-            Err(error) => panic!("narrow_conversions: {error:?}"),
-        };
+    fn every_device_zero_extends_a_narrow_vector_conversion() {
+        let bitcode = llvm_assemble_text(CONVERT);
         let library = Library::from_air(&bitcode).expect("the library");
         let function = library.function("narrow_conversions").expect("the kernel");
         let descriptor = ComputePipelineDescriptor::new(StageSource::Function(
             FunctionDescriptor::new(function),
         ));
         let threads = (FLOATS.len() / 2) as u32;
-        let len = (FLOATS.len() * 4) as u64;
-        each_device(Label::NarrowConversions, |name, _, device| {
+        let len = (FLOATS.len() * 8) as u64;
+        each_device(|name, _, device| {
             let pipeline = (device.core().translator)
                 .compile_compute_pipeline(&descriptor, &Budget::standard())
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             let (extracts, ands) = masks(&pipeline.stage.spirv);
-            assert!(ands >= 1, "{name}: {ands} masks by a narrow width's bits");
+            assert_eq!(
+                ands, 1,
+                "{name}: masks by a narrow width's bits, the `short2`'s alone"
+            );
             assert_eq!(extracts, 0, "{name}: {extracts} extracts");
             let state = device
                 .new_compute_pipeline_state(&descriptor, crate::tests::no_constexpr_samplers)
@@ -450,30 +430,32 @@ entry:
             let bytes: Vec<u8> = FLOATS.iter().flat_map(|x| x.to_le_bytes()).collect();
             let input = buffers.of(&device, &bytes);
             let output = buffers.of(&device, &vec![0u8; len as usize]);
-            let queue = device.new_command_queue(4).expect("a queue");
-            let command_buffer = queue.command_buffer().expect("a command buffer");
-            let mut encoder = command_buffer
-                .compute_command_encoder(DispatchType::Serial)
-                .expect("an encoder");
-            encoder.set_compute_pipeline_state(&state).expect("a state");
-            encoder.set_buffer(Some(&input), 0, 0).expect("a buffer");
-            encoder.set_buffer(Some(&output), 0, 1).expect("a buffer");
-            encoder
-                .dispatch_threads([threads, 1, 1], [threads, 1, 1])
-                .expect("a dispatch");
-            encoder.end_encoding();
-            command_buffer.commit().expect("a commit");
-            finished(name, &command_buffer);
-            assert_eq!(command_buffer.error(), None, "{name}");
+            dispatched(name, &device, &state, |encoder| {
+                encoder.set_buffer(Some(&input), 0, 0)?;
+                encoder.set_buffer(Some(&output), 0, 1)?;
+                encoder.dispatch_threads([threads, 1, 1], [threads, 1, 1])
+            });
             let contents = output.contents().expect("a Shared buffer");
-            // SAFETY: the buffer holds a word per value, which the finished dispatch wrote.
+            // SAFETY: the buffer holds two words per value, which the finished dispatch wrote.
             let words = unsafe {
-                std::slice::from_raw_parts(contents.as_ptr().cast::<u32>(), FLOATS.len())
+                std::slice::from_raw_parts(contents.as_ptr().cast::<u32>(), 2 * FLOATS.len())
             };
-            let want: Vec<u32> = FLOATS.iter().map(|&x| x as u32).collect();
+            // Rust's casts truncate toward zero and saturate too.
+            let want: Vec<u32> = (FLOATS.chunks(2))
+                .flat_map(|x| {
+                    let signed = |x: f32| u32::from((x as i16) as u16);
+                    let (a, b) = (x[0], x[1]);
+                    [
+                        u32::from(a as u16),
+                        u32::from(b as u16),
+                        signed(a),
+                        signed(b),
+                    ]
+                })
+                .collect();
             assert_eq!(words, want, "{name}: the words");
             println!(
-                "{name}: {} floats converted to ushort, masked by ANDs, {ands}",
+                "{name}: {} floats converted to ushort and to short, masked by ANDs, {ands}",
                 FLOATS.len()
             );
         });
@@ -655,21 +637,14 @@ entry:
     /// one.
     #[test]
     fn every_device_converts_a_narrow_unsigned_integer_to_its_value() {
-        let bitcode = match llvm_assemble_text(UNSIGNED_FLOATS) {
-            Ok(bitcode) => bitcode,
-            Err(AssembleError::Missing(why)) => {
-                eprintln!("SKIPPED: {why}");
-                return;
-            }
-            Err(error) => panic!("narrow_floats: {error:?}"),
-        };
+        let bitcode = llvm_assemble_text(UNSIGNED_FLOATS);
         let library = Library::from_air(&bitcode).expect("the library");
         let function = library.function("narrow_floats").expect("the kernel");
         let descriptor = ComputePipelineDescriptor::new(StageSource::Function(
             FunctionDescriptor::new(function),
         ));
         let out_len = (THREADS * CONVERTED_WORDS * 4) as usize;
-        each_device(Label::NarrowFloats, |name, _, device| {
+        each_device(|name, _, device| {
             let pipeline = (device.core().translator)
                 .compile_compute_pipeline(&descriptor, &Budget::standard())
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
@@ -683,21 +658,11 @@ entry:
             let bytes: Vec<u8> = WIDE.iter().flat_map(|w| w.to_le_bytes()).collect();
             let input = buffers.of(&device, &bytes);
             let output = buffers.of(&device, &vec![0u8; out_len]);
-            let queue = device.new_command_queue(4).expect("a queue");
-            let command_buffer = queue.command_buffer().expect("a command buffer");
-            let mut encoder = command_buffer
-                .compute_command_encoder(DispatchType::Serial)
-                .expect("an encoder");
-            encoder.set_compute_pipeline_state(&state).expect("a state");
-            encoder.set_buffer(Some(&input), 0, 0).expect("a buffer");
-            encoder.set_buffer(Some(&output), 0, 1).expect("a buffer");
-            encoder
-                .dispatch_threads([THREADS, 1, 1], [64, 1, 1])
-                .expect("a dispatch");
-            encoder.end_encoding();
-            command_buffer.commit().expect("a commit");
-            finished(name, &command_buffer);
-            assert_eq!(command_buffer.error(), None, "{name}");
+            dispatched(name, &device, &state, |encoder| {
+                encoder.set_buffer(Some(&input), 0, 0)?;
+                encoder.set_buffer(Some(&output), 0, 1)?;
+                encoder.dispatch_threads([THREADS, 1, 1], [64, 1, 1])
+            });
             let contents = output.contents().expect("a Shared buffer");
             // SAFETY: the buffer holds twelve words per thread, which the finished dispatch wrote.
             let words =

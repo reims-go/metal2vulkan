@@ -12,7 +12,8 @@
 //! ([`vector_word_phases`]), the dispatches and answer of the threadgroup-memory fixture the
 //! runtime's device test and the conformance suite both hold ([`threadgroup_start`]), the `half`
 //! simdgroup sums and products and Metal's answers to them, which the product's interpreter tests
-//! and the runtime's device test both run ([`half_simd_reductions`]), and the
+//! and the runtime's device test both run ([`half_simd_reductions`]), an OpenCL kernel of any
+//! number of arguments and what it computes ([`opencl_arguments`]), and the
 //! counter of a thread's user-space instructions the matrix's
 //! instructions-per-draw records are measured with ([`instructions`]).
 //!
@@ -40,6 +41,9 @@ pub mod linked_signatures;
 pub mod litmus;
 pub mod loop_kernels;
 pub mod metallib;
+pub mod opencl_arguments;
+pub mod opencl_functions;
+pub mod opencl_maths;
 pub mod scratch;
 pub mod spirv;
 pub mod stitched;
@@ -51,29 +55,51 @@ pub mod xr_bicubic;
 #[cfg(test)]
 mod tests;
 
-/// The workspace's root (read-only), as the test runner names it as a test runs: two levels above
-/// the manifest directory it names (`cargo test` and `cargo nextest` name the test's crate,
+/// A 32 KiB threadgroup array live across two masked half4 sums.
+pub const FULL_ARENA: &str = include_str!("full_arena.ll");
+
+/// The workspace's root (read-only), found as the program runs: two levels above the manifest
+/// directory the test runner names (`cargo test` and `cargo nextest` name the test's crate,
 /// `crates/<name>`; a run of a nextest archive on another machine names it in that machine's
-/// checkout, `--workspace-remap`) where that root holds the validation crate's fixtures, else above
-/// this crate as it was built (a binary run outside cargo, which names no manifest directory).
+/// checkout, `--workspace-remap`), else, for a binary run outside cargo, which names none, the
+/// nearest directory above the binary, then the nearest at or above the working directory. Each is
+/// taken only where it holds the validation crate's fixtures.
 /// Tests, and the validation library's paths to committed files (its profiles, corpus and lists),
 /// read the checkout through it and the helpers on it ([`validation_dir`], [`fixtures_dir`],
-/// [`engine_dir`]), never through a path the build baked in (`env!("CARGO_MANIFEST_DIR")`), which
-/// names the build machine's checkout.
+/// [`engine_dir`]), never through a path the build baked in. A baked path names the build machine's
+/// checkout, and it is an input of the crate's compile: a compiler cache then finds neither this
+/// crate nor any that links it in another worktree.
+///
+/// # Panics
+///
+/// Where none of the three lies in a checkout.
 pub fn workspace_dir() -> PathBuf {
-    let root = |manifest: &Path| {
-        manifest
-            .parent()
-            .and_then(Path::parent)
-            .map(Path::to_path_buf)
-    };
-    let running = std::env::var_os("CARGO_MANIFEST_DIR")
-        .and_then(|manifest| root(Path::new(&manifest)))
-        .filter(|root| root.join(VALIDATION).join(FIXTURES).is_dir());
-    running.unwrap_or_else(|| {
-        root(Path::new(env!("CARGO_MANIFEST_DIR")))
-            .expect("the dev-tools crate lies in the workspace's crates/")
-    })
+    let manifest = std::env::var_os("CARGO_MANIFEST_DIR").map(PathBuf::from);
+    let program = std::env::current_exe().ok();
+    let working = std::env::current_dir().ok();
+    find_workspace(manifest.as_deref(), program.as_deref(), working.as_deref()).unwrap_or_else(
+        || {
+            panic!(
+                "no metal2vulkan checkout above the manifest directory ({manifest:?}), the program \
+                 ({program:?}) or the working directory ({working:?}): run it from a checkout"
+            )
+        },
+    )
+}
+
+/// [`workspace_dir`]'s search, over the directories it reads from the process.
+fn find_workspace(
+    manifest: Option<&Path>,
+    program: Option<&Path>,
+    working: Option<&Path>,
+) -> Option<PathBuf> {
+    let holds = |root: &&Path| root.join(VALIDATION).join(FIXTURES).is_dir();
+    let above = |path: &Path| path.ancestors().find(holds).map(Path::to_path_buf);
+    (manifest.and_then(Path::parent).and_then(Path::parent))
+        .filter(holds)
+        .map(Path::to_path_buf)
+        .or_else(|| program.and_then(above))
+        .or_else(|| working.and_then(above))
 }
 
 /// The validation crate, relative to the workspace.
@@ -86,6 +112,11 @@ const FIXTURES: &str = "fixtures/public";
 /// observations (`corpus/`), device profiles (`profiles/`) and sources.
 pub fn validation_dir() -> PathBuf {
     workspace_dir().join(VALIDATION)
+}
+
+/// The committed device profiles under [`validation_dir`] (read-only).
+pub fn profiles_dir() -> PathBuf {
+    validation_dir().join("profiles")
 }
 
 /// The validation crate's `fixtures/public` under [`validation_dir`] (read-only).
@@ -101,10 +132,27 @@ pub fn engine_dir() -> PathBuf {
 /// Why an external tool could not assemble a fixture or compile a module.
 #[derive(Debug)]
 pub enum AssembleError {
-    /// The tool is not installed (a test skips visibly).
+    /// The tool is not installed: a test skips visibly where it is one Linux hosts lack, and a
+    /// test whose `llvm-as` it is fails ([`llvm_assemble`], [`AssembleError::rejection`]).
     Missing(String),
     /// The tool ran and rejected the input (a test fails).
     Rejected(String),
+}
+
+impl AssembleError {
+    /// Why the tool rejected its input, for a test that takes texts its assembler may reject.
+    ///
+    /// # Panics
+    ///
+    /// Where the tool is missing, naming it: a test that counted every text as rejected would pass
+    /// having tested nothing.
+    #[track_caller]
+    pub fn rejection(self) -> String {
+        match self {
+            AssembleError::Missing(why) => panic!("{why}"),
+            AssembleError::Rejected(why) => why,
+        }
+    }
 }
 
 /// The bitcode `cmd` (after `pre`) assembles from the text on `input`: a function of the text and
@@ -122,10 +170,10 @@ fn assemble(cmd: &str, pre: &[&OsStr], input: Stdio) -> Result<Vec<u8>, Assemble
     args.extend(["-", "-o", "-"].map(OsStr::new));
     match tools::run_with_stdin(cmd, &args, input) {
         Ok((bitcode, _)) => Ok(bitcode),
-        Err(tools::ToolError::Launch { executable, .. }) => Err(AssembleError::Missing(format!(
-            "{cmd} not found ({})",
-            executable.display()
-        ))),
+        Err(tools::ToolError::Launch { executable, .. }) => {
+            let why = format!("{cmd} not found ({})", executable.display());
+            Err(AssembleError::Missing(why))
+        }
         Err(e) => Err(AssembleError::Rejected(e.to_string())),
     }
 }
@@ -138,13 +186,42 @@ fn assemble_file(cmd: &str, pre: &[&OsStr], input: &Path) -> Result<Vec<u8>, Ass
 }
 
 /// Opaque-pointer bitcode of an `.ll` fixture (`llvm-as`).
-pub fn llvm_assemble(ll: &Path) -> Result<Vec<u8>, AssembleError> {
+///
+/// # Panics
+///
+/// Where `llvm-as` is missing or rejects the text, naming the tool or the fixture: every host that
+/// runs these tests has it.
+#[track_caller]
+pub fn llvm_assemble(ll: &Path) -> Vec<u8> {
+    match try_llvm_assemble(ll) {
+        Ok(bitcode) => bitcode,
+        Err(error) => panic!("{}: {}", ll.display(), error.rejection()),
+    }
+}
+
+/// [`llvm_assemble`] for a fixture `llvm-as` may reject, and for a tool that reports a missing
+/// assembler itself.
+pub fn try_llvm_assemble(ll: &Path) -> Result<Vec<u8>, AssembleError> {
     assemble_file("llvm-as", &[], ll)
 }
 
 /// Opaque-pointer bitcode of the LLVM text `text` (`llvm-as`), which a test generates rather than
 /// reads from a fixture: the same bitcode [`llvm_assemble`] makes of that text in a file.
-pub fn llvm_assemble_text(text: &str) -> Result<Vec<u8>, AssembleError> {
+///
+/// # Panics
+///
+/// As [`llvm_assemble`].
+#[track_caller]
+pub fn llvm_assemble_text(text: &str) -> Vec<u8> {
+    match try_llvm_assemble_text(text) {
+        Ok(bitcode) => bitcode,
+        Err(error) => panic!("{}", error.rejection()),
+    }
+}
+
+/// [`llvm_assemble_text`] for a text `llvm-as` may reject, and for a tool that reports a missing
+/// assembler itself.
+pub fn try_llvm_assemble_text(text: &str) -> Result<Vec<u8>, AssembleError> {
     let (input, mut feed) =
         std::io::pipe().map_err(|e| AssembleError::Rejected(format!("pipe: {e}")))?;
     std::thread::scope(|scope| {
@@ -190,6 +267,17 @@ pub fn metal_assemble(air_ll: &Path) -> Result<Vec<u8>, AssembleError> {
     assemble_file("xcrun", &["metal-as".as_ref()], air_ll)
 }
 
+/// The AIR bitcode Apple's compiler writes for the source `metal` with `options` (`xcrun metal -c`,
+/// macOS only).
+pub fn metal_compile(metal: &Path, options: &[&str]) -> Result<Vec<u8>, AssembleError> {
+    if !cfg!(target_os = "macos") {
+        return Err(AssembleError::Missing("metal needs macOS".to_owned()));
+    }
+    let mut pre: Vec<&OsStr> = ["metal", "-x", "metal", "-c"].map(OsStr::new).to_vec();
+    pre.extend(options.iter().map(OsStr::new));
+    assemble_file("xcrun", &pre, metal)
+}
+
 /// The `--version` output of external tool `cmd`, resolved as [`llvm_assemble`] and the L3 check
 /// resolve it (`METAL2VULKAN_<TOOL>`, the Homebrew LLVM prefixes, then `PATH`): what a validation
 /// cache keys that tool's behavior by. `Missing` when it cannot be launched, `Rejected` when it
@@ -204,12 +292,3 @@ pub fn tool_version(cmd: &str) -> Result<String, AssembleError> {
         Err(e) => Err(AssembleError::Rejected(e.to_string())),
     }
 }
-
-/// The pipeline creation the product tests' `pipeline::testing::moltenvk_msl_args` reproduces:
-/// MoltenVK 1.4.1 (the Homebrew bottle, built with Xcode 26.2) on an Apple M3 Max under macOS 26,
-/// the device of the committed `moltenvk-m3` profile.
-pub const MOLTENVK_MSL_TARGET: &str = "MoltenVK 1.4.1 on Apple M3 Max, macOS 26: MSL 4.0";
-
-/// The SPIRV-Cross commit MoltenVK 1.4.1 links (its `ExternalRevisions/SPIRV-Cross_repo_revision`).
-/// A `spirv-cross` built from another commit converts as that commit does.
-pub const MOLTENVK_SPIRV_CROSS_REVISION: &str = "adec7acbf41a988713cdb85f93f26c8ca5ea863e";

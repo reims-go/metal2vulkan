@@ -5,14 +5,18 @@
 //! An image a draw may read so has one shadow, an image of its format, extent, levels and layers
 //! whose home is shader-read-only, made at the first draw that reads it and freed with it. A
 //! texture that reaches the rendered level and layer reads the shadow through its second element
-//! (`crate::arrays`); one that reaches neither reads the image itself, at home. A draw copies into
+//! (`crate::arrays`); one that reaches neither reads the image itself, at home, and one that reaches
+//! more than the attachment does too where Metal leaves what the attachment holds undefined to the
+//! draw (`RenderCommandEncoder::samples_beside`). Any other draw copies into
 //! the shadow what it reads that the shadow does not hold, with no look-ahead: everything it reads
 //! at the pass's first draw that reads the image, and later only what is new, as one area of each
-//! read where what is new is one. Consecutive passes reading a whole pyramid can keep levels
-//! neither renders across their first draws ([`Held::pyramid`]).
+//! read where what is new is one. Consecutive passes reading a chain of whole mip levels
+//! can keep levels the first does not render across their first draws ([`Held::pyramid`]), the
+//! level the second renders among them unless its load clears it.
 //!
 //! The pass's draws render the attachment only inside the scissors they record, on its level and
-//! layer, so what the shadow holds goes out of date only there: for each shadow, the encoder keeps
+//! layer, so what the shadow holds goes out of date only there. For each rendered slice read
+//! through the shadow, the encoder independently keeps
 //! the areas the draws rendered since the last memory barrier ([`Held::drew`]). A memory barrier
 //! after draws, which orders what they rendered before later reads, leaves those areas out of date
 //! in what the shadow holds ([`Held::barrier`]), so the next draw that reads the image copies
@@ -29,8 +33,9 @@
 //! brought up to date since the barrier; past them the oldest is forgotten, which may cost a later
 //! read a copy, never a stale texel.
 //!
-//! A draw's copies into one shadow are the regions of one `vkCmdCopyImage`, which share no texel:
-//! where two would, the area bounding both stands for them.
+//! A draw's copies for one rendered slice are the regions of one `vkCmdCopyImage`. Where two
+//! would share texels, the area bounding both stands for them. Separate slices of the same image
+//! can each have a copy only through disjoint, single-level 2D views.
 //!
 //! Where the pass cleared the attachment and the draw is the pass's first, the rendered level and
 //! layer holds only the clear colour inside Metal's render area: where every read of that level
@@ -364,11 +369,6 @@ impl Copied {
             Moment::BeyondHeld => &mut self.beyond_held,
         } += bytes;
     }
-
-    /// All the copies' bytes.
-    pub(crate) fn bytes(&self) -> u64 {
-        self.own_pixel + self.whole_texture
-    }
 }
 
 /// A copy a draw makes into a shadow first ([`Held::plan`]).
@@ -401,9 +401,9 @@ pub(crate) struct Held {
     fresh: Vec<Area>,
     /// A draw since the last barrier may have written the image other than as its attachment.
     written: bool,
-    /// The first draw brought the whole pyramid up to date and nothing could have
-    /// changed it since except rendering its attachment level. A barrier cannot restore it.
-    pub(crate) pyramid: bool,
+    /// Bit n for each whole level n the first draw found or brought up to date
+    /// and this pass does not render. A possible write clears all the bits.
+    pub(crate) pyramid: u32,
     /// A barrier left it holding nothing, and it has held nothing since.
     dropped: bool,
 }
@@ -479,7 +479,7 @@ impl Held {
     /// wrote it outside its draws: the next barrier leaves the shadow holding nothing.
     pub(crate) fn written(&mut self) {
         self.written = true;
-        self.pyramid = false;
+        self.pyramid = 0;
     }
 
     /// A memory barrier after draws, or a draw that reads a colour attachment at its own pixel

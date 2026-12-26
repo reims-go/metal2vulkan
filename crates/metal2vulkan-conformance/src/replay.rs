@@ -350,6 +350,17 @@ pub fn notice_allowance(code: &str) -> crate::allowance::Allowance {
     )
 }
 
+/// The declaration a case that makes a texture of `format` needs on the runtime for `R10Unorm_X6`
+/// and `RG10Unorm_X12`, whose texture states the static note of its filtered samples; `None` for
+/// any other format.
+pub fn padded_plane_notice(
+    format: metal2vulkan::metal::PixelFormat,
+) -> Option<crate::allowance::Allowance> {
+    use metal2vulkan::metal::PixelFormat::{R10UnormX6, RG10UnormX12};
+    matches!(format, R10UnormX6 | RG10UnormX12)
+        .then(|| notice_allowance(crate::degradation::Degradation::BicubicFilterArithmetic.code()))
+}
+
 /// The declaration a case that samples through a runtime sampler slot needs on the runtime:
 /// `pixel-sampler-scaling` ([`crate::degradation::Degradation::PixelSamplerScaling`]), the
 /// static note of a sample whose sampler may state pixel coordinates, which the translator then
@@ -367,22 +378,6 @@ pub fn pixel_sampler_scaling_notice() -> crate::allowance::Allowance {
     notice_allowance(crate::degradation::Degradation::PixelSamplerScaling.code())
 }
 
-/// The declaration a case needs where a kernel it runs holds a SIMD-group access pair:
-/// `simdgroup-access-order` ([`crate::degradation::Degradation::SimdgroupAccessOrder`]), the
-/// static note of a kernel holding two accesses of threadgroup or device memory, at least one a
-/// write, that the translator does not find disjoint between two threads of one SIMD-group, with
-/// no barrier or atomic between them. Under the identity domains of `metal2vulkan-runtime` no
-/// such pair is ordered, as documented Metal orders none (docs/API.md, accepted differences, "The
-/// threads of a SIMD-group run in no order between barriers"), so the runtime records the note for
-/// every such kernel, on every device.
-///
-/// A declaration, like every [`notice_allowance`]: it loosens the notices site alone, and every
-/// value still compares exactly. A case whose words are lockstep's alone loosens them by the note
-/// too (`simdgroup_lockstep`).
-pub fn simdgroup_access_order_notice() -> crate::allowance::Allowance {
-    notice_allowance(crate::degradation::Degradation::SimdgroupAccessOrder.code())
-}
-
 /// The slug of `docs/API.md`'s accepted difference that says what the runtime, which presents a
 /// Mac that keeps no texture compressed, answers, as a Mac with an Intel or AMD GPU does
 /// ([`without_compression`]): "The runtime answers as a Mac that keeps no texture compressed".
@@ -390,7 +385,7 @@ pub const WITHOUT_COMPRESSION: &str =
     "the-runtime-answers-as-a-mac-that-keeps-no-texture-compressed";
 
 /// The declaration a case needs at `site`, a value Metal's lossless texture compression decides,
-/// for the one answer a **venue's Mac** changes there. The Apple silicon Mac every recording was
+/// for the one answer a **venue's Mac** changes there, and `holds`, what such a Mac holds there. The Apple silicon Mac every recording was
 /// taken on keeps textures compressed: a new `Private` texture reads zero or the compressed
 /// texture's fixed pattern, and a GPU blit through a compressed texture writes some formats'
 /// canonical encoding. The runtime presents a Mac keeping none
@@ -402,7 +397,8 @@ pub const WITHOUT_COMPRESSION: &str =
 /// reads, and its answer for a new texture is not one value but whatever its memory held. Metal's
 /// API leaves the contents undefined.
 ///
-/// **It loosens the value, and only on such a venue.** The site is unchecked, justified by
+/// **It loosens the value to that one answer, and only on such a venue.** The site may hold
+/// `holds` in the recording's place and nothing else, justified by
 /// [`Justification::WithoutCompression`], which holds only on a run whose venue presents no
 /// compression: on the M3 Max it justifies nothing, so every byte of the site still compares
 /// exactly there, the pattern included, and a difference there is the site's own row, with none
@@ -410,10 +406,13 @@ pub const WITHOUT_COMPRESSION: &str =
 /// without such a venue counts the claim as one nothing checked
 /// ([`crate::report::Report::unchecked_everywhere`]); a case names it at the sites the compression
 /// decides, never at another, and says in a comment which run it rests on.
-pub fn without_compression(site: &str) -> crate::allowance::Allowance {
+pub fn without_compression(
+    site: &str,
+    holds: crate::transcript::Value,
+) -> crate::allowance::Allowance {
     crate::allowance::Allowance::new(
-        format!("case/{site}/*"),
-        crate::allowance::Loosening::Unchecked,
+        format!("case/{site}"),
+        crate::allowance::Loosening::AnyOf(vec![holds]),
         Justification::without_compression(WITHOUT_COMPRESSION),
     )
 }
@@ -542,24 +541,6 @@ pub const NATIVE_NOTES: &[crate::degradation::Degradation] = {
         D::DeviceOcclusionCount,
     ]
 };
-
-/// The codes of `announced` the times half's degraded-set rule counts, sorted and once each:
-/// every one but the device's native answers ([`NATIVE_NOTES`]).
-///
-/// **What the rule is for.** A notice can say the device lacked the exact form and the runtime did
-/// something cheaper, so a time taken with it is of a different amount of work, and pooling it
-/// with one taken without it would read the device's gap as a saving ([`crate::times::fold`]). A
-/// native note never says that: the device's native form of the operation is the only form the
-/// runtime builds, so the work is the same whether the note fired or not.
-pub fn degrading(announced: impl IntoIterator<Item = String>) -> Vec<String> {
-    let mut codes: Vec<String> = announced
-        .into_iter()
-        .filter(|code| !NATIVE_NOTES.iter().any(|kind| kind.code() == code))
-        .collect();
-    codes.sort();
-    codes.dedup();
-    codes
-}
 
 /// The suite's standing declarations: one [`notice_allowance`] per [`NATIVE_NOTES`] kind, which
 /// [`crate::compare::compare_run`] holds beside every case's own allowances.

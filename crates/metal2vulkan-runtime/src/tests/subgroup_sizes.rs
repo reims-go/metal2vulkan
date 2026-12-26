@@ -29,24 +29,25 @@
 
 use crate::render::{stage_infos, subgroup_sizes, Module};
 use ash::vk;
-use std::ffi::CString;
 
 /// A pinned stage's create info chains its size, and an unpinned stage's chains nothing.
 #[test]
 fn a_render_stage_is_made_at_the_subgroup_size_the_translator_pins() {
     let module = |stage, subgroup_size| Module {
         module: vk::ShaderModule::null(),
-        entry: CString::new("main").expect("an entry point"),
+        points: None,
+        entry: c"main",
         stage,
         flags: vk::PipelineShaderStageCreateFlags::empty(),
         subgroup_size,
+        key: crate::cache::Key::of(&[]),
     };
     let stages = [
         module(vk::ShaderStageFlags::VERTEX, None),
         module(vk::ShaderStageFlags::FRAGMENT, Some(32)),
     ];
     let mut subgroups = subgroup_sizes(&stages);
-    let infos = stage_infos(&stages, &mut subgroups);
+    let infos = stage_infos(&stages, &mut subgroups, false);
     assert_eq!(infos.len(), 2);
     assert!(infos[0].p_next.is_null(), "the vertex stage pins no size");
     let chained = infos[1]
@@ -65,13 +66,37 @@ fn a_render_stage_is_made_at_the_subgroup_size_the_translator_pins() {
     assert!(chained.p_next.is_null(), "one structure chained");
 }
 
+/// A pipeline of points takes the module a stage has for them, any other pipeline the plain one;
+/// a stage without one takes its one module in both.
+#[test]
+fn a_pipeline_of_points_takes_the_module_for_points() {
+    use ash::vk::Handle;
+    let module = |plain: u64, points: Option<u64>| Module {
+        module: vk::ShaderModule::from_raw(plain),
+        points: points.map(vk::ShaderModule::from_raw),
+        entry: c"main",
+        stage: vk::ShaderStageFlags::VERTEX,
+        flags: vk::PipelineShaderStageCreateFlags::empty(),
+        subgroup_size: None,
+        key: crate::cache::Key::of(&[]),
+    };
+    let stages = [module(1, Some(2)), module(3, None)];
+    for (points, taken) in [(false, [1, 3]), (true, [2, 3])] {
+        let mut subgroups = subgroup_sizes(&stages);
+        let infos = stage_infos(&stages, &mut subgroups, points);
+        let modules: Vec<u64> = infos.iter().map(|info| info.module.as_raw()).collect();
+        assert_eq!(modules, taken, "points: {points}");
+    }
+}
+
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
     use crate::tests::command::on_device::each_device;
+    use crate::tests::command::on_device::ran;
     use crate::tests::draw::on_device::{
-        floats, library, pass, read, run, state, target, Buffers, SIDE,
+        floats, library, pass, read, state, target, Buffers, SIDE,
     };
-    use crate::tests::labels::Label;
+    use crate::tests::skips::skipped;
     use crate::tests::spirv_instructions;
     use crate::{
         ClearColor, ColorAttachmentDescriptor, Device, Error, FunctionDescriptor, PixelFormat,
@@ -96,9 +121,7 @@ mod on_device {
     /// 32, as Metal's 32-wide simdgroups give (the module docs); elsewhere the test skips.
     #[test]
     fn every_device_whose_fragment_stage_pins_32_runs_its_fragments_32_wide() {
-        let Some(lanes) = library(&engine_dir().join("gsm2_fragment_lanes.ll")) else {
-            return;
-        };
+        let lanes = library(&engine_dir().join("gsm2_fragment_lanes.ll"));
         let function = |name| {
             StageSource::Function(FunctionDescriptor::new(
                 lanes.function(name).expect("the function"),
@@ -107,14 +130,10 @@ mod on_device {
         let mut d = RenderPipelineDescriptor::new(function("fragment_lanes_vertex"));
         d.fragment = Some(function("fragment_lane"));
         d.color_attachments[0] = Some(ColorAttachmentDescriptor::new(PixelFormat::R32Uint));
-        each_device(Label::FragmentSubgroupSize, |name, _, device| {
+        each_device(|name, _, device| {
             let fragment = device.core().translator.profile().subgroups().fragment;
             if !(fragment.pinnable && fragment.fits(32)) {
-                println!(
-                    "SKIPPED {name}: its fragment stage takes no pinned subgroup size of 32 \
-                     (pinnable {}, sizes {}..={})",
-                    fragment.pinnable, fragment.sizes.min, fragment.sizes.max
-                );
+                skipped(name, format_args!("its fragment stage takes no pinned subgroup size of 32 (pinnable {}, sizes {}..={})", fragment.pinnable, fragment.sizes.min, fragment.sizes.max));
                 return;
             }
             let made = state(name, &device, &d);
@@ -143,12 +162,10 @@ mod on_device {
     /// size (the module docs); a device without `shaderQuadControl` refuses the state.
     #[test]
     fn every_device_fills_a_fragment_simdgroup_with_words_of_the_draw() {
-        let (Some(lanes), Some(quads)) = (
+        let (lanes, quads) = (
             library(&engine_dir().join("gsm2_fragment_lanes.ll")),
             library(&engine_dir().join("gsm2_quad_ops.ll")),
-        ) else {
-            return;
-        };
+        );
         let function = |library: &crate::Library, name| {
             StageSource::Function(FunctionDescriptor::new(
                 library.function(name).expect("the function"),
@@ -163,7 +180,7 @@ mod on_device {
             .flat_map(|x| [x, x + 10000.0])
             .map(f32::to_bits)
             .collect();
-        each_device(Label::FragmentSimdFills, |name, _, device| {
+        each_device(|name, _, device| {
             let profile = device.core().translator.profile();
             let control = (profile.enabled().features).contains(&VkFeature::ShaderQuadControl);
             let fragment = profile.subgroups().fragment;
@@ -176,7 +193,7 @@ mod on_device {
                         ..
                     }) if !control => {
                         assert_eq!(u.feature, Feature::SubgroupOperations, "{name}: {u:?}");
-                        println!("SKIPPED {name}: no quad control; the state is refused");
+                        skipped(name, "no quad control; the state is refused");
                         return;
                     }
                     Err(error) => panic!("{name}: {error}"),
@@ -273,6 +290,6 @@ mod on_device {
         draw(encoder.set_vertex_buffer(Some(&positions), 0, 0));
         draw(encoder.draw_primitives(PrimitiveType::Triangle, 0, 6, 1, 0));
         encoder.end_encoding();
-        run(name, &command_buffer);
+        ran(name, &command_buffer);
     }
 }

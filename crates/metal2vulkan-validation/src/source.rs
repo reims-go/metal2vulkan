@@ -1450,19 +1450,6 @@ fn public_module_rows(
     }
 }
 
-/// The row of entry `entry` of the public module at `path`, labelled `label`, with text `air_ll`,
-/// built as [`public_source_set`] builds it; `None` when the module declares no such entry.
-pub fn public_entry_row(
-    path: &Path,
-    label: String,
-    air_ll: String,
-    entry: &str,
-) -> Result<Option<SourceRow>, String> {
-    Ok(public_module_rows(path, label, air_ll)?
-        .into_iter()
-        .find(|row| row.entry == entry))
-}
-
 /// The rows of a public module that declares several entry points: one per entry, in the order
 /// [`crate::air::module_entries`] lists them, each with the whole module's text and hash and keyed
 /// by its entry ([`SourceRow::key`]).
@@ -2213,7 +2200,7 @@ mod tests {
     /// misses none it has.
     #[test]
     fn every_committed_public_module_is_a_row_per_entry_the_product_decodes() {
-        use metal2vulkan_devtools::{llvm_assemble, AssembleError};
+        use metal2vulkan_devtools::{try_llvm_assemble, AssembleError};
         let meter = || metal2vulkan_air::budget::Meter::new(&metal2vulkan::Budget::default());
         let root = metal2vulkan_devtools::fixtures_dir();
         let sources = public_source_set().unwrap();
@@ -2228,7 +2215,7 @@ mod tests {
                 let label = public_label(&root, &path).unwrap();
                 // The product's typed decode is the reference for a module's entries, not the
                 // text scanner the enumeration uses.
-                let entries = match llvm_assemble(&path) {
+                let entries = match try_llvm_assemble(&path).map_err(AssembleError::rejection) {
                     Ok(bitcode) => metal2vulkan_air::decode(&bitcode, &mut meter())
                         .map(|decoded| {
                             let mut names = decoded
@@ -2241,8 +2228,7 @@ mod tests {
                             names
                         })
                         .map_err(|error| error.to_string()),
-                    Err(AssembleError::Rejected(why)) => Err(why),
-                    Err(AssembleError::Missing(why)) => panic!("llvm-as: {why}"),
+                    Err(why) => Err(why),
                 };
                 let Ok(entries) = entries else {
                     undecoded.push(label);
@@ -2292,5 +2278,27 @@ mod tests {
             let typed = ll.with_extension("air.ll");
             assert!(typed.is_file(), "{} has its typed half", ll.display());
         }
+    }
+
+    /// The oracle compiles a public module without a typed half from its Metal source with
+    /// `metal -c` alone, fast math on, while the candidate runs the committed text: a module
+    /// compiled with fast math off has a typed half, so both run one program.
+    #[test]
+    fn a_public_module_without_its_typed_half_is_a_fast_math_compile() {
+        let (mut untyped, mut precise) = (0, Vec::new());
+        for row in public_sources().unwrap() {
+            let (_, typed) = public_metal_input(&row.label).expect("a public label");
+            if !typed {
+                untyped += 1;
+                if row.air_ll.contains("air.compile.fast_math_disable") {
+                    precise.push(row.label);
+                }
+            }
+        }
+        assert!(
+            untyped > 0,
+            "some public modules are compiled from their source"
+        );
+        assert!(precise.is_empty(), "{precise:?}");
     }
 }

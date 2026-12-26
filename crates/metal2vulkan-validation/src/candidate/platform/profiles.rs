@@ -69,10 +69,9 @@ const SIMULATED: [&CStr; 5] = [
 /// follow the identity (`driverID`, `vendorID`, `driverVersion`), which the layer keeps from the
 /// device, so the context translates with the executing driver's, as it takes that driver's
 /// workarounds.
-pub(super) const KEPT: [&str; 3] = [
+pub(super) const KEPT: [&str; 2] = [
     "float_controls.denorm_independence",
     "float_controls.rounding_independence",
-    "rgba4_opaque_black_swizzled",
 ];
 
 /// A committed device profile a context is restricted to.
@@ -94,26 +93,7 @@ pub struct ProfileRestriction {
     /// Whether a format entry of the file states `VkFormatProperties3`: without one the profile
     /// says nothing about the `VkFormatFeatureFlags2`-only bits ([`ProfileRestriction::hidden`]).
     pub states_format_flags2: bool,
-    /// Whether the file is a requirements document extracted from Vulkan-Profiles
-    /// (`provenance.source` `khronos`), which states only what its profile requires.
-    pub requirements_only: bool,
-    /// Whether its profile lists the block its regeneration completes a requirements document with
-    /// ([`LAYER_PRESENTATION_BLOCK`]); a requirements document without it the layer cannot present
-    /// as the product reads it ([`ProfileRestriction::presentation_gap`]).
-    pub completed_for_layer: bool,
 }
-
-/// The provenance kind of a requirements document extracted verbatim from Vulkan-Profiles
-/// (`scripts/regen-device-profiles`): the other kinds state every member the product reads (a
-/// device report or capture states its device's every member; a derived profile states its base
-/// version's every member and, in `m2v_unrequired_properties`, the ones the base leaves open).
-const REQUIREMENTS_SOURCE: &str = "khronos";
-
-/// The capability block `scripts/regen-device-profiles` completes a requirements document with
-/// (`LAYER_PRESENTATION_BLOCK` there): each feature its core version (up to 1.2) requires that it
-/// omits, and each member the product reads of the device-property structures of the extensions it
-/// lists that it omits, at the value the product reads.
-pub const LAYER_PRESENTATION_BLOCK: &str = "m2v_layer_presentation";
 
 /// The extension whose `VkFormatProperties3` carries the format feature bits `VkFormatProperties`
 /// cannot (the storage reads and writes without a format, depth-comparison sampling).
@@ -172,21 +152,6 @@ impl ProfileRestriction {
                 format.get("VkFormatProperties3").is_some()
                     || format.get("VkFormatProperties3KHR").is_some()
             });
-        let requirements_only = document
-            .get("provenance")
-            .and_then(|provenance| provenance.get("source"))
-            .and_then(Value::as_str)
-            == Some(REQUIREMENTS_SOURCE);
-        let completed_for_layer = document
-            .get("profiles")
-            .and_then(|profiles| profiles.get(&profile_name))
-            .and_then(|profile| profile.get("capabilities"))
-            .and_then(Value::as_array)
-            .is_some_and(|blocks| {
-                blocks
-                    .iter()
-                    .any(|block| block.as_str() == Some(LAYER_PRESENTATION_BLOCK))
-            });
         Ok(ProfileRestriction {
             stem: stem.into(),
             profile_name,
@@ -195,8 +160,6 @@ impl ProfileRestriction {
             description,
             extension_names,
             states_format_flags2,
-            requirements_only,
-            completed_for_layer,
         })
     }
 
@@ -209,34 +172,6 @@ impl ProfileRestriction {
     /// Vulkan 1.2 runs at 1.2.
     pub fn context_version(&self) -> ApiVersion {
         self.description.api_version.max(ApiVersion::V1_2)
-    }
-
-    /// Why the layer cannot present this profile as the product reads it, if it cannot: a tooling
-    /// gap, not a device's. A restriction to it is then refused before any device is read
-    /// ([`restrict_devices_to`]). The restricted context requires the description it queries through the layer to be the profile
-    /// as the product reads it ([`check_restricted`]), so every member the product reads must come
-    /// from the file, on every device. A requirements document
-    /// ([`ProfileRestriction::requirements_only`]) states only what its profile requires: the
-    /// product reads a member it omits as its version's guarantee, or as none, and a feature its
-    /// version requires as present, while the layer reports the device's own value for an omitted
-    /// member (of a structure the context queries) and an omitted feature as absent. Its
-    /// regeneration states every such member
-    /// ([`ProfileRestriction::completed_for_layer`]), at the profile's own version, which the
-    /// context runs at ([`ProfileRestriction::context_version`]); one that does not is refused.
-    pub fn presentation_gap(&self) -> Option<String> {
-        if !self.requirements_only || self.completed_for_layer {
-            return None;
-        }
-        let version = self.context_version();
-        Some(format!(
-            "tooling gap: the executor's Vulkan {}.{} context cannot present requirements \
-             document {} as the product reads it (provenance source {REQUIREMENTS_SOURCE}, not \
-             completed by {LAYER_PRESENTATION_BLOCK}: it states only what the profile requires, \
-             and the profiles layer reports the device's own value for each member it omits and \
-             each feature it omits as absent, where the product reads the version's guarantee or \
-             none, and a feature the version requires as present)",
-            version.major, version.minor, self.stem
-        ))
     }
 
     /// Of the extension names a device `presents` through the layer, the ones the restricted
@@ -282,23 +217,12 @@ static RESTRICTION: OnceLock<Option<ProfileRestriction>> = OnceLock::new();
 /// `--profiles-layer P`). It must be called before any context opens: the choice is made once per
 /// process, and a context already opened without it, or an earlier restriction, refuses it.
 pub fn restrict_devices_to(stem: &str) -> Result<(), String> {
-    let restriction = presentable(stem)?;
+    let restriction = ProfileRestriction::committed(stem)?;
     RESTRICTION.set(Some(restriction)).map_err(|_| {
         "the device restriction is already decided: pass --profiles-layer once, before any \
          device opens"
             .to_string()
     })
-}
-
-/// Committed profile `stem` as a restriction the layer can present
-/// ([`ProfileRestriction::presentation_gap`]): what a command restricted to it (`--profiles-layer
-/// P`, a batch before its first run) refuses otherwise, before any device is read.
-pub fn presentable(stem: &str) -> Result<ProfileRestriction, String> {
-    let restriction = ProfileRestriction::committed(stem)?;
-    match restriction.presentation_gap() {
-        Some(gap) => Err(gap),
-        None => Ok(restriction),
-    }
 }
 
 /// The restriction of every context this process opens ([`restrict_devices_to`]); reading it
@@ -752,54 +676,6 @@ fn capability_members(description: &DeviceDescription) -> Value {
     value
 }
 
-/// The check of a venue run's device against the venue's committed profile `venue` and the device
-/// identities the venue allows, `allowed`: `live` is the device's identity and `read` its
-/// description as the run's context queried it, read at API 1.2 as the profile is ([`read_at`]).
-/// The run stops on an identity none of `allowed` is, naming each field it differs in from the
-/// nearest allowed identity (the one it differs from in fewest fields, the first of those), and on
-/// a translation key ([`crate::c3::VenueProfile::key_of`]) that is not the profile's, with every
-/// description member that differs (both directions, [`differences`]) beside it as the explanation;
-/// members that differ while the key holds are no translation's input (an allowed device's
-/// allocation sizes among them), and are only reported.
-pub fn venue_check(
-    venue: &crate::c3::VenueProfile,
-    allowed: &[crate::c3::DeviceIdentity],
-    live: &crate::c3::DeviceIdentity,
-    read: &DeviceDescription,
-) -> Result<crate::c3::VenueCheck, String> {
-    if allowed.is_empty() {
-        return Err(format!(
-            "venue profile {}: the venue allows no device",
-            venue.stem
-        ));
-    }
-    let mut stops = allowed
-        .iter()
-        .map(|identity| identity.differences(live))
-        .min_by_key(Vec::len)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|difference| format!("identity {difference}"))
-        .collect::<Vec<_>>();
-    let described = differences(&venue.description, read)
-        .iter()
-        .map(ToString::to_string)
-        .collect::<Vec<_>>();
-    let key = crate::c3::VenueProfile::key_of(read)?;
-    if key == venue.fingerprint {
-        return Ok(crate::c3::VenueCheck {
-            stops,
-            unread: described,
-        });
-    }
-    stops.push(format!("translation key: {} ({key})", venue.fingerprint));
-    stops.extend(described);
-    Ok(crate::c3::VenueCheck {
-        stops,
-        unread: Vec::new(),
-    })
-}
-
 /// Every capability member where `queried` differs from `expected` (identity excluded): added and
 /// missing features and extensions, each format's differing feature flags, and every other member
 /// by its path.
@@ -936,6 +812,10 @@ enum Bound {
     /// robust buffer access 2's storage-buffer granule. A profile's 0 states none; its value needs
     /// the device's, and at least it.
     OptionalMinimum,
+    /// What a count is padded to a multiple of, 0 where the extension reporting it is absent (no
+    /// value): a multiple of the device's, so what the profile pads to is no less than what the
+    /// device does. A profile's 0 states none; its value needs the device's.
+    Granularity,
 }
 
 /// The [`Bound`] of the capability member at `path` (the description's serialized member names),
@@ -943,8 +823,9 @@ enum Bound {
 fn bound(path: &[String]) -> Option<Bound> {
     let path: Vec<&str> = path.iter().map(String::as_str).collect();
     Some(match path.as_slice() {
-        // `VK_EXT_mesh_shader`'s limits, all maxima.
+        // `VK_EXT_mesh_shader`'s limits: maxima, and the granularities of the outputs' allocation.
         ["limits", "mesh", name, ..] if name.starts_with("max_") => Bound::AtMost,
+        ["limits", "mesh", name] if name.ends_with("_granularity") => Bound::Granularity,
         ["limits", name, ..] => return limit_bound(name),
         // The allocation sizes: no translation reads them, but a restricted run presents them to
         // the runtime, so a profile's must be within the device's.
@@ -958,17 +839,15 @@ fn bound(path: &[String]) -> Option<Bound> {
         ["subgroup", "quad_operations_in_all_stages"] => Bound::Implies,
         ["float_controls", "f16" | "f32" | "f64", _] => Bound::Implies,
         ["float_controls", "denorm_independence" | "rounding_independence"] => Bound::Independence,
-        ["filter_minmax_single_component_formats"
-        | "rgba4_opaque_black_swizzled"
-        | "khr_format_feature_flags2"] => Bound::Implies,
+        ["khr_format_feature_flags2"] => Bound::Implies,
         _ => return None,
     })
 }
 
 /// A limit's [`Bound`], from Vulkan's naming: `max*` limits are maxima, `min*Alignment` limits,
 /// the negative minimum offsets and the robust storage buffer access granule are minima, sample
-/// counts and resolve modes are flags, and the boolean properties (the robust buffer access 2
-/// features the profile reads as limits among them) are implications.
+/// counts are flags, and the boolean properties (the robust buffer access 2 features the profile
+/// reads as limits among them) are implications.
 fn limit_bound(name: &str) -> Option<Bound> {
     Some(match name {
         "min_interpolation_offset_bits" => Bound::FloatAtLeast,
@@ -980,8 +859,6 @@ fn limit_bound(name: &str) -> Option<Bound> {
         | "sub_pixel_precision_bits" => Bound::Execution,
         "min_texel_offset" | "min_texel_gather_offset" => Bound::AtLeast,
         "supports_non_zero_first_instance"
-        | "independent_resolve_none"
-        | "independent_resolve"
         | "robust_buffer_access2"
         | "robust_buffer_access_update_after_bind" => Bound::Implies,
         // The granule robust buffer access 2 rounds a storage buffer's range up to: like an
@@ -992,10 +869,7 @@ fn limit_bound(name: &str) -> Option<Bound> {
         | "framebuffer_depth_sample_counts"
         | "framebuffer_integer_color_sample_counts"
         | "framebuffer_stencil_sample_counts"
-        | "framebuffer_no_attachments_sample_counts"
-        | "storage_image_sample_counts"
-        | "supported_depth_resolve_modes"
-        | "supported_stencil_resolve_modes" => Bound::Flags,
+        | "framebuffer_no_attachments_sample_counts" => Bound::Flags,
         name if name.starts_with("max_") && name.ends_with("_bits") => Bound::FloatAtMost,
         name if name.starts_with("min_") && name.ends_with("_alignment") => Bound::AtLeast,
         name if name.starts_with("max_") => Bound::AtMost,
@@ -1176,6 +1050,11 @@ fn within(rule: Bound, profile: &Value, device: &Value) -> bool {
         Bound::OptionalMinimum => match (integer(profile), integer(device)) {
             (Some(0), _) => true,
             (Some(p), Some(d)) => d != 0 && p >= d,
+            _ => false,
+        },
+        Bound::Granularity => match (integer(profile), integer(device)) {
+            (Some(0), _) => true,
+            (Some(p), Some(d)) => d != 0 && p % d == 0,
             _ => false,
         },
     }

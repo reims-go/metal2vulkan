@@ -13,14 +13,14 @@
 //! (`format_scout`'s `scout_read_f`), and a nearest `sample()` at every texel's centre
 //! (`fpv_swizzled_reads`' `fpv_swz_sample`). A venue whose device holds no ASTC block makes no
 //! texture of it, and the case reads as that venue lacking it. Metal's answer (Apple M3 Max,
-//! macOS 27.0.1, record job m3-max-99681): every texture is made, the usages answer 0x1, 0x5 and
+//! macOS 27.0.1, record job 99681): every texture is made, the usages answer 0x1, 0x5 and
 //! 0x17, and the three rounds read and sample the same bytes, the control's.
 //!
 //! # What no case here compares: the texture as a colour attachment
 //!
 //! A pass that names such a texture as a colour attachment is outside Metal's contract: the
 //! format's capabilities hold no colour rendering. The probe `probes/compressed_render_targets.m`
-//! measured it on an Apple M3 Max (macOS 27.0.1, job m3-max-99665): plain Metal makes the render
+//! measured it on an Apple M3 Max (macOS 27.0.1, job 99665): plain Metal makes the render
 //! encoder for a `BC1_RGBA` or an `ASTC_4x4_LDR` colour attachment, and Metal's API validation
 //! says of the same pass `PixelFormat MTLPixelFormatBC1_RGBA at color attachment 0 is not color
 //! renderable` (and the same of ASTC) and lets the call run in its reporting mode. What the GPU
@@ -40,9 +40,7 @@ use crate::fixture::{Fixture, METAL_TEXT, RUNTIME_TEXT};
 use crate::recording::ShaderRef;
 use crate::texture::{TextureRequest, Upload};
 use crate::texture_query::{HeapTextureQuery, Storage};
-use crate::transcript::{
-    Aspect, ByteLayout, Digest, Element, Gaps, Node, Observed, Region, Sites, Value,
-};
+use crate::transcript::{Aspect, ByteLayout, Digest, Element, Gaps, Node, Observed, Sites, Value};
 use metal2vulkan::bind::AstcDecode;
 use metal2vulkan::metal::{PixelFormat, SamplerMinMagFilter, TextureUsage};
 
@@ -138,24 +136,14 @@ fn nearest() -> SamplerSpec {
 /// `float` channels a texel, so a diff names the texel and the channel.
 fn layout() -> ByteLayout {
     let pitch = SIDE * 4 * 4;
-    ByteLayout {
-        region: Region::Texture {
-            level: 0,
-            slice: 0,
-            aspect: Aspect::Color,
-            sample: 0,
-            origin: [0, 0, 0],
-            size: [SIDE, SIDE, 1],
-        },
-        element: Element::F32,
-        row_offset: 0,
-        row_elements: SIDE * 4,
-        row_pitch: pitch,
-        rows: SIDE,
-        image_pitch: pitch * SIDE,
-        images: 1,
-        gaps: Gaps::Ignored,
-    }
+    ByteLayout::image(
+        Aspect::Color,
+        [SIDE, SIDE],
+        Element::F32,
+        SIDE * 4,
+        pitch,
+        Gaps::Ignored,
+    )
 }
 
 /// A fixture's text digests, for a case's shaders and inputs.
@@ -235,13 +223,7 @@ impl Case for RenderTargetTexels {
         let mut shaders = Vec::new();
         for (name, entry) in [(READ_FIXTURE, READ_ENTRY), (SAMPLE_FIXTURE, SAMPLE_ENTRY)] {
             let fixture = Fixture { name, entry };
-            for extension in [RUNTIME_TEXT, METAL_TEXT] {
-                shaders.push(ShaderRef {
-                    fixture: format!("{name}{extension}"),
-                    entry: entry.to_owned(),
-                    source_sha256: crate::sha256_hex(fixture.text(extension)?.as_bytes()),
-                });
-            }
+            shaders.extend(fixture.shaders(&[entry])?);
         }
         Ok(shaders)
     }

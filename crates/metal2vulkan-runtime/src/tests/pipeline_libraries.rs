@@ -28,18 +28,15 @@
 //! its own libraries, so twice as many are made. Lavapipe offers the libraries and raster order,
 //! so under `m2v_cpu_icd` the tests assert that its own form links them and that its view without
 //! the loop orders.
-//!
-//! `llvm-as` assembles the fixture; without it a device test skips visibly.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
     use crate::device::lock;
     use crate::floor::{ATTACHMENT_READ_EXTENSIONS, PIPELINE_LIBRARY_EXTENSIONS};
-    use crate::render::{PipelineCall, Raster};
+    use crate::render::{DepthClip, PipelineCall, Raster};
     use crate::tests::command::on_device::{each_device_with, within};
     use crate::tests::draw::on_device::{descriptor, examples, forms, state};
     use crate::tests::fetch::on_device::offers_raster_order;
-    use crate::tests::labels::Label;
     use crate::{Device, DeviceOptions, Gauges, Metrics, PixelFormat, RenderPipelineDescriptor};
     use ash::vk;
 
@@ -117,37 +114,29 @@ mod on_device {
 
     #[test]
     fn every_device_links_a_content_s_pipelines_from_libraries_that_live_as_long_as_it() {
-        let Some(library) = examples() else {
-            return;
-        };
+        let library = examples();
         let plain = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
-        each_device_with(
-            Label::PipelineLibraries,
-            DeviceOptions::default,
-            |name, _, device| {
-                #[cfg(m2v_cpu_icd)]
-                assert!(
-                    device.core().pipeline_libraries,
-                    "{name}: lavapipe offers the libraries"
-                );
-                makes(name, device, &plain);
-            },
-        );
+        each_device_with(DeviceOptions::default, |name, _, device| {
+            #[cfg(m2v_cpu_icd)]
+            assert!(
+                device.core().capabilities.pipeline_libraries,
+                "{name}: lavapipe offers the libraries"
+            );
+            makes(name, device, &plain);
+        });
     }
 
     #[test]
     fn a_device_without_the_libraries_makes_each_pipeline_whole() {
-        let Some(library) = examples() else {
-            return;
-        };
+        let library = examples();
         let plain = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
         let options = || DeviceOptions {
             without: PIPELINE_LIBRARY_EXTENSIONS,
             ..DeviceOptions::default()
         };
-        each_device_with(Label::PipelineLibrariesWhole, options, |name, _, device| {
+        each_device_with(options, |name, _, device| {
             assert!(
-                !device.core().pipeline_libraries,
+                !device.core().capabilities.pipeline_libraries,
                 "{name}: the view without the extensions links"
             );
             makes(name, device, &plain);
@@ -156,100 +145,78 @@ mod on_device {
 
     #[test]
     fn a_device_without_the_loop_links_a_content_that_reads_its_attachment() {
-        let Some(library) = examples() else {
-            return;
-        };
+        let library = examples();
         let own = descriptor(&library, "own_pixel_fragment", PixelFormat::RGBA8Unorm);
         let options = || DeviceOptions {
             without: ATTACHMENT_READ_EXTENSIONS,
             ..DeviceOptions::default()
         };
-        each_device_with(
-            Label::PipelineLibrariesNoLoop,
-            options,
-            |name, _, device| {
-                assert!(
-                    !device.core().feedback_loop,
-                    "{name}: the view without the loop's extensions has the loop"
-                );
-                #[cfg(m2v_cpu_icd)]
-                assert!(
-                    device.core().pipeline_libraries,
-                    "{name}: lavapipe offers the libraries"
-                );
-                makes(name, device, &own);
-            },
-        );
+        each_device_with(options, |name, _, device| {
+            assert!(
+                !device.core().capabilities.feedback_loop,
+                "{name}: the view without the loop's extensions has the loop"
+            );
+            #[cfg(m2v_cpu_icd)]
+            assert!(
+                device.core().capabilities.pipeline_libraries,
+                "{name}: lavapipe offers the libraries"
+            );
+            makes(name, device, &own);
+        });
     }
 
     #[test]
     fn every_device_names_its_form_s_render_pass_at_each_pipeline_and_link() {
-        let Some(library) = examples() else {
-            return;
-        };
+        let library = examples();
         let own = descriptor(&library, "own_pixel_fragment", PixelFormat::RGBA8Unorm);
-        each_device_with(
-            Label::PipelineLibrariesPasses,
-            DeviceOptions::default,
-            |name, _, device| names(name, &device, &own),
-        );
+        each_device_with(DeviceOptions::default, |name, _, device| {
+            names(name, &device, &own)
+        });
     }
 
     #[test]
     fn a_device_without_the_loop_names_its_form_s_render_pass_at_each_pipeline_and_link() {
-        let Some(library) = examples() else {
-            return;
-        };
+        let library = examples();
         let own = descriptor(&library, "own_pixel_fragment", PixelFormat::RGBA8Unorm);
         let options = || DeviceOptions {
             without: ATTACHMENT_READ_EXTENSIONS,
             ..DeviceOptions::default()
         };
-        each_device_with(
-            Label::PipelineLibrariesNoLoopPasses,
-            options,
-            |name, _, device| {
-                assert!(
-                    !device.core().feedback_loop,
-                    "{name}: the view without the loop's extensions has the loop"
-                );
-                names(name, &device, &own);
-            },
-        );
+        each_device_with(options, |name, _, device| {
+            assert!(
+                !device.core().capabilities.feedback_loop,
+                "{name}: the view without the loop's extensions has the loop"
+            );
+            names(name, &device, &own);
+        });
     }
 
     #[test]
     fn a_device_without_the_loop_orders_the_reads_of_the_pipelines_that_read_input_attachments() {
-        let Some(library) = examples() else {
-            return;
-        };
+        let library = examples();
         let own = descriptor(&library, "own_pixel_fragment", PixelFormat::RGBA8Unorm);
         let plain = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
         let options = || DeviceOptions {
             without: ATTACHMENT_READ_EXTENSIONS,
             ..DeviceOptions::default()
         };
-        each_device_with(
-            Label::PipelineLibrariesNoLoopOrder,
-            options,
-            |name, instance, device| {
-                assert!(
-                    !device.core().feedback_loop,
-                    "{name}: the view without the loop's extensions has the loop"
-                );
-                assert_eq!(
-                    device.core().raster_order,
-                    offers_raster_order(instance, &device),
-                    "{name}: raster order where the device offers it, and nowhere else"
-                );
-                #[cfg(m2v_cpu_icd)]
-                assert!(
-                    device.core().raster_order,
-                    "{name}: lavapipe offers raster order"
-                );
-                orders(name, &device, &own, &plain);
-            },
-        );
+        each_device_with(options, |name, instance, device| {
+            assert!(
+                !device.core().capabilities.feedback_loop,
+                "{name}: the view without the loop's extensions has the loop"
+            );
+            assert_eq!(
+                device.core().capabilities.raster_order,
+                offers_raster_order(instance, &device),
+                "{name}: raster order where the device offers it, and nowhere else"
+            );
+            #[cfg(m2v_cpu_icd)]
+            assert!(
+                device.core().capabilities.raster_order,
+                "{name}: lavapipe offers raster order"
+            );
+            orders(name, &device, &own, &plain);
+        });
     }
 
     /// The subpass order and the colour blend flags each `vkCreateGraphicsPipelines` call
@@ -268,7 +235,7 @@ mod on_device {
         own: &RenderPipelineDescriptor,
         plain: &RenderPipelineDescriptor,
     ) {
-        let ordered = device.core().raster_order;
+        let ordered = device.core().capabilities.raster_order;
         let reading = state(name, device, own);
         let other = state(name, device, plain);
         let reading = lock(&reading.inner.compiled.passes).clone();
@@ -336,12 +303,12 @@ mod on_device {
         .unwrap_or_else(|error| panic!("{name}: lines: {error}"));
         let passes = lock(&compiled.passes).clone();
         let links = (passes.iter()).filter(|call| call.linked).count() as u64;
-        let want = match device.core().pipeline_libraries {
+        let want = match device.core().capabilities.pipeline_libraries {
             true => 2 * forms(device),
             false => 0,
         };
         assert_eq!(links, want, "{name}: the links of {passes:?}");
-        let looped = device.core().feedback_loop;
+        let looped = device.core().capabilities.feedback_loop;
         for inputs in [true, false] {
             let form: Vec<_> = (passes.iter())
                 .filter(|call| call.inputs == inputs)
@@ -375,7 +342,7 @@ mod on_device {
     /// later draw of a class made, the content made once, each make's time, the libraries live,
     /// and every gauge at 0 once the state and the device are gone.
     fn makes(name: &str, device: Device, plain: &RenderPipelineDescriptor) {
-        let linked = device.core().pipeline_libraries;
+        let linked = device.core().capabilities.pipeline_libraries;
         let forms = forms(&device);
         let counters = device.counters();
         let before = made(&counters.metrics());
@@ -413,7 +380,7 @@ mod on_device {
         let points = pipeline(vk::PrimitiveTopology::POINT_LIST, Raster::default());
         assert_eq!(since(), step(false), "{name}: the first draw of points");
         let clamped = Raster {
-            clamp: true,
+            clip: DepthClip::Clamp,
             ..Raster::default()
         };
         let triangles = pipeline(vk::PrimitiveTopology::TRIANGLE_LIST, clamped);

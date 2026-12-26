@@ -12,8 +12,6 @@
 //! interpreter, each vertex of a draw from a large first vertex and instance reads the draw's
 //! bases, the narrow entry their low 16 bits. No GPU is used; the runtime's device test
 //! `every_device_reads_a_patch_draw_s_base_instance_after_tessellation` draws the stored form.
-//!
-//! `llvm-as` assembles the fixtures; a missing tool skips visibly.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -21,16 +19,15 @@ use std::sync::Arc;
 use crate::budget::SPIRV_WORDS;
 use crate::device::requirements::VkFeature;
 use crate::device::DeviceProfile;
-use crate::error::{Error, Feature};
+use crate::error::{Capability, Error, Feature, Needs};
 use crate::library::{FunctionArtifact, FunctionConstantValues};
 use crate::pipeline::compile::{compile_bitcode, EntryRef};
-use crate::pipeline::facts::RuntimeFact;
 use crate::pipeline::interface::{PushLoc, TessellationStage};
 use crate::pipeline::lower_inputs::LoweringInputs;
 use crate::pipeline::stage_io::StageBuiltin;
 use crate::pipeline::sym::{PushField, ResourceKind, ResourceSlot, Stage};
 use crate::pipeline::testing::{
-    engine_dir, link_and_validate, llvm_assemble, meter, typed_module_with, AssembleError,
+    description, engine_fixture, le_words, link_and_validate, meter, typed_module_with,
 };
 use crate::spirv::interp::{run, Buffer, Config, Resources};
 use crate::spirv::testing::committed_profiles;
@@ -40,19 +37,8 @@ const NARROW: &str = "narrow_draw_bases_in_a_vertex_function";
 const TESSELLATED: &str = "base_instance_after_tessellation";
 const TESSELLATED_STORES: &str = "draw_bases_after_tessellation";
 
-fn fixture() -> Option<Vec<u8>> {
-    assemble("rvc_draw_bases")
-}
-
-fn assemble(stem: &str) -> Option<Vec<u8>> {
-    match llvm_assemble(&engine_dir().join(format!("{stem}.ll"))) {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected {stem}.ll: {why}"),
-    }
+fn fixture() -> Vec<u8> {
+    engine_fixture("rvc_draw_bases")
 }
 
 fn compile(bc: &[u8], entry: &str, p: &DeviceProfile) -> Result<Arc<FunctionArtifact>, Error> {
@@ -67,24 +53,17 @@ fn compile(bc: &[u8], entry: &str, p: &DeviceProfile) -> Result<Arc<FunctionArti
     )
 }
 
-fn placed(a: &FunctionArtifact, f: PushField) -> bool {
-    a.interface.push.fields.iter().any(|x| x.field == f)
-}
-
 /// On every committed profile with `vertexPipelineStoresAndAtomics` (the fixture stores from its
-/// vertex functions), both vertex entries pass L3 and state the draw's bases as the binder must
+/// vertex functions), both vertex entries pass L3 and state the draw's bases as the consumer must
 /// supply them: `BaseVertex` and `BaseInstance`, needing `shaderDrawParameters`, which the
 /// runtime's floor requires, and the runtime fact. A profile without the stores refuses the entries
 /// for them alone.
 #[test]
 fn vertex_entries_read_the_builtins() {
-    let Some(bc) = fixture() else { return };
+    let bc = fixture();
     let mut builtins = 0;
     let profiles = committed_profiles().expect("committed profiles");
     for (stem, p) in profiles {
-        // The runtime's floor requires `shaderDrawParameters`.
-        let draw = p.fields().draw_parameters;
-        assert!(draw, "{stem}");
         for entry in [WIDE, NARROW] {
             let what = format!("{stem} {entry}");
             let a = match compile(&bc, entry, &p) {
@@ -98,24 +77,11 @@ fn vertex_entries_read_the_builtins() {
                 Err(e) => panic!("{what}: {e}"),
             };
             link_and_validate(&a, &p).unwrap_or_else(|e| panic!("{what}: {e}"));
-            assert!(a.facts.contains(&RuntimeFact::BaseVertexInstance), "{what}");
-            assert_eq!(placed(&a, PushField::BaseVertexInstance), !draw, "{what}");
             let io = &a.interface.io;
-            assert_eq!(
-                io.builtins.contains(&StageBuiltin::BaseVertex),
-                draw,
-                "{what}"
-            );
-            assert_eq!(
-                io.builtins.contains(&StageBuiltin::BaseInstance),
-                draw,
-                "{what}"
-            );
-            assert_eq!(
-                a.requirements
-                    .features
-                    .contains(&VkFeature::ShaderDrawParameters),
-                draw,
+            assert!(io.builtins.contains(&StageBuiltin::BaseVertex), "{what}");
+            assert!(io.builtins.contains(&StageBuiltin::BaseInstance), "{what}");
+            assert!(
+                (a.requirements.features).contains(&VkFeature::ShaderDrawParameters),
                 "{what}"
             );
             builtins += 1;
@@ -124,26 +90,15 @@ fn vertex_entries_read_the_builtins() {
     assert!(builtins > 0, "{builtins}");
 }
 
-/// The words of `bytes`.
-fn words(bytes: &[u8]) -> Vec<u32> {
-    bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect()
-}
-
 /// On the CPU interpreter: four vertices of two instances drawn from the first vertex and instance
 /// `first`, on every committed profile with `vertexPipelineStoresAndAtomics`. Vertex `vid` of
-/// instance `iid` writes `vid`, `iid` and the draw's bases (the builtins' on a profile with
-/// `shaderDrawParameters`, the push lanes the binder writes on one without) to slot `(iid % 4) *
+/// instance `iid` writes `vid`, `iid` and the draw's bases to slot `(iid % 4) *
 /// 8 + vid % 8`; the narrow entry's bases are their low 16 bits. The first vertex `0xfffffffa` is
-/// Metal's `vertexStart` probe; `0xfffffffd` stands for the push lane of an indexed draw's base
+/// Metal's `vertexStart` probe; `0xfffffffd` stands for an indexed draw's base
 /// vertex of -3 (the interpreter draws no index buffer).
 #[test]
 fn each_vertex_reads_its_draw_s_bases() {
-    let Some(bc) = fixture() else { return };
+    let bc = fixture();
     let mut ran = 0;
     for (stem, p) in committed_profiles().expect("committed profiles") {
         if !p.fields().leaf.vertex_stores_and_atomics {
@@ -158,18 +113,15 @@ fn each_vertex_reads_its_draw_s_bases() {
                 [0xffff_fffd, 2],
             ] {
                 let what = format!("{stem} {entry} from {first:x?}");
-                let mut push = vec![0u8; plan.push.push_range.map_or(0, |(_, end)| end as usize)];
+                let push = vec![0u8; plan.push.push_range.map_or(0, |(_, end)| end as usize)];
                 for f in &plan.push.fields {
-                    let PushLoc::Push { offset } = f.loc else {
-                        panic!("{what}: {:?} spilled to the ArgumentTable", f.field);
-                    };
-                    let at = offset as usize;
+                    assert!(
+                        matches!(f.loc, PushLoc::Push { .. }),
+                        "{what}: {:?} spilled to the ArgumentTable",
+                        f.field
+                    );
                     match f.field {
                         PushField::SlotBindOffset(_) => {}
-                        PushField::BaseVertexInstance => {
-                            push[at..at + 4].copy_from_slice(&first[0].to_le_bytes());
-                            push[at + 4..at + 8].copy_from_slice(&first[1].to_le_bytes());
-                        }
                         field if super::identity_harness::fills(field) => {}
                         other => panic!("{what}: unexpected push field {other:?}"),
                     }
@@ -207,7 +159,7 @@ fn each_vertex_reads_its_draw_s_bases() {
                         ]);
                     }
                 }
-                assert_eq!(words(&out.buffers[0]), want, "{what}");
+                assert_eq!(le_words(&out.buffers[0]), want, "{what}");
                 ran += 1;
             }
         }
@@ -222,19 +174,14 @@ fn each_vertex_reads_its_draw_s_bases() {
 /// entry for its store alone.
 #[test]
 fn the_base_instance_after_tessellation_is_the_patch_input() {
-    let Some(bc) = fixture() else { return };
-    let Some(stores) = assemble("tess_draw_bases") else {
-        return;
-    };
+    let bc = fixture();
+    let stores = engine_fixture("tess_draw_bases");
     let mut carried = 0;
     let profiles = committed_profiles().expect("committed profiles");
     for (stem, p) in profiles {
         if !p.fields().fragment.tessellation_shader {
             continue;
         }
-        // The runtime's floor requires `shaderDrawParameters`.
-        let draw = p.fields().draw_parameters;
-        assert!(draw, "{stem}");
         for (bc, entry) in [(&bc, TESSELLATED), (&stores, TESSELLATED_STORES)] {
             let what = format!("{stem} {entry}");
             let a = match compile(bc, entry, &p) {
@@ -249,12 +196,6 @@ fn the_base_instance_after_tessellation_is_the_patch_input() {
                 Err(e) => panic!("{what}: {e}"),
             };
             let (_, words) = link_and_validate(&a, &p).unwrap_or_else(|e| panic!("{what}: {e}"));
-            assert_eq!(placed(&a, PushField::BaseVertexInstance), !draw, "{what}");
-            assert_eq!(
-                a.facts.contains(&RuntimeFact::BaseVertexInstance),
-                !draw,
-                "{what}"
-            );
             assert!(
                 !a.interface
                     .io
@@ -271,4 +212,26 @@ fn the_base_instance_after_tessellation_is_the_patch_input() {
         }
     }
     assert!(carried > 0, "{carried}");
+}
+
+/// Without `shaderDrawParameters`, below the runtime's floor, a function that reads a draw's base
+/// is refused as needing the feature: a vertex function's and a post-tessellation one's.
+#[test]
+fn a_draw_s_bases_need_shader_draw_parameters() {
+    let bc = fixture();
+    let mut desc = description("lavapipe").expect("lavapipe");
+    assert!(desc.features.remove(&VkFeature::ShaderDrawParameters));
+    let device = crate::device::Device::from_queries(desc).expect("device");
+    for entry in [WIDE, NARROW, TESSELLATED] {
+        match compile(&bc, entry, device.profile()) {
+            Err(Error::Unsupported(u)) => assert_eq!(
+                u.needs,
+                Needs::AnyOf(vec![vec![Capability::Feature(
+                    VkFeature::ShaderDrawParameters
+                )]]),
+                "{entry}: {u:?}"
+            ),
+            other => panic!("{entry}: {:?}", other.map(|_| ())),
+        }
+    }
 }

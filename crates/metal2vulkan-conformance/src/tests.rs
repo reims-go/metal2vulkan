@@ -10,7 +10,7 @@ use crate::case::{
     Side, Venue,
 };
 use crate::compare::compare;
-use crate::degradation::Degradation;
+use crate::degradation::{self, Degradation};
 use crate::diff::DivergenceKind;
 use crate::record::{record, RecordError};
 use crate::recording::MACOS_RELEASE;
@@ -136,11 +136,9 @@ impl Side for StubSide {
         Ok(self.handle())
     }
 
-    fn texture_2d(
+    fn texture_2d_in_role(
         &mut self,
-        _format: metal2vulkan::metal::PixelFormat,
-        _size: [u32; 2],
-        _row_pitch: u32,
+        _spec: &crate::case::TextureSpec,
         _bytes: &[u8],
     ) -> Answer<Handle> {
         match self.refusal("texture") {
@@ -149,11 +147,12 @@ impl Side for StubSide {
         }
     }
 
-    fn read_texture(
+    fn read_texture_over(
         &mut self,
         _texture: Handle,
         size: [u32; 2],
         row_pitch: u32,
+        _before: &[u8],
     ) -> Answer<Vec<u8>> {
         let mut bytes = self.output.clone();
         bytes.resize(row_pitch as usize * size[1] as usize, 0);
@@ -386,6 +385,9 @@ impl LedgerCase {
     }
 }
 
+/// The [`LedgerCase`] that asks for no errors.
+const ITS_ERRORS_ARE_FAULTS: &str = "ledger-record-failed";
+
 impl Case for LedgerCase {
     fn name(&self) -> &'static str {
         self.name
@@ -393,6 +395,11 @@ impl Case for LedgerCase {
 
     fn metal_source(&self) -> MetalSource {
         MetalSource::Run
+    }
+
+    /// Its texture's refusal is an answer it carries past.
+    fn asks_for_errors(&self) -> bool {
+        self.name != ITS_ERRORS_ARE_FAULTS
     }
 
     fn inputs(&self) -> Result<Vec<Input>, String> {
@@ -784,6 +791,121 @@ fn a_venue_gap_inside_a_program_is_the_venues_however_the_case_names_its_abort()
     assert_eq!(passed.verdict.word(), "exact", "{}", passed.verdict);
 }
 
+/// What the pinned lavapipe lacks is held to the list both ways, and no other venue's is: a change
+/// that turns a compared site into one the venue cannot run fails there, and so does a listed site
+/// that is compared again.
+#[test]
+fn a_site_the_pinned_lavapipe_cannot_run_is_held_to_the_list() {
+    use crate::lacked_features::{against, listed, Lacking, Surprise};
+    use metal2vulkan::device::VkExtension;
+    use metal2vulkan::error::{Capability, Error, Feature, Unsupported};
+    let case = TwoPathCase::new("two-path-program");
+    let recording = recording_of(&case, case.metal(), 3);
+    let pin = crate::known_gaps::llvmpipe_pin().unwrap();
+    let lavapipe = crate::case::Venue {
+        device: format!("llvmpipe ({}, 256 bits)", pin.llvm),
+        driver: format!(
+            "metal2vulkan-runtime on llvmpipe {} ({})",
+            pin.mesa, pin.llvm
+        ),
+        api: "1.4".to_owned(),
+        lossless_compression: false,
+        host: None,
+    };
+    let lacks = Failure::of_translation(&Error::Unsupported(Unsupported::needs(
+        Feature::Format,
+        Capability::Extension(VkExtension::ExtTextureCompressionAstcHdr),
+    )));
+    let mut side = StubSide::new(Vec::new()).refusing("work", lacks);
+    let mut lacking = replay_against(&case, &mut side, &recording).unwrap();
+    let mut ran = StubSide::new(Vec::new());
+    let mut passed = replay_against(&case, &mut ran, &recording).unwrap();
+    lacking.venue = lavapipe.clone();
+    passed.venue = lavapipe.clone();
+
+    let found = against(std::slice::from_ref(&lacking), &[]).unwrap();
+    let [Surprise::New(row), ..] = found.as_slice() else {
+        panic!("{found:?}");
+    };
+    assert_eq!(
+        (row.case.as_str(), row.site.as_str()),
+        ("two-path-program", "case/work")
+    );
+    assert!(row.needs.contains("ExtTextureCompressionAstcHdr"), "{row}");
+    let rows: Vec<Lacking> = (found.iter())
+        .map(|why| match why {
+            Surprise::New(row) | Surprise::Gone(row) => row.clone(),
+        })
+        .collect();
+    assert_eq!(
+        against(std::slice::from_ref(&lacking), &rows),
+        Ok(Vec::new())
+    );
+    let gone: Vec<Surprise> = rows.iter().cloned().map(Surprise::Gone).collect();
+    assert_eq!(against(std::slice::from_ref(&passed), &rows), Ok(gone));
+
+    // Another Mesa, another width, and the same lavapipe without the loop are not held.
+    for (from, to) in [
+        (pin.mesa.as_str(), "Mesa 1.0.0"),
+        ("256 bits", "128 bits"),
+        (
+            "runtime on",
+            "runtime without the attachment feedback loop on",
+        ),
+    ] {
+        let mut other = lacking.clone();
+        other.venue.device = lavapipe.device.replace(from, to);
+        other.venue.driver = lavapipe.driver.replace(from, to);
+        assert_ne!(other.venue, lavapipe, "{from}");
+        assert_eq!(against(&[other], &[]), Ok(Vec::new()), "{from}");
+    }
+    // The committed list reads, and no row of it names a bound of our own.
+    let list = listed().unwrap();
+    assert!(list
+        .iter()
+        .all(|row| !row.needs.contains("FunctionStorage")));
+}
+
+/// A refusal by a bound we chose is ours: no Vulkan property states the Function storage a thread
+/// holds, and past Metal's 32 KiB of threadgroup memory lies the scratch of our own emulation alone.
+/// No device lacks either, and the site must not read as the venue's gap.
+#[test]
+fn a_refusal_by_a_bound_of_our_own_is_no_gap_of_the_venues() {
+    use metal2vulkan::device::{VkFeature, VkLimit};
+    use metal2vulkan::error::{Capability, Error, Feature, Unsupported};
+    let failure = |feature, needed| {
+        Failure::of_translation(&Error::Unsupported(Unsupported::needs(feature, needed)))
+    };
+    let storage = Capability::Limit {
+        limit: VkLimit::FunctionStorageBytesPerThread,
+        required: 327_680,
+        available: 196_608,
+    };
+    assert_eq!(failure(Feature::PrivateMemory, storage).lacks, None);
+    let scratch = Capability::Limit {
+        limit: VkLimit::MaxComputeSharedMemorySize,
+        required: 32_880,
+        available: 32_768,
+    };
+    assert_eq!(failure(Feature::ThreadgroupMemorySize, scratch).lacks, None);
+    let half = Capability::Limit {
+        limit: VkLimit::MaxComputeSharedMemorySize,
+        required: 32_768,
+        available: 16_384,
+    };
+    assert!(failure(Feature::ThreadgroupMemorySize, half)
+        .lacks
+        .is_some());
+    let lanes = Capability::Limit {
+        limit: VkLimit::MaxSubgroupSize,
+        required: 32,
+        available: 8,
+    };
+    assert!(failure(Feature::SimdWidth, lanes).lacks.is_some());
+    let weights = Capability::Feature(VkFeature::FragmentShaderBarycentric);
+    assert!(failure(Feature::Barycentrics, weights).lacks.is_some());
+}
+
 /// A failure records as the `Err` the comparison reads a refusal from, however it is annotated.
 ///
 /// The invariant [`Failure`] exists to hold, checked rather than described: every way the suite
@@ -1057,16 +1179,6 @@ fn one_word_moving_names_its_row_and_index() {
     assert!(printed.contains("Metal 3"), "{printed}");
 }
 
-/// Each kind is one precision note's: [`Degradation::note`] takes
-/// [`Degradation::from_precision_note`] back, so a kind's code is its note's
-/// (`PrecisionNote::code`).
-#[test]
-fn every_kind_is_its_notes_kind() {
-    for &kind in Degradation::ALL {
-        assert_eq!(Degradation::from_precision_note(kind.note()), kind);
-    }
-}
-
 /// Every kind a case can name is a precision note's: `docs/API.md` section 9, the catalogue of
 /// the notes the runtime carries, lists its code. The runtime's side announces only the codes of
 /// those notes, so a kind outside the catalogue would never be announced, and a case that
@@ -1079,7 +1191,7 @@ fn every_kind_is_a_catalogued_precision_note() {
         .and_then(|(_, rest)| rest.split_once("\n## 10."))
         .map(|(section, _)| section)
         .expect("docs/API.md holds sections 9 and 10");
-    let missing: Vec<&str> = Degradation::ALL
+    let missing: Vec<&str> = degradation::ALL
         .iter()
         .map(|kind| kind.code())
         .filter(|code| !catalogue.contains(&format!("\n- `{code}` (precision)")))
@@ -1089,6 +1201,18 @@ fn every_kind_is_a_catalogued_precision_note() {
         "{} kind(s) the catalogue does not list:\n{}",
         missing.len(),
         missing.join("\n")
+    );
+    // The other way: a note the catalogue lists is a kind a case can name.
+    let unnamed: Vec<&str> = (catalogue.lines())
+        .filter_map(|line| line.strip_prefix("- `")?.split_once("` (precision)"))
+        .map(|(code, _)| code)
+        .filter(|&code| !degradation::ALL.iter().any(|kind| kind.code() == code))
+        .collect();
+    assert!(
+        unnamed.is_empty(),
+        "{} catalogued note(s) no kind names:\n{}",
+        unnamed.len(),
+        unnamed.join("\n")
     );
 }
 
@@ -1130,71 +1254,47 @@ fn lockstep_untouched() -> Vec<u8> {
     vec![0xee; 512]
 }
 
-/// **The lockstep cases declare the SIMD groups' static note.** A device whose answer lacks maximal
-/// reconvergence announces `device-reconvergence` for both kernels, as Intel's
-/// Windows driver on the UHD 630 does through the rt side; that is each case announced, by that
-/// notice. A device with maximal reconvergence announces nothing, and the case is exact.
+/// **The lockstep case declares the SIMD groups' static note.** A device whose answer lacks maximal
+/// reconvergence announces `device-reconvergence` for the kernel, as Intel's Windows driver on the
+/// UHD 630 does through the rt side; that is the case announced, by that notice. A device with
+/// maximal reconvergence announces nothing, and the case is exact.
 #[test]
-fn the_lockstep_cases_declare_the_reconvergence_note() {
+fn the_lockstep_case_declares_the_reconvergence_note() {
     let code = Degradation::DeviceReconvergence.code();
-    for case in crate::cases::simdgroup_lockstep::all() {
-        let recording = crate::recording::read(case.name())
-            .unwrap_or_else(|why| panic!("{}: {why}", case.name()));
-        let mut side =
-            StubSide::new(lockstep_untouched()).announcing(&[Degradation::DeviceReconvergence]);
-        let replayed = replay_against(case.as_ref(), &mut side, &recording).unwrap();
-        let Verdict::Announced { fields } = &replayed.verdict else {
-            panic!("{}: not announced: {}", case.name(), replayed.verdict);
-        };
-        assert!(
-            fields.iter().any(|field| field.contains(code)),
-            "{}: {fields:?}",
-            case.name()
-        );
-        let mut side = StubSide::new(lockstep_untouched());
-        let replayed = replay_against(case.as_ref(), &mut side, &recording).unwrap();
-        assert_eq!(replayed.verdict, Verdict::Exact, "{}", case.name());
-    }
+    let mut side =
+        StubSide::new(lockstep_untouched()).announcing(&[Degradation::DeviceReconvergence]);
+    let verdict = replayed_lockstep(&mut side);
+    let Verdict::Announced { fields } = &verdict else {
+        panic!("not announced: {verdict}");
+    };
+    assert!(
+        fields.iter().any(|field| field.contains(code)),
+        "{fields:?}"
+    );
+    let mut side = StubSide::new(lockstep_untouched());
+    assert_eq!(replayed_lockstep(&mut side), Verdict::Exact);
 }
 
-/// **The lockstep cases compare no raced word.** Both kernels hold a pair only lockstep orders, so
-/// the runtime's pipeline of each carries `SimdgroupAccessOrder`, which its side announces, and the
-/// words the race decides are not recorded: whatever they are, the case is that notice's,
-/// announced. What no order changes still compares: a byte the divergent loop does not write, moved,
-/// is divergent.
+/// **The lockstep case compares no raced word.** The words the race decides are not recorded:
+/// whatever they are, the case is exact. What no order changes still compares: a byte the loop does
+/// not write, moved, is divergent.
 #[test]
-fn the_lockstep_cases_compare_no_raced_word() {
-    let code = Degradation::SimdgroupAccessOrder.code();
-    for case in crate::cases::simdgroup_lockstep::all() {
-        let recording = crate::recording::read(case.name())
-            .unwrap_or_else(|why| panic!("{}: {why}", case.name()));
-        let mut raced = lockstep_untouched();
-        raced[..256].copy_from_slice(&words(&[7; 64]));
-        if case.name() == "simdgroup-lockstep-until" {
-            raced[256..].copy_from_slice(&words(&[3; 64]));
-        }
-        let mut side = StubSide::new(raced).announcing(&[Degradation::SimdgroupAccessOrder]);
-        let replayed = replay_against(case.as_ref(), &mut side, &recording).unwrap();
-        let Verdict::Announced { fields } = &replayed.verdict else {
-            panic!("{}: not announced: {}", case.name(), replayed.verdict);
-        };
-        assert!(
-            fields.iter().any(|field| field.contains(code)),
-            "{}: {fields:?}",
-            case.name()
-        );
-    }
-    let divergent_loop = crate::cases::simdgroup_lockstep::divergent_loop();
-    let recording = crate::recording::read(divergent_loop.name()).unwrap();
+fn the_lockstep_case_compares_no_raced_word() {
+    let mut raced = lockstep_untouched();
+    raced[..256].copy_from_slice(&words(&[7; 64]));
+    assert_eq!(replayed_lockstep(&mut StubSide::new(raced)), Verdict::Exact);
     let mut moved = lockstep_untouched();
     moved[256] ^= 1;
-    let mut side = StubSide::new(moved).announcing(&[Degradation::SimdgroupAccessOrder]);
-    let replayed = replay_against(&divergent_loop, &mut side, &recording).unwrap();
-    assert!(
-        matches!(replayed.verdict, Verdict::Divergent { .. }),
-        "{}",
-        replayed.verdict
-    );
+    let verdict = replayed_lockstep(&mut StubSide::new(moved));
+    assert!(matches!(verdict, Verdict::Divergent { .. }), "{verdict}");
+}
+
+/// The lockstep case's verdict against `side`.
+fn replayed_lockstep(side: &mut StubSide) -> Verdict {
+    let case = crate::cases::simdgroup_lockstep::Lockstep;
+    let recording =
+        crate::recording::read(case.name()).unwrap_or_else(|why| panic!("{}: {why}", case.name()));
+    replay_against(&case, side, &recording).unwrap().verdict
 }
 
 /// The suite's central claim, at the one site it is stated: a difference is a bug unless we
@@ -1402,7 +1502,7 @@ fn an_unannounced_native_note_is_no_unjustified_loosening() {
 #[test]
 fn the_native_notes_hold_every_native_kind_once() {
     use crate::replay::NATIVE_NOTES;
-    for kind in Degradation::ALL {
+    for kind in degradation::ALL {
         if kind.code().starts_with("metal2vulkan-degrade-native-") {
             assert!(NATIVE_NOTES.contains(kind), "{kind:?} is missing");
         }
@@ -1865,6 +1965,21 @@ fn an_accepted_difference_in_the_document_justifies_a_loosened_field() {
         "{}",
         replayed.verdict
     );
+}
+
+/// A `Between` allowance takes both of its ends and what lies between them, whatever Metal's
+/// number is, and nothing past either end; a value that is no number is not between two.
+#[test]
+fn a_reach_holds_its_ends_and_nothing_past_them() {
+    let reach = Allowance::new(
+        "case/count",
+        Loosening::Between(4.0, 32.0),
+        Justification::notice(Degradation::FragmentSimdgroupGrouping),
+    );
+    let within = |value: Value| reach.within(&Value::Uint(4), &value);
+    assert!(within(Value::Uint(4)) && within(Value::Uint(32)) && within(Value::Uint(8)));
+    assert!(!within(Value::Uint(3)) && !within(Value::Uint(33)));
+    assert!(!within(Value::Bool(true)));
 }
 
 /// A `Nonzero` allowance at one element of a byte region (`<site>/<offset>`) takes any nonzero
@@ -2345,6 +2460,51 @@ fn record_mode_refuses_a_case_that_must_not_be_re_recorded() {
         }
     );
     assert!(format!("{error}").contains("must not be re-recorded"));
+}
+
+/// No committed recording holds an `Err` of a case that does not ask for errors: a failure of the
+/// case's own Metal leg, which our side can fail alike and pass with nothing read.
+#[test]
+fn no_recording_holds_a_failure_its_case_did_not_ask_for() {
+    let mut held = Vec::new();
+    for case in crate::cases::all() {
+        let Ok(recording) = crate::recording::read(case.name()) else {
+            continue;
+        };
+        for outcome in recording.answers.iter().flat_map(|answer| &answer.outcomes) {
+            if let Err(failed) = crate::record::no_failure(case.as_ref(), &outcome.transcript) {
+                held.push(failed.to_string());
+            }
+        }
+    }
+    assert!(held.is_empty(), "{held:#?}");
+}
+
+/// What record mode asks of each run's transcript before it writes one: a failure below another
+/// site is found and named, and a case that asks for errors keeps it.
+#[test]
+fn a_failure_is_an_answer_only_where_the_case_asks_for_one() {
+    let transcript = |value| {
+        let mut sites = Sites::new();
+        let leaf = Node::leaf("program", Observed::value(value));
+        sites.push(Node::branch("queue", vec![leaf]));
+        sites.finish()
+    };
+    let failed = transcript(Failure::named("CommandBuffer", "NeverSettled").recorded());
+    let asks = LedgerCase::new("ledger-record-asks");
+    let asks_for_none = LedgerCase::new(ITS_ERRORS_ARE_FAULTS);
+    let refused = crate::record::no_failure(&asks_for_none, &failed).unwrap_err();
+    let RecordError::Failed { case, at, failure } = &refused else {
+        panic!("{refused}");
+    };
+    assert_eq!(
+        (case.as_str(), at.as_str()),
+        (ITS_ERRORS_ARE_FAULTS, "queue/program")
+    );
+    assert!(failure.contains("NeverSettled"), "{failure}");
+    assert!(crate::record::no_failure(&asks, &failed).is_ok());
+    let answered = transcript(Value::Bool(true));
+    assert!(crate::record::no_failure(&asks_for_none, &answered).is_ok());
 }
 
 /// Record mode refuses a case whose **Metal** run stopped, rather than writing a recording of part
@@ -2954,6 +3114,42 @@ fn a_digest_only_recording_compares_by_its_digest() {
     ));
 }
 
+/// An answer of nil and an answer that is something differ whichever side gave which, and so does a
+/// digest one side alone holds.
+#[test]
+fn an_absent_answer_differs_from_a_value_and_from_a_digest() {
+    let site = |observed: &Observed| Transcript::new(vec![Node::leaf("name", observed.clone())]);
+    let kinds = |metal: &Observed, ours: &Observed| -> Vec<DivergenceKind> {
+        let found = compare(&site(metal), &site(ours), &[], Offered::notices(&[]));
+        (found.divergences.into_iter())
+            .map(|divergence| divergence.kind)
+            .collect()
+    };
+    let nil = Observed::absent();
+    let value = Observed::value(Value::Uint(3));
+    let digest = Observed::absent().digested(Digest::sha256(b"bytes"));
+    for one in [&nil, &value, &digest] {
+        assert!(kinds(one, one).is_empty(), "{one:?}");
+    }
+    for (metal, ours) in [(&nil, &value), (&value, &nil)] {
+        assert!(
+            matches!(kinds(metal, ours)[..], [DivergenceKind::Kind { .. }]),
+            "{metal:?} and {ours:?}"
+        );
+    }
+    for (metal, ours) in [
+        (&nil, &digest),
+        (&digest, &nil),
+        (&value, &digest),
+        (&digest, &value),
+    ] {
+        assert!(
+            matches!(kinds(metal, ours)[..], [DivergenceKind::Digest { .. }]),
+            "{metal:?} and {ours:?}"
+        );
+    }
+}
+
 #[test]
 fn the_report_counts_the_verdicts_and_lays_out_the_matrix() {
     let case = WordsCase::new("words", 2);
@@ -2972,6 +3168,33 @@ fn the_report_counts_the_verdicts_and_lays_out_the_matrix() {
     assert!(rendered.contains("words"), "{rendered}");
     assert!(!report.is_compliant());
     assert_eq!(report.failures().len(), 1);
+}
+
+/// A venue that lacks a feature passes its row, so the count of such rows is a record of its own:
+/// the matrix fails a card whose count rose over its base's, and names the cases that joined.
+#[test]
+fn a_replay_records_how_many_cases_the_venue_lacks_a_feature_for() {
+    let case = WordsCase::new("words", 2);
+    let bytes = words(&[1, 2]);
+    let recording = recording_of(&case, case.transcript(bytes.clone(), "Completed", &[]), 3);
+    let row = replay_against(&case, &mut StubSide::new(bytes), &recording).expect("a row");
+    let mut lacking = row.clone();
+    lacking.verdict = Verdict::LacksFeature {
+        needs: "a feature the venue lacks".to_owned(),
+    };
+    let mut report = Report::new();
+    report.add_result(Ok(row));
+    assert_eq!(
+        report.lacking_records(),
+        "M2V-MATRIX metric conformance/lacks_feature 0\n"
+    );
+    report.add_result(Ok(lacking));
+    assert!(report.is_compliant());
+    assert_eq!(
+        report.lacking_records(),
+        "M2V-SKIPPED conformance/words a feature the venue lacks\n\
+         M2V-MATRIX metric conformance/lacks_feature 1\n"
+    );
 }
 
 #[test]
@@ -3048,7 +3271,8 @@ fn a_carried_answer_taken_on_another_chip_names_it() {
     //   pass's samples, which stays carried because one position **past** the pass's samples is
     //   measured to end Metal's process, so a record run may not walk that family.
     // - `managed-named-*`: an AMD Radeon Pro 5300M's answer for which commit takes a Managed
-    //   buffer's named range to its second copy, which the oracle, keeping one copy, cannot give.
+    //   buffer's named range to its second copy, which the oracle, keeping one copy, cannot give,
+    //   and an Intel UHD Graphics 630's of its reader through an address over one copy.
     // - `sample-positions-8x-*`: the 5300M's resolved texels of the sample positions family's pass
     //   at 8 samples, which the oracle, rendering no 8 samples, cannot give.
     // - `tiled-texture-*`: the 5300M's and the UHD 630's answers for a texture of a buffer's tiled
@@ -3338,6 +3562,49 @@ fn a_site_only_metal_reached_after_a_refusal_is_that_refusal_s() {
     );
 }
 
+/// **A tracked write behind busy work is read whole or not at all.** Metal recorded 0 words behind
+/// one busy command buffer and behind three, and every word with nothing ahead of the writer. The
+/// runtime answers either behind any, by whether the busy work still held the writer as the reader
+/// was committed: both are Metal's answers and neither is a divergence. A count between them, a
+/// copy that ran beside the fill, is one.
+#[test]
+fn a_tracked_write_behind_busy_work_is_read_whole_or_not_at_all() {
+    use crate::cases::fence_orders::{TRACKED, TRACKED_BEHIND_BUSY, TRACKED_BEHIND_ONE};
+    use crate::event_orders::Status;
+    use crate::fence_orders::{FenceOrder, WORDS};
+    let answer = |words| {
+        let order = FenceOrder {
+            waiter_completed_before_the_release: None,
+            updater_before_the_release: None,
+            source_words_when_the_waiter_completed: None,
+            copied_words: Some(words),
+            updater_at_the_end: Status::read("Completed"),
+            waiter_at_the_end: Status::read("Completed"),
+        };
+        Transcript::new(vec![order.node("order")])
+    };
+    // The paths that diverge where Metal recorded `metal` words and ours reads `ours`.
+    let paths = |name: &str, metal: u64, ours: u64| -> Vec<String> {
+        let case = crate::cases::named(name).expect("a fence case");
+        let rt = Offered::notices(&[]);
+        let found = compare(&answer(metal), &answer(ours), &case.allowances(), rt);
+        assert!(found.bad_allowances.is_empty(), "{name}: {found:?}");
+        found.divergences.iter().map(|at| at.path.clone()).collect()
+    };
+    let words = ["case/order/y/words-written"];
+    for name in [TRACKED_BEHIND_ONE, TRACKED_BEHIND_BUSY] {
+        for ours in [0, WORDS] {
+            assert_eq!(paths(name, 0, ours), [""; 0], "{name}: {ours} words");
+        }
+        for ours in [1, WORDS / 2, WORDS - 1] {
+            assert_eq!(paths(name, 0, ours), words, "{name}: {ours} words");
+        }
+    }
+    // With nothing ahead of the writer, every word and no other count.
+    assert_eq!(paths(TRACKED, WORDS, WORDS), [""; 0]);
+    assert_eq!(paths(TRACKED, WORDS, 0), words);
+}
+
 /// **The running-signal case's `MTLEvent` reading may be `Committed`, and its `MTLSharedEvent`
 /// reading `Scheduled`.** The case names the accepted difference that the runtime schedules a
 /// command buffer once its submit thread is free ([`Justification::AcceptedDifference`]): a
@@ -3460,14 +3727,15 @@ fn a_wait_met_by_a_running_signal_may_read_committed() {
 /// texture compressed; on the Mac that recorded the case (MoltenVK on the M3 Max) it holds
 /// nowhere, and the site then compares as if the case loosened nothing. A difference there is the
 /// site's own divergence, or its own refusal, and the declaration adds no second row at its own
-/// path (`case/<site>/*`), which no ledger row keyed by the site could hold. On a venue keeping no
-/// compression the same difference is announced.
+/// path, which no ledger row keyed by the site could hold. On a venue keeping no compression the
+/// same difference is announced, and any other answer is a divergence.
 #[test]
 fn a_venues_own_answer_on_a_compressing_venue_leaves_the_site_its_one_row() {
     let leaf = |value: Value| Transcript::new(vec![Node::leaf("blit", Observed::value(value))]);
-    let allowances = vec![crate::replay::without_compression("blit")];
     let metal = leaf(Value::Uint(0x7fc0_0000));
-    let ours = leaf(Value::Uint(0x7fc0_0001));
+    let kept = Value::Uint(0x7fc0_0001);
+    let allowances = vec![crate::replay::without_compression("blit", kept.clone())];
+    let ours = leaf(kept);
     let compressing = Offered::new(&[], &Validated::NotRun);
     let found = crate::compare::compare(&metal, &ours, &allowances, compressing);
     assert!(found.bad_allowances.is_empty(), "{found:?}");
@@ -3500,6 +3768,12 @@ fn a_venues_own_answer_on_a_compressing_venue_leaves_the_site_its_one_row() {
     assert!(found.bad_allowances.is_empty(), "{found:?}");
     assert_eq!(found.announced.len(), 1, "{found:?}");
     assert_eq!(found.announced[0].path, "case/blit");
+
+    // A third answer there is neither Metal's nor the declared one.
+    let other = leaf(Value::Uint(0x7fc0_0002));
+    let found = crate::compare::compare(&metal, &other, &allowances, compressing.on_venue(false));
+    assert_eq!(found.divergences.len(), 1, "{found:?}");
+    assert_eq!(found.divergences[0].path, "case/blit");
 }
 
 /// A refusal nothing documents is still exactly one refusal, and the words say plain Metal
@@ -3554,92 +3828,6 @@ fn the_rate_map_cases_name_what_justifies_them() {
         // Every answer compares exactly: neither case loosens anything, and neither rests on the
         // validated oracle (the zero-screen-width refusal that did is closed).
         assert!(case.allowances().is_empty(), "{}", case.name());
-    }
-}
-
-/// The one forwarding wrapper forwards **every** `Side` call, and this is what keeps it from
-/// rotting.
-///
-/// `Side` gives most of its calls a default that answers `Failure::unavailable`, so a method the
-/// wrapper forgets to forward makes `Announcing<MetalSide>` answer "no such call" where
-/// `MetalSide` answers perfectly well — and the compiler says nothing, because the default is
-/// there to be inherited. The trait grows with every case family, so the guard must be mechanical
-/// rather than a list somebody remembers to extend.
-///
-/// Comparing transcripts through a stub does not do it: a stub that does not implement the method
-/// either inherits the same default, so both sides agree and the check is vacuous. (Verified by
-/// removing a forward and watching such a check pass.) So the guard reads the two sources and
-/// compares the method names directly: a call `Side` declares and `Announcing` does not forward
-/// fails here, naming it.
-#[test]
-fn the_announcing_side_forwards_every_call() {
-    /// The names of the `fn` items `block` declares at one level of indentation.
-    fn methods(source: &str, opening: &str) -> std::collections::BTreeSet<String> {
-        let from = source
-            .find(opening)
-            .unwrap_or_else(|| panic!("no {opening} in the source"))
-            + opening.len();
-        let rest = &source[from..];
-        // The block ends at the first `}` in the first column, which closes it.
-        let to = rest.find("\n}\n").unwrap_or(rest.len());
-        rest[..to]
-            .lines()
-            .filter_map(|line| {
-                line.strip_prefix("    fn ")
-                    .or(line.strip_prefix("    pub fn "))
-            })
-            .filter_map(|rest| rest.split('(').next())
-            .map(|name| name.trim().to_owned())
-            .collect()
-    }
-    let declared = methods(include_str!("case.rs"), "\npub trait Side {");
-    // One forwarding impl serves every call-boundary watcher — the announcing one and the timing
-    // one — so this guard covers both. Two hand-written wrappers would have been two places to
-    // forget a method, and in the cost table a forgotten method reads as a *free* call.
-    let forwarded = methods(
-        include_str!("watch.rs"),
-        "\nimpl<S: Side, W: Watcher> Side for Watching<S, W> {",
-    );
-    assert!(declared.len() > 10, "the trait was not found: {declared:?}");
-    let missing: Vec<&String> = declared.difference(&forwarded).collect();
-    assert!(
-        missing.is_empty(),
-        "watch::Watching does not forward {missing:?}, so it answers Unavailable where the \
-         side it wraps answers, and a cost table would read each as a free call. Forward each of \
-         them."
-    );
-    let extra: Vec<&String> = forwarded.difference(&declared).collect();
-    assert!(
-        extra.is_empty(),
-        "watch::Watching forwards {extra:?}, which Side no longer declares"
-    );
-}
-
-/// Wrapping a side changes nothing a case observes: the announcing wrapper is a marker on standard
-/// error and nothing else. This catches a forward wired to the wrong inner call, which the
-/// name-set check above cannot see.
-#[test]
-fn announcing_a_side_changes_no_transcript() {
-    let transcript_of = |case: &dyn Case, announcing: bool| {
-        let inputs = case.inputs().unwrap_or_default();
-        let mut sites = Sites::new();
-        sites.push(crate::case::inputs_node(&inputs));
-        if announcing {
-            let mut side = crate::validated::Announcing::new(StubSide::new(vec![0; 4096]));
-            let _ = case.run(&mut side, &mut sites);
-        } else {
-            let mut side = StubSide::new(vec![0; 4096]);
-            let _ = case.run(&mut side, &mut sites);
-        }
-        sites.finish()
-    };
-    for case in crate::cases::all() {
-        assert_eq!(
-            transcript_of(case.as_ref(), false),
-            transcript_of(case.as_ref(), true),
-            "{}: the announcing side answered otherwise than the side it wraps",
-            case.name()
-        );
     }
 }
 
@@ -3818,6 +4006,337 @@ fn no_recorded_site_shares_its_name_with_a_sibling() {
     assert!(sites > 0, "no recording holds a transcript");
 }
 
+/// The lab's cards of one GPU generation family each, by the words a row's venue names them in: the
+/// NVIDIA cards, and the two RDNA3 cards.
+const ALIKE: [&[&str]; 2] = [&["RTX 2080", "RTX 3090", "RTX 5080"], &RDNA3];
+const RDNA3: [&str; 2] = ["780M", "RX 7900 XTX"];
+
+/// The cases that an RX 550 answers otherwise than Metal and both cards of [`RDNA3`] answer as
+/// Metal: jobs 137842 (RX 7900 XTX) and 137867 (Radeon 780M).
+const RX_550_ALONE: [&str; 20] = [
+    "border-swizzles-a8unorm",
+    "border-swizzles-bgra8unorm",
+    "border-swizzles-r16float",
+    "border-swizzles-r8unorm",
+    "border-swizzles-rg16float",
+    "border-swizzles-rg8unorm",
+    "border-swizzles-rgba16float",
+    "border-swizzles-rgba8unorm",
+    "edge-functions-half",
+    "half-texel-nans-rgb9e5f",
+    "half-write-nans-r16f",
+    "half-write-nans-rg16f",
+    "half-write-nans-rgba16f",
+    "mipmaps-of-a-drawn-line",
+    "pixel-samplers-rgba16f-nearest-border",
+    "pixel-samplers-rgba16f-nearest-zero",
+    "pixel-samplers-rgba8-nearest-border",
+    "pixel-samplers-rgba8-nearest-zero",
+    "primitive-type-restart-indices",
+    "shader-packed-words",
+];
+
+/// Each case that one card of a family of [`ALIKE`] answers as Metal and another of it does not, with
+/// that card. The RTX 5080 (NVIDIA 615.71.09) rounds the `half` of a 4:2:2 texel read at a slot, where
+/// the RTX 3090 (NVIDIA 620.85.02) does not, in the same modules: jobs 121654 and 121619. So it does
+/// the `half` unpacked from an 8-bit code, jobs 123648 and 123903, and from a ten-bit one, which the
+/// RTX 2080 (NVIDIA 620.85.02) does not: job 136608. It alone loses stencil beside a
+/// depth level that was written: jobs 130078, 130220 and 130439. It answers every function of `ulong`
+/// as Metal, where the RTX 2080 (NVIDIA 620.85.02) does not: jobs 136771 and 138833.
+const AS_METAL: [(&str, &str); 6] = [
+    ("fixture-forms-integer-functions", "RTX 5080"),
+    ("texture-routes-slots", "RTX 5080"),
+    ("program-kernel-pixel-types-narrow-wide", "RTX 5080"),
+    ("ten-bit-codes-unpacked", "RTX 5080"),
+    (STENCIL_BESIDE_DEPTH, "RTX 3090"),
+    (STENCIL_BESIDE_DEPTH, "RTX 2080"),
+];
+const STENCIL_BESIDE_DEPTH: &str = "depth-written-in-one-level-or-slice-then-tested";
+
+/// Each case of `rows` that names some cards of a family of [`ALIKE`] and not the others, with the
+/// cards it leaves out but for [`AS_METAL`]'s.
+fn cards_left_out(rows: &[crate::known_gaps::KnownGap]) -> Vec<String> {
+    let mut left = Vec::new();
+    for family in ALIKE {
+        let mut cases = std::collections::BTreeMap::<&str, Vec<&str>>::new();
+        for row in rows {
+            let cards = cases.entry(&row.case).or_default();
+            cards.extend(family.iter().filter(|&&card| row.venue.contains(card)));
+        }
+        for (case, cards) in cases {
+            let missing: Vec<&str> = (family.iter().copied())
+                .filter(|card| !cards.contains(card) && !AS_METAL.contains(&(case, *card)))
+                .collect();
+            if !cards.is_empty() && !missing.is_empty() {
+                left.push(format!(
+                    "{case}: no row for the {}",
+                    missing.join(" or the ")
+                ));
+            }
+        }
+    }
+    // AMD's two generations differ, so an RX 550's row asks whether the newer cards were replayed:
+    // a row of either, or one of the driver's for every card of its own.
+    let mut older = std::collections::BTreeSet::new();
+    let mut newer = std::collections::BTreeSet::new();
+    for row in rows {
+        if row.venue.contains("RX 550") {
+            older.insert(row.case.as_str());
+        } else if ["RADV", "AMD Radeon"].contains(&row.venue.as_str())
+            || RDNA3.iter().any(|card| row.venue.contains(card))
+        {
+            newer.insert(row.case.as_str());
+        }
+    }
+    let unread = older
+        .difference(&newer)
+        .filter(|case| !RX_550_ALONE.contains(case));
+    left.extend(unread.map(|case| format!("{case}: no row for the {}", RDNA3.join(" or the "))));
+    left
+}
+
+/// A case that differs from Metal on one card of a family differs on every card of it, so a case
+/// with rows for some of them alone was not replayed on the others, whose next replay would name
+/// its sites as new gaps. The fix is that replay: on the cards left out, and their rows beside the
+/// ones here. Where a card does answer as Metal alone of its family, [`AS_METAL`] names the case as an
+/// exception, with the job that showed it.
+#[test]
+fn a_case_with_rows_for_one_card_has_rows_for_the_cards_like_it() {
+    let rows = |venues: &[&str]| {
+        let line = |venue: &&str| {
+            format!("a-case\t{venue}\tdivergent\tcase/texel\t1 element differs\tThe device's own")
+        };
+        crate::known_gaps::parse(&venues.iter().map(line).collect::<Vec<_>>().join("\n")).unwrap()
+    };
+    assert_eq!(
+        cards_left_out(&rows(&["RTX 2080", "NVIDIA GeForce RTX 5080 Laptop GPU"])),
+        ["a-case: no row for the RTX 3090"]
+    );
+    assert_eq!(
+        cards_left_out(&rows(&["AMD Radeon 780M", "RX 550", "NVIDIA"])),
+        ["a-case: no row for the RX 7900 XTX"]
+    );
+    assert!(cards_left_out(&rows(&["780M", "RX 7900 XTX", "*", "Iris(R) Xe"])).is_empty());
+    assert_eq!(
+        cards_left_out(&rows(&["RX 550", "NVIDIA"])),
+        ["a-case: no row for the 780M or the RX 7900 XTX"]
+    );
+    assert!(cards_left_out(&rows(&["RX 550", "RADV"])).is_empty());
+    let ledger = crate::known_gaps::ledger().unwrap();
+    for (case, card) in AS_METAL {
+        let named = (ledger.iter()).any(|row| row.case == case && row.venue.contains(card));
+        assert!(!named, "{case}: the {card} has a row");
+    }
+    for case in RX_550_ALONE {
+        let named = |card| (ledger.iter()).any(|row| row.case == case && row.venue.contains(card));
+        assert!(named("RX 550"), "{case}: the RX 550 has no row");
+        let newer = RDNA3.into_iter().find(|card| named(card));
+        assert_eq!(newer, None, "{case} has a row of a newer card");
+    }
+    let left = cards_left_out(&ledger);
+    assert!(
+        left.is_empty(),
+        "known-gaps-rt.tsv leaves out cards of a family it names; replay these there:\n{}",
+        left.join("\n")
+    );
+}
+
+/// A driver that loses a colour write now and then has a `loses` row for the case and the device: a
+/// word or two that differ once are counted, and do not fail the run, where two of the four replays
+/// after answer as Metal and the others differ in other words. Three words, another venue and a third
+/// such case fail it, and what a fault of ours would answer, which repeats, does: one that differs at
+/// one word every time, one that does every other time, and one that differs in another shape.
+#[test]
+fn a_lost_colour_write_is_counted_and_nothing_else_passes_for_one() {
+    use crate::known_gaps::{parse, Expectation};
+    use crate::lost_writes::{lines, suspected, AGAIN};
+    use crate::replay::Replayed;
+    let names = ["lost-one", "lost-two", "lost-three"];
+    let row =
+        |case: &str| format!("{case}\tRADV NAVI31\tloses\tcase/*\tMesa 26.3.2\tthe driver's own");
+    let ledger = parse(&names.map(row).join("\n")).unwrap();
+    const DEVICE: &str = "a card (RADV NAVI31)";
+    // What a case of four words answers where Metal has zeros.
+    let replayed = |name: &'static str, ours: [u32; 4], device: &'static str| {
+        let case = WordsCase::new(name, 4);
+        let metal = case.transcript(words(&[0; 4]), "Completed", &[]);
+        let recording = recording_of(&case, metal, 3);
+        replay_against(
+            &case,
+            &mut StubSide::new(words(&ours)).on(device),
+            &recording,
+        )
+    };
+    const RIGHT: [u32; 4] = [0; 4];
+    // Each case's first answer and the replays after it, as a replay judges them.
+    let judged = |first: Vec<Replayed>, later: [[u32; 4]; AGAIN]| {
+        let mut report = Report::new();
+        for row in first {
+            let suspect = suspected(&row, &ledger);
+            let name = names.into_iter().find(|name| *name == row.case).unwrap();
+            report.add(row);
+            if let Some(mut suspect) = suspect {
+                let mut later = later.into_iter();
+                while suspect.is_open() {
+                    suspect.answered(&replayed(name, later.next().unwrap(), DEVICE));
+                }
+                report.suspect(suspect);
+            }
+        }
+        report
+    };
+    let gaps = |report: &Report| {
+        let found = report.unexpected(&ledger);
+        assert!(
+            (found.iter()).all(|why| matches!(why, Expectation::Unlisted { .. })),
+            "{found:?}"
+        );
+        found.len()
+    };
+    let one =
+        |ours: [u32; 4], device: &'static str| vec![replayed("lost-one", ours, device).unwrap()];
+
+    for ours in [[7, 0, 0, 0], [7, 0, 0, 9]] {
+        let report = judged(one(ours, DEVICE), [RIGHT; AGAIN]);
+        assert_eq!(gaps(&report), 0, "{ours:?}");
+        // It stays a divergent row, and is not compliant.
+        assert_eq!(report.counts().get("divergent"), Some(&1));
+        assert!(!report.is_compliant());
+        let printed = lines(report.rows(), report.suspects(), &ledger);
+        assert!(
+            printed.contains("\nlost colour write: lost-one on "),
+            "{printed}"
+        );
+        assert!(printed.ends_with("\n1 lost colour write\n"), "{printed}");
+    }
+    let three = judged(one([7, 8, 9, 0], DEVICE), [RIGHT; AGAIN]);
+    assert_eq!(gaps(&three), 1);
+    let printed = lines(three.rows(), three.suspects(), &ledger);
+    assert!(printed.ends_with("\n0 lost colour writes\n"), "{printed}");
+
+    // The first replay loses a write in word 0; what the four after it answer, how many gaps that is
+    // and what the log says. A loss moves, and two of the four are right.
+    const FIRST: [u32; 4] = [7, 0, 0, 0];
+    let (moved, elsewhere) = ([0, 0, 1, 0], [0, 5, 0, 0]);
+    let repeats = "a later replay differs at an element that differed before";
+    for (later, count, says) in [
+        (
+            [RIGHT, moved, RIGHT, RIGHT],
+            0,
+            "right in 3 of 4 replays after",
+        ),
+        (
+            [moved, RIGHT, elsewhere, RIGHT],
+            0,
+            "right in 2 of 4 replays after",
+        ),
+        // A fault that hits one word every time, and one that does every other time.
+        ([FIRST; AGAIN], 1, repeats),
+        ([RIGHT, FIRST, RIGHT, FIRST], 1, repeats),
+        // The word's value need not repeat, and nor need the first replay's word.
+        ([RIGHT, [9, 0, 0, 0], RIGHT, RIGHT], 1, repeats),
+        ([moved, RIGHT, moved, RIGHT], 1, repeats),
+        // The last of two words counts as the first does.
+        ([RIGHT, [0, 3, 0, 4], RIGHT, [0, 0, 0, 5]], 1, repeats),
+        (
+            [RIGHT, [0, 1, 2, 3], RIGHT, RIGHT],
+            1,
+            "a later replay differs as no lost write does",
+        ),
+        (
+            [RIGHT, moved, elsewhere, [0, 0, 0, 2]],
+            1,
+            "too few later replays answer as Metal",
+        ),
+    ] {
+        let report = judged(one(FIRST, DEVICE), later);
+        let printed = lines(report.rows(), report.suspects(), &ledger);
+        assert_eq!(gaps(&report), count, "{later:?}: {printed}");
+        assert!(printed.contains(says), "{later:?}: {printed}");
+        let named = if count == 0 {
+            "\nlost colour"
+        } else {
+            "\nnot a lost colour"
+        };
+        assert!(printed.contains(named), "{later:?}: {printed}");
+        let end = if count == 0 {
+            "\n1 lost colour write\n"
+        } else {
+            "\n0 lost colour writes\n"
+        };
+        assert!(printed.ends_with(end), "{later:?}: {printed}");
+    }
+    // The log alone holds what each replay answered, by site and element with both values.
+    let report = judged(one(FIRST, DEVICE), [RIGHT, moved, FIRST, RIGHT]);
+    let printed = lines(report.rows(), report.suspects(), &ledger);
+    for answer in [
+        "[image 0, row 0, 0] Metal 0 (0x0), ours 7 (0x7) | replay 1 after it: as Metal | ",
+        " | replay 2 after it: case/",
+        "1 element: [image 0, row 1, 0] Metal 0 (0x0), ours 1 (0x1) | replay 3 after it: ",
+    ] {
+        assert!(printed.contains(answer), "{printed}");
+    }
+    assert!(!printed.contains("replay 4"), "{printed}");
+
+    // The words are counted a look, and two looks that differ at one element are one write.
+    let twice = |ours: [u32; 4]| {
+        let mut rows = one([7, 0, 0, 0], DEVICE);
+        let later = one(ours, DEVICE).remove(0).verdict;
+        let (Verdict::Divergent { found, .. }, Verdict::Divergent { found: more, .. }) =
+            (&mut rows[0].verdict, later)
+        else {
+            panic!("each differs from Metal");
+        };
+        found.extend(more);
+        let report = judged(rows, [RIGHT; AGAIN]);
+        let printed = lines(report.rows(), report.suspects(), &ledger);
+        (gaps(&report), printed)
+    };
+    for (later, seen, count) in [
+        (
+            [7, 0, 0, 9],
+            ": 1 place, 2 looks, ",
+            "\n1 lost colour write\n",
+        ),
+        (
+            [0, 0, 0, 9],
+            ": 2 places, 2 looks, ",
+            "\n2 lost colour writes\n",
+        ),
+    ] {
+        let (found, printed) = twice(later);
+        assert_eq!(found, 0);
+        assert!(printed.contains(seen), "{printed}");
+        assert!(printed.ends_with(count), "{printed}");
+    }
+    assert!(twice([7, 8, 9, 0]).0 > 0);
+
+    let elsewhere = judged(one([7, 0, 0, 0], "another card"), [RIGHT; AGAIN]);
+    assert_eq!(gaps(&elsewhere), 1);
+    assert_eq!(lines(elsewhere.rows(), elsewhere.suspects(), &ledger), "");
+
+    let each = |names: &[&'static str]| -> Vec<Replayed> {
+        (names.iter().copied())
+            .map(|name| replayed(name, [7, 0, 0, 0], DEVICE).unwrap())
+            .collect()
+    };
+    assert_eq!(gaps(&judged(each(&names[..2]), [RIGHT; AGAIN])), 0);
+    let all = judged(each(&names), [RIGHT; AGAIN]);
+    assert_eq!(gaps(&all), 3);
+    let printed = lines(all.rows(), all.suspects(), &ledger);
+    assert!(printed.ends_with("\n3 lost colour writes\n"), "{printed}");
+    assert!(printed.contains("so each fails the run"), "{printed}");
+
+    // A case that lost nothing holds its row, and a replay on another driver says so.
+    let right = judged(one([0; 4], DEVICE), [RIGHT; AGAIN]);
+    assert_eq!(gaps(&right), 0);
+    let printed = lines(right.rows(), right.suspects(), &ledger);
+    assert!(printed.contains("see whether it still loses"), "{printed}");
+    // One venue, and no site of its own.
+    assert!(parse("a-case\t*\tloses\tcase/*\tMesa 26.3.2\tthe driver's own").is_err());
+    assert!(parse("a-case\tRADV\tloses\tcase/out\tMesa 26.3.2\tthe driver's own").is_err());
+}
+
 /// The committed ledger parses, every row names a gap, and each row's case is a real case.
 ///
 /// A row whose case has been renamed away would otherwise read as "no longer held" forever, or
@@ -3829,9 +4348,11 @@ fn the_known_gaps_ledger_parses_and_names_real_cases() {
         !ledger.is_empty(),
         "the ledger is empty; drop the machinery"
     );
+    let cases = crate::cases::all();
+    let names: std::collections::BTreeSet<&str> = cases.iter().map(|case| case.name()).collect();
     for known in &ledger {
         assert!(
-            crate::cases::named(&known.case).is_some(),
+            names.contains(known.case.as_str()),
             "{}: no such case",
             known.case
         );
@@ -3856,12 +4377,16 @@ fn the_known_gaps_ledger_parses_and_names_real_cases() {
     // row's site is where our side's run stopped, a step of the case's program that Metal's
     // transcript need not hold (`case/write-program/renderCommandEncoder`, a label setter's
     // `set-label-0`), so it is held by the replay alone.
+    let mut recordings = std::collections::BTreeMap::new();
     for known in ledger
         .iter()
         .filter(|known| known.expects == crate::known_gaps::Expects::Divergent)
     {
-        let recording = crate::recording::read(&known.case)
-            .unwrap_or_else(|why| panic!("{}: {why}", known.case));
+        let recording = recordings
+            .entry(known.case.as_str())
+            .or_insert_with_key(|case| {
+                crate::recording::read(case).unwrap_or_else(|why| panic!("{case}: {why}"))
+            });
         let held = recording.answers.iter().any(|answer| {
             answer
                 .outcomes
@@ -3875,6 +4400,38 @@ fn the_known_gaps_ledger_parses_and_names_real_cases() {
             known.case, known.site
         );
     }
+}
+
+/// The ledger holds a gap in one row, and the suite holds a case once. A landing that merges its
+/// lines with another's can leave a row or a case in twice, and a replay says nothing of it: a
+/// row's twin covers what the row covers, and a case's twin answers what the case answers.
+#[test]
+fn the_ledger_holds_a_gap_once_and_the_suite_a_case_once() {
+    let twice = |keys: Vec<String>| {
+        let mut seen = std::collections::BTreeSet::new();
+        keys.into_iter()
+            .filter(|key| !seen.insert(key.clone()))
+            .collect::<Vec<_>>()
+    };
+    let rows = crate::known_gaps::ledger().unwrap().into_iter().map(|row| {
+        format!(
+            "{} on {}, {} at {}",
+            row.case, row.venue, row.expects, row.site
+        )
+    });
+    let rows = twice(rows.collect());
+    assert!(
+        rows.is_empty(),
+        "known-gaps-rt.tsv has two rows for one gap:\n{}",
+        rows.join("\n")
+    );
+    let cases = crate::cases::all().into_iter();
+    let cases = twice(cases.map(|case| case.name().to_owned()).collect());
+    assert!(
+        cases.is_empty(),
+        "the suite holds a case twice:\n{}",
+        cases.join("\n")
+    );
 }
 
 /// A malformed ledger is refused rather than read loosely: a row must carry all six fields, must
@@ -5110,93 +5667,22 @@ fn the_report_says_how_many_answers_came_from_another_chip() {
     assert!(report.is_compliant());
 }
 
-/// The degraded-set rule counts no native note ([`crate::replay::degrading`]). The device's native
-/// form is the only one the runtime builds, so a run that announced one did the same work as one
-/// that did not; a notice that is not native is kept, sorted and once.
+/// The runtime side states each field of a case's pipeline as that field and no other: the format
+/// of depth is not stencil's, an attachment sits at its own index, and each blend factor and
+/// operation is its own. That none is forgotten is the compiler's to say: `rt_side::fields` and
+/// the Metal side's `render_descriptor_from` take each description apart without a `..`.
 #[test]
-fn the_degraded_set_rule_counts_no_native_note() {
-    let native = crate::replay::NATIVE_NOTES[0].code().to_owned();
-    assert_eq!(
-        crate::replay::degrading([native, "b".to_owned(), "a".to_owned(), "b".to_owned()]),
-        ["a", "b"]
-    );
-}
-
-/// Re-recording a case's Metal answer keeps every other half of its recording: its times, and any
-/// half this test does not name.
-#[test]
-fn re_recording_a_metal_answer_keeps_the_rest_of_the_record() {
-    let held = crate::recording::read(crate::cases::pass_bytes::all()[0].name())
-        .expect("a committed recording");
-    assert!(
-        !held.times.is_empty(),
-        "the committed recording carries no times, so this test would carry nothing"
-    );
-    // A fresh Metal recording of the same case, with different answers, which is what re-recording
-    // produces. `record::write` is not called here: it would write over a committed recording.
-    let fresh = Recording::new(held.case.clone(), Vec::new(), Vec::new());
-    let kept = held.clone().carrying_the_answers_of(fresh);
-    // What Metal measures is replaced...
-    assert!(
-        kept.answers.is_empty(),
-        "the fresh answers are the ones kept"
-    );
-    assert!(kept.shaders.is_empty());
-    // ...and the times survive.
-    assert_eq!(kept.times, held.times);
-    // **And so does every other part of the record, including one this test does not name.** The
-    // check runs over the serialised form rather than over named fields, so a half added later is
-    // covered by it before anyone thinks to come back here. That is the property the inverted carry
-    // exists for: keeping is the default, and dropping takes an explicit line.
-    let before = serde_json::to_value(&held).expect("it serialises");
-    let after = serde_json::to_value(&kept).expect("it serialises");
-    let measured = ["shaders", "answers", "format", "suite_version"];
-    let before = before.as_object().expect("a record is an object");
-    let after = after.as_object().expect("a record is an object");
-    for (key, value) in before {
-        if measured.contains(&key.as_str()) {
-            continue;
-        }
-        assert_eq!(after.get(key), Some(value), "{key} was not carried");
-    }
-    for key in after.keys() {
-        assert!(
-            before.contains_key(key) || measured.contains(&key.as_str()),
-            "{key} appeared from nowhere"
-        );
-    }
-}
-
-/// Every field of a [`crate::render::ColorState`] reaches the color attachment descriptor the
-/// runtime side gives the runtime (`rt_side::fields::color_descriptor`), checked field by field with
-/// no device.
-///
-/// It is a guard against the bug that wrote it: the write mask was never assigned there, so a case
-/// that asked for a mask of no channel got a pipeline that wrote every channel, and the family
-/// asking what Metal's tile store leaves behind read as our implementation ignoring a legal Metal
-/// state. The Metal side set the mask, so the two sides were asking two different questions and
-/// nothing in the suite noticed.
-#[test]
-fn the_runtime_side_forwards_every_field_of_a_color_state() {
-    use crate::render::{Blend, ColorState};
-    use metal2vulkan::metal::{BlendFactor, BlendOperation, ColorWriteMask, PixelFormat};
-
-    // The mask, at the three shapes that tell a dropped field from a kept one: none, some, all.
-    for mask in [
-        ColorWriteMask::NONE,
-        ColorWriteMask::RED | ColorWriteMask::ALPHA,
-        ColorWriteMask::ALL,
-    ] {
-        let made = crate::rt_side::fields::color_descriptor(
-            &ColorState::new(PixelFormat::RGBA8Unorm).masked(mask),
-        );
-        assert_eq!(made.write_mask, mask, "the write mask {mask:?}");
-        assert_eq!(made.pixel_format, PixelFormat::RGBA8Unorm);
-        assert!(!made.blending_enabled, "no blend was asked for");
-    }
-
-    // The blend's six factors and operations, each a different value so that a field taking
-    // another's value fails rather than passing by coincidence.
+fn the_runtime_side_states_each_field_as_itself() {
+    use crate::render::{
+        Blend, ColorState, PrivateState, RenderPipelineSpec, StageFunction, TessellationState,
+        VertexAttribute, VertexBufferLayout, VertexLayout, VertexStride,
+    };
+    use crate::rt_side::fields::pipeline_fields;
+    use metal2vulkan::metal::{
+        BlendFactor, BlendOperation, ColorWriteMask, PixelFormat,
+        TessellationControlPointIndexType, TessellationFactorStepFunction,
+        TessellationPartitionMode, VertexFormat, VertexStepFunction, Winding,
+    };
     let blend = Blend {
         source_rgb: BlendFactor::SourceColor,
         destination_rgb: BlendFactor::DestinationAlpha,
@@ -5205,259 +5691,139 @@ fn the_runtime_side_forwards_every_field_of_a_color_state() {
         destination_alpha: BlendFactor::BlendColor,
         alpha: BlendOperation::Min,
     };
-    let made = crate::rt_side::fields::color_descriptor(
-        &ColorState::new(PixelFormat::R16Snorm)
-            .masked(ColorWriteMask::GREEN)
-            .blended(blend),
-    );
-    assert_eq!(made.pixel_format, PixelFormat::R16Snorm);
-    assert_eq!(made.write_mask, ColorWriteMask::GREEN);
-    assert!(made.blending_enabled);
-    assert_eq!(made.source_rgb_blend_factor, blend.source_rgb);
-    assert_eq!(made.destination_rgb_blend_factor, blend.destination_rgb);
-    assert_eq!(made.rgb_blend_operation, blend.rgb);
-    assert_eq!(made.source_alpha_blend_factor, blend.source_alpha);
-    assert_eq!(made.destination_alpha_blend_factor, blend.destination_alpha);
-    assert_eq!(made.alpha_blend_operation, blend.alpha);
-}
-
-/// The **Metal** side states every stage-independent field of a case's own
-/// [`RenderPipelineSpec`](crate::render::RenderPipelineSpec).
-///
-/// The runtime side has a value-level guard for these
-/// (`the_runtime_side_forwards_every_field_of_a_pipeline_spec`), because the stage-independent
-/// fields are mapped into a value the test can build. The Metal side has no such intermediate:
-/// `MTLRenderPipelineDescriptor` is an Objective-C object and making one needs a Metal device, so
-/// on a host without Metal there is nothing to hold to its fields.
-///
-/// So for that one side this reads the source and asks whether each field is mentioned at all. A
-/// mention is not a correct use, so this is deliberately the weaker kind of guard — but it is
-/// mechanical, it needs no device, and a field the Metal side never names is a field it runs
-/// Metal's default for while a case states a value.
-///
-/// It reads `render_descriptor_from`, which is where the Metal side builds the descriptor:
-/// `render_pipeline` makes the state from it, and so does
-/// [`Side::pipeline_both_paths`](crate::case::Side::pipeline_both_paths), which hands one
-/// descriptor to a `completionHandler:` call and to its synchronous sibling. The guard follows
-/// the building rather than the creation, because that is where a field is set or forgotten.
-#[test]
-fn the_metal_side_mentions_every_pipeline_field() {
-    let source = include_str!("metal_side.rs");
-    let from = source
-        .find("fn render_descriptor_from(")
-        .expect("no render_descriptor_from in metal_side.rs");
-    let rest = &source[from..];
-    // The method ends at the first `}` at one level of indentation, which closes it.
-    let to = rest
-        .find("\n    }\n")
-        .expect("no end of render_descriptor_from");
-    let body = &rest[..to];
-    for field in [
-        "depth_format",
-        "stencil_format",
-        "samples",
-        "rasterization",
-        "vertex_layout",
-        "colors",
-        "label",
-        "support_indirect_command_buffers",
-        "alpha_to_coverage",
-        "alpha_to_one",
-        "input_primitive_topology",
-    ] {
-        assert!(
-            body.contains(field),
-            "metal_side.rs's render_descriptor_from never mentions `{field}`, so it runs \
-             Metal's default where the case states a value"
-        );
-    }
-}
-
-/// Every field of a case's [`RenderPipelineSpec`](crate::render::RenderPipelineSpec) except its two
-/// stages reaches the pipeline descriptor the runtime side builds
-/// (`rt_side::fields::pipeline_fields`), checked field by field with no device.
-///
-/// This is `the_runtime_side_forwards_every_field_of_a_color_state` one level up, and it is here
-/// because the omission happened a second time: after the write mask was found never to be
-/// assigned, `depth_format` and `stencil_format` turned out never to be assigned either, so our
-/// side built every pipeline declaring no depth and no stencil attachment while the Metal side
-/// declared the case's.
-///
-/// A whole `RenderPipelineDescriptor` cannot be built without a device — its `new` takes a
-/// `StageSource`, and neither a `Function` nor a `CompiledFunction` can be made without one — so
-/// the assertions are on the stage-independent value the real path maps the spec into, which is
-/// not a mock.
-///
-/// Every field is given a value distinct from Metal's default **and** from the other fields', so a
-/// field wired to its neighbour's fails here rather than passing by coincidence. The depth and
-/// stencil formats especially: they are two different formats, so swapping them fails.
-#[test]
-fn the_runtime_side_forwards_every_field_of_a_pipeline_spec() {
-    use crate::render::{
-        ColorState, RenderPipelineSpec, StageFunction, VertexAttribute, VertexBufferLayout,
-        VertexLayout, VertexStride,
-    };
-    use metal2vulkan::metal::{ColorWriteMask, PixelFormat, VertexFormat, VertexStepFunction};
-
-    // Two attachments of different formats under different masks, with an unattached gap between
-    // them, so an attachment written to the wrong index fails too.
+    let masked = ColorState::new(PixelFormat::R16Snorm).masked(ColorWriteMask::GREEN);
+    // An unattached gap between two attachments.
     let colors = [
-        Some(ColorState::new(PixelFormat::RGBA8Unorm).masked(ColorWriteMask::RED)),
+        Some(ColorState::new(PixelFormat::RGBA8Unorm)),
         None,
-        Some(ColorState::new(PixelFormat::R16Snorm).masked(ColorWriteMask::GREEN)),
+        Some(masked.blended(blend)),
     ];
-    let attributes = [VertexAttribute {
-        index: 3,
-        format: VertexFormat::Float2,
-        offset: 8,
-        buffer: 5,
-    }];
-    let layouts = [VertexBufferLayout {
-        index: 5,
-        stride: VertexStride::Bytes(16),
-        step: VertexStepFunction::PerInstance,
-        rate: 2,
-    }];
-    let mut spec = RenderPipelineSpec::of(
-        StageFunction::named("v"),
-        Some(StageFunction::named("f")),
-        &colors,
-    );
+    let vertex = StageFunction::named("v");
+    let mut spec = RenderPipelineSpec::of(vertex, None, &colors);
     spec.depth_format = Some(PixelFormat::Depth32Float);
     spec.stencil_format = Some(PixelFormat::Stencil8);
-    spec.samples = 4;
-    spec.rasterization = false;
     spec.vertex_layout = Some(VertexLayout {
-        attributes: &attributes,
-        layouts: &layouts,
+        attributes: &[VertexAttribute {
+            index: 3,
+            format: VertexFormat::Float2,
+            offset: 8,
+            buffer: 5,
+        }],
+        layouts: &[VertexBufferLayout {
+            index: 5,
+            stride: VertexStride::Bytes(16),
+            step: VertexStepFunction::PerInstance,
+            rate: 2,
+        }],
     });
-    spec.label = Some("a-pipeline-spec-label");
-    spec.support_indirect_command_buffers = true;
-    spec.alpha_to_coverage = true;
-    spec.alpha_to_one = true;
-    // A class that is neither Metal's default nor the ordinal of any other field here, so a class
-    // forwarded from a neighbour reads wrong.
-    spec.input_primitive_topology = metal2vulkan::metal::PrimitiveTopologyClass::Line;
-    // Every tessellation field away from Metal's default, and no two of them equal as ordinals, so
-    // a field forwarded from another's reads wrong rather than passing.
     spec.tessellation = Some(
-        crate::render::TessellationState::new()
-            .partitioned(metal2vulkan::metal::TessellationPartitionMode::FractionalOdd)
-            .stepping(metal2vulkan::metal::TessellationFactorStepFunction::PerPatchAndPerInstance)
+        TessellationState::new()
+            .partitioned(TessellationPartitionMode::FractionalOdd)
+            .stepping(TessellationFactorStepFunction::PerPatchAndPerInstance)
             .clamped_to(12)
-            .indexed_by(metal2vulkan::metal::TessellationControlPointIndexType::UInt16)
-            .wound(metal2vulkan::metal::Winding::CounterClockwise),
+            .indexed_by(TessellationControlPointIndexType::UInt16)
+            .wound(Winding::CounterClockwise),
     );
-    assert_ne!(
-        spec.depth_format, spec.stencil_format,
-        "the two formats must differ, or swapping them would pass"
-    );
+    spec.private = PrivateState {
+        sample_mask: Some(0b101),
+        alpha_test: Some(4),
+        logic_operation: Some(10),
+        open_gl_mode: true,
+        sample_coverage: Some(0.25_f32.to_bits()),
+        sample_coverage_invert: true,
+        depth_stencil_write_disabled: true,
+        clip_distance_enable_mask: Some(3),
+        point_coord_lower_left: true,
+        point_size_output_vs: true,
+        two_side: true,
+        fragment_depth_compare_clamp_mask: Some(5),
+    };
 
-    let made = crate::rt_side::fields::pipeline_fields(&spec).expect("three attachments of eight");
+    let made = pipeline_fields(&spec).expect("three attachments of eight");
     assert_eq!(
-        made.depth_format,
-        Some(PixelFormat::Depth32Float),
-        "depth_format"
+        (made.depth_format, made.stencil_format),
+        (Some(PixelFormat::Depth32Float), Some(PixelFormat::Stencil8))
+    );
+    let attached: Vec<_> = (made.color_attachments.iter())
+        .map(|color| (color.as_ref()).map(|color| (color.pixel_format, color.write_mask)))
+        .collect();
+    let mut wanted = vec![None; 8];
+    wanted[0] = Some((PixelFormat::RGBA8Unorm, ColorWriteMask::ALL));
+    wanted[2] = Some((PixelFormat::R16Snorm, ColorWriteMask::GREEN));
+    assert_eq!(attached, wanted);
+    let color = made.color_attachments[2].as_ref().expect("color 2");
+    assert!(color.blending_enabled);
+    assert_eq!(
+        (
+            color.source_rgb_blend_factor,
+            color.destination_rgb_blend_factor,
+            color.source_alpha_blend_factor,
+            color.destination_alpha_blend_factor,
+        ),
+        (
+            blend.source_rgb,
+            blend.destination_rgb,
+            blend.source_alpha,
+            blend.destination_alpha,
+        )
     );
     assert_eq!(
-        made.stencil_format,
-        Some(PixelFormat::Stencil8),
-        "stencil_format"
-    );
-    assert_eq!(made.raster_sample_count, 4, "samples");
-    assert!(!made.rasterization_enabled, "rasterization");
-    assert!(
-        made.support_indirect_command_buffers,
-        "support_indirect_command_buffers"
-    );
-    assert!(made.alpha_to_coverage, "alpha_to_coverage");
-    assert!(made.alpha_to_one, "alpha_to_one");
-    assert_eq!(
-        made.input_primitive_topology,
-        metal2vulkan::metal::PrimitiveTopologyClass::Line,
-        "input_primitive_topology"
+        (color.rgb_blend_operation, color.alpha_blend_operation),
+        (blend.rgb, blend.alpha)
     );
     let tessellation = made.tessellation.expect("the tessellation fields");
-    assert_eq!(tessellation.max_tessellation_factor, 12, "max_factor");
     assert_eq!(
-        tessellation.partition_mode,
-        metal2vulkan::metal::TessellationPartitionMode::FractionalOdd,
-        "partition"
+        (
+            tessellation.max_tessellation_factor,
+            tessellation.partition_mode,
+            tessellation.factor_step_function,
+            tessellation.output_winding_order,
+            tessellation.control_point_index_type,
+        ),
+        (
+            12,
+            TessellationPartitionMode::FractionalOdd,
+            TessellationFactorStepFunction::PerPatchAndPerInstance,
+            Winding::CounterClockwise,
+            TessellationControlPointIndexType::UInt16,
+        )
     );
-    assert_eq!(
-        tessellation.factor_step_function,
-        metal2vulkan::metal::TessellationFactorStepFunction::PerPatchAndPerInstance,
-        "factor_step"
-    );
-    assert_eq!(
-        tessellation.output_winding_order,
-        metal2vulkan::metal::Winding::CounterClockwise,
-        "winding"
-    );
-    assert_eq!(
-        tessellation.control_point_index_type,
-        metal2vulkan::metal::TessellationControlPointIndexType::UInt16,
-        "control_point_index_type"
-    );
-    assert_eq!(
-        tessellation.factor_format,
-        metal2vulkan::metal::TessellationFactorFormat::Half,
-        "factor_format"
-    );
-    assert!(
-        !tessellation.factor_scale_enabled,
-        "factor_scale_enabled stays where the spec left it"
-    );
-
-    let first = made.color_attachments[0].expect("color 0");
-    assert_eq!(
-        first.pixel_format,
-        PixelFormat::RGBA8Unorm,
-        "color 0 format"
-    );
-    assert_eq!(first.write_mask, ColorWriteMask::RED, "color 0 mask");
-    assert!(
-        made.color_attachments[1].is_none(),
-        "color 1 was not attached"
-    );
-    let third = made.color_attachments[2].expect("color 2");
-    assert_eq!(third.pixel_format, PixelFormat::R16Snorm, "color 2 format");
-    assert_eq!(third.write_mask, ColorWriteMask::GREEN, "color 2 mask");
-    for (at, attachment) in made.color_attachments.iter().enumerate().take(8).skip(3) {
-        assert!(attachment.is_none(), "color {at}");
-    }
-
     let vertex = made.vertex_descriptor.expect("vertex_descriptor");
-    let attribute = vertex.attributes.get(&3).expect("attribute 3");
-    assert_eq!(attribute.format, VertexFormat::Float2, "attribute format");
-    assert_eq!(attribute.offset, 8, "attribute offset");
-    assert_eq!(attribute.buffer_index, 5, "attribute buffer");
-    let bound = vertex.layouts.get(&5).expect("layout 5");
-    assert_eq!(bound.stride, Some(16), "layout stride");
+    let attribute = &vertex.attributes[&3];
     assert_eq!(
-        bound.step_function,
-        VertexStepFunction::PerInstance,
-        "layout step"
+        (attribute.format, attribute.offset, attribute.buffer_index),
+        (VertexFormat::Float2, 8, 5)
     );
-    assert_eq!(bound.step_rate, 2, "layout rate");
+    let layout = &vertex.layouts[&5];
+    assert_eq!(
+        (layout.stride, layout.step_function, layout.step_rate),
+        (Some(16), VertexStepFunction::PerInstance, 2)
+    );
 
-    // A spec naming a ninth colour attachment is refused rather than silently dropped.
-    let past_the_eight = [
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        Some(ColorState::new(PixelFormat::RGBA8Unorm)),
-    ];
-    let past = RenderPipelineSpec::of(StageFunction::named("v"), None, &past_the_eight);
-    assert!(
-        crate::rt_side::fields::pipeline_fields(&past).is_err(),
-        "a ninth colour attachment"
+    let private = made.private;
+    assert_eq!(private.sample_mask, 0b101);
+    assert_eq!(
+        (private.alpha_test_enabled, private.alpha_test_function),
+        (true, 4)
     );
+    assert_eq!(
+        (private.logic_operation_enabled, private.logic_operation),
+        (true, 10)
+    );
+    assert!(private.open_gl_mode_enabled);
+    assert_eq!(private.sample_coverage.to_bits(), 0.25_f32.to_bits());
+    assert_eq!(private.clip_distance_enable_mask, 3);
+    assert!(private.sample_coverage_invert);
+    assert!(private.depth_stencil_write_disabled);
+    assert!(private.point_coord_lower_left);
+    assert!(private.point_size_output_vs);
+    assert!(private.two_side_enabled);
+    assert_eq!(private.fragment_depth_compare_clamp_mask, 5);
+
+    // A ninth colour attachment is refused rather than dropped.
+    let nine = [Some(masked); 9];
+    let past = RenderPipelineSpec::of(StageFunction::named("v"), None, &nine);
+    assert!(pipeline_fields(&past).is_err(), "a ninth colour attachment");
 }
 
 /// A divergence that **is** a notice names the notice each side announced, and a known-gaps row
@@ -5774,13 +6140,10 @@ fn a_moved_fingerprint_and_a_name_that_outlived_its_case_both_fail() {
 /// operation twice.* A record is written by one measurement and read by every later one, so any
 /// asymmetry between the two — a field the writer omits and the reader defaults differently, a map
 /// that serialises in an order its type does not fix, a number that round-trips through a narrower
-/// form — drifts a little on each pass and is invisible on any single one. The cost half alone added
-/// five fields that serialise only when non-empty, which is exactly the shape that hides such a
-/// drift.
+/// form — drifts a little on each pass and is invisible on any single one.
 ///
-/// This holds the whole committed set rather than one synthetic record, because the interesting
-/// combinations are the ones real measurements produced: a case with ceilings and no `composed`, one
-/// with `moving` and no contrast, one with every map empty.
+/// This holds the whole committed set rather than one synthetic record: the combinations are the ones
+/// real recordings hold.
 #[test]
 fn reading_a_recording_and_writing_it_back_changes_no_byte() {
     let mut checked = 0;
@@ -5860,25 +6223,6 @@ impl Side for HandlerStub {
 
     fn zeroed_buffer(&mut self, _length: usize) -> Answer<Handle> {
         Err(Failure::unavailable("zeroed_buffer"))
-    }
-
-    fn texture_2d(
-        &mut self,
-        _format: metal2vulkan::metal::PixelFormat,
-        _size: [u32; 2],
-        _row_pitch: u32,
-        _bytes: &[u8],
-    ) -> Answer<Handle> {
-        Err(Failure::unavailable("texture_2d"))
-    }
-
-    fn read_texture(
-        &mut self,
-        _texture: Handle,
-        _size: [u32; 2],
-        _row_pitch: u32,
-    ) -> Answer<Vec<u8>> {
-        Err(Failure::unavailable("read_texture"))
     }
 
     fn dispatch(
@@ -6128,8 +6472,7 @@ fn a_refusal_of_what_the_device_offers_is_the_runtime_s() {
 #[test]
 fn every_object_of_the_consumer_s_own_is_named_in_rt_s_readme() {
     use crate::known_gaps::ConsumerObject;
-    let path =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../metal2vulkan-runtime/README.md");
+    let path = metal2vulkan_devtools::workspace_dir().join("crates/metal2vulkan-runtime/README.md");
     let readme = std::fs::read_to_string(&path)
         .unwrap_or_else(|error| panic!("reading {}: {error}", path.display()));
     let section: String = (readme.lines())

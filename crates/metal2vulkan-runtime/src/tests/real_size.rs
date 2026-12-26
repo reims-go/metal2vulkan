@@ -21,8 +21,6 @@
 //! through a view in the format the picture views it as, at an index, by sampling, by a kernel's
 //! `read()`, by a blit out, and by sampling again, every texel compared. The Direct3D 11 planes
 //! of the same pictures are `d3d11.rs`'s.
-//!
-//! `llvm-as` assembles the kernels; without it the tests skip visibly.
 
 /// The agreed pattern's channels at `(x, y)`, each below 4,096, in the order a shader reads
 /// them (red, green, blue, alpha), for colour channels of `bits` (8 or 10) and an alpha of
@@ -77,14 +75,13 @@ fn the_agreed_pattern_names_its_texel_and_its_complement_differs_in_every_channe
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 pub(crate) mod on_device {
     use crate::tests::command::on_device::{each_device, finished};
-    use crate::tests::labels::Label;
     use crate::{
         Buffer, BufferLayout, CommandBuffer, CommandQueue, ComputePipelineDescriptor,
         ComputePipelineState, Device, DispatchType, Error, FunctionDescriptor, IndexClass, Library,
         MemoryClass, PixelFormat, SamplerDescriptor, SamplerState, StageSource, StorageMode,
         Texture, TextureDescriptor, TexturePlace, TextureType, TextureUsage,
     };
-    use metal2vulkan_devtools::{llvm_assemble_text, AssembleError};
+    use metal2vulkan_devtools::llvm_assemble_text;
 
     /// The owned kernels: `packed_read` reads texel `g` of texture 0 through `read()`,
     /// `packed_sample` samples it through sampler 0 at its centre; each stores at `g.y * width +
@@ -218,16 +215,9 @@ declare <2 x float> @air.convert.f.v2f32.u.v2i32(<2 x i32>)
 !15 = !{i32 4, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint2", !"air.arg_name", !"g"}
 "#;
 
-    /// The kernels' library, or None where `llvm-as` is missing.
-    pub(crate) fn library() -> Option<Library> {
-        match llvm_assemble_text(KERNELS) {
-            Ok(bitcode) => Some(Library::from_air(&bitcode).expect("the library")),
-            Err(AssembleError::Missing(why)) => {
-                eprintln!("SKIPPED: {why}");
-                None
-            }
-            Err(error) => panic!("the real-size kernels: {error:?}"),
-        }
+    /// The kernels' library.
+    pub(crate) fn library() -> Library {
+        Library::from_air(&llvm_assemble_text(KERNELS)).expect("the library")
     }
 
     /// The state of `function`, a kernel of `library`, on `device`, its pipeline finished.
@@ -336,7 +326,7 @@ declare <2 x float> @air.convert.f.v2f32.u.v2i32(<2 x i32>)
     }
 
     /// Commits `command_buffer` and waits for it: what it failed with, if it did.
-    fn completed(name: &str, command_buffer: &CommandBuffer) -> Result<(), String> {
+    pub(crate) fn completed(name: &str, command_buffer: &CommandBuffer) -> Result<(), String> {
         command_buffer.commit().map_err(said)?;
         finished(name, command_buffer);
         match command_buffer.error() {
@@ -659,10 +649,8 @@ declare <2 x float> @air.convert.f.v2f32.u.v2i32(<2 x i32>)
     /// compared.
     #[test]
     fn every_device_reads_real_size_planes_of_its_own_every_texel() {
-        let Some(library) = library() else {
-            return;
-        };
-        each_device(Label::RealSizePlanes, |name, _, device| {
+        let library = library();
+        each_device(|name, _, device| {
             let readers = Readers::new(name, &device, &library);
             let first = IndexClass::Texture.range().start;
             (device.grant_indices(IndexClass::Texture, first, 4))

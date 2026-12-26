@@ -12,7 +12,7 @@
 //!   the base instance included) to the fixed locations
 //!   `TessellationStage::PATCH_INDEX_LOCATION` and `TessellationStage::INSTANCE_LOCATION`, and,
 //!   on a profile with `shaderDrawParameters`, `BaseInstance` (the draw's base instance, Metal's
-//!   `baseInstance`: the binder draws with it as the first instance) to
+//!   `baseInstance`: the consumer draws with it as the first instance) to
 //!   `TessellationStage::BASE_INSTANCE_LOCATION`;
 //! - the **control stage** ([`control_module`]), one invocation per patch (`OutputVertices` 1),
 //!   hands the evaluation stage Metal's patch index ([`patch_index`]), the instance index and the
@@ -30,9 +30,8 @@
 //! `position_in_patch` lane for lane, Metal's clockwise output winding is `VertexOrderCcw` and its
 //! counter-clockwise one `VertexOrderCw`: MoltenVK maps Vulkan's orders to Metal's windings
 //! reversed (`mvkMTLWindingFromSpvExecutionMode`, with SPIRV-Cross passing `gl_TessCoord` through
-//! unchanged for that origin). Measured: a consumer's device test,
-//! `tessellation_states_tessellate_as_metals`, matches Metal's bytes (recorded on an Apple M3 Max)
-//! for both windings, the clockwise default and the counter-clockwise one, on RADV (Radeon 780M,
+//! unchanged for that origin). Measured: both windings, the clockwise default and the
+//! counter-clockwise one, match Metal's bytes (recorded on an Apple M3 Max) on RADV (Radeon 780M,
 //! RX 7900 XTX), NVIDIA Turing and MoltenVK; other drivers are not measured.
 //!
 //! **The patch index**. Metal's patch index (`[[patch_id]]`, the element of the patch's control
@@ -51,7 +50,10 @@
 //! `ControlPointIndexAddress` plus `(p · N + k) · size`, unchecked, a `ushort` from the word that
 //! holds it (Metal probes on an M4, with and without a patch index buffer, direct and indirect).
 //! The control stage hands each element to the evaluation stage, which fetches the control point's
-//! attributes there (`lower::tessellation`). Metal's validation stops a
+//! attributes there (`lower::tessellation`). Of a function that states no count, `N` is the draw's
+//! `numberOfPatchControlPoints` (an Apple M3 Max draws patches of 4 and of 5 through one state), at
+//! the pushed `PatchControlPoints`: the stage hands the elements of the most control points a patch
+//! has, 32, those past `N` the last one's, so it reads no index past the patch's, and hands `N` too. Metal's validation stops a
 //! direct draw whose `(patchStart + patchCount) · N` indices pass the buffer; a patch index
 //! buffer's patch indices are not checked against it, and an indirect draw is not checked (probe
 //! 14e).
@@ -66,7 +68,7 @@
 //! `factor_offset_2` on an M4), so the stage reads the `half`s from an even byte: the words from
 //! the one that holds it to the one that holds the last factor's byte, each holding two `half`s,
 //! low half first, the first `half` that word's high one where the address is 2 past a multiple of
-//! 4. The binder refuses an odd offset or stride. Nothing contains the read: as Metal's own, a
+//! 4. The consumer refuses an odd offset or stride. Nothing contains the read: as Metal's own, a
 //! read past the buffer reads whatever memory is there. Edge `k` is Vulkan's outer
 //! level `k` and inside factor `k` its inner level `k` (Metal's edge 0 is the edge `u = 0`, 1
 //! `v = 0`, 2 `u = 1` or `w = 0`, 3 `v = 1`, as Vulkan's outer levels; SPIRV-Cross maps them lane
@@ -74,11 +76,12 @@
 //!
 //! 1. an edge factor that is negative, zero, or NaN culls the patch: every outer level is written
 //!    0, and Vulkan discards a patch with an outer level at or below zero;
-//! 2. with `tessellationFactorScaleEnabled`, every factor is multiplied by the encoder's scale,
-//!    which Metal converts to `half` first (the binder pushes it so rounded, an infinite one as
-//!    2^32, which takes every positive factor past the maximum level as infinity does, and
-//!    refuses one that is not a positive `half`); the product of two `half`s is exact in
-//!    `float`;
+//! 2. with `tessellationFactorScaleEnabled`, every factor is multiplied by the encoder's scale, and
+//!    in a state made for indirect command buffers by the command's own (a direct draw's is 1),
+//!    which Metal converts to `half` first (the consumer pushes it so rounded, an infinite one as
+//!    2^32, which takes every positive factor past the maximum level as infinity does, and draws
+//!    nothing under one that is not a positive `half`, as Metal does:
+//!    `bind::tessellation_factor_scale`); the product of two `half`s is exact in `float`;
 //! 3. every factor is clamped to its partition's range: `[1, max]` for `pow2` and `integer`,
 //!    `[1, max - 1]` for `fractionalOdd`, `[2, max]` for `fractionalEven`, `max` the descriptor's
 //!    `maxTessellationFactor` (at most the device's `maxTessellationGenerationLevel`, which link
@@ -95,10 +98,9 @@
 //! the product of two `half`s is exact in `float`, not in `half`. So the stage rounds a scaled
 //! `integer` level up itself, which is exact in `half` (at most 64) and which Vulkan's own
 //! rounding leaves as it is: `0x47F3` by `0x3007`, 1.000445, is level 2 on every device, where
-//! MoltenVK drew one segment from the unrounded product (its `half` is 1.0;
-//! `patches::scale_product_unrounded`). A `pow2` level is a power of two already. A
-//! scaled fractional level stays the product, which such a driver rounds to `half` (noted with
-//! the scale, `PrecisionNote::TessellationFactorScale`).
+//! MoltenVK drew one segment from the unrounded product (its `half` is 1.0). A `pow2` level is a
+//! power of two already. A scaled fractional level stays the product, which such a driver rounds to
+//! `half` (noted with the scale, `PrecisionNote::TessellationFactorScale`).
 //!
 //! **No float operation sees a NaN or an infinity.** Without `SignedZeroInfNanPreserve` a Vulkan
 //! implementation may assume that no operand or result of a float operation is a NaN or an
@@ -115,8 +117,22 @@
 //! either the control-point indices' address (a control-point index type) or, where read, the
 //! instance stride and the scale, within [`PUSH_BYTES`]; a control-point index type with a
 //! per-instance step or a scale is not implemented ([`address_fits`], [`super::control_plan`]).
+//! A state made for indirect command buffers pushes its command's scale beside the control-point
+//! indices' address too, past the rest, within [`COMMAND_PUSH_BYTES`]. A function that states no
+//! count of control points has the draw's pushed at the same place, and no state of it is made for
+//! indirect command buffers (`lower::tessellation::plan_entry`).
 //! The pipeline's interface places them as its vertex stage's (`PipelineInterface::push`), and the
 //! stage binds nothing.
+//!
+//! **A command's record**. Where the evaluation stage reads its command's record
+//! (`LoweringInputs::indirect_records`, `lower::stage_io::record`), the vertex stage hands the
+//! control stage `DrawIndex`, the control stage hands the command (that index past the multi-draw's
+//! first, `PushField::IndirectBase`) on at `TessellationStage::COMMAND_LOCATION`
+//! and reads the factors' and both indices' addresses from the command's record in place of its
+//! push fields, and the command's scale: it is pushed the records' address and their layout
+//! (`PushField::IndirectRecords`, `PushField::IndirectLayout`), and the instance stride and the
+//! encoder's scale as without records. A direct draw's record holds its own addresses and a scale
+//! of 1.
 //!
 //! Noted on the pipeline's evaluation stage ([`Control::notes`]): the output winding's vertex
 //! order, measured on four drivers (above) and not on the rest; and, read from Metal's
@@ -127,38 +143,66 @@
 //! whether the per-instance step's instance index includes the base instance (taken to, as
 //! `[[instance_id]]` does). These are A-track readings.
 
-use crate::lower::tessellation::element_array;
+use crate::lower::stage_io::record;
 use crate::lower::tessellation::factors;
+use crate::lower::tessellation::{element_array, handed_control_points};
 use crate::metal::{
     TessellationControlPointIndexType as IndexType, TessellationFactorStepFunction as Step,
     TessellationPartitionMode as Partition, Winding,
 };
 use crate::pipeline::artifact::PrecisionNote;
-use crate::pipeline::interface::{PatchDomain, TessellationStage};
-use crate::pipeline::sym::PushField;
+use crate::pipeline::graphics::TessellationState;
+use crate::pipeline::interface::{
+    PatchDomain, PlacedField, PushLoc, PushPlacement, TessellationStage,
+};
+use crate::pipeline::sym::{PushField, Stage};
+use crate::pipeline::IndirectDrawLayout;
 use crate::spirv::builder::constructs::{ArmEnd, ArmFn};
 use crate::spirv::builder::{FunctionBuilder, ModuleBuilder};
 use crate::spirv::error::BResult;
 use crate::spirv::ids::{GlobalId, TypeId, Value};
 use crate::spirv::ir::{
-    BinOp, ConstBits, Constant, ConvOp, ExecMode, ExecModel, GlslOp, IoDir, MemAccess, Type,
-    TypedModule,
+    BinOp, ConvOp, ExecMode, ExecModel, GlslOp, IoDir, MemAccess, Type, TypedModule,
 };
 
 /// Bytes of the control stage's push range.
 pub const PUSH_BYTES: u32 = 24;
 
+/// The most bytes of the push range of a control stage whose state is made for indirect command
+/// buffers and which reads no record: its command's scale past the three addresses. The bytes of one
+/// whose function states no count of control points: the draw's count there.
+pub const COMMAND_PUSH_BYTES: u32 = 28;
+
 /// The stage's push fields (the module docs), for step function `step`, a scale enabled
 /// or not and control-point index type `index_type`: each with its byte offset from the stage's
 /// push offset. The factors' address (`u64`) at 0; then, without an index type, where the stage
 /// reads them, the instance stride (`u32`, a per-instance step) at 8 and the scale (`float`) at
-/// 12, and with one the control-point indices' address (`u64`) at 8; and the patch indices'
-/// address (`u64`) at 16. Within [`PUSH_BYTES`] wherever [`address_fits`].
+/// 12, and with one the control-point indices' address (`u64`) at 8 and the scale, a command's,
+/// at 24; and the patch indices' address (`u64`) at 16. Of a stage that reads its command's record (`records`), the records'
+/// address (`u64`) at 0, their layout (`u32`) at 8, the stride at 12, the scale at 16 and the
+/// multi-draw's first command (`u32`) at 20. Within
+/// [`PUSH_BYTES`] wherever [`address_fits`], and within [`COMMAND_PUSH_BYTES`] with a command's
+/// scale.
 pub fn address_fields(
     step: Step,
     scale_enabled: bool,
     index_type: IndexType,
+    records: bool,
 ) -> Vec<(PushField, u32)> {
+    if records {
+        let mut fields = vec![
+            (PushField::IndirectRecords, 0),
+            (PushField::IndirectLayout, 8),
+        ];
+        if per_instance(step) {
+            fields.push((PushField::TessellationFactorInstanceStride, 12));
+        }
+        if scale_enabled {
+            fields.push((PushField::TessellationFactorScale, 16));
+        }
+        fields.push((PushField::IndirectBase, 20));
+        return fields;
+    }
     let mut fields = vec![(PushField::TessellationFactorAddress, 0)];
     if index_type != IndexType::None {
         fields.push((PushField::ControlPointIndexAddress, 8));
@@ -171,10 +215,13 @@ pub fn address_fields(
         }
     }
     fields.push((PushField::PatchIndexAddress, 16));
+    if scale_enabled && index_type != IndexType::None {
+        fields.push((PushField::TessellationFactorScale, 24));
+    }
     fields
 }
 
-/// Whether the stage's fields fit their [`PUSH_BYTES`]: the control-point indices'
+/// Whether the stage's fields fit their [`PUSH_BYTES`], `scale_enabled` the encoder's: the control-point indices'
 /// address takes the place of the instance stride and the scale, so a control-point index type
 /// goes with neither a per-instance step nor a scale there.
 pub fn address_fits(step: Step, scale_enabled: bool, index_type: IndexType) -> bool {
@@ -200,17 +247,25 @@ pub struct Control {
     /// `maxTessellationFactor`.
     pub max_factor: u32,
     pub step: Step,
+    /// `tessellationFactorScaleEnabled`: the encoder's scale.
     pub scale_enabled: bool,
-    /// The byte offset of the first push field.
+    /// Whether the state is made for indirect command buffers, whose patch draws each state a
+    /// scale of their own.
+    pub commands: bool,
+    /// The byte offset of the first push field: 0 until link places the range
+    /// ([`super::push_offset`]).
     pub push_offset: u32,
-    /// The `N` of the function's `[[patch(_, N)]]` (0 when unstated: the evaluation stage then
-    /// reads no control point, and the stage hands no element).
+    /// The `N` of the function's `[[patch(_, N)]]` (0 when unstated: the draw's).
     pub control_points: u32,
     /// `tessellationControlPointIndexType`.
     pub index_type: IndexType,
     /// Whether the vertex stage reads `BaseInstance` and the stage hands it on (a profile with
     /// `shaderDrawParameters`).
     pub base_instance: bool,
+    /// Whether the stage reads its addresses from its command's record, and hands the command on
+    /// (the module docs): the evaluation stage pushes the records' address
+    /// (`LoweringInputs::indirect_records`).
+    pub records: bool,
 }
 
 impl Control {
@@ -222,14 +277,58 @@ impl Control {
         }
     }
 
-    /// Bytes and alignment of the stage's push range: its fields ([`address_fields`]), 8-aligned
-    /// for the addresses.
-    pub fn push_bytes(step: Step, scale_enabled: bool, index_type: IndexType) -> (u32, u32) {
-        let end = (address_fields(step, scale_enabled, index_type).iter())
+    /// The stage's push fields ([`address_fields`]): a command's scale among them unless the
+    /// command's record holds it, and the draw's count of control points past the rest where the
+    /// function states none.
+    pub fn fields(&self) -> Vec<(PushField, u32)> {
+        let scale = self.scale_enabled || (self.commands && !self.records);
+        let mut fields = address_fields(self.step, scale, self.index_type, self.records);
+        if self.control_points == 0 {
+            fields.push((PushField::PatchControlPoints, PUSH_BYTES));
+        }
+        fields
+    }
+
+    /// Bytes and alignment of the stage's push range: its [`fields`](Self::fields), 8-aligned for
+    /// the addresses.
+    pub fn push_bytes(&self) -> (u32, u32) {
+        let end = (self.fields().iter())
             .map(|&(field, at)| at + crate::lower::push::shape(field).size())
             .max()
             .unwrap_or(0);
         (end, 8)
+    }
+
+    /// The stage's push fields as the pipeline interface's placement of a vertex-stage range (the
+    /// control stage belongs to Metal's vertex stage).
+    pub fn placement(&self) -> PushPlacement {
+        PushPlacement {
+            stage: Stage::Vertex,
+            fields: (self.fields().into_iter())
+                .map(|(field, at)| PlacedField {
+                    field,
+                    loc: PushLoc::Push {
+                        offset: self.push_offset + at,
+                    },
+                    size: crate::lower::push::shape(field).size(),
+                })
+                .collect(),
+            push_range: Some((self.push_offset, self.push_bytes().0)),
+            argument_table_size: 0,
+            tail_word: None,
+        }
+    }
+
+    /// The pipeline's `TessellationState`.
+    pub fn state(&self) -> TessellationState {
+        TessellationState {
+            patch_control_points: 1,
+            domain: self.domain,
+            control_points: self.control_points,
+            factor_step_function: self.step,
+            push_offset: self.push_offset,
+            control_point_index_type: self.index_type,
+        }
     }
 
     /// Bytes of one patch's factors (`tessellationFactorStride`).
@@ -239,7 +338,7 @@ impl Control {
 
     /// The readings this control stage takes without a Metal observation on every driver, as
     /// precision notes (the module docs): the winding (measured on four drivers) and the edge
-    /// cases always, the scale when it is enabled, the instance addressing under a per-instance
+    /// cases always, the scale when it is enabled or a command's, the instance addressing under a per-instance
     /// step function, and a fractional partition's vertex places, the device tessellator's. Link
     /// notes them on the pipeline's evaluation stage ([`super::note_evaluation_stage`]).
     pub fn notes(&self) -> Vec<PrecisionNote> {
@@ -247,7 +346,7 @@ impl Control {
             PrecisionNote::TessellationWinding,
             PrecisionNote::TessellationFactorEdgeCases,
         ];
-        if self.scale_enabled {
+        if self.scale_enabled || self.commands {
             notes.push(PrecisionNote::TessellationFactorScale);
         }
         if per_instance(self.step) {
@@ -284,84 +383,75 @@ impl Control {
 
 /// Where the control stage reads what a draw pushes: the push block, with the member of each of
 /// [`address_fields`] at its field's place in `members` (the factors' address at 0, the instance
-/// stride at 1, the scale at 2, the patch indices' address at 3 and the control-point indices'
-/// at 5).
+/// stride at 1, the scale at 2, the patch indices' address at 3, the records' layout at 4 and the
+/// control-point indices' at 5, the draw's count of control points at 6; the records' address at 0 in place of the factors', and the
+/// multi-draw's first command at 3 in place of the patch indices'); and, once the stage has found it, its command's record with the layout.
 #[derive(Clone, Copy, Debug)]
 pub struct Sources {
     pub push: GlobalId,
-    pub members: [u32; 6],
+    pub members: [u32; 7],
+    pub record: Option<(Value, Value)>,
+}
+
+/// The address the stage reads its factors, its patch indices or its control-point indices at:
+/// push member `member`, or, of a command's record, the `u64` `past` bytes past its slot words.
+fn source_address(
+    fb: &mut FunctionBuilder<'_>,
+    src: &Sources,
+    member: usize,
+    past: u32,
+) -> BResult<Value> {
+    let Some((record, layout)) = src.record else {
+        return push_word(fb, src.push, src.members[member]);
+    };
+    let u32_ = uint(fb)?;
+    let pair = fb.module().ty(Type::Vector { elem: u32_, len: 2 })?;
+    let words = record::load_past_slots(fb, record, layout, past, pair)?;
+    let u64_ = fb.uint_ty(64)?;
+    fb.convert(ConvOp::Bitcast, words, u64_)
 }
 
 /// Declare the push fields of [`address_fields`] at `c.push_offset`, and the push block.
 pub fn declare_sources(mb: &mut ModuleBuilder, c: &Control) -> BResult<Sources> {
-    let u32_ = mb.ty(Type::Int {
-        width: 32,
-        signed: false,
-    })?;
-    let f32_ = mb.ty(Type::Float { width: 32 })?;
-    let u64_ = mb.ty(Type::Int {
-        width: 64,
-        signed: false,
-    })?;
-    let mut members = [0; 6];
-    for (field, at) in address_fields(c.step, c.scale_enabled, c.index_type) {
+    let u32_ = mb.uint_ty(32)?;
+    let f32_ = mb.f32_ty()?;
+    let u64_ = mb.uint_ty(64)?;
+    let mut members = [0; 7];
+    for (field, at) in c.fields() {
         let (k, ty) = match field {
             PushField::TessellationFactorInstanceStride => (1, u32_),
             PushField::TessellationFactorScale => (2, f32_),
             PushField::PatchIndexAddress => (3, u64_),
             PushField::ControlPointIndexAddress => (5, u64_),
+            PushField::PatchControlPoints => (6, u32_),
+            PushField::IndirectLayout => (4, u32_),
+            PushField::IndirectBase => (3, u32_),
             _ => (0, u64_),
         };
         members[k] = mb.push_member(field, ty, c.push_offset + at)?.index;
     }
     let push = mb.push_global()?;
-    Ok(Sources { push, members })
-}
-
-fn uint(fb: &mut FunctionBuilder<'_>) -> BResult<TypeId> {
-    fb.module().ty(Type::Int {
-        width: 32,
-        signed: false,
+    Ok(Sources {
+        push,
+        members,
+        record: None,
     })
 }
 
+fn uint(fb: &mut FunctionBuilder<'_>) -> BResult<TypeId> {
+    fb.uint_ty(32)
+}
+
 fn float(fb: &mut FunctionBuilder<'_>) -> BResult<TypeId> {
-    fb.module().ty(Type::Float { width: 32 })
-}
-
-fn ku(fb: &mut FunctionBuilder<'_>, v: u32) -> BResult<Value> {
-    let c = fb.u32_const(v)?;
-    fb.module().const_value(c)
-}
-
-fn kf(fb: &mut FunctionBuilder<'_>, v: f32) -> BResult<Value> {
-    let ty = float(fb)?;
-    let c = fb.module().constant(Constant::Scalar {
-        ty,
-        bits: ConstBits(u64::from(v.to_bits())),
-    })?;
-    fb.module().const_value(c)
+    fb.f32_ty()
 }
 
 /// Push member `member` of the block `push`, loaded.
 fn push_word(fb: &mut FunctionBuilder<'_>, push: GlobalId, member: u32) -> BResult<Value> {
     let base = fb.module().global_value(push)?;
-    let index = ku(fb, member)?;
+    let index = fb.u32_value(member)?;
     let ptr = fb.access_chain(base, &[index])?;
     fb.load(ptr, MemAccess::default())
-}
-
-/// A `u64` constant.
-fn k64(fb: &mut FunctionBuilder<'_>, v: u64) -> BResult<Value> {
-    let u64_ = fb.module().ty(Type::Int {
-        width: 64,
-        signed: false,
-    })?;
-    let c = fb.module().constant(Constant::Scalar {
-        ty: u64_,
-        bits: ConstBits(v),
-    })?;
-    fb.module().const_value(c)
 }
 
 /// The device address `base + size · index` (`base` a `u64`, `index` a `uint`), in `u64`.
@@ -371,12 +461,9 @@ fn scaled_address(
     index: Value,
     size: u64,
 ) -> BResult<Value> {
-    let u64_ = fb.module().ty(Type::Int {
-        width: 64,
-        signed: false,
-    })?;
+    let u64_ = fb.uint_ty(64)?;
     let wide = fb.convert(ConvOp::UConvert, index, u64_)?;
-    let size = k64(fb, size)?;
+    let size = fb.u64_value(size)?;
     let offset = fb.binary(BinOp::IMul, wide, size)?;
     fb.binary(BinOp::IAdd, base, offset)
 }
@@ -402,29 +489,29 @@ fn address_word(fb: &mut FunctionBuilder<'_>, at: Value) -> BResult<Value> {
 /// `2047 · 2^6`), so no operation here can produce a NaN or an infinity.
 fn half_value(fb: &mut FunctionBuilder<'_>, h: Value) -> BResult<Value> {
     let f32_ = float(fb)?;
-    let ten = ku(fb, 10)?;
+    let ten = fb.u32_value(10)?;
     let exp = fb.binary(BinOp::ShiftRightLogical, h, ten)?;
-    let mask = ku(fb, 0x3ff)?;
+    let mask = fb.u32_value(0x3ff)?;
     let mant = fb.binary(BinOp::BitwiseAnd, h, mask)?;
-    let zero = ku(fb, 0)?;
+    let zero = fb.u32_value(0)?;
     let subnormal = fb.binary(BinOp::IEqual, exp, zero)?;
-    let implicit = ku(fb, 0x400)?;
+    let implicit = fb.u32_value(0x400)?;
     let normal = fb.binary(BinOp::BitwiseOr, mant, implicit)?;
     let significand = fb.select(subnormal, mant, normal)?;
-    let one = ku(fb, 1)?;
+    let one = fb.u32_value(1)?;
     let exp = fb.select(subnormal, one, exp)?;
     let m = fb.convert(ConvOp::ConvertUToF, significand, f32_)?;
     let scaled = fb.glsl(GlslOp::Ldexp, &[m, exp])?;
-    let ulp = kf(fb, f32::from_bits(0x3300_0000))?; // 2^-25
+    let ulp = fb.f32_value(f32::from_bits(0x3300_0000))?; // 2^-25
     fb.binary(BinOp::FMul, scaled, ulp)
 }
 
 /// `x` (finite) clamped to `[lo, hi]`: each bound by an ordered comparison and a select.
 fn clamp(fb: &mut FunctionBuilder<'_>, x: Value, lo: f32, hi: f32) -> BResult<Value> {
-    let lo = kf(fb, lo)?;
+    let lo = fb.f32_value(lo)?;
     let above = fb.binary(BinOp::FOrdGreaterThanEqual, x, lo)?;
     let x = fb.select(above, x, lo)?;
-    let hi = kf(fb, hi)?;
+    let hi = fb.f32_value(hi)?;
     let below = fb.binary(BinOp::FOrdLessThanEqual, x, hi)?;
     fb.select(below, x, hi)
 }
@@ -432,9 +519,9 @@ fn clamp(fb: &mut FunctionBuilder<'_>, x: Value, lo: f32, hi: f32) -> BResult<Va
 /// Whether the `half` bits `h` (a `uint` below `2^16`) are in `[first, last]`, decided on the
 /// bits: `h - first <= last - first` without sign.
 fn bits_in(fb: &mut FunctionBuilder<'_>, h: Value, first: u32, last: u32) -> BResult<Value> {
-    let first_ = ku(fb, first)?;
+    let first_ = fb.u32_value(first)?;
     let from = fb.binary(BinOp::ISub, h, first_)?;
-    let span = ku(fb, last - first)?;
+    let span = fb.u32_value(last - first)?;
     fb.binary(BinOp::ULessThanEqual, from, span)
 }
 
@@ -445,7 +532,7 @@ fn pow2(fb: &mut FunctionBuilder<'_>, x: Value) -> BResult<Value> {
     let f32_ = float(fb)?;
     let up = fb.glsl(GlslOp::Ceil, &[x])?;
     let n = fb.convert(ConvOp::ConvertFToU, up, u32_)?;
-    let one = ku(fb, 1)?;
+    let one = fb.u32_value(1)?;
     let below = fb.binary(BinOp::ISub, n, one)?;
     let msb = fb.glsl(GlslOp::FindUMsb, &[below])?;
     let shift = fb.binary(BinOp::IAdd, msb, one)?;
@@ -457,8 +544,8 @@ fn pow2(fb: &mut FunctionBuilder<'_>, x: Value) -> BResult<Value> {
 /// patch's index in the draw): the word at the pushed `PatchIndexAddress` plus `4 · position`,
 /// read only where that address is not 0, and `position` where it is (the module docs).
 pub fn patch_index(fb: &mut FunctionBuilder<'_>, src: &Sources, position: Value) -> BResult<Value> {
-    let base = push_word(fb, src.push, src.members[3])?;
-    let zero = k64(fb, 0)?;
+    let base = source_address(fb, src, 3, 8)?;
+    let zero = fb.u64_value(0)?;
     let bound = fb.binary(BinOp::INotEqual, base, zero)?;
     let read: ArmFn<'_, ()> = Box::new(move |fb, _| {
         let at = scaled_address(fb, base, position, 4)?;
@@ -469,55 +556,70 @@ pub fn patch_index(fb: &mut FunctionBuilder<'_>, src: &Sources, position: Value)
     Ok(merged.0[0])
 }
 
-/// The elements of the `c.control_points` control points of the patch whose index is `patch`
+/// The elements of the control points of the patch whose index is `patch`
 /// (the module docs): control point `k`'s is `patch · N + k` (wrapping `u32`), or, with a
 /// control-point index type, the index at the pushed `ControlPointIndexAddress` plus `e · size`,
-/// unchecked: a `ushort` from the word that holds it.
+/// unchecked: a `ushort` from the word that holds it. `N` is `c.control_points`, or the draw's count
+/// `drawn` where the function states none: then 32 elements, those past `N` its last one's.
 pub fn elements(
     fb: &mut FunctionBuilder<'_>,
     c: &Control,
     src: &Sources,
     patch: Value,
+    drawn: Option<Value>,
 ) -> BResult<Vec<Value>> {
-    let n = ku(fb, c.control_points)?;
+    let n = match drawn {
+        Some(n) => n,
+        None => fb.u32_value(c.control_points)?,
+    };
     let first = fb.binary(BinOp::IMul, patch, n)?;
+    let last = match drawn {
+        Some(n) => {
+            let one = fb.u32_value(1)?;
+            Some(fb.binary(BinOp::ISub, n, one)?)
+        }
+        None => None,
+    };
+    let count = handed_control_points(c.control_points);
+    let element = |fb: &mut FunctionBuilder<'_>, k: u32| {
+        let k = fb.u32_value(k)?;
+        let k = match last {
+            Some(last) => fb.glsl(GlslOp::UMin, &[k, last])?,
+            None => k,
+        };
+        fb.binary(BinOp::IAdd, first, k)
+    };
     if c.index_type != IndexType::None {
-        let base = push_word(fb, src.push, src.members[5])?;
+        let base = source_address(fb, src, 5, 16)?;
         let size = match c.index_type {
             IndexType::UInt16 => 2,
             _ => 4,
         };
-        let mut out = Vec::with_capacity(c.control_points as usize);
-        for k in 0..c.control_points {
-            let k = ku(fb, k)?;
-            let e = fb.binary(BinOp::IAdd, first, k)?;
+        let mut out = Vec::with_capacity(count as usize);
+        for k in 0..count {
+            let e = element(fb, k)?;
             let at = scaled_address(fb, base, e, size)?;
             if size == 4 {
                 out.push(address_word(fb, at)?);
                 continue;
             }
             // The `ushort` in the word's low half at a multiple of 4, its high half otherwise.
-            let aligned = k64(fb, !3)?;
+            let aligned = fb.u64_value(!3)?;
             let word_at = fb.binary(BinOp::BitwiseAnd, at, aligned)?;
             let w = address_word(fb, word_at)?;
             let u32_ = uint(fb)?;
             let low = fb.convert(ConvOp::UConvert, at, u32_)?;
-            let two = ku(fb, 2)?;
+            let two = fb.u32_value(2)?;
             let half = fb.binary(BinOp::BitwiseAnd, low, two)?;
-            let three = ku(fb, 3)?;
+            let three = fb.u32_value(3)?;
             let shift = fb.binary(BinOp::ShiftLeftLogical, half, three)?;
             let w = fb.binary(BinOp::ShiftRightLogical, w, shift)?;
-            let mask = ku(fb, 0xffff)?;
+            let mask = fb.u32_value(0xffff)?;
             out.push(fb.binary(BinOp::BitwiseAnd, w, mask)?);
         }
         return Ok(out);
     }
-    let mut out = Vec::with_capacity(c.control_points as usize);
-    for k in 0..c.control_points {
-        let k = ku(fb, k)?;
-        out.push(fb.binary(BinOp::IAdd, first, k)?);
-    }
-    Ok(out)
+    (0..count).map(|k| element(fb, k)).collect()
 }
 
 /// The tessellation levels of the patch at `position` (the draw's `patchStart` plus the patch's
@@ -539,25 +641,29 @@ pub fn levels(
     //    `[0x0001, 0x7c00]`) culls the patch.
     let mut culled = None;
     for &h in halves.iter().take(edges) {
-        let one = ku(fb, 1)?;
+        let one = fb.u32_value(1)?;
         let from = fb.binary(BinOp::ISub, h, one)?;
-        let span = ku(fb, 0x7c00 - 1)?;
+        let span = fb.u32_value(0x7c00 - 1)?;
         let not_above = fb.binary(BinOp::UGreaterThan, from, span)?;
         culled = Some(match culled {
             None => not_above,
             Some(c) => fb.binary(BinOp::LogicalOr, c, not_above)?,
         });
     }
-    let scale = if c.scale_enabled {
-        Some(push_word(fb, src.push, src.members[2])?)
-    } else {
-        None
+    let scale = match src.record {
+        Some((record, layout)) if c.commands => {
+            let ty = float(fb)?;
+            let at = IndirectDrawLayout::FACTOR_SCALE_PAST_SLOTS;
+            Some(record::load_past_slots(fb, record, layout, at, ty)?)
+        }
+        _ if c.scale_enabled || c.commands => Some(push_word(fb, src.push, src.members[2])?),
+        _ => None,
     };
     let (lo, hi) = c.range();
-    let low = kf(fb, c.level(lo))?;
-    let high = kf(fb, c.level(hi))?;
-    let one_bits = ku(fb, 0x3c00)?;
-    let infinity = ku(fb, 0x7c00)?;
+    let low = fb.f32_value(c.level(lo))?;
+    let high = fb.f32_value(c.level(hi))?;
+    let one_bits = fb.u32_value(0x3c00)?;
+    let infinity = fb.u32_value(0x7c00)?;
     let mut out = Vec::with_capacity(edges + insides);
     for h in halves.into_iter().take(edges + insides) {
         let finite = bits_in(fb, h, 0x0001, 0x7bff)?;
@@ -582,7 +688,7 @@ pub fn levels(
         out.push(fb.select(finite, f, other)?);
     }
     let inner = out.split_off(edges);
-    let zero = kf(fb, 0.0)?;
+    let zero = fb.f32_value(0.0)?;
     let outer = match culled {
         Some(culled) => {
             let mut outer = Vec::with_capacity(edges);
@@ -606,10 +712,10 @@ fn factor_address(
     position: Value,
     instance: Value,
 ) -> BResult<Value> {
-    let base = push_word(fb, src.push, src.members[0])?;
+    let base = source_address(fb, src, 0, 0)?;
     let mut offset = None;
     if matches!(c.step, Step::PerPatch | Step::PerPatchAndPerInstance) {
-        let size = ku(fb, Control::factor_bytes(c.domain))?;
+        let size = fb.u32_value(Control::factor_bytes(c.domain))?;
         offset = Some(fb.binary(BinOp::IMul, position, size)?);
     }
     if per_instance(c.step) {
@@ -623,10 +729,7 @@ fn factor_address(
     let Some(offset) = offset else {
         return Ok(base);
     };
-    let u64_ = fb.module().ty(Type::Int {
-        width: 64,
-        signed: false,
-    })?;
+    let u64_ = fb.uint_ty(64)?;
     let wide = fb.convert(ConvOp::UConvert, offset, u64_)?;
     fb.binary(BinOp::IAdd, base, wide)
 }
@@ -642,33 +745,22 @@ fn address_halves(
     count: usize,
 ) -> BResult<Vec<Value>> {
     let u32_ = uint(fb)?;
-    let u64_ = fb.module().ty(Type::Int {
-        width: 64,
-        signed: false,
-    })?;
-    let k64 = |fb: &mut FunctionBuilder<'_>, v: u64| -> BResult<Value> {
-        let c = fb.module().constant(Constant::Scalar {
-            ty: u64_,
-            bits: ConstBits(v),
-        })?;
-        fb.module().const_value(c)
-    };
-    let aligned = k64(fb, !3)?;
+    let aligned = fb.u64_value(!3)?;
     let first = fb.binary(BinOp::BitwiseAnd, address, aligned)?;
     let low = fb.convert(ConvOp::UConvert, address, u32_)?;
-    let two = ku(fb, 2)?;
+    let two = fb.u32_value(2)?;
     let high = fb.binary(BinOp::BitwiseAnd, low, two)?;
-    let zero = ku(fb, 0)?;
+    let zero = fb.u32_value(0)?;
     let shifted = fb.binary(BinOp::INotEqual, high, zero)?;
-    let mask = ku(fb, 0xffff)?;
-    let sixteen = ku(fb, 16)?;
+    let mask = fb.u32_value(0xffff)?;
+    let sixteen = fb.u32_value(16)?;
     let words = (count + 1).div_ceil(2);
     let mut unpacked = Vec::with_capacity(count + 2);
     for k in 0..words {
         let at = match k {
             0 => first,
             _ => {
-                let offset = k64(fb, 4 * k as u64)?;
+                let offset = fb.u64_value(4 * k as u64)?;
                 let at = fb.binary(BinOp::IAdd, first, offset)?;
                 // The word past the factors' last is read only where they start 2 past a
                 // multiple of 4; elsewhere the first word is read again, so every word read
@@ -719,15 +811,9 @@ fn modes(c: &Control) -> Vec<ExecMode> {
 
 /// A `float[n]` array type.
 fn float_array(mb: &mut ModuleBuilder, n: u32) -> BResult<TypeId> {
-    let f32_ = mb.ty(Type::Float { width: 32 })?;
-    let u32_ = mb.ty(Type::Int {
-        width: 32,
-        signed: false,
-    })?;
-    let len = mb.constant(Constant::Scalar {
-        ty: u32_,
-        bits: ConstBits(u64::from(n)),
-    })?;
+    let f32_ = mb.f32_ty()?;
+    let u32_ = mb.uint_ty(32)?;
+    let len = mb.scalar_const(u32_, u64::from(n))?;
     mb.ty(Type::Array {
         elem: f32_,
         len,
@@ -736,14 +822,11 @@ fn float_array(mb: &mut ModuleBuilder, n: u32) -> BResult<TypeId> {
 }
 
 /// The synthesized vertex stage of `c`: `VertexIndex` (the patch's position), `InstanceIndex`
-/// and, where `c` carries it, `BaseInstance` to the fixed locations the control stage reads (the
+/// and, where `c` carries them, `BaseInstance` and `DrawIndex` to the fixed locations the control stage reads (the
 /// module docs).
 pub fn vertex_module(c: &Control) -> BResult<TypedModule> {
     let mut mb = ModuleBuilder::new();
-    let u32_ = mb.ty(Type::Int {
-        width: 32,
-        signed: false,
-    })?;
+    let u32_ = mb.uint_ty(32)?;
     let void = mb.ty(Type::Void)?;
     let pairs = [
         (
@@ -758,10 +841,15 @@ pub fn vertex_module(c: &Control) -> BResult<TypedModule> {
             crate::spv::BuiltIn::BaseInstance,
             TessellationStage::BASE_INSTANCE_LOCATION,
         ),
+        (
+            crate::spv::BuiltIn::DrawIndex,
+            TessellationStage::COMMAND_LOCATION,
+        ),
     ];
-    let carried = if c.base_instance { 3 } else { 2 };
-    let mut io = Vec::with_capacity(carried);
-    for (builtin, location) in pairs.into_iter().take(carried) {
+    let carried = [true, true, c.base_instance, c.records];
+    let mut io = Vec::with_capacity(pairs.len());
+    for ((builtin, location), _) in (pairs.into_iter().zip(carried)).filter(|&(_, carried)| carried)
+    {
         let from = mb.builtin(builtin, IoDir::Input, u32_)?;
         let to = mb.fixed_io(location, IoDir::Output, u32_, false)?;
         io.push((from, to));
@@ -782,16 +870,10 @@ pub fn vertex_module(c: &Control) -> BResult<TypedModule> {
 /// The synthesized tessellation control stage of `c` (the module docs).
 pub fn control_module(c: &Control) -> BResult<TypedModule> {
     let mut mb = ModuleBuilder::new();
-    let src = declare_sources(&mut mb, c)?;
-    let u32_ = mb.ty(Type::Int {
-        width: 32,
-        signed: false,
-    })?;
+    let mut src = declare_sources(&mut mb, c)?;
+    let u32_ = mb.uint_ty(32)?;
     let void = mb.ty(Type::Void)?;
-    let len = mb.constant(Constant::Scalar {
-        ty: u32_,
-        bits: ConstBits(u64::from(INPUT_ARRAY)),
-    })?;
+    let len = mb.scalar_const(u32_, u64::from(INPUT_ARRAY))?;
     let per_vertex = mb.ty(Type::Array {
         elem: u32_,
         len,
@@ -808,19 +890,25 @@ pub fn control_module(c: &Control) -> BResult<TypedModule> {
         true => Some(io(TessellationStage::BASE_INSTANCE_LOCATION)?),
         false => None,
     };
+    let command_io = match c.records {
+        true => Some(io(TessellationStage::COMMAND_LOCATION)?),
+        false => None,
+    };
     let position_out = mb.fixed_io(
         TessellationStage::PATCH_POSITION_LOCATION,
         IoDir::Output,
         u32_,
         true,
     )?;
-    let elements_out = match c.control_points {
-        0 => None,
-        n => {
-            let ty = element_array(&mut mb, n)?;
-            let at = TessellationStage::CONTROL_POINT_LOCATION;
-            Some(mb.fixed_io(at, IoDir::Output, ty, true)?)
+    let ty = element_array(&mut mb, c.control_points)?;
+    let at = TessellationStage::CONTROL_POINT_LOCATION;
+    let elements_out = mb.fixed_io(at, IoDir::Output, ty, true)?;
+    let count_out = match c.control_points {
+        0 => {
+            let at = TessellationStage::CONTROL_POINT_COUNT_LOCATION;
+            Some(mb.fixed_io(at, IoDir::Output, u32_, true)?)
         }
+        _ => None,
     };
     let outer_ty = float_array(&mut mb, 4)?;
     let inner_ty = float_array(&mut mb, 2)?;
@@ -831,7 +919,7 @@ pub fn control_module(c: &Control) -> BResult<TypedModule> {
     // instance.
     let mut read = |from: GlobalId| -> BResult<Value> {
         let base = fb.module().global_value(from)?;
-        let zero = ku(&mut fb, 0)?;
+        let zero = fb.u32_value(0)?;
         let ptr = fb.access_chain(base, &[zero])?;
         fb.load(ptr, MemAccess::default())
     };
@@ -841,31 +929,51 @@ pub fn control_module(c: &Control) -> BResult<TypedModule> {
         Some((from, to)) => Some((to, read(from)?)),
         None => None,
     };
+    let command = match command_io {
+        Some((from, to)) => Some((to, read(from)?)),
+        None => None,
+    };
+    let command = match command {
+        Some((to, draw)) => {
+            let first = push_word(&mut fb, src.push, src.members[3])?;
+            Some((to, fb.binary(BinOp::IAdd, draw, first)?))
+        }
+        None => None,
+    };
+    if let Some((_, command)) = command {
+        let records = push_word(&mut fb, src.push, src.members[0])?;
+        let layout = push_word(&mut fb, src.push, src.members[4])?;
+        let record = record::record_address(&mut fb, records, layout, command)?;
+        src.record = Some((record, layout));
+    }
     let patch = patch_index(&mut fb, &src, position)?;
+    let count = match count_out {
+        Some(to) => Some((to, push_word(&mut fb, src.push, src.members[6])?)),
+        None => None,
+    };
     let carried = [
         (patch_io.1, patch),
         (instance_io.1, instance),
         (position_out, position),
     ];
-    for (to, v) in carried.into_iter().chain(base) {
+    for (to, v) in carried.into_iter().chain(base).chain(command).chain(count) {
         let dst = fb.module().global_value(to)?;
         fb.store(dst, v, MemAccess::default())?;
     }
     // Control point `k`'s element in component `k % 4` of element `k / 4`.
-    if let Some(to) = elements_out {
-        let base = fb.module().global_value(to)?;
-        for (k, v) in elements(&mut fb, c, &src, patch)?.into_iter().enumerate() {
-            let quad = ku(&mut fb, k as u32 / 4)?;
-            let lane = ku(&mut fb, k as u32 % 4)?;
-            let ptr = fb.access_chain(base, &[quad, lane])?;
-            fb.store(ptr, v, MemAccess::default())?;
-        }
+    let base = fb.module().global_value(elements_out)?;
+    let drawn = count.map(|(_, n)| n);
+    for (k, v) in (elements(&mut fb, c, &src, patch, drawn)?.into_iter()).enumerate() {
+        let quad = fb.u32_value(k as u32 / 4)?;
+        let lane = fb.u32_value(k as u32 % 4)?;
+        let ptr = fb.access_chain(base, &[quad, lane])?;
+        fb.store(ptr, v, MemAccess::default())?;
     }
     let (outer_levels, inner_levels) = levels(&mut fb, c, &src, position, instance)?;
     for (array, values) in [(outer, outer_levels), (inner, inner_levels)] {
         let base = fb.module().global_value(array)?;
         for (k, v) in values.into_iter().enumerate() {
-            let index = ku(&mut fb, k as u32)?;
+            let index = fb.u32_value(k as u32)?;
             let ptr = fb.access_chain(base, &[index])?;
             fb.store(ptr, v, MemAccess::default())?;
         }

@@ -1,25 +1,24 @@
 //! A fragment input stating `air.center` and `air.flat`, in either order, under a device cfg on
 //! every device of the cfg's kind.
 //!
-//! A vertex function draws one triangle covering the target and writes `user(locn0)`, a `float`
-//! of 10, 20 and 30 for its vertices 0, 1 and 2, and `user(locn1)`, a `uint` of 11, 22 and 33. A
+//! A vertex function draws one triangle covering the target and writes `user(locn0)`, a `float` of
+//! 10, 20 and 30 for its vertices 0, 1 and 2, and `user(locn1)`, a `uint` of 11, 22 and 33. A
 //! fragment function reads the `float` under `air.center`, `air.flat` and the `uint` under
 //! `air.flat`, `air.center` (and the other way round in a second function), and writes both to
 //! colour 0 of an `RGBA32Uint` target. On every device each texel holds the first vertex's values,
 //! 10.0 as its bits and 11: the triangle's provoking vertex, where a smooth `float` would hold
-//! values between 10 and 30 across the target. `llvm-as` assembles the functions; without it the
-//! test skips visibly.
+//! values between 10 and 30 across the target.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
-mod on_device {
+pub(crate) mod on_device {
     use crate::tests::command::on_device::each_device;
-    use crate::tests::draw::on_device::{pass, read, run, state, target, SIDE};
-    use crate::tests::labels::Label;
+    use crate::tests::command::on_device::ran;
+    use crate::tests::draw::on_device::{pass, read, state, target, SIDE};
     use crate::{
         ColorAttachmentDescriptor, Error, FunctionDescriptor, Library, PixelFormat, PrimitiveType,
         RenderPipelineDescriptor, StageSource, TextureUsage,
     };
-    use metal2vulkan_devtools::{llvm_assemble_text, AssembleError};
+    use metal2vulkan_devtools::llvm_assemble_text;
 
     /// The vertex function `vs`: vertex `i` at `(4 (i & 1) - 1, 4 (i >> 1) - 1)`, writing
     /// `user(locn0)` as `10 (i + 1)` and `user(locn1)` as `11 (i + 1)`.
@@ -76,19 +75,12 @@ define <4 x i32> @{name}(float %f, i32 %u) {{
         )
     }
 
-    /// The stage `name` of the module `text` assembles to, or None where `llvm-as` is missing.
-    fn function(text: &str, name: &str) -> Option<StageSource> {
-        let bitcode = match llvm_assemble_text(text) {
-            Ok(bitcode) => bitcode,
-            Err(AssembleError::Missing(why)) => {
-                eprintln!("SKIPPED: {why}");
-                return None;
-            }
-            Err(error) => panic!("{error:?}\n{text}"),
-        };
+    /// The stage `name` of the module `text` assembles to.
+    pub(crate) fn function(text: &str, name: &str) -> StageSource {
+        let bitcode = llvm_assemble_text(text);
         let library = Library::from_air(&bitcode).expect("the library");
         let function = library.function(name).expect("the function");
-        Some(StageSource::Function(FunctionDescriptor::new(function)))
+        StageSource::Function(FunctionDescriptor::new(function))
     }
 
     #[test]
@@ -99,21 +91,17 @@ define <4 x i32> @{name}(float %f, i32 %u) {{
             ("centre_first", CENTER_FLAT, FLAT_CENTER),
             ("flat_first", FLAT_CENTER, CENTER_FLAT),
         ];
-        let Some(vs) = function(VERTEX, "vs") else {
-            return;
-        };
+        let vs = function(VERTEX, "vs");
         let mut pipelines = Vec::new();
         for (name, float_keys, uint_keys) in cases {
-            let Some(fs) = function(&fragment(name, float_keys, uint_keys), name) else {
-                return;
-            };
+            let fs = function(&fragment(name, float_keys, uint_keys), name);
             let mut d = RenderPipelineDescriptor::new(vs.clone());
             d.fragment = Some(fs);
             d.color_attachments[0] = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA32Uint));
             pipelines.push((name, d));
         }
         let want = [10.0f32.to_bits(), 11, 0, 0];
-        each_device(Label::FlatCenter, |name, _, device| {
+        each_device(|name, _, device| {
             let queue = device.new_command_queue(4).expect("a queue");
             let mut misses = Vec::new();
             for (case, d) in &pipelines {
@@ -132,7 +120,7 @@ define <4 x i32> @{name}(float %f, i32 %u) {{
                 draw(encoder.set_render_pipeline_state(&state));
                 draw(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
                 encoder.end_encoding();
-                run(name, &command_buffer);
+                ran(name, &command_buffer);
                 let bytes = read(&color, 16);
                 let words: Vec<u32> = (bytes.as_chunks::<4>().0.iter())
                     .map(|w| u32::from_le_bytes(*w))

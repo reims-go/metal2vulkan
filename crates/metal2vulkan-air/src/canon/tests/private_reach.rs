@@ -1,6 +1,8 @@
 //! A private array of nested arrays is allocated as far as its accesses reach where the constants
 //! bound every index of it, and keeps its declared type where one index has no bound.
 
+use std::sync::Arc;
+
 use super::*;
 use crate::intrinsics::{LlvmIntOp, LlvmIntrinsic};
 
@@ -55,14 +57,7 @@ fn tiles(case: Case) -> Result<Entry, Error> {
     let fty = m.fn_ty(void, &[dev, dev]);
     let mut f = m.define("k", fty);
     let (outer, inner, latch, read) = (f.block(), f.block(), f.block(), f.block());
-    let acc = f.push(
-        thread,
-        InstKind::Alloca {
-            ty: acc_ty,
-            count: one,
-            align: None,
-        },
-    );
+    let acc = f.push(thread, InstKind::alloca(acc_ty, one, None));
     let trips_i = match case {
         Case::Constant(_) => load(&mut f, i32t, tiles_addr),
         Case::Clamped(_) => {
@@ -97,13 +92,7 @@ fn tiles(case: Case) -> Result<Entry, Error> {
     );
     let row = f.bin(BinOp::Mul, i, sixteen);
     let word = f.bin(BinOp::Add, row, j);
-    let value = f.push(
-        f32t,
-        InstKind::Cast {
-            op: CastOp::UIToFP,
-            v: word,
-        },
-    );
+    let value = f.push(f32t, InstKind::cast(CastOp::UIToFP, word));
     let indices = match case {
         Case::Past => [zero, i, zero, j],
         _ => [zero, i, j, two],
@@ -119,25 +108,11 @@ fn tiles(case: Case) -> Result<Entry, Error> {
     );
     store(&mut f, value, at);
     let j1 = f.bin(BinOp::Add, j, one);
-    let j_done = f.push(
-        i1,
-        InstKind::ICmp {
-            pred: IntPredicate::Eq,
-            a: j1,
-            b: trips_j,
-        },
-    );
+    let j_done = f.push(i1, InstKind::icmp(IntPredicate::Eq, j1, trips_j));
     f.cond_br(j_done, latch, inner);
     f.switch_to(latch);
     let i1v = f.bin(BinOp::Add, i, one);
-    let i_done = f.push(
-        i1,
-        InstKind::ICmp {
-            pred: IntPredicate::Eq,
-            a: i1v,
-            b: trips_i,
-        },
-    );
+    let i_done = f.push(i1, InstKind::icmp(IntPredicate::Eq, i1v, trips_i));
     f.cond_br(i_done, read, outer);
     f.switch_to(read);
     let outer_index = match case {
@@ -157,13 +132,7 @@ fn tiles(case: Case) -> Result<Entry, Error> {
     store(&mut f, y, arg(0));
     match case {
         Case::Escapes => {
-            let a = f.push(
-                i64t,
-                InstKind::Cast {
-                    op: CastOp::PtrToInt,
-                    v: acc,
-                },
-            );
+            let a = f.push(i64t, InstKind::cast(CastOp::PtrToInt, acc));
             store(&mut f, a, arg(0));
         }
         Case::Whole => {
@@ -182,7 +151,7 @@ fn tiles(case: Case) -> Result<Entry, Error> {
     f.ret(None);
     let k = f.finish();
     // The latch entries of the two counters.
-    let body = m.func_mut(k).unwrap().body.as_mut().unwrap();
+    let body = Arc::make_mut(m.func_mut(k).unwrap().body.as_mut().unwrap());
     for (phi, back, from) in [(i, i1v, latch), (j, j1, inner)] {
         let Value::Inst(phi) = phi else {
             unreachable!()

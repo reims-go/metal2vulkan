@@ -21,8 +21,6 @@
 //! (`structurize::emit::Poll`); charged only after each block, a long block's whole code was built
 //! past the cap before the refusal, and the doublings of its instruction storage and of the
 //! module's value table were reserved before they were charged.
-//!
-//! `llvm-as` assembles the kernel; without it the test skips visibly.
 
 use crate::budget::{Budget, Meter, LEDGER_BYTES, SPIRV_WORDS, WORK_UNITS};
 use crate::device::DeviceProfile;
@@ -30,7 +28,7 @@ use crate::error::{Error, Limit};
 use crate::library::FunctionConstantValues;
 use crate::lower::select::LowerInputs;
 use crate::pipeline::compile::{compile_bitcode, EntryRef};
-use crate::pipeline::testing::{compile_kept, llvm_assemble, profile, AssembleError, Scratch};
+use crate::pipeline::testing::{compile_kept, llvm_assemble_text, profile, HEADER};
 use crate::tests::constant_blob_footprint::held_during;
 
 /// The `float` operations of the body.
@@ -110,9 +108,6 @@ fn long_block() -> String {
     s
 }
 
-/// The module's target lines.
-const HEADER: &str = "target datalayout = \"e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32\"\ntarget triple = \"air64_v28-apple-macosx26.0.0\"\n\n";
-
 /// The metadata of kernel `@name(device float *out [[buffer(0)]])`.
 fn footer(name: &str) -> String {
     format!("!llvm.module.flags = !{{!0}}\n!air.kernel = !{{!20}}\n!air.version = !{{!17}}\n!air.language_version = !{{!18}}\n\n!0 = !{{i32 7, !\"air.max_device_buffers\", i32 31}}\n!10 = !{{}}\n!11 = !{{!12}}\n!12 = !{{i32 0, !\"air.buffer\", !\"air.location_index\", i32 0, i32 1, !\"air.read_write\", !\"air.address_space\", i32 1, !\"air.arg_type_size\", i32 4, !\"air.arg_type_align_size\", i32 4, !\"air.arg_type_name\", !\"float\", !\"air.arg_name\", !\"out\"}}\n!17 = !{{i32 2, i32 8, i32 0}}\n!18 = !{{!\"Metal\", i32 4, i32 0, i32 0}}\n!20 = !{{ptr @{name}, !10, !11}}\n")
@@ -123,21 +118,6 @@ fn footer(name: &str) -> String {
 /// repeat).
 fn halves(i: usize) -> bool {
     ((i as u64).wrapping_mul(2_654_435_761) >> 16) & 1 == 1
-}
-
-/// `text` assembled by `llvm-as`, or `None` (the test skips visibly) without it.
-fn assembled(text: &str) -> Option<Vec<u8>> {
-    let scratch = Scratch::new("m2v-ledger-resident");
-    let ll = scratch.path().join("kernel.ll");
-    std::fs::write(&ll, text).expect("write");
-    match llvm_assemble(&ll) {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(t)) => {
-            eprintln!("SKIPPED: {t}");
-            None
-        }
-        Err(AssembleError::Rejected(e)) => panic!("llvm-as rejected the module: {e}"),
-    }
 }
 
 /// Kernel `entry` compiled for `p` under a ledger cap of `cap` bytes: the result, the ledger
@@ -166,9 +146,7 @@ fn within(ledger: u64) -> u64 {
 
 #[test]
 fn what_a_translation_holds_stays_within_its_ledger() {
-    let Some(bc) = assembled(&module()) else {
-        return;
-    };
+    let bc = llvm_assemble_text(&module());
     let p = profile("runtime-floor").expect("profile");
     // The shape: the applications are rolled into a loop (the body holds none).
     let (_, _, kept) = compile_kept(&bc, "chain", &p).expect("chain");
@@ -178,9 +156,7 @@ fn what_a_translation_holds_stays_within_its_ledger() {
 
 #[test]
 fn a_long_block_s_code_is_charged_while_it_grows() {
-    let Some(bc) = assembled(&long_block()) else {
-        return;
-    };
+    let bc = llvm_assemble_text(&long_block());
     let p = profile("runtime-floor").expect("profile");
     holds_within_its_ledger(&bc, "long", &p);
 }

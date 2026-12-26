@@ -30,16 +30,16 @@ use crate::device::profile::DeviceProfile;
 use crate::error::{Error, Limit};
 use crate::spirv::builder::{FunctionBuilder, ModuleBuilder};
 use crate::spirv::error::BResult;
-use crate::spirv::ids::{DemoteTy, FuncId, ScalarTy, TypeId, Value, VarId};
+use crate::spirv::ids::{BlockId as SpvBlockId, DemoteTy, FuncId, ScalarTy, TypeId, Value, VarId};
 use crate::spirv::ir::{
-    BinOp, ConstBits, Constant, ExecMode, ExecModel, Inst, MemAccess, StorageClass, Type,
-    TypedModule, UnOp,
+    BinOp, Block, ConstBits, Constant, ExecMode, ExecModel, Inst, MemAccess, StorageClass,
+    Terminator, Type, TypedModule, UnOp, ValueOrigin,
 };
 use crate::spirv::testing::{check_valid, committed_profiles, spirv_val, TargetEnv};
 use crate::structurize::promote::{promote_single_store, PromoteReport};
 use crate::structurize::testkit::generate::{self, Rng};
 use crate::structurize::testkit::TestCfg;
-use crate::structurize::tree::Stmt;
+use crate::structurize::tree::{Stmt, DISPATCH_WAYS};
 use crate::structurize::{prepare, structurize, CfgView};
 
 fn meter() -> Meter {
@@ -285,6 +285,7 @@ fn build_batch(graphs: &[TestCfg]) -> Batch {
     let before = b.finalize().unwrap();
     let mut after = before.clone();
     let report = promote_single_store(&mut after, &mut m).unwrap();
+    after.rederive().unwrap();
     assert_eq!(m.ledger(), 0, "P8/P9 left ledger bytes behind");
     Batch {
         before,
@@ -607,15 +608,9 @@ fn generated_families_emit_valid_spirv() {
     for k in 1..=8 {
         graphs.push(generate::nested_irreducible(k));
     }
-    // Tangled blocks: every reducible structured program with tangled markers everywhere.
-    for seed in 0..200 {
-        let g = generate::structured(seed, 2 + (seed % 4) as u32, 0);
-        let all: Vec<u32> = (0..g.blocks.len() as u32).collect();
-        graphs.push(g.with_tangled(&all));
-    }
     let total = graphs.len();
     let emitted = check_all(graphs, 1000, Depth::Full);
-    // Only depth refusals and tangled irreducible regions are skipped.
+    // Only depth refusals are skipped.
     assert!(emitted * 10 >= total * 9, "{emitted} of {total} emitted");
 }
 
@@ -738,7 +733,7 @@ fn nesting(g: &TestCfg) -> u64 {
     let mut depth = vec![0u64; s.tree.len()];
     let mut max = 0;
     for (id, st) in s.tree.stmts().rev() {
-        let inner = depth[id.index()] + u64::from(super::is_construct(st));
+        let inner = depth[id.index()] + u64::from(super::constructs(st));
         max = max.max(inner);
         for c in st.children() {
             depth[c.index()] = inner;
@@ -888,16 +883,118 @@ fn a_deep_sequence_and_a_deep_loop_nest_emit() {
     check_valid(batch.after, &profile()).unwrap();
 }
 
+/// A loop that switches to one of the blocks `1..=exits`, each of which leaves for a block of its
+/// own, `exits + 1` after it, or goes round.
+fn many_exits(exits: u32) -> TestCfg {
+    let around = exits + 1;
+    let succ: Vec<Vec<u32>> = std::iter::once((1..=exits).collect())
+        .chain((1..=exits).map(|k| vec![around + k, around]))
+        .chain(std::iter::once(vec![0]))
+        .chain((0..exits).map(|_| vec![]))
+        .collect();
+    TestCfg::from_successors(&succ)
+}
+
+/// The value of constant `v` of `m`.
+fn constant(m: &TypedModule, v: Value) -> Option<u64> {
+    match m.values()[v.index()].origin {
+        ValueOrigin::Const(c) => m.consts().scalar_bits(c).map(|b| b.0),
+        _ => None,
+    }
+}
+
+/// The original block whose code `b` holds: `TestEmitter::block` adds its number and one.
+fn original(m: &TypedModule, b: &Block) -> Option<u64> {
+    b.insts.iter().find_map(|n| match n.inst {
+        Inst::Binary {
+            op: BinOp::IAdd, b, ..
+        } => constant(m, b).map(|id| id - 1),
+        _ => None,
+    })
+}
+
+/// The original block that runs from `at` on with `j` in the exit selector `sel`, and how many
+/// switches lead there.
+fn arrives(m: &TypedModule, mut at: SpvBlockId, sel: Value, j: u64) -> (u64, u32) {
+    let mut known = BTreeMap::new();
+    let mut switches = 0;
+    loop {
+        let b = &m.blocks()[at.index()];
+        if let Some(id) = original(m, b) {
+            return (id, switches);
+        }
+        for n in &b.insts {
+            let v = match n.inst {
+                Inst::Load { ptr, .. } if ptr == sel => Some(j),
+                Inst::Binary {
+                    op: BinOp::ShiftRightLogical,
+                    a,
+                    b,
+                    ..
+                } => known.get(&a).zip(constant(m, b)).map(|(v, by)| v >> by),
+                _ => None,
+            };
+            known.extend(n.result.zip(v));
+        }
+        at = match &b.term {
+            Terminator::Branch(to) => *to,
+            Terminator::Switch {
+                sel,
+                default,
+                cases,
+            } => {
+                assert!(cases.len() < DISPATCH_WAYS, "{} cases", cases.len());
+                switches += 1;
+                let taken = cases.iter().find(|(l, _)| *l == known[sel]);
+                taken.map_or(*default, |(_, to)| *to)
+            }
+            other => panic!("{other:?} on the way to an exit"),
+        };
+    }
+}
+
+/// llvmpipe drops, without an error, what its lowering nests past 80 conditions, and a driver
+/// that chains a switch's cases nests one level per case: an exit dispatch of any length is
+/// switches of at most `DISPATCH_WAYS` ways, and each exit still leads to its own block.
 #[test]
-fn wide_switch_literals_are_not_implemented() {
+fn an_exit_dispatch_of_many_ways_is_switches_of_few() {
+    for (exits, deep) in [(16, 1), (17, 2), (146, 2), (256, 2), (257, 3), (300, 3)] {
+        let batch = build_batch(&[many_exits(exits)]);
+        let m = &batch.before;
+        let [l] = m.loops() else {
+            panic!("{} loops", m.loops().len());
+        };
+        let sel = m.vars()[l.exit_sel.expect("a selector").index()].value;
+        let mut left = 0;
+        for (i, b) in m.blocks().iter().enumerate() {
+            // A block that names its exit and breaks.
+            let Some(j) = b.insts.iter().find_map(|n| match n.inst {
+                Inst::Store { ptr, value, .. } if ptr == sel => constant(m, value),
+                _ => None,
+            }) else {
+                continue;
+            };
+            let from = m.blocks().iter().find(|b| {
+                matches!(b.term, Terminator::CondBranch { t, f, .. }
+                    if t.index() == i || f.index() == i)
+            });
+            let from = original(m, from.expect("a block that leaves")).expect("a named block");
+            let (id, switches) = arrives(m, l.merge, sel, j);
+            assert_eq!(id, from + u64::from(exits) + 1, "exit {j} of {exits}");
+            assert!(switches <= deep, "{switches} switches for {exits} exits");
+            left += 1;
+        }
+        assert_eq!(left, exits);
+        check_valid(batch.after, &profile()).unwrap();
+    }
+}
+
+#[test]
+fn a_literal_wider_than_a_selector_is_a_broken_invariant() {
     let mut g = TestCfg::from_successors(&[vec![1, 2], vec![], vec![]]);
     g.blocks[0].kind = crate::structurize::testkit::TestKind::Switch(vec![1 << 40]);
     let err = emit_one(&g).unwrap_err();
-    let Error::Unsupported(u) = err else {
-        panic!("expected Unsupported, got {err:?}");
-    };
-    assert_eq!(u.feature, crate::error::Feature::WideSwitchLiteral);
-    assert_eq!(u.needs, crate::error::Needs::NotImplemented);
+    assert!(matches!(err, Error::Internal(_)), "{err:?}");
 }
 
 #[test]

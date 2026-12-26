@@ -4,10 +4,11 @@ use std::cell::Cell;
 use std::collections::BTreeSet;
 
 use super::*;
+use crate::budget::tests::meter;
 use crate::budget::{Budget, Meter, IRREDUCIBLE_DEPTH};
 use crate::error::{BudgetExceeded, Limit};
 
-mod generate;
+pub(crate) mod generate;
 mod reference;
 
 use generate::Rng;
@@ -34,10 +35,6 @@ impl Graph for VecGraph {
     fn successors(&self, node: u32) -> impl Iterator<Item = u32> + '_ {
         self.succ[node as usize].iter().copied()
     }
-}
-
-fn meter() -> Meter {
-    Meter::new(&Budget::default())
 }
 
 struct Analyses {
@@ -273,6 +270,17 @@ fn check_small(g: &VecGraph) {
         );
         for (x, row) in pdom.iter().enumerate() {
             assert_eq!(a.pdom.post_dominates(x as u32, b as u32), row[b]);
+        }
+        for &to in &g.succ[b] {
+            // What runs after `to` whatever follows, but not after `b` whatever follows it.
+            let decided = |x: &usize| {
+                pdom[*x][to as usize] && !(pdom[*x][b] && *x != b)
+                    || *x == to as usize && !in_tree[*x]
+            };
+            let mut got: Vec<u32> = a.pdom.decided(b as u32, to).collect();
+            got.sort_unstable();
+            let want: Vec<u32> = (0..n).filter(decided).map(|x| x as u32).collect();
+            assert_eq!(got, want, "decided({b}, {to})");
         }
     }
 

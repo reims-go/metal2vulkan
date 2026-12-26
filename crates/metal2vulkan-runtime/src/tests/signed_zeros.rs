@@ -5,20 +5,14 @@
 //! which a driver may compile as one multiply (ANV's `brw` backend, Mesa 26.2.6, stored the first
 //! of two such products for both), and every product answers IEEE's bits: a zero of the sign of
 //! the factors' product.
-//!
-//! `llvm-as` assembles the kernel; without it the test skips visibly.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
-    use crate::tests::command::on_device::{each_device, finished};
-    use crate::tests::labels::Label;
+    use crate::tests::command::on_device::{dispatched, each_device};
     use crate::tests::spirv_instructions;
-    use crate::{
-        ComputePipelineDescriptor, DispatchType, FunctionDescriptor, Library, MemoryClass,
-        StageSource,
-    };
+    use crate::{ComputePipelineDescriptor, FunctionDescriptor, Library, MemoryClass, StageSource};
     use metal2vulkan::Budget;
-    use metal2vulkan_devtools::{llvm_assemble_text, AssembleError};
+    use metal2vulkan_devtools::llvm_assemble_text;
     use std::collections::BTreeSet;
 
     /// The inputs, one a thread: no NaN, no infinity (whose product by a zero is a NaN, its sign
@@ -138,14 +132,7 @@ entry:
     /// IEEE's products bit for bit.
     #[test]
     fn every_device_answers_products_by_zeros_of_either_sign() {
-        let bitcode = match llvm_assemble_text(KERNEL) {
-            Ok(bitcode) => bitcode,
-            Err(AssembleError::Missing(why)) => {
-                eprintln!("SKIPPED: {why}");
-                return;
-            }
-            Err(error) => panic!("signed_zeros: {error:?}"),
-        };
+        let bitcode = llvm_assemble_text(KERNEL);
         let library = Library::from_air(&bitcode).expect("the library");
         let function = library.function("signed_zeros").expect("the kernel");
         let descriptor = ComputePipelineDescriptor::new(StageSource::Function(
@@ -153,7 +140,7 @@ entry:
         ));
         let threads = INPUTS.len() as u32;
         let out_len = (INPUTS.len() * WORDS * 4) as u64;
-        each_device(Label::SignedZeros, |name, _, device| {
+        each_device(|name, _, device| {
             let pipeline = (device.core().translator)
                 .compile_compute_pipeline(&descriptor, &Budget::standard())
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
@@ -178,21 +165,11 @@ entry:
             unsafe {
                 std::ptr::copy_nonoverlapping(bytes.as_ptr(), contents.as_ptr(), bytes.len())
             };
-            let queue = device.new_command_queue(4).expect("a queue");
-            let command_buffer = queue.command_buffer().expect("a command buffer");
-            let mut encoder = command_buffer
-                .compute_command_encoder(DispatchType::Serial)
-                .expect("an encoder");
-            encoder.set_compute_pipeline_state(&state).expect("a state");
-            encoder.set_buffer(Some(&input), 0, 0).expect("a buffer");
-            encoder.set_buffer(Some(&output), 0, 1).expect("a buffer");
-            encoder
-                .dispatch_threads([threads, 1, 1], [16, 1, 1])
-                .expect("a dispatch");
-            encoder.end_encoding();
-            command_buffer.commit().expect("a commit");
-            finished(name, &command_buffer);
-            assert_eq!(command_buffer.error(), None, "{name}");
+            dispatched(name, &device, &state, |encoder| {
+                encoder.set_buffer(Some(&input), 0, 0)?;
+                encoder.set_buffer(Some(&output), 0, 1)?;
+                encoder.dispatch_threads([threads, 1, 1], [16, 1, 1])
+            });
             let contents = output.contents().expect("a Shared buffer");
             let mut wrong = Vec::new();
             for (gid, x) in INPUTS.into_iter().enumerate() {

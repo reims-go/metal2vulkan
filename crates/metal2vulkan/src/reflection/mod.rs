@@ -11,8 +11,8 @@
 //! pipeline
 //! descriptor's `reflection` ([`ComputePipelineDescriptor::reflection`],
 //! [`RenderPipelineDescriptor::reflection`], [`TileRenderPipelineDescriptor::reflection`]) for the
-//! pipeline it describes, as the `reflection:` out-parameter of Metal's creation calls does (the
-//! runtime's `_with_reflection` creation forms return it). Every answer comes from the functions'
+//! pipeline it describes, as the `reflection:` out-parameter of Metal's creation calls does. Every
+//! answer comes from the functions'
 //! AIR metadata and the descriptor, never from a guess: a binding whose shape Metal's answer has
 //! not been measured for is refused (`Error::Unsupported` with [`Feature::Reflection`], naming the
 //! argument's type).
@@ -23,10 +23,17 @@
 //!
 //! - **Presence.** A metallib function answers only when the library carries its reflection (the
 //!   function's `RFLT` tag, which the compiler driver writes and `metallib` of `.air` files does
-//!   not); otherwise Metal answers nil. A visible function answers no bindings.
+//!   not); otherwise Metal answers nil. A visible or an intersection function answers no bindings, and its
+//!   user annotation.
 //! - **Order.** Bindings come in the order the function declares its arguments. A library lists
 //!   the ones function constants gate; a pipeline leaves out the ones its constants gate off. An
 //!   argument the function never references is listed with [`Binding::is_used`] false.
+//! - **Program scope.** A binding the program names at its own scope (`constant T *constant p
+//!   [[buffer(n)]];`) is listed, used, behind the arguments of each function that reads it, itself
+//!   or through a function it calls, by the names of
+//!   their globals as the compiler writes them, also beside an argument of the same index; not
+//!   where only a linked function reads it. A library lists none for a fragment function without a
+//!   binding of its own, which its pipeline does.
 //! - **Access.** A device buffer is read-write even when the function only reads or only writes
 //!   it; a constant or `const` buffer is read-only. A texture read or sampled is read-only, one
 //!   written is write-only, `read_write` is read-write. Samplers, function tables and
@@ -42,19 +49,21 @@
 //!   `base + 2` and `base * 2`, on both chips).
 //! - **Types.** A buffer's data type is `Struct` when its pointee is a struct (an atomic pointee is
 //!   a struct with one member `__s`), else the pointee's scalar, vector or matrix type; a packed
-//!   vector reports its unpacked type. Every buffer states itself as a pointer. A texture array
+//!   vector reports its unpacked type; `void` is data type `None` of size 0 and alignment 0 (4 in
+//!   `constant`). Every buffer states itself as a pointer. A texture array
 //!   argument (`array<texture2d<T>, N>`) has array length `N`; a `texture2d_array` has array
 //!   length 1.
 //! - **Argument buffers.** A member's argument index is its `[[id]]` (implicit ids count up in
 //!   declaration order), relative to the struct that holds it; an array member's argument index
 //!   stride is the number of ids one element takes. An array's stride is its element size, except
 //!   that a pipeline's answer gives an array of textures, samplers or pointers, or of structs
-//!   whose members are all such resources, stride 0; a struct array with a constant member keeps
-//!   its element size, and a pipeline's struct array whose struct holds no constant but a struct
-//!   is refused, its stride unmeasured. A render or compute pipeline state member is
-//!   `RenderPipeline` or `ComputePipeline` data, and a visible function table member
-//!   `VisibleFunctionTable` data, an array of them strided as resources. An intersection
-//!   function table or an acceleration structure member is ray tracing, refused.
+//!   that hold such resources alone, stride 0; an array of structs that hold a constant, of their
+//!   own or in a struct they hold, keeps its element size. A render or compute pipeline state
+//!   member is `RenderPipeline` or `ComputePipeline` data, a depth/stencil state member
+//!   `DepthStencilState` data, a function table member `VisibleFunctionTable` or
+//!   `IntersectionFunctionTable` data, and an acceleration structure member
+//!   `InstanceAccelerationStructure` or `PrimitiveAccelerationStructure` data, an array of them
+//!   strided as resources.
 //! - **Descriptor buffers.** A pipeline's vertex descriptor (a compute pipeline's stage input
 //!   descriptor) adds, before the function's bindings, one read-only buffer binding per buffer
 //!   its attributes read, named `vertexBuffer.N` (`stageInBuffer.N`) with `N` counting from 0 in
@@ -69,42 +78,37 @@
 //! - **Compiled stages.** A stage the compile layer already compiled (`StageSource::Compiled`)
 //!   answers what its compile kept of the entry it compiled, the same as its function's stage.
 //!
-//! Not answered: tensor bindings and reference types (no tensor support), an object or mesh
-//! function's payload (mesh functions do not decode), and `MTLFunctionReflection.userAnnotation`
-//! (its AIR form is unmeasured).
+//! Not answered: tensor bindings and reference types (no tensor support).
 
 mod derive;
 mod function;
 mod linked;
 pub(crate) use linked::dropped_fragment_inputs;
-pub use linked::{DirectArgumentUse, LinkedUseAnswers, LinkedUseGap, UnwrittenFragmentInputs};
 mod live;
 mod types;
-mod writes;
-pub(crate) use writes::entry_slot_writes;
-pub use writes::{SlotWritability, SlotWrite, SlotWriteGap, SlotWrites};
+pub(crate) use types::data_type as msl_data_type;
 
 #[cfg(test)]
 mod linked_tests;
 #[cfg(test)]
 mod tests;
-#[cfg(test)]
-mod writes_tests;
 
 pub(crate) use derive::{
     bindings, needs_resolution, read_attributes, specialization_decides_reads, specialized_reads,
-    Channel, UnspecializedReads,
+    with_program_scope, Channel, UnspecializedReads,
 };
 pub(crate) use function::{
-    entry_properties, metallib_constants, metallib_properties, module_constants, visible_properties,
+    entry_properties, intersection_properties, metallib_constants, metallib_properties,
+    module_constants, visible_properties,
 };
 pub use function::{Attribute, FunctionConstant, FunctionProperties};
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::air;
 use crate::budget::Meter;
-use crate::error::{Error, Feature, InternalError, InternalKind, Unsupported};
+use crate::error::{Error, Feature, Unsupported};
 use crate::library::function::FunctionSource;
 use crate::library::Function;
 use crate::metal::{
@@ -139,38 +143,56 @@ impl FunctionReflection {
 }
 
 /// The reflection of function `f` from its AIR (whether its library carries one is the caller's
-/// question): no bindings nor annotation for a visible function, else its entry's arguments and
-/// user annotation.
+/// question): its entry's arguments and user annotation, and of a visible or an intersection
+/// function, which is no stage, the annotation alone, as Metal answers (an M3 Max,
+/// `reflection-linked-functions`).
 pub(crate) fn function_reflection(
     f: &Function,
     m: &mut Meter,
 ) -> Result<FunctionReflection, Error> {
-    let answer = |ep: &air::abi::EntryPoint, structs: &[air::abi::StructInfo]| {
+    let answer = |ep: &air::abi::EntryPoint, decoded: &air::Decoded, m: &mut Meter| {
+        let structs = &decoded.abi.structs;
+        let list = |ep| bindings(ep, structs, Channel::Library, &BTreeSet::new());
+        let own = list(ep)?;
+        // The library lists what a fragment function reads at program scope only behind a binding
+        // of its own.
+        let alone = matches!(ep.stage, air::abi::Stage::Fragment { .. }) && own.is_empty();
+        let bindings = if alone || decoded.abi.global_bindings.is_empty() {
+            own
+        } else {
+            let ep = Cow::Borrowed(ep);
+            list(&*with_program_scope(ep, &decoded.module, &decoded.abi, m)?)?
+        };
         Ok(FunctionReflection {
-            bindings: bindings(ep, structs, Channel::Library, &BTreeSet::new())?,
+            bindings,
             user_annotation: ep.user_annotation.as_ref().map(ToString::to_string),
         })
     };
-    crate::pipeline::compile::guarded(|| match f.source()? {
-        FunctionSource::Visible => Ok(FunctionReflection {
+    let linked = crate::pipeline::compile::guarded(|| f.linked_annotation(m))?;
+    if let Some(user_annotation) = linked {
+        return Ok(FunctionReflection {
             bindings: Vec::new(),
-            user_annotation: None,
-        }),
+            user_annotation,
+        });
+    }
+    crate::pipeline::compile::guarded(|| match f.source()? {
+        FunctionSource::Visible => Err(crate::error::invariant(
+            "a visible function reflected as a stage",
+        )),
         FunctionSource::Module { bitcode, index } => {
             let decoded = air::decode(bitcode, m)?;
-            let ep = decoded.abi.entries.get(index as usize).ok_or_else(|| {
-                Error::Internal(InternalError::new(
-                    InternalKind::Invariant,
-                    "a library entry outside its module",
-                ))
-            })?;
-            answer(ep, &decoded.abi.structs)
+            let ep = decoded
+                .abi
+                .entries
+                .get(index as usize)
+                .ok_or_else(|| crate::error::invariant("a library entry outside its module"))?;
+            answer(ep, &decoded, m)
         }
         FunctionSource::Metallib(lf) => {
             let mut decoded = air::decode(lf.bitcode, m)?;
             decoded.abi.check_container(&decoded.module, &lf, m)?;
             let ep = air::canon::select(&decoded.module, &decoded.abi, lf.name)?;
-            answer(ep, &decoded.abi.structs)
+            answer(ep, &decoded, m)
         }
     })
 }
@@ -270,53 +292,6 @@ fn kernel_stage(
     }
 }
 
-/// What stage `source`, its calls nesting `depth` deep, may store through each slot its arguments
-/// bind ([`SlotWrite`]): from the entry its constants specialize where they decide a slot, else
-/// from the decoded entry. A stage the compile layer already compiled answers what its compile
-/// kept of the entry it compiled (`FunctionArtifact::slot_writes`, which every compile keeps),
-/// decoding nothing.
-///
-/// It derives no type description, so no argument's unmeasured type refuses it: a stage that
-/// compiles answers.
-fn stage_writes(source: &StageSource, depth: u32, m: &mut Meter) -> Result<Vec<SlotWrite>, Error> {
-    kernel_stage_writes(source, depth, false, m)
-}
-
-/// [`stage_writes`], a kernel of a compute pipeline of OpenCL mode where `open_cl_mode`.
-fn kernel_stage_writes(
-    source: &StageSource,
-    depth: u32,
-    open_cl_mode: bool,
-    m: &mut Meter,
-) -> Result<Vec<SlotWrite>, Error> {
-    match source {
-        StageSource::Function(fd) => {
-            crate::pipeline::compile::stage_slot_writes(fd, depth, open_cl_mode, m)
-        }
-        StageSource::Compiled(c) => Ok(c.artifact().slot_writes.clone()),
-    }
-}
-
-/// Whether stage `source`, its calls nesting `depth` deep, uses a direct texture or sampler
-/// argument that its reflection lists as used: decided from the arguments' roles and use alone
-/// (`compile::stage_uses_direct_arguments`), so an argument whose reflection Metal's answer has
-/// not been measured for decides nothing. A stage the compile layer already compiled answers from
-/// the reflection its compile kept, refused where it kept none.
-pub(crate) fn stage_direct(source: &StageSource, depth: u32, m: &mut Meter) -> Result<bool, Error> {
-    match source {
-        StageSource::Function(fd) => {
-            crate::pipeline::compile::stage_uses_direct_arguments(fd, depth, m)
-        }
-        StageSource::Compiled(_) => Ok(stage(source, depth, m)?.bindings.iter().any(|binding| {
-            binding.is_used()
-                && matches!(
-                    binding.binding_type(),
-                    BindingType::Texture | BindingType::Sampler
-                )
-        })),
-    }
-}
-
 /// The buffers a vertex or stage input descriptor adds before a stage's own bindings, named
 /// `<prefix>.N`: one per buffer a set attribute (`(attribute index, buffer index)` in
 /// `attributes`; the caller leaves out those of format `Invalid`, whose buffers Metal's
@@ -344,15 +319,15 @@ fn descriptor_buffers(
             .copied()
             .flatten()
             .map_or(u64::MAX, u64::from);
-        let pointer = PointerType::new(
-            DataType::Struct,
-            BindingAccess::ReadOnly,
-            4,
-            stride,
-            false,
-            TypeDetail::Plain,
-        );
-        let buffer = BufferBinding::new(4, stride, DataType::Struct, None, Some(pointer));
+        let pointer = PointerBody {
+            element_type: DataType::Struct,
+            access: BindingAccess::ReadOnly,
+            alignment: 4,
+            data_size: stride,
+            element_is_argument_buffer: false,
+            element: TypeDetail::Plain,
+        };
+        let buffer = BufferBinding::new(4, stride, DataType::Struct, pointer, Vec::new());
         out.push(Binding::new(
             format!("{prefix}.{n}"),
             BindingType::Buffer,
@@ -406,32 +381,6 @@ impl ComputePipelineDescriptor {
         bindings.extend(kernel.bindings);
         Ok(ComputePipelineReflection { bindings })
     }
-
-    /// What the kernel may store through each slot its arguments bind
-    /// ([`writes`](crate::reflection::SlotWrite), whose rules are
-    /// [`reflection`](crate::reflection)'s), of the entry its constants specialize where they
-    /// decide a slot: the answers in [`SlotWrites::kernel_slots`]. The stage input descriptor's
-    /// buffers are not among them, since they bind no argument of the kernel. It decodes the
-    /// kernel's AIR under `budget`; a kernel the compile layer already compiled answers what its
-    /// compile kept, decoding nothing.
-    ///
-    /// Unlike [`reflection`](Self::reflection) it derives no type description, so an argument
-    /// whose *type* Metal's answer has not been measured for does not refuse it: a kernel that
-    /// compiles answers, and an argument whose own slot or access is undetermined is one
-    /// [`SlotWritability::Unknown`] answer among determined ones. Refused only by the decode's
-    /// and specialization's own errors.
-    pub fn slot_writes(&self, budget: &crate::Budget) -> Result<SlotWrites, Error> {
-        let mut m = Meter::new(budget);
-        Ok(SlotWrites {
-            kernel: kernel_stage_writes(
-                &self.kernel,
-                self.max_call_stack_depth,
-                self.open_cl_mode_enabled,
-                &mut m,
-            )?,
-            ..SlotWrites::default()
-        })
-    }
 }
 
 impl RenderPipelineDescriptor {
@@ -470,29 +419,6 @@ impl RenderPipelineDescriptor {
             ..RenderPipelineReflection::default()
         })
     }
-
-    /// What each stage of the drawing pipeline this descriptor describes may store through each
-    /// slot its arguments bind ([`ComputePipelineDescriptor::slot_writes`]'s answer per stage):
-    /// [`SlotWrites::vertex_slots`] and [`SlotWrites::fragment_slots`]. The vertex descriptor's
-    /// buffers are not among the vertex answers, since they bind no argument of the function.
-    ///
-    /// This is the question [`reflection`](Self::reflection) also answers, in
-    /// [`Binding::access`], without the type description that makes a reflection refuse a
-    /// function whose argument types Metal's answer has not been measured for. A state that
-    /// compiles answers here. Refused only by the decode's and specialization's own errors.
-    pub fn slot_writes(&self, budget: &crate::Budget) -> Result<SlotWrites, Error> {
-        let mut m = Meter::new(budget);
-        let vertex = stage_writes(&self.vertex, self.max_vertex_call_stack_depth, &mut m)?;
-        let fragment = match &self.fragment {
-            Some(f) => stage_writes(f, self.max_fragment_call_stack_depth, &mut m)?,
-            None => Vec::new(),
-        };
-        Ok(SlotWrites {
-            vertex,
-            fragment,
-            ..SlotWrites::default()
-        })
-    }
 }
 
 impl MeshPipelineDescriptor {
@@ -522,31 +448,6 @@ impl MeshPipelineDescriptor {
             ..RenderPipelineReflection::default()
         })
     }
-
-    /// What each stage of the mesh pipeline this descriptor describes may store through each slot
-    /// its arguments bind ([`ComputePipelineDescriptor::slot_writes`]'s answer per stage):
-    /// [`SlotWrites::mesh_slots`] and [`SlotWrites::fragment_slots`], a mesh function's payload
-    /// among them. Each
-    /// stage's calls nest Metal's default depth of 1, as `Device::compile_mesh_pipeline` compiles
-    /// it. Refused only by the decode's and specialization's own errors.
-    pub fn slot_writes(&self, budget: &crate::Budget) -> Result<SlotWrites, Error> {
-        let mut m = Meter::new(budget);
-        let object = match &self.object {
-            Some(o) => stage_writes(o, 1, &mut m)?,
-            None => Vec::new(),
-        };
-        let mesh = stage_writes(&self.mesh, 1, &mut m)?;
-        let fragment = match &self.fragment {
-            Some(f) => stage_writes(f, 1, &mut m)?,
-            None => Vec::new(),
-        };
-        Ok(SlotWrites {
-            fragment,
-            object,
-            mesh,
-            ..SlotWrites::default()
-        })
-    }
 }
 
 impl TileRenderPipelineDescriptor {
@@ -561,18 +462,6 @@ impl TileRenderPipelineDescriptor {
         Ok(RenderPipelineReflection {
             tile,
             ..RenderPipelineReflection::default()
-        })
-    }
-
-    /// What the tile function of the pipeline this descriptor describes may store through each
-    /// slot its arguments bind ([`ComputePipelineDescriptor::slot_writes`]'s answer for the tile
-    /// stage), a tile function's implicit imageblock among them.
-    /// Refused only by the decode's and specialization's own errors.
-    pub fn slot_writes(&self, budget: &crate::Budget) -> Result<SlotWrites, Error> {
-        let mut m = Meter::new(budget);
-        Ok(SlotWrites {
-            tile: stage_writes(&self.tile, self.max_call_stack_depth, &mut m)?,
-            ..SlotWrites::default()
         })
     }
 }
@@ -718,7 +607,7 @@ impl ObjectPayloadBinding {
     }
 }
 
-/// `MTLBufferBinding`'s fields.
+/// `MTLBufferBinding`'s fields, and the struct types its pointer reaches.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -726,8 +615,8 @@ pub struct BufferBinding {
     pub(crate) alignment: u64,
     pub(crate) data_size: u64,
     pub(crate) data_type: DataType,
-    pub(crate) struct_type: Option<StructType>,
-    pub(crate) pointer_type: Option<PointerType>,
+    pub(crate) pointer: PointerBody,
+    pub(crate) structs: Vec<StructBody>,
 }
 
 impl BufferBinding {
@@ -735,15 +624,15 @@ impl BufferBinding {
         alignment: u64,
         data_size: u64,
         data_type: DataType,
-        struct_type: Option<StructType>,
-        pointer_type: Option<PointerType>,
+        pointer: PointerBody,
+        structs: Vec<StructBody>,
     ) -> BufferBinding {
         BufferBinding {
             alignment,
             data_size,
             data_type,
-            struct_type,
-            pointer_type,
+            pointer,
+            structs,
         }
     }
 
@@ -763,13 +652,23 @@ impl BufferBinding {
     }
 
     /// `bufferStructType`: the pointee's members, when it is a struct.
-    pub fn buffer_struct_type(&self) -> Option<&StructType> {
-        self.struct_type.as_ref()
+    pub fn buffer_struct_type(&self) -> Option<StructType<'_>> {
+        self.walk().struct_type(&self.pointer.element)
     }
 
     /// `bufferPointerType`: the buffer as a pointer (every buffer the function declares has one).
-    pub fn buffer_pointer_type(&self) -> Option<&PointerType> {
-        self.pointer_type.as_ref()
+    pub fn buffer_pointer_type(&self) -> Option<PointerType<'_>> {
+        Some(PointerType {
+            walk: self.walk(),
+            body: &self.pointer,
+        })
+    }
+
+    fn walk(&self) -> Walk<'_> {
+        Walk {
+            structs: &self.structs,
+            through: Vec::new(),
+        }
     }
 }
 
@@ -848,35 +747,19 @@ impl TextureBinding {
     }
 }
 
-/// `MTLStructType`: a struct's members in declaration order.
-#[non_exhaustive]
+/// A struct type of a buffer binding. The binding holds one of each struct its pointer reaches,
+/// and a type names one by its place among them, so a struct that points to its own type (a list,
+/// a tree) is one entry, which its own member names.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct StructType {
-    pub(crate) members: Vec<StructMember>,
+pub(crate) struct StructBody {
+    pub(crate) members: Vec<MemberBody>,
 }
 
-impl StructType {
-    pub(crate) fn new(members: Vec<StructMember>) -> StructType {
-        StructType { members }
-    }
-
-    /// `members`.
-    pub fn members(&self) -> &[StructMember] {
-        &self.members
-    }
-
-    /// `memberByName:`.
-    pub fn member_by_name(&self, name: &str) -> Option<&StructMember> {
-        self.members.iter().find(|m| m.name == name)
-    }
-}
-
-/// `MTLStructMember`.
-#[non_exhaustive]
+/// What a [`StructMember`] states.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct StructMember {
+pub(crate) struct MemberBody {
     pub(crate) name: String,
     pub(crate) offset: u64,
     pub(crate) data_type: DataType,
@@ -884,111 +767,10 @@ pub struct StructMember {
     pub(crate) detail: TypeDetail,
 }
 
-/// What an `MTLStructMember` or an `MTLArrayType`'s element is beyond its data type.
+/// What an [`ArrayType`] states.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub(crate) enum TypeDetail {
-    Plain,
-    Struct(StructType),
-    Array(Box<ArrayType>),
-    TextureReference(TextureReferenceType),
-    Pointer(Box<PointerType>),
-}
-
-impl StructMember {
-    pub(crate) fn new(
-        name: String,
-        offset: u64,
-        data_type: DataType,
-        argument_index: u32,
-        detail: TypeDetail,
-    ) -> StructMember {
-        StructMember {
-            name,
-            offset,
-            data_type,
-            argument_index,
-            detail,
-        }
-    }
-
-    /// `name`.
-    pub fn name(&self) -> &str {
-        &self.name
-    }
-
-    /// `offset`: the member's byte offset in its struct.
-    pub fn offset(&self) -> u64 {
-        self.offset
-    }
-
-    /// `dataType`.
-    pub fn data_type(&self) -> DataType {
-        self.data_type
-    }
-
-    /// `argumentIndex`: an argument-buffer member's `[[id]]`, relative to the struct that holds
-    /// it; 0 outside argument buffers.
-    pub fn argument_index(&self) -> u32 {
-        self.argument_index
-    }
-
-    /// `structType`.
-    pub fn struct_type(&self) -> Option<&StructType> {
-        self.detail.struct_type()
-    }
-
-    /// `arrayType`.
-    pub fn array_type(&self) -> Option<&ArrayType> {
-        self.detail.array_type()
-    }
-
-    /// `textureReferenceType`.
-    pub fn texture_reference_type(&self) -> Option<&TextureReferenceType> {
-        self.detail.texture_reference_type()
-    }
-
-    /// `pointerType`.
-    pub fn pointer_type(&self) -> Option<&PointerType> {
-        self.detail.pointer_type()
-    }
-}
-
-impl TypeDetail {
-    fn struct_type(&self) -> Option<&StructType> {
-        match self {
-            TypeDetail::Struct(s) => Some(s),
-            _ => None,
-        }
-    }
-
-    fn array_type(&self) -> Option<&ArrayType> {
-        match self {
-            TypeDetail::Array(a) => Some(a),
-            _ => None,
-        }
-    }
-
-    fn texture_reference_type(&self) -> Option<&TextureReferenceType> {
-        match self {
-            TypeDetail::TextureReference(t) => Some(t),
-            _ => None,
-        }
-    }
-
-    fn pointer_type(&self) -> Option<&PointerType> {
-        match self {
-            TypeDetail::Pointer(p) => Some(p),
-            _ => None,
-        }
-    }
-}
-
-/// `MTLArrayType`.
-#[non_exhaustive]
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct ArrayType {
+pub(crate) struct ArrayBody {
     pub(crate) element_type: DataType,
     pub(crate) array_length: u32,
     pub(crate) stride: u64,
@@ -996,70 +778,10 @@ pub struct ArrayType {
     pub(crate) element: TypeDetail,
 }
 
-impl ArrayType {
-    pub(crate) fn new(
-        element_type: DataType,
-        array_length: u32,
-        stride: u64,
-        argument_index_stride: u32,
-        element: TypeDetail,
-    ) -> ArrayType {
-        ArrayType {
-            element_type,
-            array_length,
-            stride,
-            argument_index_stride,
-            element,
-        }
-    }
-
-    /// `elementType`.
-    pub fn element_type(&self) -> DataType {
-        self.element_type
-    }
-
-    /// `arrayLength`.
-    pub fn array_length(&self) -> u32 {
-        self.array_length
-    }
-
-    /// `stride`: the bytes between elements (0 for an argument buffer's array of resources in a
-    /// pipeline's answer).
-    pub fn stride(&self) -> u64 {
-        self.stride
-    }
-
-    /// `argumentIndexStride`: the argument ids one element takes (0 outside argument buffers).
-    pub fn argument_index_stride(&self) -> u32 {
-        self.argument_index_stride
-    }
-
-    /// `elementStructType`.
-    pub fn element_struct_type(&self) -> Option<&StructType> {
-        self.element.struct_type()
-    }
-
-    /// `elementArrayType`.
-    pub fn element_array_type(&self) -> Option<&ArrayType> {
-        self.element.array_type()
-    }
-
-    /// `elementTextureReferenceType`.
-    pub fn element_texture_reference_type(&self) -> Option<&TextureReferenceType> {
-        self.element.texture_reference_type()
-    }
-
-    /// `elementPointerType`.
-    pub fn element_pointer_type(&self) -> Option<&PointerType> {
-        self.element.pointer_type()
-    }
-}
-
-/// `MTLPointerType`.
-#[non_exhaustive]
+/// What a [`PointerType`] states.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct PointerType {
+pub(crate) struct PointerBody {
     pub(crate) element_type: DataType,
     pub(crate) access: BindingAccess,
     pub(crate) alignment: u64,
@@ -1068,58 +790,248 @@ pub struct PointerType {
     pub(crate) element: TypeDetail,
 }
 
-impl PointerType {
-    pub(crate) fn new(
-        element_type: DataType,
-        access: BindingAccess,
-        alignment: u64,
-        data_size: u64,
-        element_is_argument_buffer: bool,
-        element: TypeDetail,
-    ) -> PointerType {
-        PointerType {
-            element_type,
-            access,
-            alignment,
-            data_size,
-            element_is_argument_buffer,
-            element,
-        }
+/// What a struct member, an array's element or a pointer's is beyond its data type.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub(crate) enum TypeDetail {
+    Plain,
+    /// The binding's struct at this place.
+    Struct(u32),
+    Array(Box<ArrayBody>),
+    TextureReference(TextureReferenceType),
+    Pointer(Box<PointerBody>),
+}
+
+/// Where a walk of a binding's types stands: the binding's structs, and the places of the ones it
+/// came through, each once, the innermost last. A step to a struct it came through goes back to
+/// it, so the walk never holds more places than the binding has structs.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct Walk<'a> {
+    structs: &'a [StructBody],
+    through: Vec<u32>,
+}
+
+impl<'a> Walk<'a> {
+    fn came_through(&self, element: &TypeDetail) -> bool {
+        matches!(element, TypeDetail::Struct(at) if self.through.contains(at))
     }
 
+    fn struct_type(&self, detail: &TypeDetail) -> Option<StructType<'a>> {
+        let TypeDetail::Struct(at) = detail else {
+            return None;
+        };
+        let body = self.structs.get(*at as usize)?;
+        let mut through: Vec<u32> = (self.through.iter().copied())
+            .take_while(|before| before != at)
+            .collect();
+        through.push(*at);
+        let walk = Walk {
+            structs: self.structs,
+            through,
+        };
+        Some(StructType { walk, body })
+    }
+
+    fn array_type(&self, detail: &'a TypeDetail) -> Option<ArrayType<'a>> {
+        let TypeDetail::Array(body) = detail else {
+            return None;
+        };
+        let walk = self.clone();
+        Some(ArrayType { walk, body })
+    }
+
+    fn pointer_type(&self, detail: &'a TypeDetail) -> Option<PointerType<'a>> {
+        let TypeDetail::Pointer(body) = detail else {
+            return None;
+        };
+        let walk = self.clone();
+        Some(PointerType { walk, body })
+    }
+}
+
+impl TypeDetail {
+    fn texture_reference_type(&self) -> Option<&TextureReferenceType> {
+        match self {
+            TypeDetail::TextureReference(t) => Some(t),
+            _ => None,
+        }
+    }
+}
+
+/// `MTLStructType`: a struct's members in declaration order.
+///
+/// It borrows its [`BufferBinding`], as every type below it does. A struct that points to its own
+/// type, or to one that leads back to it, answers at every depth, as Metal's does, so a walk that
+/// follows [`PointerType::element_struct_type`] sets its own depth.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct StructType<'a> {
+    walk: Walk<'a>,
+    body: &'a StructBody,
+}
+
+impl<'a> StructType<'a> {
+    /// `members`.
+    pub fn members(&self) -> impl ExactSizeIterator<Item = StructMember<'a>> + '_ {
+        self.body.members.iter().map(|body| StructMember {
+            walk: self.walk.clone(),
+            body,
+        })
+    }
+
+    /// `memberByName:`.
+    pub fn member_by_name(&self, name: &str) -> Option<StructMember<'a>> {
+        let body = self.body.members.iter().find(|m| m.name == name)?;
+        let walk = self.walk.clone();
+        Some(StructMember { walk, body })
+    }
+}
+
+/// `MTLStructMember`.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct StructMember<'a> {
+    walk: Walk<'a>,
+    body: &'a MemberBody,
+}
+
+impl<'a> StructMember<'a> {
+    /// `name`.
+    pub fn name(&self) -> &'a str {
+        &self.body.name
+    }
+
+    /// `offset`: the member's byte offset in its struct.
+    pub fn offset(&self) -> u64 {
+        self.body.offset
+    }
+
+    /// `dataType`.
+    pub fn data_type(&self) -> DataType {
+        self.body.data_type
+    }
+
+    /// `argumentIndex`: an argument-buffer member's `[[id]]`, relative to the struct that holds
+    /// it; 0 outside argument buffers.
+    pub fn argument_index(&self) -> u32 {
+        self.body.argument_index
+    }
+
+    /// `structType`.
+    pub fn struct_type(&self) -> Option<StructType<'a>> {
+        self.walk.struct_type(&self.body.detail)
+    }
+
+    /// `arrayType`.
+    pub fn array_type(&self) -> Option<ArrayType<'a>> {
+        self.walk.array_type(&self.body.detail)
+    }
+
+    /// `textureReferenceType`.
+    pub fn texture_reference_type(&self) -> Option<&'a TextureReferenceType> {
+        self.body.detail.texture_reference_type()
+    }
+
+    /// `pointerType`.
+    pub fn pointer_type(&self) -> Option<PointerType<'a>> {
+        self.walk.pointer_type(&self.body.detail)
+    }
+}
+
+/// `MTLArrayType`.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ArrayType<'a> {
+    walk: Walk<'a>,
+    body: &'a ArrayBody,
+}
+
+impl<'a> ArrayType<'a> {
     /// `elementType`.
     pub fn element_type(&self) -> DataType {
-        self.element_type
+        self.body.element_type
+    }
+
+    /// `arrayLength`.
+    pub fn array_length(&self) -> u32 {
+        self.body.array_length
+    }
+
+    /// `stride`: the bytes between elements (0 for an argument buffer's array of resources in a
+    /// pipeline's answer).
+    pub fn stride(&self) -> u64 {
+        self.body.stride
+    }
+
+    /// `argumentIndexStride`: the argument ids one element takes (0 outside argument buffers).
+    pub fn argument_index_stride(&self) -> u32 {
+        self.body.argument_index_stride
+    }
+
+    /// `elementStructType`.
+    pub fn element_struct_type(&self) -> Option<StructType<'a>> {
+        self.walk.struct_type(&self.body.element)
+    }
+
+    /// `elementArrayType`.
+    pub fn element_array_type(&self) -> Option<ArrayType<'a>> {
+        self.walk.array_type(&self.body.element)
+    }
+
+    /// `elementTextureReferenceType`.
+    pub fn element_texture_reference_type(&self) -> Option<&'a TextureReferenceType> {
+        self.body.element.texture_reference_type()
+    }
+
+    /// `elementPointerType`.
+    pub fn element_pointer_type(&self) -> Option<PointerType<'a>> {
+        self.walk.pointer_type(&self.body.element)
+    }
+}
+
+/// `MTLPointerType`.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct PointerType<'a> {
+    walk: Walk<'a>,
+    body: &'a PointerBody,
+}
+
+impl<'a> PointerType<'a> {
+    /// `elementType`.
+    pub fn element_type(&self) -> DataType {
+        self.body.element_type
     }
 
     /// `access`.
     pub fn access(&self) -> BindingAccess {
-        self.access
+        self.body.access
     }
 
     /// `alignment`: the pointee's alignment.
     pub fn alignment(&self) -> u64 {
-        self.alignment
+        self.body.alignment
     }
 
     /// `dataSize`: the pointee's size.
     pub fn data_size(&self) -> u64 {
-        self.data_size
+        self.body.data_size
     }
 
-    /// `elementIsArgumentBuffer`.
+    /// `elementIsArgumentBuffer`. As Metal's, it is false for a pointer back to a struct the walk
+    /// came through to reach it, whose bytes are an argument buffer all the same.
     pub fn element_is_argument_buffer(&self) -> bool {
-        self.element_is_argument_buffer
+        self.body.element_is_argument_buffer && !self.walk.came_through(&self.body.element)
     }
 
     /// `elementStructType`.
-    pub fn element_struct_type(&self) -> Option<&StructType> {
-        self.element.struct_type()
+    pub fn element_struct_type(&self) -> Option<StructType<'a>> {
+        self.walk.struct_type(&self.body.element)
     }
 
     /// `elementArrayType`.
-    pub fn element_array_type(&self) -> Option<&ArrayType> {
-        self.element.array_type()
+    pub fn element_array_type(&self) -> Option<ArrayType<'a>> {
+        self.walk.array_type(&self.body.element)
     }
 }
 

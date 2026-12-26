@@ -32,13 +32,14 @@
 //!   operands of the same access to a texture of the default threadgroup coherence: Apple's
 //!   compiler (macOS 27's metal 32023) names a 2D, 3D and texture buffer's read and write so, at
 //!   32-bit and 16-bit coordinates.
-//! - **block_read** (Metal 4.1's `block_read<W, H>` and `sparse_block_read<W, H>` of a 2D, 2D
-//!   array, or 2D depth texture) `void (tex, smp, <2 x i32> coord, [array: i32 layer],
-//!   <2 x i32> offset, i32 lod, i32 access, ptr out, ptr status, <2 x i32> size)`: the `W x H`
+//! - **block_read** (Metal 4.1's `block_read<W, H>` and `sparse_block_read<W, H>`, of every shape
+//!   but 3D and multisampled) `void (tex, smp, coord, [cube: i32 face], [array: i32 layer],
+//!   [2d: <2 x i32> offset], [not buffer: i32 lod], i32 access, ptr out, ptr status,
+//!   <2 x i32> size)`, `coord` an `i32` in one dimension and a `<2 x i32>` in two: the `W x H`
 //!   texels at `coord + offset` written to `out`, and their residency bytes to `status` where it
 //!   is not null. Canonicalization expands each into reads (`canon::block_read`).
 //! - a read's or write's texel is `f32` or `f16`, `s`/`u` `i32` or `i16`, or, for Metal's
-//!   `ulong` textures (1D, 1D array, 2D, 2D array, 3D, and buffer), `u` `i64`.
+//!   `ulong` textures (every shape but the multisampled), `u` `i64`.
 //! - a `ulong` texture's atomics are `atomic_{min,max}_explicit` (no `fetch_`) of a `u` `v4i64`
 //!   texel, which return nothing: `void (tex, coord, [array: layer], [2d/3d: offset], T value,
 //!   i32 order, i32 access)`.
@@ -71,7 +72,7 @@
 
 use super::atomic::AtomicOp;
 use super::layout::Layout;
-use super::sig::{HandleKind, ImageDim, ImageShape, ImmKind, Immediates, Operand, Signature};
+use super::sig::{num, HandleKind, ImageDim, ImageShape, ImmKind, Immediates, Operand, Signature};
 use super::ty::{Elem, NumTy, Sign};
 use crate::error::IntrinsicError;
 use crate::ir::AddrSpace;
@@ -218,8 +219,9 @@ pub enum TexOp {
     /// `write_imageblock_slice_to_texture`: `void (tex, imageblock ptr, i1, <2 x i16>,
     /// <2 x i16>, coord, [array: layer], lod, i1, i32 access)`.
     WriteImageblockSlice,
-    /// `block_read`: `void (tex, smp, coord, [array: layer], offset, lod, i32 access, ptr out,
-    /// ptr status, <2 x i32> size)`, a block of texels written through `out` (module doc).
+    /// `block_read`: `void (tex, smp, coord, [cube: face], [array: layer], [2d: offset],
+    /// [not buffer: lod], i32 access, ptr out, ptr status, <2 x i32> size)`, a block of texels
+    /// written through `out` (module doc).
     BlockRead,
 }
 
@@ -399,12 +401,13 @@ pub(super) const OPS: &[(&str, OpName, &[&str], &[&str])] = {
         "cube_grad",
         "cube_array_grad",
     ];
-    const GATHERED_T: &[&str] = &["2d", "2d_array", "cube", "cube_array"];
-    const GATHERED_D: &[&str] = &["2d", "2d_array", "cube", "cube_array"];
+    // The shapes a gather takes, and a depth texture's with levels.
+    const FLAT: &[&str] = &["2d", "2d_array", "cube", "cube_array"];
     // The LOD queries of the textures with levels and implicit derivatives.
     const LOD_T: &[&str] = &["2d", "2d_array", "3d", "cube", "cube_array"];
-    const LOD_D: &[&str] = &["2d", "2d_array", "cube", "cube_array"];
-    // The textures Metal's atomics take (Apple's metal 32023.921 declares no cube one).
+    // The textures Metal's atomics take. MSL 4.0 declares them on a `texturecube` and a
+    // `texturecube_array` too, which the Metal Feature Set Tables list from Apple10, a family the
+    // runtime does not answer and no conformance case can record.
     const ATOMIC_T: &[&str] = &["1d", "1d_array", "2d", "2d_array", "3d", "buffer_1d"];
     // The images whose format a pipeline of OpenCL mode answers (OpenCL C's image types but the
     // buffer and depth ones, whose queries Metal refuses).
@@ -430,32 +433,9 @@ pub(super) const OPS: &[(&str, OpName, &[&str], &[&str])] = {
             SAMPLED_D,
         ),
         ("sample_compare", SampleCompare, &[], SAMPLED_D),
-        ("gather", Gather, GATHERED_T, GATHERED_D),
-        ("gather_compare", GatherCompare, &[], GATHERED_D),
-        (
-            "read",
-            Read,
-            &[
-                "1d",
-                "1d_array",
-                "2d",
-                "2d_array",
-                "2d_ms",
-                "2d_ms_array",
-                "3d",
-                "cube",
-                "cube_array",
-                "buffer_1d",
-            ],
-            &[
-                "2d",
-                "2d_array",
-                "2d_ms",
-                "2d_ms_array",
-                "cube",
-                "cube_array",
-            ],
-        ),
+        ("gather", Gather, FLAT, FLAT),
+        ("gather_compare", GatherCompare, &[], FLAT),
+        ("read", Read, ALL_T, ALL_D),
         (
             "write",
             Write,
@@ -554,18 +534,7 @@ pub(super) const OPS: &[(&str, OpName, &[&str], &[&str])] = {
         (
             "get_width",
             Query(super::texture::Query::Width),
-            &[
-                "1d",
-                "1d_array",
-                "2d",
-                "2d_array",
-                "2d_ms",
-                "2d_ms_array",
-                "3d",
-                "cube",
-                "cube_array",
-                "buffer_1d",
-            ],
+            ALL_T,
             ALL_D,
         ),
         (
@@ -606,7 +575,7 @@ pub(super) const OPS: &[(&str, OpName, &[&str], &[&str])] = {
                 "cube",
                 "cube_array",
             ],
-            &["2d", "2d_array", "cube", "cube_array"],
+            FLAT,
         ),
         (
             "get_num_samples",
@@ -633,13 +602,13 @@ pub(super) const OPS: &[(&str, OpName, &[&str], &[&str])] = {
             "calculate_clamped_lod",
             CalculateLod { clamped: true },
             LOD_T,
-            LOD_D,
+            FLAT,
         ),
         (
             "calculate_unclamped_lod",
             CalculateLod { clamped: false },
             LOD_T,
-            LOD_D,
+            FLAT,
         ),
         (
             "write_imageblock_slice_to",
@@ -647,8 +616,21 @@ pub(super) const OPS: &[(&str, OpName, &[&str], &[&str])] = {
             &["2d", "2d_array"],
             &[],
         ),
-        // Metal 4.1's (Apple's metal 32023.922 declares no 3D, cube, or depth array one).
-        ("block_read", BlockRead, &["2d", "2d_array"], &["2d"]),
+        // Metal 4.1's.
+        (
+            "block_read",
+            BlockRead,
+            &[
+                "1d",
+                "1d_array",
+                "2d",
+                "2d_array",
+                "cube",
+                "cube_array",
+                "buffer_1d",
+            ],
+            FLAT,
+        ),
     ]
 };
 
@@ -692,10 +674,6 @@ fn coord_lanes(dim: ImageDim) -> (u32, u32) {
         // Sampling uses a direction; reads and writes address a face by (x, y) and a face index.
         ImageDim::Cube => (3, 2),
     }
-}
-
-fn num(elem: Elem, lanes: u32) -> Operand {
-    Operand::Num(NumTy { elem, lanes })
 }
 
 impl Texture {
@@ -851,11 +829,11 @@ impl Texture {
 
     /// Whether the texel, `.i16`, and operation agree.
     fn valid(&self) -> bool {
-        // Metal's `ulong` textures: unsigned 64-bit texels of 1D, 1D array, 2D, 2D array, 3D, and
-        // buffer textures, which Apple's compiler reads, writes, and updates with
-        // `atomic_{min,max}` only (it compiles no cube, multisampled, or depth `ulong` texture, and
-        // no `long` one).
-        let ulong_shape = !self.image.depth && !self.image.ms && self.image.dim != ImageDim::Cube;
+        // Metal's `ulong` textures: unsigned 64-bit texels of every shape that is neither
+        // multisampled nor depth (Apple's compiler compiles none of those, and no `long` one),
+        // which it reads, writes, updates with `atomic_{min,max}` and gathers. A gather of one is
+        // not decoded: Metal refuses its pipeline too (an M3 Max, macOS 27.0.1).
+        let ulong_shape = !self.image.depth && !self.image.ms;
         let ulong_op = matches!(
             self.op,
             TexOp::Read | TexOp::Write | TexOp::Atomic(AtomicOp::Min | AtomicOp::Max)
@@ -1100,10 +1078,11 @@ impl Texture {
                 let i32v2 = num(Elem::I32, 2);
                 l.push(R::Texture, tex);
                 l.push(R::Sampler, smp);
-                l.push(R::Coord, i32v2);
+                l.push(R::Coord, num(Elem::I32, int_lanes));
+                l.push_if(cube, R::Face, i32s);
                 l.push_if(shape.array, R::Layer, i32s);
-                l.push(R::Offset, i32v2);
-                l.push(R::Lod, i32s);
+                l.push_if(shape.dim == ImageDim::D2, R::Offset, i32v2);
+                l.push_if(shape.dim != ImageDim::Buffer, R::Lod, i32s);
                 l.push_if(self.states_access, R::Access, access);
                 l.push(R::BlockTexels, Operand::Ptr(AddrSpace::Thread));
                 l.push(R::BlockStatus, Operand::Ptr(AddrSpace::Thread));

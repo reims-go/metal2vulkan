@@ -1,6 +1,7 @@
 //! `air.pack` and `air.unpack` of the normalized formats by the device's conversion
 //! ([`super::super::pack`]): the four formats `GLSL.std.450` names are its `Pack` and `Unpack`
-//! instruction alone; `rgb10a2` and `rgb565` the instruction's definition by the device's clamp,
+//! instruction alone; fewer or more channels of 8 or 16 bits are the same instruction, its other
+//! channels 0, once or twice; `rgb10a2` and `rgb565` the instruction's definition by the device's clamp,
 //! multiply, `RoundEven` and division; `unorm4x8_srgb` the MSL transfer functions by `Pow` around
 //! the 8-bit instruction. Values on the interpreter's model of each instruction, one answer Vulkan
 //! allows (its `Round` ties to even).
@@ -8,24 +9,23 @@
 use super::*;
 use crate::air::intrinsics::{PackDir, PackFormat as P};
 use crate::lower::arith::pack;
+use crate::pipeline::testing::spirv_insts;
 use crate::spv::GlslStd450Op as G;
 
 /// The `GLSL.std.450` instruction numbers module `m` uses, once per use, and its `OpFMul` count.
 fn instructions(m: TypedModule) -> (Vec<u32>, usize) {
-    const OP_EXT_INST: u32 = 12;
-    const OP_FMUL: u32 = 133;
+    const OP_EXT_INST: u32 = crate::spv::Op::ExtInst as u32;
+    const OP_FMUL: u32 = crate::spv::Op::FMul as u32;
     let words = crate::spirv::serialize::serialize(m).expect("words").words;
     let (mut ext, mut fmul) = (Vec::new(), 0);
-    let mut i = 5;
-    while i < words.len() {
-        let (n, code) = ((words[i] >> 16) as usize, words[i] & 0xFFFF);
+    for inst in spirv_insts(&words) {
+        let code = inst[0] & 0xFFFF;
         if code == OP_EXT_INST {
-            ext.extend(words.get(i + 4).copied());
+            ext.extend(inst.get(4).copied());
         }
         if code == OP_FMUL {
             fmul += 1;
         }
-        i += n.max(1);
     }
     ext.sort_unstable();
     (ext, fmul)
@@ -91,7 +91,8 @@ const VALUES: [f32; 18] = [
 ];
 
 /// A pack of the four named formats is its `GLSL.std.450` instruction alone, with no product of
-/// its own; `rgb10a2` and `rgb565` take the device's `NClamp`, one product and `RoundEven`; an
+/// its own; so is one of the other channel counts of 8 and 16 bits, by the instruction of that
+/// width (two of them for `4x16`); `rgb10a2` and `rgb565` take the device's `NClamp`, one product and `RoundEven`; an
 /// unpack of the four named formats is the `Unpack` instruction, and of the others the device's
 /// product with the scale's reciprocal. Every field answers the instruction's definition, on
 /// `float` and `half` lanes.
@@ -114,6 +115,14 @@ fn normalized_packs_are_the_device_instructions() {
             P::Snorm2x16,
             Some((GlslOp::PackSnorm2x16, GlslOp::UnpackSnorm2x16)),
         ),
+        (P::Unorm1x8, None),
+        (P::Snorm1x8, None),
+        (P::Unorm2x8, None),
+        (P::Snorm2x8, None),
+        (P::Unorm1x16, None),
+        (P::Snorm1x16, None),
+        (P::Unorm4x16, None),
+        (P::Snorm4x16, None),
         (P::UnormRgb10a2, None),
         (P::SnormRgb10a2, None),
         (P::UnormRgb565, None),
@@ -122,6 +131,7 @@ fn normalized_packs_are_the_device_instructions() {
         let (widths, snorm) = layout(format);
         let lanes = widths.len() as u8;
         let word = int(math::packed_bits(format));
+        let part = pack::named_words(format);
         assert_eq!(
             pack::instruction(format, PackDir::Pack).is_some(),
             named.is_some(),
@@ -148,6 +158,21 @@ fn normalized_packs_are_the_device_instructions() {
                     })
                     .expect("bare unpack");
                     assert_eq!(words(unpacked), words(bare), "{format:?} {lane:?}");
+                }
+                None if part.is_some() => {
+                    let one = |dir| {
+                        let op = part.and_then(|(named, _)| pack::instruction(named, dir));
+                        op.expect("a named format").to_spirv() as u32
+                    };
+                    let n = widths.len().div_ceil(part.map_or(1, |(_, n)| n));
+                    for (m, dir) in [(packed, PackDir::Pack), (unpacked, PackDir::Unpack)] {
+                        let (ext, fmul) = instructions(m);
+                        let ours = ext.iter().filter(|e| **e == one(dir)).count();
+                        assert_eq!(ours, n, "{format:?} {lane:?} {dir:?}");
+                        if !half {
+                            assert_eq!((ext.len(), fmul), (n, 0), "{format:?} {dir:?}");
+                        }
+                    }
                 }
                 None => {
                     let (pack_ext, pack_fmul) = instructions(packed);
@@ -214,7 +239,7 @@ fn normalized_packs_are_the_device_instructions() {
                     let mut out = Vec::new();
                     for w in &widths {
                         let field = (c[0][0] >> at) & ((1u64 << w) - 1);
-                        let v = value(field, *w, snorm, named.is_some());
+                        let v = value(field, *w, snorm, named.is_some() || part.is_some());
                         out.push(bits(v));
                         at += w;
                     }

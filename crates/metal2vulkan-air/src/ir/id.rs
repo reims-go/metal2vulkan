@@ -9,7 +9,7 @@ use std::fmt;
 use std::marker::PhantomData;
 
 use crate::budget::Meter;
-use crate::error::{Error, InternalError, InternalKind};
+use crate::error::Error;
 
 /// A dense arena index.
 pub trait Idx: Copy + Eq + Ord + fmt::Debug {
@@ -120,12 +120,8 @@ impl<I: Idx, T> Arena<I, T> {
 
     /// Append `value`, charging the meter for the capacity it adds before reserving it.
     pub fn push(&mut self, value: T, meter: &mut Meter) -> Result<I, Error> {
-        let id = I::from_index(self.items.len()).ok_or_else(|| {
-            Error::Internal(InternalError::new(
-                InternalKind::Invariant,
-                "arena index space exhausted",
-            ))
-        })?;
+        let id = I::from_index(self.items.len())
+            .ok_or_else(|| crate::error::invariant("arena index space exhausted"))?;
         meter.grow(&mut self.items, 1)?;
         self.items.push(value);
         Ok(id)
@@ -193,6 +189,28 @@ impl<I: Idx, T> Arena<I, T> {
     /// Every element, mutably, in id order.
     pub fn values_mut(&mut self) -> std::slice::IterMut<'_, T> {
         self.items.iter_mut()
+    }
+
+    /// Keep the elements whose id `keep` answers `true` for, renumbered densely in their order. The
+    /// arena keeps its capacity.
+    pub(crate) fn retain(&mut self, mut keep: impl FnMut(I) -> bool) {
+        let mut ids = 0..self.items.len();
+        self.items.retain(|_| {
+            let id = ids.next().and_then(I::from_index);
+            id.is_some_and(&mut keep)
+        });
+    }
+
+    /// Exchange the elements at `a` and `b`, both in range.
+    pub(crate) fn swap(&mut self, a: usize, b: usize) {
+        self.items.swap(a, b);
+    }
+
+    /// Give back the capacity past the elements, and its bytes to the ledger.
+    pub(crate) fn shrink(&mut self, meter: &mut Meter) {
+        let before = self.capacity_bytes();
+        self.items.shrink_to_fit();
+        meter.release(before.saturating_sub(self.capacity_bytes()));
     }
 
     /// Consume the arena into its elements in id order.

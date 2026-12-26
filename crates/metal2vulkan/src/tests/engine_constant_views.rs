@@ -14,11 +14,19 @@
 //!   argument's address, keeps its storage view and its pushed bind offset: `cv_taps`' weights,
 //!   read at the loop's index beside its tap count, which is a uniform view; `cv_mixed`'s table,
 //!   read at a constant index and at one made from the thread's; `cv_before`'s, read at the
-//!   entry before its address; `cv_select`'s, read at one of two constant indices the thread's
+//!   entry before its address, and `cv_before_pointer`'s, whose entry there holds the pointer it
+//!   reads; `cv_select`'s, read at one of two constant indices the thread's
 //!   index selects; and `cv_copy`'s struct, copied whole into threadgroup memory by a copy longer
 //!   than the translator unrolls, so it loops.
+//! - `cv_narrow` reads fields of 16 and 8 bits, `half` vectors and a word of one struct, and two
+//!   entries of a `ushort` table: both are uniform views, read in words, so the module has no
+//!   buffer of a type narrower than a word.
+//! - A constant argument whose address a kernel writes into a render command is a uniform view too:
+//!   the command takes the argument's address, which is no access of it. So is `frame` of
+//!   `engine/icb_encodes_read_buffers`, which its kernel also reads at a constant offset, and so are
+//!   `marks` and `frame` of `engine/icb_merged_draws`, which theirs does not read.
 //!
-//! Each module passes L3. `llvm-as` assembles the fixture; without it the tests skip visibly.
+//! Each module passes L3.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -27,34 +35,23 @@ use super::engine_word_phases::bound_identity_profiles;
 use crate::device::profile::DeviceProfile;
 use crate::library::FunctionArtifact;
 use crate::lower::select::LowerInputs;
-use crate::pipeline::sym::{PushField, ResourceKind, SlotClass, SlotRef, Stage};
+use crate::pipeline::sym::{PushField, ResourceKind};
 use crate::pipeline::testing::{
-    compile_with, fixtures_dir, link_and_validate, llvm_assemble, AssembleError,
+    buffer_ref, compile_with, fixtures_dir, link_and_validate, llvm_assemble,
 };
 use crate::spirv_binary::{parse_bytes, Operand};
-use crate::spv::{Op, StorageClass};
+use crate::spv::{Capability, Op, StorageClass};
 use crate::vk;
 
 /// The fixture, under the fixtures directory.
 const FIXTURE: &str = "constant_views/constant_views.ll";
 
-fn bitcode() -> Option<Vec<u8>> {
-    match llvm_assemble(&fixtures_dir().join(FIXTURE)) {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(e) => panic!("{FIXTURE}: {e:?}"),
-    }
+fn bitcode() -> Vec<u8> {
+    assembled(FIXTURE)
 }
 
-fn slot(index: u32) -> SlotRef {
-    SlotRef {
-        stage: Stage::Kernel,
-        class: SlotClass::Buffer,
-        index,
-    }
+fn assembled(fixture: &str) -> Vec<u8> {
+    llvm_assemble(&fixtures_dir().join(fixture))
 }
 
 /// The committed identity profiles that bind a kernel's constant-space arguments as uniform
@@ -102,7 +99,8 @@ fn views(a: &FunctionArtifact) -> BTreeMap<u32, vk::DescriptorType> {
 
 /// Whether `a` pushes slot `index`'s bind offset.
 fn pushes_bind_offset(a: &FunctionArtifact, index: u32) -> bool {
-    (a.interface.push.fields.iter()).any(|f| f.field == PushField::SlotBindOffset(slot(index)))
+    (a.interface.push.fields.iter())
+        .any(|f| f.field == PushField::SlotBindOffset(buffer_ref(index)))
 }
 
 /// The loads through a uniform-class variable in `words`, and the access chains into one that
@@ -149,9 +147,7 @@ fn uniform_loads(words: &[u32]) -> (usize, Vec<u32>) {
 
 #[test]
 fn a_constant_argument_read_at_constant_offsets_is_a_uniform_view_from_its_bind_address() {
-    let Some(bc) = bitcode() else {
-        return;
-    };
+    let bc = bitcode();
     for (stem, p) in &uniform_profiles() {
         let what = format!("cv_fields on {stem}");
         let (a, words) = compiled(&bc, "cv_fields", stem, p);
@@ -180,10 +176,54 @@ fn a_constant_argument_read_at_constant_offsets_is_a_uniform_view_from_its_bind_
 }
 
 #[test]
+fn a_constant_argument_with_narrow_fields_is_a_uniform_view_of_words() {
+    let bc = bitcode();
+    for (stem, p) in &uniform_profiles() {
+        let what = format!("cv_narrow on {stem}");
+        let (a, words) = compiled(&bc, "cv_narrow", stem, p);
+        assert_eq!(
+            views(&a),
+            BTreeMap::from([
+                (0, vk::DescriptorType::UNIFORM_BUFFER),
+                (1, vk::DescriptorType::UNIFORM_BUFFER),
+                (2, vk::DescriptorType::STORAGE_BUFFER),
+            ]),
+            "{what}: the views"
+        );
+        for index in [0, 1] {
+            assert!(
+                !pushes_bind_offset(&a, index),
+                "{what}: slot {index}'s bind offset is pushed: {:?}",
+                a.interface.push.fields
+            );
+        }
+        let (loads, dynamic) = uniform_loads(&words);
+        assert!(loads >= 8, "{what}: {loads} uniform loads");
+        assert!(
+            dynamic.is_empty(),
+            "{what}: access chains into a uniform view at offsets that are not constants: \
+             {dynamic:?}"
+        );
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let module = parse_bytes(&bytes).expect("parse");
+        for narrow in [
+            Capability::StorageBuffer16BitAccess,
+            Capability::UniformAndStorageBuffer16BitAccess,
+            Capability::StorageBuffer8BitAccess,
+            Capability::UniformAndStorageBuffer8BitAccess,
+        ] {
+            assert!(
+                !(module.instructions.iter()).any(|i| i.opcode == Op::Capability
+                    && i.operands.first() == Some(&Operand::Word(narrow as u32))),
+                "{what}: declares {narrow:?}"
+            );
+        }
+    }
+}
+
+#[test]
 fn a_constant_argument_read_at_another_offset_keeps_its_storage_view() {
-    let Some(bc) = bitcode() else {
-        return;
-    };
+    let bc = bitcode();
     for (stem, p) in &uniform_profiles() {
         // The weights at the loop's index; the tap count at a constant offset.
         let what = format!("cv_taps on {stem}");
@@ -204,8 +244,15 @@ fn a_constant_argument_read_at_another_offset_keeps_its_storage_view() {
         );
         assert!(!pushes_bind_offset(&a, 3), "{what}: the tap count's");
         // One argument read at a constant index and at one made from the thread's, one read
-        // before its address, one at a selected constant index, and one copied by a loop.
-        for name in ["cv_mixed", "cv_before", "cv_select", "cv_copy"] {
+        // before its address, one whose pointer is, one at a selected constant index, and one
+        // copied by a loop.
+        for name in [
+            "cv_mixed",
+            "cv_before",
+            "cv_before_pointer",
+            "cv_select",
+            "cv_copy",
+        ] {
             let what = format!("{name} on {stem}");
             let (a, _) = compiled(&bc, name, stem, p);
             assert_eq!(
@@ -223,9 +270,7 @@ fn a_constant_argument_read_at_another_offset_keeps_its_storage_view() {
 
 #[test]
 fn a_constant_reference_read_behind_the_bounds_branch_is_a_uniform_view() {
-    let Some(bc) = bitcode() else {
-        return;
-    };
+    let bc = bitcode();
     for (stem, p) in &uniform_profiles() {
         let what = format!("cv_guarded on {stem}");
         let (a, words) = compiled(&bc, "cv_guarded", stem, p);
@@ -252,5 +297,29 @@ fn a_constant_reference_read_behind_the_bounds_branch_is_a_uniform_view() {
             "{what}: access chains into a uniform view at offsets that are not constants: \
              {dynamic:?}"
         );
+    }
+}
+
+#[test]
+fn a_constant_argument_a_command_names_is_a_uniform_view() {
+    let (read, named) = (
+        assembled("engine/icb_encodes_read_buffers.ll"),
+        assembled("engine/icb_merged_draws.ll"),
+    );
+    let kernels: [(_, _, u32, &[u32]); 2] = [
+        (&read, "icb_reads_drawn_buffers", 4, &[1]),
+        (&named, "icb_merged_triangles", 5, &[2, 3]),
+    ];
+    for (stem, p) in &uniform_profiles() {
+        for (bc, name, slots, constant) in kernels {
+            let (a, _) = compiled(bc, name, stem, p);
+            let expected = (0..slots)
+                .map(|slot| match constant.contains(&slot) {
+                    true => (slot, vk::DescriptorType::UNIFORM_BUFFER),
+                    false => (slot, vk::DescriptorType::STORAGE_BUFFER),
+                })
+                .collect();
+            assert_eq!(views(&a), expected, "{name} on {stem}: the views");
+        }
     }
 }

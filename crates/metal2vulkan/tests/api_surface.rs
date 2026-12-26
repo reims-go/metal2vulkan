@@ -4,14 +4,12 @@
 //! `library`, `reflection`, `pipeline`, `bind`, `cache`, `metal` with its four mapping modules, `vk`, and
 //! `ash_interop` under feature `ash`), plus `Budget` and `CancelToken` at the crate root. An item
 //! at a module root, or a submodule, marked `#[doc(hidden)]` is public but not API, and the table
-//! names it `hidden` (there is none today; the crate root's hidden `env_vars` and `repro` are the
-//! binary's and the runtime's). A crate-private item (`pub(crate)`) is not a declaration of the
-//! surface: no cfg makes one reachable.
+//! names it `hidden` (there is none today; the crate root's hidden `env_vars`, `float16` and
+//! `repro` are the binary's and the runtime's). A crate-private item (`pub(crate)`) is not a
+//! declaration of the surface: no cfg makes one reachable.
 //!
 //! The `surface!` table below is hand-maintained. Two checks pin it:
 //!
-//! - At compile time, every public entry is named at its path, and every public type is
-//!   `Send + Sync`.
 //! - At run time, the module roots are read from source: the set of public items, hidden items,
 //!   and public submodules must equal the table, and every public struct and enum must have the
 //!   construction class the table states. A new or removed public item, or a type that gains or
@@ -182,7 +180,6 @@ surface! {
         enum BitstreamError N;
         enum CanonError N;
         enum ContainerError N;
-        enum ErrorClass N;
         enum IntrinsicError N;
         enum VerifyError N;
         enum Error N;
@@ -192,7 +189,7 @@ surface! {
         enum RefusalBasis N;
         enum Capability N;
         enum Feature N;
-        enum LowerFamily N;
+        enum LowerFamily E;
         enum Cause N;
         enum AccessCause N;
         enum ArithCause N;
@@ -215,6 +212,7 @@ surface! {
         enum Limit N;
         enum BudgetExceeded N;
         enum ConstantRecord N;
+        enum InstructionForm N;
         enum GenericPointer N;
         struct InternalError N;
         enum InternalKind N;
@@ -246,7 +244,6 @@ surface! {
         struct Limits N;
         struct MeshLimits N;
         struct DescriptorCaps N;
-        enum FunctionStorage N;
         enum SimdClass N;
         struct StageSubgroup N;
         struct SubgroupModel N;
@@ -257,7 +254,6 @@ surface! {
         enum FloatWidth N;
         enum FormatUsage N;
         struct Requirements N;
-        enum ResolveMode N;
         struct SpirvCapability O;
         enum SpirvExtension N;
         enum StageCreateFlag N;
@@ -287,28 +283,19 @@ surface! {
         struct Binding N;
         struct BufferBinding N;
         struct ComputePipelineReflection N;
-        struct DirectArgumentUse N;
         struct FunctionConstant N;
         struct FunctionProperties N;
         struct FunctionReflection N;
-        struct LinkedUseAnswers N;
-        enum LinkedUseGap N;
         struct ObjectPayloadBinding N;
         struct PointerType N;
         struct RenderPipelineReflection N;
-        struct SlotWrite N;
-        enum SlotWriteGap N;
-        enum SlotWritability N;
-        struct SlotWrites N;
         struct StructMember N;
         struct StructType N;
         struct TextureBinding N;
         struct TextureReferenceType N;
         struct ThreadgroupBinding N;
-        struct UnwrittenFragmentInputs N;
     }
     "pipeline" => metal2vulkan::pipeline {
-        fn heap_sampler_capacity;
         fn heap_unused_while_pending;
         const SECOND_PLANE_SET;
         const INPUT_ATTACHMENT_SET;
@@ -319,23 +306,30 @@ surface! {
         fn arena_bytes;
         fn region_bytes;
         fn nonuniform_region_bytes;
+        fn total_count;
         const NONUNIFORM;
         fn grid_tile;
         const GRID_TILE_THREADS;
         const DEEP_THREADGROUP;
+        fn pack_nominal;
         fn threadgroup_constants;
         fn specialize;
-        fn draw_table_variant;
         const COMPILED_STAGE_WEIGHT;
         fn own_kernel;
         struct ExecutionCounts E;
+        struct RangeDispatches E;
         enum OwnKernel N;
         fn own_draw;
         fn own_ycbcr_draw;
+        fn own_level_draw;
+        struct LevelBlock E;
+        enum LevelSource E;
+        enum LevelTexels E;
         struct OwnDrawModules N;
         enum SampleAspect E;
         struct SampleBytes E;
         enum SampleWrite E;
+        enum TexelBytes E;
         struct VisibilityResults E;
         enum YCbCrDraw E;
         enum ConvertedLayout N;
@@ -343,7 +337,9 @@ surface! {
         struct YCbCrStoreBlock E;
         struct ComputePipeline N;
         struct ComputePipelineMetalInfo N;
+        struct KernelBuffers N;
         struct CompileReport N;
+        struct ConstantData O;
         struct EntryDescriptor N;
         struct EntryPlan N;
         enum EntryRef E;
@@ -352,7 +348,6 @@ surface! {
         struct StandaloneModule N;
         struct ModuleStats N;
         enum PrecisionNote E;
-        enum Reconvergence N;
         struct RenderPipeline N;
         struct RuntimeDependency N;
         struct SpecConstant N;
@@ -379,18 +374,15 @@ surface! {
         struct VertexAttributeDescriptor N;
         struct VertexBufferLayoutDescriptor N;
         struct VertexDescriptor N;
-        enum BandPrimitive E;
         struct BlendState N;
         struct ColorAttachmentState N;
         struct GraphicsState N;
-        struct LineBandState N;
         struct TessellationState N;
         struct AccessSet N;
         enum AttributeFetch E;
         enum BufferForm N;
         enum BufferKind N;
         struct BufferSlot N;
-        struct CommandWrites E;
         enum NumberedSampler N;
         enum PatchDomain N;
         struct PipelineInterface N;
@@ -401,7 +393,6 @@ surface! {
         enum SlotInterface N;
         struct TextureAccess N;
         struct TextureSlot N;
-        struct ThreadgroupArgument N;
         enum Window N;
         enum BindingSource N;
         struct DescriptorBinding N;
@@ -409,22 +400,26 @@ surface! {
         struct PipelineLayout N;
         struct PushConstantRange N;
         struct AliasView N;
-        struct AmplificationDraws N;
         enum ChannelWrite N;
+        enum ColorForm N;
         struct ExtendedRangeColor N;
         struct ExtendedUnormBlend N;
         struct ExtendedUnormColor N;
         enum FactorLane N;
+        struct HeldColor N;
         enum KernelVariant N;
         struct LoweringInputs N;
         struct StorageImageChoice N;
         enum StorageImageClass N;
         enum VertexFetch N;
         struct VertexFetchProjection N;
+        enum XrSrgbSamplers N;
+        struct XrSrgbState N;
         struct FunctionHandle O;
         struct IndirectDrawLayout O;
+        struct IndirectDispatchLayout O;
         struct RenderPipelineKeys N;
-        enum Mechanism N;
+        struct RenderStageInputs N;
         enum RuntimeFact N;
         enum AccelerationStructureLevel N;
         struct AirUserKey E;
@@ -446,7 +441,6 @@ surface! {
         enum Stage N;
         enum StorageFormatClass N;
         enum Symbol N;
-        enum SyntheticBinding N;
         struct VaryingKey E;
         struct PulledAttribute N;
         struct VertexAttribute N;
@@ -464,6 +458,7 @@ surface! {
         enum Dispatch N;
         enum DrawCall N;
         fn alpha_test_code;
+        fn tessellation_factor_scale;
         struct IndexBufferRef N;
         struct SamplerDescriptor N;
         struct StageInRegion N;
@@ -473,35 +468,11 @@ surface! {
         enum RateMapError N;
         const MAX_SCREEN_EXTENT;
         enum UnpinnedCompile N;
-        fn clamped_depth;
         struct AstcDecode N;
-        enum AstcTexels N;
         struct PvrtcDecode N;
         enum EtcDecode N;
-        enum EtcTexels N;
         fn function_table_entry_offset;
         fn function_table_header;
-        mod indirect_commands;
-    }
-    "bind::indirect_commands" => metal2vulkan::bind::indirect_commands {
-        enum Action E;
-        struct Bindings O;
-        struct BufferBinding E;
-        enum BufferStage E;
-        struct CommandBuffer O;
-        enum CommandBufferError E;
-        enum CommandDescriptor E;
-        struct CommandRecord E;
-        enum ComputeDispatch E;
-        struct Inheritance E;
-        enum RecordError E;
-        struct RecordView<'static> O;
-        struct RenderDraws E;
-        enum StateSource E;
-        const BINDING_COUNT;
-        const COMMAND_BUFFER_HEADER_BYTES;
-        const COMMAND_BYTES;
-        const THREADGROUP_BUFFER_ARGUMENT_COUNT;
     }
     "cache" => metal2vulkan::cache {
         type Hash256;
@@ -510,7 +481,6 @@ surface! {
         const RUNTIME_VERSION;
         struct PipelineKey N;
         struct VariantKey N;
-        struct SpecializationKey N;
         enum ArtifactError N;
         trait PipelineArtifact;
     }
@@ -593,19 +563,16 @@ surface! {
         fn image_view_type;
         fn image_type;
         fn storage_image_choice;
-        fn storage_view_formats;
         fn ycbcr;
-        fn writes_dropped;
         fn ycbcr_renders;
         fn ycbcr_pass_refused;
         fn ycbcr_clear;
         fn extended_unorm_clear;
-        fn normalized_color;
+        fn clear_converted;
         fn second_plane;
         fn second_plane_clear;
         fn second_plane_attachments;
         fn x_channel;
-        fn bound_texel_format;
         fn integer_channels_word;
         fn bicubic_texels_word;
         const BICUBIC_TEXELS_UNBOUND;
@@ -640,17 +607,12 @@ surface! {
     "metal::sampler" => metal2vulkan::metal::sampler {
         struct SamplerUse N;
         struct SamplerWord E;
-        enum OpaqueBlackBorder N;
         enum DeviceLodBias N;
         const NOT_MIPMAPPED_MAX_LOD;
         fn check_sampler;
         fn vk_sampler;
         fn device_lod_bias;
         fn lod_clamps_read_alike;
-        fn check_border_swizzle;
-        fn check_border_view;
-        fn opaque_black_reads_transparent;
-        fn opaque_black_border;
         fn border_color;
         fn compare_op;
     }
@@ -658,7 +620,6 @@ surface! {
         fn blend_factor;
         fn blend_op;
         fn color_write_mask;
-        fn blend_state;
         fn stencil_op;
         struct StencilDescriptor N;
         struct DepthStencilDescriptor N;
@@ -669,15 +630,11 @@ surface! {
         fn index_type;
         fn polygon_mode;
         fn depth_clamp_enable;
-        struct DepthBias N;
-        fn depth_bias;
     }
     "metal::vertex" => metal2vulkan::metal::vertex {
         fn vk_vertex_format;
         fn vertex_alignment;
-        const MAX_VERTEX_ALIGNMENT;
         enum AttributeFetch N;
-        fn attribute_fetch;
     }
     "vk" => metal2vulkan::vk {
         struct AccessFlags O;
@@ -715,7 +672,6 @@ surface! {
         struct PipelineStageFlags2 O;
         struct PolygonMode O;
         struct PrimitiveTopology O;
-        struct ResolveModeFlags O;
         struct SampleCountFlags O;
         struct SamplerAddressMode O;
         struct SamplerMipmapMode O;
@@ -755,36 +711,13 @@ use metal2vulkan::pipeline::{
 };
 use metal2vulkan::Budget;
 
-/// `inputs` with the color writes `writes` (attachment, its channels' rules): the inputs a fragment
-/// of a pipeline with those attachments compiles under.
-fn with_color_writes(
-    mut inputs: LoweringInputs,
-    writes: &[(u32, [Option<metal2vulkan::pipeline::ChannelWrite>; 4])],
-) -> LoweringInputs {
-    inputs.color_writes = writes
-        .iter()
-        .copied()
-        .filter(|(_, rules)| rules.iter().any(Option::is_some))
-        .collect();
-    inputs
-}
-
-/// Every channel of an `RGBA8Unorm` attachment: the device's (`ChannelWrite::Device`), since no
-/// device's lowering tells Metal's 8-bit unorm rule from the device's conversion of it
-/// (`LoweringInputs::color_writes`). An `RGBA16Float` attachment's at Metal's default rounding
-/// too.
-const UNORM8: [Option<metal2vulkan::pipeline::ChannelWrite>; 4] =
-    [Some(metal2vulkan::pipeline::ChannelWrite::Device); 4];
-
-/// Owned fixture `stem` as bitcode, or `None` (skipped visibly) without `llvm-as`. Assembling is
-/// test infrastructure; everything after it uses the public surface.
-fn fixture(stem: &str) -> Option<Vec<u8>> {
-    let ll = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../metal2vulkan-validation/fixtures/public/engine")
-        .join(format!("{stem}.ll"));
+/// Owned fixture `stem` as bitcode. Assembling is test infrastructure; everything after it uses the
+/// public surface.
+fn fixture(stem: &str) -> Vec<u8> {
+    let ll = metal2vulkan_devtools::engine_dir().join(format!("{stem}.ll"));
     let text =
         std::fs::read_to_string(&ll).unwrap_or_else(|e| panic!("read {}: {e}", ll.display()));
-    common::llvm_as(&text, &format!("{stem}.ll"))
+    common::llvm_as(&text)
 }
 
 /// Committed profile `stem` as a device from `Device::from_queries`.
@@ -794,9 +727,7 @@ fn device(stem: &str) -> Device {
 
 /// Committed profile `stem`'s description through `Device::from_queries` ([`device`]).
 fn device_under(stem: &str) -> Device {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../metal2vulkan-validation/profiles")
-        .join(format!("{stem}.json"));
+    let path = metal2vulkan_devtools::profiles_dir().join(format!("{stem}.json"));
     let text = std::fs::read_to_string(&path).expect("profile");
     let desc = DeviceDescription::from_khronos_json(&text, None).expect("description");
     Device::from_queries(desc).expect("device")
@@ -825,9 +756,7 @@ fn round_tripped(
 /// which already covers the words they describe.
 #[test]
 fn a_stage_states_what_its_module_contains() {
-    let Some(bc) = fixture("store_const") else {
-        return;
-    };
+    let bc = fixture("store_const");
     let dev = device("moltenvk-m3");
     let f = FunctionDescriptor::new(
         Library::from_air(&bc)
@@ -874,9 +803,7 @@ fn a_stage_states_what_its_module_contains() {
 
     // A kernel with control flow of its own: the constructs and loops are counted, and the
     // structurizer makes no loop the input does not have.
-    let Some(bc) = fixture("kernel_nested_loop_constant_weight_walk") else {
-        return;
-    };
+    let bc = fixture("kernel_nested_loop_constant_weight_walk");
     let looping = dev
         .compile_compute_pipeline(
             &ComputePipelineDescriptor::new(StageSource::Function(FunctionDescriptor::new(
@@ -955,9 +882,7 @@ fn the_precision_contract_names_each_float_operations_notes() {
 /// an attachment keeps the fragment's common-path key.
 #[test]
 fn a_signed_integer_attachment_compiles_the_fragment_for_it() {
-    let Some(bc) = fixture("signed_color") else {
-        return;
-    };
+    let bc = fixture("signed_color");
     let lib = Library::from_air(&bc).expect("library");
     let vertex = FunctionDescriptor::new(lib.function("signed_color_v").expect("vertex"));
     let fragment = FunctionDescriptor::new(lib.function("signed_targets_f").expect("fragment"));
@@ -1023,9 +948,7 @@ fn a_signed_integer_attachment_compiles_the_fragment_for_it() {
         let keys = dev
             .render_pipeline_key(&unsigned, &Budget::standard())
             .expect("keys");
-        let common = with_color_writes(LoweringInputs::new(), &[(0, UNORM8)]);
-        assert_eq!(keys.fragment_inputs.as_ref(), Some(&common), "{stem}");
-        let plain = round_tripped(&dev, &fragment, &common);
+        assert_eq!(keys.fragment_inputs, Some(LoweringInputs::new()), "{stem}");
         assert_eq!(keys.fragment, Some(*plain.key()), "{stem}");
     }
 }
@@ -1039,9 +962,7 @@ fn a_signed_integer_attachment_compiles_the_fragment_for_it() {
 /// varyings are read at the pixel center through a centered `InterpolateAtOffset`.
 #[test]
 fn a_multisampled_pipeline_compiles_the_fragment_for_it() {
-    let Some(bc) = fixture("multisample") else {
-        return;
-    };
+    let bc = fixture("multisample");
     let lib = Library::from_air(&bc).expect("library");
     let vertex = FunctionDescriptor::new(lib.function("multisample_vertex").expect("vertex"));
     let fragment = FunctionDescriptor::new(
@@ -1055,19 +976,18 @@ fn a_multisampled_pipeline_compiles_the_fragment_for_it() {
         d.raster_sample_count = samples;
         d
     };
-    // An `RGBA16Float` attachment at Metal's default rounding: every channel the device's
-    // conversion, whose words the function writes as it does an `RGBA8Unorm` attachment's.
-    let half = UNORM8;
     for stem in ["moltenvk-m3", "lavapipe"] {
         let dev = device(stem);
-        let mut multisampled = with_color_writes(LoweringInputs::new(), &[(0, half)]);
+        // The device converts the `RGBA16Float` attachment's output at Metal's default rounding, so
+        // it has no entry in `held_colors`.
+        let mut multisampled = LoweringInputs::new();
         multisampled.multisampled = true;
         let four = descriptor(StageSource::Function(fragment.clone()), 4);
         let keys = dev
             .render_pipeline_key(&four, &Budget::standard())
             .expect("keys");
         assert_eq!(keys.fragment_inputs.as_ref(), Some(&multisampled), "{stem}");
-        let common = with_color_writes(LoweringInputs::new(), &[(0, half)]);
+        let common = LoweringInputs::new();
         let plain = round_tripped(&dev, &fragment, &common);
         let foreign = descriptor(StageSource::Compiled(plain.clone()), 4);
         let pipeline = dev
@@ -1133,9 +1053,7 @@ fn stage_io_layout() -> VertexDescriptor {
 /// beside it.
 #[test]
 fn one_entry_of_a_bare_module_translates_through_the_public_api() {
-    let (Some(kernel), Some(stages)) = (fixture("store_const"), fixture("stage_io")) else {
-        return;
-    };
+    let (kernel, stages) = (fixture("store_const"), fixture("stage_io"));
     let budget = Budget::standard();
     let none = LoweringInputs::new();
     let layout = stage_io_layout();
@@ -1214,7 +1132,9 @@ fn one_entry_of_a_bare_module_translates_through_the_public_api() {
 // ---- The source scan ----
 
 fn src_dir() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("src")
+    metal2vulkan_devtools::workspace_dir()
+        .join("crates/metal2vulkan")
+        .join("src")
 }
 
 /// The AIR front end's crate, whose modules the product re-exports from: a module path that starts
@@ -1226,7 +1146,8 @@ const FRONT_END: &str = "metal2vulkan_air";
 fn module_file(path: &[String]) -> (PathBuf, PathBuf) {
     let (mut dir, path) = match path.split_first() {
         Some((first, rest)) if first == FRONT_END => (
-            Path::new(env!("CARGO_MANIFEST_DIR"))
+            metal2vulkan_devtools::workspace_dir()
+                .join("crates/metal2vulkan")
                 .join("../metal2vulkan-air")
                 .join("src"),
             rest,
@@ -1710,7 +1631,6 @@ fn scanned_modules() -> Vec<&'static str> {
         "reflection",
         "pipeline",
         "bind",
-        "bind::indirect_commands",
         "cache",
         "metal",
         "metal::format",
@@ -1786,12 +1706,12 @@ fn print_the_scanned_surface() {
 //
 // `scripts/api-docs` renders the reference of this surface: the library's ordinary rustdoc build
 // with every feature. At the crate root it shows the new API's module roots, `Budget`, and
-// `CancelToken`, and hides `env_vars` and `repro` (which the binary and the runtime use). Inside
-// the roots, `#[doc(hidden)]` items and submodules stay hidden, and
-// `the_table_matches_the_source` pins those. With the two tests below, the reference renders exactly the table, and every entry it
-// renders has documentation.
+// `CancelToken`, and hides `env_vars`, `float16` and `repro` (which the binary and the runtime
+// use). Inside the roots, `#[doc(hidden)]` items and submodules stay hidden, and
+// `the_table_matches_the_source` pins those. With the two tests below, the reference renders
+// exactly the table, and every entry it renders has documentation.
 
-/// A hidden item: public, but not API (the crate root's `env_vars` and `repro`).
+/// A hidden item: public, but not API (the crate root's `env_vars`, `float16` and `repro`).
 const HIDDEN: &str = "#[doc(hidden)]";
 
 /// Every top-level `pub` declaration of the crate root: the names it makes public, and its
@@ -1924,9 +1844,7 @@ fn every_public_entry_is_documented() {
 /// function, and it round-trips as an artifact.
 #[test]
 fn compiled_functions_round_trip_through_the_public_api() {
-    let Some(bc) = fixture("store_const") else {
-        return;
-    };
+    let bc = fixture("store_const");
     for stem in ["moltenvk-m3", "runtime-floor"] {
         let dev = device(stem);
         let f = FunctionDescriptor::new(
@@ -1960,9 +1878,7 @@ fn compiled_functions_round_trip_through_the_public_api() {
 /// while one SPIR-V word moves it.
 #[test]
 fn content_digests_name_what_a_pipeline_says_not_its_build() {
-    let Some(bc) = fixture("store_const") else {
-        return;
-    };
+    let bc = fixture("store_const");
     let dev = device("moltenvk-m3");
     let f = FunctionDescriptor::new(
         Library::from_air(&bc)
@@ -2001,9 +1917,7 @@ fn content_digests_name_what_a_pipeline_says_not_its_build() {
 /// functions, and round-trips as an artifact.
 #[test]
 fn compiled_render_stages_round_trip_through_the_public_api() {
-    let Some(bc) = fixture("stage_io") else {
-        return;
-    };
+    let bc = fixture("stage_io");
     let lib = Library::from_air(&bc).expect("library");
     let vertex = FunctionDescriptor::new(lib.function("stage_io_vertex").expect("vertex"));
     let fragment = FunctionDescriptor::new(lib.function("stage_io_fragment").expect("fragment"));
@@ -2033,18 +1947,34 @@ fn compiled_render_stages_round_trip_through_the_public_api() {
 
         // Each stage compiles on its own under the inputs its pipeline's keys hand out: a
         // vertex function's are the vertex-fetch projection over the attributes it reads, a
-        // fragment function's on the common path how its `RGBA8Unorm` attachment takes its
-        // float output where the device does not convert as Metal does, and where its push
-        // fields start, at the vertex function's push end.
+        // fragment function's on the common path where its push fields start, at the vertex
+        // function's push end. The device converts its float output to the `RGBA8Unorm`
+        // attachment, which has no entry in `held_colors`.
         let vertex_inputs = keys.vertex_inputs.clone().expect("vertex inputs");
         assert!(vertex_inputs.vertex_fetch.is_some(), "{stem}");
         let v = round_tripped(&dev, &vertex, &vertex_inputs);
         assert_eq!(*v.key(), keys.vertex, "{stem}");
-        let mut common = with_color_writes(LoweringInputs::new(), &[(0, UNORM8)]);
+        let mut common = LoweringInputs::new();
         common.push_base = v.fragment_push_base();
         assert_eq!(keys.fragment_inputs.as_ref(), Some(&common), "{stem}");
         let f = round_tripped(&dev, &fragment, &common);
         assert_eq!(Some(*f.key()), keys.fragment, "{stem}");
+        // Inputs that name the device's own conversion for that attachment are other inputs, which
+        // link refuses.
+        let mut stated = common.clone();
+        stated.held_colors.entry(0).or_default().rules =
+            [Some(metal2vulkan::pipeline::ChannelWrite::Device); 4];
+        let foreign = round_tripped(&dev, &fragment, &stated);
+        let foreign = descriptor(
+            StageSource::Compiled(v.clone()),
+            StageSource::Compiled(foreign),
+        );
+        assert_eq!(
+            dev.compile_render_pipeline(&foreign, &Budget::standard())
+                .unwrap_err(),
+            metal2vulkan::error::Error::NeedsInput(metal2vulkan::error::RuntimeInput::ColorWrites),
+            "{stem}"
+        );
         let from_compiled = descriptor(StageSource::Compiled(v), StageSource::Compiled(f));
         let compiled_keys = dev
             .render_pipeline_key(&from_compiled, &Budget::standard())

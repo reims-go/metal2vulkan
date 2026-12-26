@@ -1,14 +1,14 @@
 //! A module with the `agx.*` and `irc.*` module flags decodes and compiles on one profile, and
 //! `agx.allow_mismatched_component_counts` reaches the link of a render pipeline.
 //!
-//! The owned fixture `kernel_converter_module_flags` carries `agx.allow_mismatched_component_counts`
-//! and `irc.version_major`, `_minor` and `_patch` in `llvm.module.flags`, the flags seen in modules
-//! Apple's Metal shader converter wrote. This test compiles, links and validates it on
-//! `nvidia-rtx50-linux` alone; its row in `tests/public_fixture_expectations_engine.tsv` holds it to
-//! `ok` on every committed profile (`public_fixtures_engine`). The render pipelines are written
-//! here as text: a vertex function writing `user(locn1)` and then `user(locn0)` at some component
-//! count of a class, with or without the agx flag, and a fragment function reading `user(locn0)`
-//! at some count under an interpolation. `llvm-as` assembles each; a missing tool skips visibly.
+//! The owned fixture `kernel_converter_module_flags` carries
+//! `agx.allow_mismatched_component_counts` and `irc.version_major`, `_minor` and `_patch` in
+//! `llvm.module.flags`, the flags seen in modules Apple's Metal shader converter wrote. This test
+//! compiles, links and validates it on `nvidia-rtx50-linux` alone; `public_fixtures_engine`
+//! validates it, and its row in `tests/golden_hashes.tsv` holds its module, on every committed
+//! profile. The render pipelines are written here as text: a vertex function writing `user(locn1)`
+//! and then `user(locn0)` at some component count of a class, with or without the agx flag, and a
+//! fragment function reading `user(locn0)` at some count under an interpolation.
 
 use crate::budget::Budget;
 use crate::device::Device;
@@ -23,7 +23,7 @@ use crate::pipeline::relocate::relocate;
 use crate::pipeline::sym::{Symbol, VaryingKey};
 use crate::pipeline::testing::{
     compile, compile_with, description, fixtures_dir, fragment_inputs, link_and_validate,
-    llvm_assemble, llvm_assemble_text, profile, AssembleError,
+    llvm_assemble, llvm_assemble_text, profile,
 };
 use crate::spirv::testing::check_words_valid;
 use crate::spirv_binary::{parse_bytes, Operand};
@@ -33,14 +33,7 @@ use crate::spv::{Decoration, Op, StorageClass};
 #[test]
 fn a_module_with_the_converter_s_flags_compiles() {
     let path = fixtures_dir().join("kernel_converter_module_flags.ll");
-    let bc = match llvm_assemble(&path) {
-        Ok(b) => b,
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            return;
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected the fixture: {why}"),
-    };
+    let bc = llvm_assemble(&path);
     let p = profile("nvidia-rtx50-linux").expect("profile");
     let a = compile(&bc, "converter_flags_store", &p).unwrap_or_else(|e| panic!("{e}"));
     link_and_validate(&a, &p).unwrap_or_else(|e| panic!("L3: {e}"));
@@ -198,17 +191,6 @@ fn unmatched(needs: Needs) -> Error {
     .into()
 }
 
-fn assemble(text: &str) -> Option<Vec<u8>> {
-    match llvm_assemble_text(text) {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected:\n{text}\n{why}"),
-    }
-}
-
 /// The render pipeline the tests link: one `RGBA8Unorm` attachment, and the lowering inputs its
 /// fragment function compiles under.
 fn pipeline(
@@ -243,15 +225,11 @@ fn the_agx_flag_reaches_link_and_a_wider_input_is_our_gap() {
     let gap = unmatched(Needs::NotImplemented);
     let link_error = unmatched(Needs::NotRepresentable);
     for (written, read) in [(4, 2), (2, 4)] {
-        let Some(fs) = assemble(&fragment_text(Class::Float, read, PERSPECTIVE)) else {
-            return;
-        };
+        let fs = llvm_assemble_text(&fragment_text(Class::Float, read, PERSPECTIVE));
         let fs = compile_with(&fs, "fs", &p, &fs_inputs).unwrap_or_else(|e| panic!("fs: {e}"));
         assert!(!fs.interface.io.mismatched_component_counts);
         for flag in [Some(1), Some(0), None] {
-            let Some(vs) = assemble(&vertex_text(Class::Float, written, flag)) else {
-                return;
-            };
+            let vs = llvm_assemble_text(&vertex_text(Class::Float, written, flag));
             let vs = compile(&vs, "vs", &p).unwrap_or_else(|e| panic!("vs {flag:?}: {e}"));
             let flagged = flag == Some(1);
             assert_eq!(
@@ -267,9 +245,7 @@ fn the_agx_flag_reaches_link_and_a_wider_input_is_our_gap() {
                 (true, false) => assert_eq!(r.err().as_ref(), Some(&gap), "{case}"),
                 (false, _) => assert_eq!(r.err().as_ref(), Some(&link_error), "{case}"),
             }
-            let Some(same) = assemble(&vertex_text(Class::Float, read, flag)) else {
-                return;
-            };
+            let same = llvm_assemble_text(&vertex_text(Class::Float, read, flag));
             let same = compile(&same, "vs", &p).unwrap_or_else(|e| panic!("vs: {e}"));
             link(&[&same, &fs], &render, &p)
                 .unwrap_or_else(|e| panic!("float{read} both sides, flag {flag:?}: {e}"));
@@ -282,7 +258,8 @@ fn the_agx_flag_reaches_link_and_a_wider_input_is_our_gap() {
 /// component 0, which Vulkan matches under `maintenance4`: for `float` under perspective,
 /// no-perspective and flat interpolation and for `uint` and `int` flat, a vector or a scalar read
 /// from a wider vector. Both relocated modules pass L3 (`spirv-val` under the profile's settings,
-/// `maintenance4` among them), and the input's `Location` is the output's, past `user(locn1)`.
+/// `maintenance4` among them), and the input's `Location` is the output's, before `user(locn1)`,
+/// which no input reads.
 #[test]
 fn behind_the_agx_flag_a_narrower_input_links_at_its_output() {
     let p = profile("lavapipe").expect("profile");
@@ -298,12 +275,10 @@ fn behind_the_agx_flag_a_narrower_input_links_at_its_output() {
     for (c, interpolation) in cases {
         for (written, read) in [(4, 2), (4, 1), (3, 2)] {
             let case = format!("{c:?} {interpolation}: {written} written, {read} read");
-            let (Some(vs), Some(fs)) = (
-                assemble(&vertex_text(c, written, Some(1))),
-                assemble(&fragment_text(c, read, interpolation)),
-            ) else {
-                return;
-            };
+            let (vs, fs) = (
+                llvm_assemble_text(&vertex_text(c, written, Some(1))),
+                llvm_assemble_text(&fragment_text(c, read, interpolation)),
+            );
             let vs = compile(&vs, "vs", &p).unwrap_or_else(|e| panic!("{case}: vs: {e}"));
             let fs = compile_with(&fs, "fs", &p, &fs_inputs)
                 .unwrap_or_else(|e| panic!("{case}: fs: {e}"));
@@ -318,7 +293,7 @@ fn behind_the_agx_flag_a_narrower_input_links_at_its_output() {
                 })
                 .collect();
             let at = location(&vs, &words[0], &key);
-            assert_eq!(at, 1, "{case}: past user(locn1)");
+            assert_eq!(at, 0, "{case}: before user(locn1)");
             assert_eq!(location(&fs, &words[1], &key), at, "{case}");
         }
     }
@@ -372,7 +347,7 @@ fn located(words: &[u32], storage: StorageClass, at: u32) -> u32 {
 /// declares the output at the count the fragment function reads, its own lanes first and a
 /// constant 0 in each lane past them (`LoweringInputs::widened_varyings`), for `float` under
 /// perspective, no-perspective and flat interpolation and for `uint` and `int` flat. Every stage
-/// passes L3, the output and the input at the varying's `Location` (past `user(locn1)`) have the
+/// passes L3, the output and the input at the varying's `Location` (before `user(locn1)`) have the
 /// input's count, and the pipeline's key is the one `Device::render_pipeline_key` gives. Behind
 /// a module stating 0 it stays Metal's link error.
 #[test]
@@ -396,13 +371,11 @@ fn behind_the_agx_flag_a_render_pipeline_widens_its_vertex_output() {
     for (c, interpolation) in cases {
         for (written, read) in [(1, 2), (1, 4), (2, 3), (2, 4), (3, 4)] {
             let case = format!("{c:?} {interpolation}: {written} written, {read} read");
-            let (Some(vs), Some(unflagged), Some(fs)) = (
-                assemble(&vertex_text(c, written, Some(1))),
-                assemble(&vertex_text(c, written, Some(0))),
-                assemble(&fragment_text(c, read, interpolation)),
-            ) else {
-                return;
-            };
+            let (vs, unflagged, fs) = (
+                llvm_assemble_text(&vertex_text(c, written, Some(1))),
+                llvm_assemble_text(&vertex_text(c, written, Some(0))),
+                llvm_assemble_text(&fragment_text(c, read, interpolation)),
+            );
             let mut d = RenderPipelineDescriptor::new(function(&vs, "vs"));
             d.fragment = Some(function(&fs, "fs"));
             d.color_attachments[0] = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA8Unorm));
@@ -419,8 +392,8 @@ fn behind_the_agx_flag_a_render_pipeline_widens_its_vertex_output() {
             };
             let vertex = stage(crate::vk::ShaderStage::VERTEX);
             let fragment = stage(crate::vk::ShaderStage::FRAGMENT);
-            assert_eq!(located(vertex, StorageClass::Output, 1), read, "{case}");
-            assert_eq!(located(fragment, StorageClass::Input, 1), read, "{case}");
+            assert_eq!(located(vertex, StorageClass::Output, 0), read, "{case}");
+            assert_eq!(located(fragment, StorageClass::Input, 0), read, "{case}");
             assert_eq!(zeros_stored(vertex, read), read - written, "{case}");
             let keys = (device.render_pipeline_key(&d, &budget))
                 .unwrap_or_else(|e| panic!("{case}: keys: {e}"));

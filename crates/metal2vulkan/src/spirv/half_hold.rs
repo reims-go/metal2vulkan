@@ -1,11 +1,10 @@
-//! `half` values held as 16-bit floats, in a module that computes `half` in 16 bits under the
-//! 16-bit float controls.
+//! `half` values held as 16-bit floats, in a module that computes `half` in 16 bits.
 //!
 //! The lowering holds a `half` widened in an `f32` (`lower::arith::narrow`): a 16-bit `+ - * /`
 //! or `sqrt` narrows its operands, computes and widens its result, and every other operation on `half`
 //! values (a minimum, a select, a dot product, a store to a demotion variable or a thread array)
-//! reads the widened `f32`. Where the module computes in 16 bits under the float controls
-//! (`narrow::half_controls`, `narrow::computes_in_16_bits`), the device's native form of `half`
+//! reads the widened `f32`. Where the module computes in 16 bits
+//! (`narrow::half_in_16_bits`, `narrow::computes_in_16_bits`), the device's native form of `half`
 //! arithmetic is its 16-bit instruction, so [`hold`] holds those values at 16 bits, from the
 //! module's structure alone:
 //!
@@ -27,7 +26,8 @@
 //! - **Rounded operations.** A sum, difference, product, product by a scalar, dot product or `mix`
 //!   of exact halves whose every use narrows it to 16 bits (a `half` computed in `float` and
 //!   rounded) is the device's 16-bit instruction. A sum, difference and product are correctly
-//!   rounded under the float controls, the same `half` as the `float` one rounded once (`f32`
+//!   rounded, to nearest even under 16-bit `RoundingModeRTE` and in the direction the device
+//!   chooses without it, the same `half` as the `float` one rounded once so (`f32`
 //!   carries at least `2p + 2` bits); a dot product and a `mix` are the device's 16-bit `OpDot`
 //!   and `FMix`, within the bounds `PrecisionNote::NativeDot` and `PrecisionNote::NativeMix`
 //!   record for them, which every `half` one records.
@@ -45,12 +45,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::budget::{tree_bytes, vec_bytes, Growth, Meter};
-use crate::error::{Error, InternalError, InternalKind};
+use crate::error::{invariant, Error};
 use crate::float16::{f16_bits_to_f32, f32_to_f16_bits};
 use crate::spirv::ids::{BlockId, ConstId, GlobalId, TypeId, Value, VarId};
 use crate::spirv::ir::{
     BinOp, ConstBits, ConstKind, Constant, Contraction, ConvOp, Decl, GlobalKind, GlslOp, Inst,
-    InstNode, Phi, StorageClass, Type, TypedModule, UnOp, ValueDef, ValueOrigin,
+    InstNode, Phi, StorageClass, Type, TypedModule, UnOp, ValueOrigin,
 };
 
 /// What [`hold`] changed.
@@ -64,22 +64,11 @@ pub struct Held {
     pub variables: usize,
 }
 
-fn invariant(detail: &str) -> Error {
-    Error::Internal(InternalError::new(InternalKind::Invariant, detail))
-}
-
 fn units(n: usize) -> u32 {
     u32::try_from(n).unwrap_or(u32::MAX)
 }
 
-/// Charge `bytes` to the ledger for a table [`hold`] holds until it returns, counted in `ledger`.
-fn charge(meter: &mut Meter, ledger: &mut usize, bytes: usize) -> Result<(), Error> {
-    meter.charge(bytes)?;
-    *ledger = ledger.saturating_add(bytes);
-    Ok(())
-}
-
-/// Return `bytes` that [`charge`] counted in `ledger`, for a table dropped before [`hold`] returns.
+/// Return `bytes` that [`Meter::hold`] counted in `ledger`, for a table dropped before [`hold`] returns.
 fn discharge(meter: &mut Meter, ledger: &mut usize, bytes: usize) {
     meter.release(bytes);
     *ledger = ledger.saturating_sub(bytes);
@@ -138,12 +127,8 @@ fn bump(v: &mut [u32], x: Value) {
 
 /// The width of float scalar or vector type `ty`.
 fn float_width(m: &TypedModule, ty: TypeId) -> Option<u8> {
-    match m.types.get(ty).ok()? {
+    match m.types.scalar(ty).ok()? {
         Type::Float { width } => Some(*width),
-        Type::Vector { elem, .. } => match m.types.get(*elem).ok()? {
-            Type::Float { width } => Some(*width),
-            _ => None,
-        },
         _ => None,
     }
 }
@@ -438,7 +423,7 @@ fn folds(
         return Ok(out);
     }
     let read = tree_bytes(constructs.len(), std::mem::size_of::<(Value, &[Value])>());
-    charge(meter, ledger, read)?;
+    meter.hold::<u8>(ledger, read)?;
     for node in m.blocks.iter().flat_map(|b| &b.insts) {
         if let (Inst::CompositeExtract { composite, indices }, Some(r)) = (&node.inst, node.result)
         {
@@ -452,8 +437,7 @@ fn folds(
         }
     }
     discharge(meter, ledger, read);
-    charge(
-        meter,
+    meter.hold::<u8>(
         ledger,
         tree_bytes(out.len(), std::mem::size_of::<(Value, Value)>()),
     )?;
@@ -541,26 +525,24 @@ fn exact_halves(
 fn analyse(m: &TypedModule, meter: &mut Meter, ledger: &mut usize) -> Result<Facts, Error> {
     let roots = |len: usize| tree_bytes(len, std::mem::size_of::<Root>());
     let mut places = places(m, meter)?;
-    charge(
-        meter,
+    meter.hold::<u8>(
         ledger,
         tree_bytes(places.len(), std::mem::size_of::<(Value, Root)>()),
     )?;
     let gone = escaped(m, &places);
-    charge(meter, ledger, roots(gone.len()))?;
+    meter.hold::<u8>(ledger, roots(gone.len()))?;
     places.retain(|_, root| !gone.contains(root));
     discharge(meter, ledger, roots(gone.len()));
     let folds = folds(m, meter, ledger)?;
     let n = m.values.len();
-    charge(
-        meter,
+    meter.hold::<u8>(
         ledger,
         m.blocks.len().saturating_mul(std::mem::size_of::<usize>()),
     )?;
     let pos = positions(m);
     // The exact halves with every candidate held, then without each one a store of another value
     // refutes, until none does: each round holds fewer variables, and one table of exact halves.
-    charge(meter, ledger, n.saturating_mul(std::mem::size_of::<bool>()))?;
+    meter.hold::<bool>(ledger, n)?;
     let half = loop {
         let half = exact_halves(m, &places, &folds, &pos, meter)?;
         let mut refuted = BTreeSet::new();
@@ -574,15 +556,15 @@ fn analyse(m: &TypedModule, meter: &mut Meter, ledger: &mut usize) -> Result<Fac
         if refuted.is_empty() {
             break half;
         }
-        charge(meter, ledger, roots(refuted.len()))?;
+        meter.hold::<u8>(ledger, roots(refuted.len()))?;
         places.retain(|_, root| !refuted.contains(root));
         discharge(meter, ledger, roots(refuted.len()));
     };
     // Each value's uses that read the `f32`: not a narrowing's, nor one that reads its twin.
     let counts = n.saturating_mul(std::mem::size_of::<u32>());
-    charge(meter, ledger, counts)?;
+    meter.hold::<u8>(ledger, counts)?;
     let mut wide = vec![0u32; n];
-    charge(meter, ledger, counts)?;
+    meter.hold::<u8>(ledger, counts)?;
     let mut narrows = vec![0u32; n];
     for block in &m.blocks {
         meter.tick(units(block.insts.len()))?;
@@ -619,7 +601,7 @@ fn analyse(m: &TypedModule, meter: &mut Meter, ledger: &mut usize) -> Result<Fac
         block.term.for_each_value(|v| bump(&mut wide, v));
     }
     // The operations computed in `float` of exact halves, every use a narrowing.
-    charge(meter, ledger, n.saturating_mul(std::mem::size_of::<bool>()))?;
+    meter.hold::<bool>(ledger, n)?;
     let mut rounded = vec![false; n];
     for node in m.blocks.iter().flat_map(|b| &b.insts) {
         let Some(r) = node.result.filter(|r| is_f32(m, *r)) else {
@@ -637,7 +619,7 @@ fn analyse(m: &TypedModule, meter: &mut Meter, ledger: &mut usize) -> Result<Fac
         .any(|(n, (h, r))| *n > 0 && (*h || *r));
     discharge(meter, ledger, counts);
     let held: BTreeSet<Root> = places.values().copied().collect();
-    charge(meter, ledger, roots(held.len()))?;
+    meter.hold::<u8>(ledger, roots(held.len()))?;
     Ok(Facts {
         half,
         rounded,
@@ -647,15 +629,6 @@ fn analyse(m: &TypedModule, meter: &mut Meter, ledger: &mut usize) -> Result<Fac
         folds,
         narrowed,
     })
-}
-
-/// Intern type `t`, declaring it when new.
-fn ty(m: &mut TypedModule, t: Type) -> Result<TypeId, Error> {
-    let (id, fresh) = m.types.intern(t, &m.consts)?;
-    if fresh {
-        m.decls.push(Decl::Type(id));
-    }
-    Ok(id)
 }
 
 /// The 16-bit form of holdable type `t`, or of a pointer to one.
@@ -677,28 +650,7 @@ fn narrow_type(m: &mut TypedModule, t: TypeId) -> Result<TypeId, Error> {
         },
         _ => return Err(invariant("a held value of a holdable type")),
     };
-    ty(m, narrowed)
-}
-
-fn new_value(m: &mut TypedModule, ty: TypeId, origin: ValueOrigin) -> Result<Value, Error> {
-    let v = Value::new(u32::try_from(m.values.len()).map_err(|_| invariant("value ids"))?);
-    m.values.push(ValueDef { ty, origin });
-    Ok(v)
-}
-
-/// Plain constant `c`, declared when new.
-fn constant_id(m: &mut TypedModule, c: Constant) -> Result<ConstId, Error> {
-    let ty = c.ty();
-    let (id, fresh) = m.consts.intern(c, &m.types)?;
-    if fresh {
-        if id.index() != m.const_values.len() {
-            return Err(invariant("constant ids"));
-        }
-        let v = new_value(m, ty, ValueOrigin::Const(id))?;
-        m.const_values.push(v);
-        m.decls.push(Decl::Const(id));
-    }
-    Ok(id)
+    Ok(m.ty(narrowed)?)
 }
 
 /// The 16-bit twin of constant `c`, a plain one of a holdable type with every lane a `half`.
@@ -731,7 +683,7 @@ fn twin_const(m: &mut TypedModule, c: ConstId) -> Result<ConstId, Error> {
             ty: narrow_type(m, ty)?,
         },
     };
-    constant_id(m, twin)
+    Ok(m.constant(twin)?)
 }
 
 /// The rewriting state: each exact half's and rounded value's 16-bit twin, and the twin that
@@ -793,7 +745,7 @@ fn widening(r: Value, t: Value) -> InstNode {
 fn twin_value(m: &mut TypedModule, r: Value, block: BlockId) -> Result<Value, Error> {
     let wide = m.value(r)?.ty;
     let t = narrow_type(m, wide)?;
-    new_value(m, t, ValueOrigin::Inst(block))
+    Ok(m.new_value(t, ValueOrigin::Inst(block))?)
 }
 
 /// Hold variable `root` at 16 bits: its type, its pointer's and its initializer's.
@@ -882,7 +834,7 @@ fn rebuild(
         }
         let wide = m.value(phi.result)?.ty;
         let t = narrow_type(m, wide)?;
-        let t = new_value(m, t, ValueOrigin::Phi(block))?;
+        let t = m.new_value(t, ValueOrigin::Phi(block))?;
         tw.twin.insert(phi.result, t);
         twin_phis.push(Phi {
             result: t,
@@ -1025,11 +977,9 @@ fn rebuild(
 }
 
 /// Hold `m`'s `half` values at 16 bits (the module docs), where it computes `half` in 16 bits;
-/// the caller asks only under the 16-bit float controls (`narrow::half_controls`): on a driver
+/// the caller asks only with `shaderFloat16` (`narrow::half_in_16_bits`): on a driver
 /// that folds the conversion's round trip (NVIDIA's) a narrowing a held value reads at 16 bits is
-/// no round trip. What no
-/// instruction reads afterwards leaves the module, and its interface and requirements are derived
-/// again.
+/// no round trip. What no instruction reads afterwards leaves the module.
 pub fn hold(m: &mut TypedModule, meter: &mut Meter) -> Result<Held, Error> {
     if !crate::lower::arith::narrow::computes_in_16_bits(m) {
         return Ok(Held::default());
@@ -1073,7 +1023,7 @@ fn rewrite(
         .iter()
         .flat_map(|f| f.blocks.iter().copied())
         .collect();
-    charge(meter, ledger, vec_bytes(&order))?;
+    meter.hold::<u8>(ledger, vec_bytes(&order))?;
     let mut maps = 0usize;
     for block in order {
         let replaced = m
@@ -1087,7 +1037,7 @@ fn rewrite(
             tw.twin.len().saturating_add(tw.replaced.len()),
             std::mem::size_of::<(Value, Value)>(),
         );
-        charge(meter, ledger, now.saturating_sub(maps))?;
+        meter.hold::<u8>(ledger, now.saturating_sub(maps))?;
         maps = maps.max(now);
         let b = m
             .blocks
@@ -1138,7 +1088,7 @@ mod tests {
     /// bits, widened, and its minimum taken so; the last is its output.
     fn halves(steps: usize) -> TypedModule {
         let mut b = ModuleBuilder::new();
-        let f32_ = b.ty(Type::Float { width: 32 }).expect("float");
+        let f32_ = b.f32_ty().expect("float");
         let f16_ = b.ty(Type::Float { width: 16 }).expect("half");
         let vec4 = b.ty(Type::Vector { elem: f32_, len: 4 }).expect("vec4");
         let frag_coord = b

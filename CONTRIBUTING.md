@@ -60,9 +60,18 @@ cargo nextest run -p metal2vulkan-conformance --all-features
 cargo test --workspace --all-features --doc
 ```
 
+A change that mends what a Metal program observes, or builds what was refused, brings its case for
+the conformance suite, with Metal's answer recorded on a Mac
+([its README](crates/metal2vulkan-conformance/README.md)). Without a Mac, open the pull request with
+the case unrecorded and say so: the recording is made here. Commits that change a published crate's
+`src/` carry a line `Conformance: CASE ...`, `Conformance: none, WORD: why` or
+`Conformance: unchanged` (AGENTS.md, "Validation coverage").
+
 None of these opens a device. Device tests compile only under `--cfg m2v_gpu` or
-`--cfg m2v_cpu_icd`, and on a GPU the tests that fault it, hold it for long or allocate toward its
-limits only with `--cfg m2v_gpu_hazards` too ([docs/VALIDATION.md](docs/VALIDATION.md)).
+`--cfg m2v_cpu_icd`, asked for as `CARGO_PROFILE_DEV_RUSTFLAGS='--cfg m2v_gpu'`
+(`CARGO_PROFILE_RELEASE_RUSTFLAGS` for an optimised build), and on a GPU the tests that fault it,
+hold it for long or allocate toward its limits only with `--cfg m2v_gpu_hazards` too
+([docs/VALIDATION.md](docs/VALIDATION.md)).
 `metal2vulkan-runtime`'s device tests run under the Khronos validation layer and fail without it: point
 `VK_LAYER_PATH` at the layer's directory (`scripts/validation-layer`; docs/VALIDATION.md, "The
 validation layer under `metal2vulkan-runtime`'s device tests"). On a machine that has no layer,
@@ -76,18 +85,19 @@ counters are Linux's, so the budgets are measured on Linux alone, with the scrip
 tests with `--release` and fails unless each one measured. On a Linux card:
 
 ```sh
-RUSTFLAGS='--cfg m2v_gpu' CARGO_TARGET_DIR=target/gpucfg scripts/instruction-budgets
+CARGO_PROFILE_RELEASE_RUSTFLAGS='--cfg m2v_gpu' scripts/instruction-budgets
 ```
 
 On lavapipe the bars are counts of the lavapipe image's packages (below) on an AMD Zen 4 CPU, so
-the script runs there, on such a CPU alone, over an archive of a release build
+the script runs there, on such a CPU alone, over an archive of the `budgets` profile's build
 (docs/VALIDATION.md, "The instruction budgets"):
 
 ```sh
-RUSTFLAGS='--cfg m2v_cpu_icd' CARGO_TARGET_DIR=target/cpuicd cargo nextest archive --release \
-  -p metal2vulkan-runtime --all-features --archive-file target/cpuicd/budgets.tar.zst
+CARGO_PROFILE_RELEASE_RUSTFLAGS='--cfg m2v_cpu_icd' cargo nextest archive \
+  --cargo-profile budgets -p metal2vulkan-runtime --lib --all-features \
+  --archive-file target/budgets.tar.zst
 scripts/lavapipe-image/lavapipe-image ensure
-scripts/lavapipe-image/lavapipe-image budgets target/cpuicd/budgets.tar.zst
+scripts/lavapipe-image/lavapipe-image budgets target/budgets.tar.zst
 ```
 
 CI runs the device tests, the conformance replay and public case qualification on lavapipe in the
@@ -117,7 +127,8 @@ Parallel worktrees and one-shot builds write a lot to disk. Three scripts keep t
   `--with-observations` for one that runs validation).
 - `scripts/seed-target new TARGET SEED WORKTREE` starts a target directory as a copy-on-write clone
   of a seed, so only the workspace's crates compile. `scripts/seed-target save TARGET SEED WORKTREE`
-  makes the seed from an idle warm target. Keep one seed per set of `RUSTFLAGS`.
+  makes the seed from an idle warm target. Keep one seed per set of `RUSTFLAGS`; the device cfgs,
+  which are not in them, need no seed of their own.
 - `scripts/xctrace-run TRACE ARGS...` records with Instruments and removes the raw
   `instruments*.ktrace` files a recording leaves in the temp dir, an aborted one included.
 
@@ -126,11 +137,13 @@ Builds are incremental. Every compile goes through `scripts/rustc-wrapper`, whic
 otherwise; kache restores matching compiles from its local store and imports incremental state
 between worktrees. `RUSTC_WRAPPER=` (empty) builds without it.
 
-Keep each worktree's target directories inside it: Cargo's default `target/`, and
-`target/gpucfg` for `RUSTFLAGS='--cfg m2v_gpu'` (a target of its own, since `RUSTFLAGS` is in the
-build fingerprint). kache imports incremental state only between targets inside their worktrees;
-a `CARGO_TARGET_DIR` outside the worktree neither gives nor takes it. `seed-target new` takes such
-a path too (`scripts/seed-target new WORKTREE/target SEED WORKTREE`).
+Keep each worktree's target directory inside it: Cargo's default `target/` holds the plain build and
+each device cfg's side by side, and what no device cfg reaches (`.cargo/config.toml`: the crates.io
+crates, the translator, the AIR front end and devtools) once for all of them. A cfg in `RUSTFLAGS`
+reaches every crate instead, and compiles them all once more. kache imports incremental state only
+between targets inside their worktrees; a `CARGO_TARGET_DIR` outside the worktree neither gives nor
+takes it. `seed-target new` takes such a path too (`scripts/seed-target new WORKTREE/target SEED
+WORKTREE`).
 
 ## Where tests go
 
@@ -141,12 +154,11 @@ a path too (`scripts/seed-target new WORKTREE/target SEED WORKTREE`).
 - `crates/metal2vulkan/tests/api_surface.rs` pins every public name of the translator. A new public
   item gets its row there.
 - Fixtures are synthetic and ours, under `crates/metal2vulkan-validation/fixtures/public/`. A new
-  fixture's rows in `crates/metal2vulkan/tests/public_fixture_expectations_engine.tsv` are blessed
-  from the test rather than written by hand, with
-  `cargo nextest run -p metal2vulkan --all-features --run-ignored ignored-only -E 'test(bless_engine_inventory)'`
-  (on macOS, which has every assembler); the parts name every moved cell and every new or gone row
-  first, so read those before blessing. Its golden printout under `tests/air_input/` is blessed with
-  `cargo test -p metal2vulkan --all-features --lib tests::air_input -- --ignored`.
+  fixture's modules are validated on every committed profile (`src/tests/public_fixtures_engine.rs`),
+  and its rows in the golden table are blessed (below). The commit that adds it, or changes what the
+  front end decodes, also records its printout's hash in `crates/metal2vulkan/tests/air_printouts.txt`:
+  `every_public_fixture_decodes_as_recorded` prints the new printout and the line to record. For the
+  earlier printout, take the fixture's line out at the earlier commit and run the test there.
 - The manifests set `autobins = false`: a new binary needs its own `[[bin]]` table.
 
 ## Golden output hashes and `SEMANTICS_VERSION`
@@ -182,11 +194,14 @@ Edit the source, then regenerate:
 
 | Doc | Generator | Source |
 |---|---|---|
-| `docs/REFUSALS.md`, `crates/metal2vulkan-runtime/src/error/basis.rs` | `python3 scripts/refusal-surface/refusal_surface.py` (`--check` to verify, `--missing-basis` and `--missing-reach` to list the gaps, `--selftest` for the basis parse's and the generator's own cases) | the code's refusal types, the `Basis:` line each refusal's doc comment ends with; `reach.tsv` beside the script |
+| `docs/REFUSALS.md`, `crates/metal2vulkan-runtime/src/error/basis.rs` | `python3 scripts/refusal-surface/refusal_surface.py` (`--check` to verify, which names each variant without a basis or a reach mark, `--selftest` for the basis parse's and the generator's own cases) | the code's refusal types, the `Basis:` line each refusal's doc comment ends with; `reach.tsv` beside the script |
 | `docs/METAL-COVERAGE.md` | `python3 scripts/metal-coverage/coverage.py` (`--check` to verify) | `scripts/metal-coverage/coverage.tsv` |
 | `docs/CONFORMANCE-COVERAGE.md` | `python3 scripts/conformance-coverage/coverage.py` (`--check` to verify, `--selftest` for the option-space axis's own tests) | the suite's sources, its committed recordings, `scripts/metal-coverage/coverage.tsv`, `objc2_metal.tsv`, and the generated Metal enum tables |
 | `crates/metal2vulkan/src/spv.rs`, `crates/metal2vulkan/src/spirv_binary/table.rs` | `scripts/regen-spirv-grammar/regen-spirv-grammar.sh` | Khronos SPIRV-Headers' grammar JSON, and `items.txt` beside the script |
 | `crates/metal2vulkan-validation/profiles/*.json` | `scripts/regen-device-profiles/` | gpuinfo reports and local captures |
+
+The validation suite runs the profiles' lint and the suites of the `scripts/regen-*` generators that
+have one (`tests/integration/generator_scripts.rs`), so it needs a `python3`.
 
 `crates/metal2vulkan/tests/api_signatures.tsv` is written the same way: the signature-level public
 surface of the three published crates, by
@@ -201,7 +216,14 @@ where the belief that Metal refuses that input comes from and cites its evidence
 (`crates/metal2vulkan/tests/refusal_surface.rs`, which says what it cannot see; a basis that is
 not settled is `Basis: unknown (why)`, never nothing); `docs/API.md` must list every degrade code
 with its category and quote `examples/api_preview.rs` verbatim in its `rust` blocks; and
-`docs/METAL-COVERAGE.md` must carry the coverage table's totals.
+`docs/METAL-COVERAGE.md` must be what the coverage table writes.
+
+A refusal that a Metal program can reach also needs a line in `scripts/refusal-surface/held.tsv`:
+`case NAME`, the conformance case whose recorded refusal is its text; `lacks NAME`, the case that
+needs the device feature it names, which a test device lacks; a word why no case can hold it (`host`,
+`no-oracle`, `native`, `driver`, `race`, `consumer`, `none`, `cost`, `metal`, each defined in
+`held.py`); or `owed`. `crates/metal2vulkan-conformance/tests/refusals_held.rs` checks the list and holds the count
+of the owed, which only goes down: `python3 scripts/refusal-surface/held.py` prints them.
 
 ## Changes
 

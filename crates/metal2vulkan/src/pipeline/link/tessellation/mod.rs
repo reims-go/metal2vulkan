@@ -5,8 +5,9 @@
 //! or a control-point field) is pulled: a tessellation evaluation shader has no fixed-function
 //! vertex input. So the projection is each read attribute's descriptor entry as it stands
 //! (`VertexFetch::pulled`), after the numeric-class check a vertex function's projection makes
-//! (`link::vertex`): a float-class format read into an integer value, or an unnormalized integer
-//! format read into a float one, is not a conversion whose Metal meaning is established. Which step
+//! (`fetch::class_match`): an unnormalized integer format converts into a `float` attribute (an
+//! Apple M3 Max reads a control point's and a patch input's `UChar4` as a plain vertex function's),
+//! and a float-class format read into an integer attribute is an invalid descriptor. Which step
 //! functions the evaluation shader fetches is `lower::tessellation`'s. The pipeline's
 //! `VertexInputState` lists every attribute pulled and no fixed-function binding
 //! ([`vertex_input_state`]).
@@ -44,7 +45,7 @@
 //! read Vulkan's is `NeedsInput(PrimitiveId)` ([`check_fragment`]).
 //!
 //! Link states the control stage's push fields in the pipeline's interface as a vertex-stage
-//! placement ([`ControlPlan::placement`]), as a function's own fields are stated.
+//! placement ([`Control::placement`]), as a function's own fields are stated.
 
 pub mod control;
 
@@ -57,27 +58,22 @@ use crate::budget::Meter;
 use crate::device::requirements::{Requirements, VkFeature, VkLimit};
 use crate::device::DeviceProfile;
 use crate::error::{
-    Capability, DescriptorError, Error, Feature, LowerFamily, RuntimeInput, TessellationCause,
-    Unsupported,
+    Capability, DescriptorError, Error, Feature, RuntimeInput, TessellationCause, Unsupported,
 };
-use crate::lower::stage_io::fetch::encoding;
+use crate::lower::insert_sorted;
+use crate::lower::stage_io::fetch::{class_match, encoding};
 use crate::metal::TessellationPartitionMode as Partition;
-use crate::pipeline::artifact::{
-    PrecisionNote, Reconvergence, SpecializationLayout, StageModule, StrategyCensus,
-};
+use crate::pipeline::artifact::{PrecisionNote, StageModule};
 use crate::pipeline::descriptor::{TessellationDescriptor, VertexDescriptor};
-use crate::pipeline::graphics::TessellationState;
-use crate::pipeline::interface::{
-    PlacedField, PushLoc, PushPlacement, StageInterface, TessellationStage,
-};
+use crate::pipeline::interface::{StageInterface, TessellationStage};
 use crate::pipeline::layout::PushConstantRange;
 use crate::pipeline::lower_inputs::{VertexFetch, VertexFetchProjection};
 use crate::pipeline::stage_io::{IoNumeric, StageBuiltin};
-use crate::pipeline::sym::Stage;
-use crate::pipeline::vertex::{PulledAttribute, VertexInputState, VertexStride};
-use crate::spirv::serialize::{SymbolTable, ENTRY_NAME};
+use crate::pipeline::vertex::VertexInputState;
+use crate::spirv::serialize::SymbolTable;
 use crate::vk;
 
+use super::vertex::{pulled, stated};
 use control::Control;
 
 /// The projection of `attributes` (the Metal attribute indices a post-tessellation vertex
@@ -93,22 +89,8 @@ pub fn patch_fetch_projection(
     }
     let mut out = VertexFetchProjection::new();
     for (&a, &numeric) in attributes {
-        let attr = desc
-            .and_then(|d| d.attributes.get(&a))
-            .ok_or(Error::InvalidDescriptor(DescriptorError::VertexAttribute {
-                attribute: a,
-            }))?;
-        let layout = desc.and_then(|d| d.layouts.get(&attr.buffer_index)).ok_or(
-            Error::InvalidDescriptor(DescriptorError::VertexLayout {
-                layout: attr.buffer_index,
-            }),
-        )?;
-        let float = encoding(attr.format)?.is_float();
-        if float != (numeric == IoNumeric::Float) {
-            return Err(
-                Unsupported::not_implemented(Feature::Lowering(LowerFamily::Tessellation)).into(),
-            );
-        }
+        let (attr, layout) = stated(desc, a)?;
+        class_match(encoding(attr.format)?, numeric == IoNumeric::Float, a)?;
         out.attributes.insert(a, VertexFetch::pulled(attr, layout));
     }
     Ok(out)
@@ -132,120 +114,22 @@ pub fn vertex_input_state(
                 attribute: a,
             }));
         }
-        // The projection holds exactly the descriptor's attributes and layouts it read.
-        let (Some(attr), Some(layout)) = (
-            desc.and_then(|d| d.attributes.get(&a)),
-            desc.and_then(|d| {
-                d.attributes
-                    .get(&a)
-                    .and_then(|attr| d.layouts.get(&attr.buffer_index))
-            }),
-        ) else {
-            return Err(Error::InvalidDescriptor(DescriptorError::VertexAttribute {
-                attribute: a,
-            }));
-        };
-        state.pulled.push(PulledAttribute {
-            attribute: a,
-            buffer_index: attr.buffer_index,
-            format: attr.format,
-            offset: attr.offset,
-            step_function: layout.step_function,
-            step_rate: layout.step_rate,
-            stride: match layout.stride {
-                Some(s) => VertexStride::Static(s),
-                None => VertexStride::PerBind,
-            },
-        });
+        let (attr, layout) = stated(desc, a)?;
+        state.pulled.push(pulled(a, attr, layout));
     }
     Ok(state)
 }
 
-/// A tessellation pipeline's control stage as link plans it: the descriptor's tessellation
-/// state (Metal's defaults when it states none) and the evaluation stage's interface.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ControlPlan {
-    pub desc: TessellationDescriptor,
-    pub stage: TessellationStage,
-    /// Whether the synthesized stages hand the evaluation stage the draw's base instance (a
-    /// profile with `shaderDrawParameters`, whose evaluation stage reads `[[base_instance]]`
-    /// there).
-    pub base_instance: bool,
-}
-
-impl ControlPlan {
-    /// The control stage of this plan with its push fields at `push_offset`.
-    pub fn control(&self, push_offset: u32) -> Control {
-        Control {
-            domain: self.stage.domain,
-            partition: self.desc.partition_mode,
-            winding: self.desc.output_winding_order,
-            max_factor: self.desc.max_tessellation_factor,
-            step: self.desc.factor_step_function,
-            scale_enabled: self.desc.factor_scale_enabled,
-            push_offset,
-            control_points: self.stage.control_points,
-            index_type: self.desc.control_point_index_type,
-            base_instance: self.base_instance,
-        }
-    }
-
-    /// Bytes and alignment of the control stage's push range.
-    pub fn push_bytes(&self) -> (u32, u32) {
-        Control::push_bytes(
-            self.desc.factor_step_function,
-            self.desc.factor_scale_enabled,
-            self.desc.control_point_index_type,
-        )
-    }
-
-    /// The control stage's push fields at `push_offset`, as the pipeline interface's placement of
-    /// a vertex-stage range (the control stage belongs to Metal's vertex stage).
-    pub fn placement(&self, push_offset: u32) -> Option<PushPlacement> {
-        let fields = control::address_fields(
-            self.desc.factor_step_function,
-            self.desc.factor_scale_enabled,
-            self.desc.control_point_index_type,
-        );
-        Some(PushPlacement {
-            stage: Stage::Vertex,
-            fields: (fields.into_iter())
-                .map(|(field, at)| PlacedField {
-                    field,
-                    loc: PushLoc::Push {
-                        offset: push_offset + at,
-                    },
-                    size: crate::lower::push::shape(field).size(),
-                })
-                .collect(),
-            push_range: Some((push_offset, self.push_bytes().0)),
-            argument_table_size: 0,
-            tail_word: None,
-        })
-    }
-
-    /// The pipeline's `TessellationState` with the control stage's push fields at `push_offset`.
-    pub fn state(&self, push_offset: u32) -> TessellationState {
-        TessellationState {
-            patch_control_points: 1,
-            domain: self.stage.domain,
-            control_points: self.stage.control_points,
-            factor_step_function: self.desc.factor_step_function,
-            push_offset,
-            control_point_index_type: self.desc.control_point_index_type,
-        }
-    }
-}
-
-/// Check the descriptor's tessellation state `desc` (`None`: Metal's defaults) of a pipeline
-/// whose evaluation stage is `stage` and whose `maxVertexAmplificationCount` is `amplification`
-/// on profile `p` (see the module docs).
+/// The control stage of a pipeline whose descriptor's tessellation state is `desc` (`None`: Metal's
+/// defaults), whose evaluation stage is `stage`, made for indirect command buffers or not
+/// (`commands`) and reading its command's record or not (`records`), and whose `maxVertexAmplificationCount` is `amplification`, checked on profile `p` (see the
+/// module docs), its push range not placed yet.
 pub fn control_plan(
     desc: Option<&TessellationDescriptor>,
-    stage: TessellationStage,
+    (stage, commands, records): (TessellationStage, bool, bool),
     amplification: u32,
     p: &DeviceProfile,
-) -> Result<ControlPlan, Error> {
+) -> Result<Control, Error> {
     let desc = checked(desc)?;
     let fits = control::address_fits(
         desc.factor_step_function,
@@ -257,18 +141,11 @@ pub fn control_plan(
     }
     let max = desc.max_tessellation_factor;
     let f = p.fields();
-    let level = f.limits.max_tessellation_generation_level;
-    if max > level {
-        return Err(Unsupported::needs(
-            Feature::Tessellation,
-            Capability::Limit {
-                limit: VkLimit::MaxTessellationGenerationLevel,
-                required: u64::from(max),
-                available: u64::from(level),
-            },
-        )
-        .into());
-    }
+    p.within(
+        Feature::Tessellation,
+        VkLimit::MaxTessellationGenerationLevel,
+        u64::from(max),
+    )?;
     if amplification > 1
         && !f
             .enabled
@@ -281,10 +158,19 @@ pub fn control_plan(
         )
         .into());
     }
-    Ok(ControlPlan {
-        desc,
-        stage,
+    Ok(Control {
+        domain: stage.domain,
+        partition: desc.partition_mode,
+        winding: desc.output_winding_order,
+        max_factor: max,
+        step: desc.factor_step_function,
+        scale_enabled: desc.factor_scale_enabled,
+        commands,
+        push_offset: 0,
+        control_points: stage.control_points,
+        index_type: desc.control_point_index_type,
         base_instance: f.draw_parameters,
+        records,
     })
 }
 
@@ -322,8 +208,8 @@ pub fn check_fragment(fs: Option<&StageInterface>) -> Result<(), Error> {
 }
 
 /// The byte offset of a synthesized stage's push range of `bytes` beside the stages' `ranges`
-/// (the control stage's [`PUSH_BYTES`](control::PUSH_BYTES) of words, a band's evaluation
-/// stage's `vec4`): the first offset, a multiple of `align`, whose `bytes` no range covers, within
+/// (the control stage's [`PUSH_BYTES`](control::PUSH_BYTES) of words, the launcher's address): the
+/// first offset, a multiple of `align`, whose `bytes` no range covers, within
 /// `maxPushConstantsSize`; refused as `feature` needing a larger limit otherwise.
 pub fn push_offset(
     ranges: &[PushConstantRange],
@@ -371,9 +257,9 @@ pub fn note_evaluation_stage(c: &Control, modules: &mut [StageModule]) {
         .iter_mut()
         .filter(|m| m.stage == vk::ShaderStage::TESSELLATION_EVALUATION)
     {
-        m.precision_notes.extend(notes.iter().copied());
-        m.precision_notes.sort_unstable();
-        m.precision_notes.dedup();
+        for &note in &notes {
+            insert_sorted(&mut m.precision_notes, note);
+        }
     }
 }
 
@@ -395,29 +281,7 @@ pub fn synthesized_stages(
     ];
     let mut out = Vec::with_capacity(modules.len());
     for (module, stage) in modules {
-        let stats = crate::spirv::verify::verify(&module, p, m)?;
-        let module = crate::spirv::serialize::serialize(module)?;
-        let words = crate::spirv::serialize::relocate(&module, table)?;
-        out.push((
-            StageModule {
-                stage,
-                entry_point: ENTRY_NAME.to_owned(),
-                spirv: words.into(),
-                specialization: SpecializationLayout::default(),
-                required_subgroup_size: None,
-                stage_flags: vk::PipelineShaderStageCreateFlags::empty(),
-                reconvergence: Reconvergence::Guaranteed,
-                precision_notes: Vec::new(),
-                strategies: StrategyCensus::default(),
-                rounded_colors: Vec::new(),
-                own_pixel_textures: Vec::new(),
-                in_place_colors: Vec::new(),
-                in_place_textures: Vec::new(),
-                private_bytes: 0,
-                stats,
-            },
-            module.requirements,
-        ));
+        out.push(super::synthesized(module, stage, table, p, m)?);
     }
     Ok(out)
 }

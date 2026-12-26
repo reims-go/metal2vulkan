@@ -1,18 +1,14 @@
 #!/usr/bin/env bash
-# The "Qualify public cases on native Vulkan (Linux)" step of .github/workflows/ci.yml, shared
-# with scripts/linux-gate-ci-device so the two cannot drift.
+# The "Qualify public cases on native Vulkan (Linux)" step of .github/workflows/ci.yml.
 #
 #   scripts/qualify-public-cases <bin-dir>     # <bin-dir> holds the built validation binaries
 #
-# Executes the owned public cases with the engine (the only engine the validation binaries run
-# since cutover X2b) on the CPU Vulkan ICD (lavapipe), against their committed
+# Executes the owned public cases with the engine on the CPU Vulkan ICD (lavapipe), against their committed
 # Metal observations in the reference list's primary environment
-# (crates/metal2vulkan-validation/cutover/c3-references.json), then rebuilds the disposable index and
+# (crates/metal2vulkan-validation/references/metal.json), then rebuilds the disposable index and
 # requires each case's engine slot to be current. Run it from the repository root.
 #
-# Rows written here are ephemeral CI evidence under the operator environment `ci-lavapipe`, which
-# no C3 venue names: a runner's lavapipe is not a venue's declared device, so a
-# venue's environment would refuse it (`venue_mismatch`), and these rows are no venue's evidence.
+# Rows written here are ephemeral CI evidence under the operator environment `ci-lavapipe`.
 #
 # A public checkout has no private store, so `corpus-index` indexes only the rows of public
 # sources and reports the committed rows of private AIR it left out (`scope=public-only ...`);
@@ -25,14 +21,14 @@ export LP_NUM_THREADS=1
 
 environment=ci-lavapipe
 metal=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["primary"]["environment_id"])' \
-    crates/metal2vulkan-validation/cutover/c3-references.json)
+    crates/metal2vulkan-validation/references/metal.json)
 cases=(
     d9ce86618e0924966fbb1e7de63761ef471bb6e85b592a70193a26375ec0423f
     4659fedddd1695fba79c3faa797ec3be647e3fd1a87ecec23bde55ccbfbcf656
     1e54315eb0ffcac633d4992c577f3e6ac384ed1bdf2321887c1f37242c00c887
     # A kernel that asks two bound visible-function tables whether they are null and their sizes,
     # and one that calls through a table of four entries, one of them null.
-    3a8f75e182b71ba42a94dd39d178cf6789010fbe1355b56944adf0a1c75ba807
+    67c8eaca12dc5a67c91d99c2aa9754c6937a4c7e16eb6ffb949c9d74ea9d3134
     af884d65cb584518fcb8b7319dfe9deff15b20604cfc68f6d72dd97ca3113536
     # An AIR 1.8 fragment (engine/air_1_8_sampling) that samples plainly and by gradient through
     # an argument sampler: the forms an AIR library declares before AIR 2.0.
@@ -106,10 +102,9 @@ cases=(
     6bcb5f4b1eff579886ef9a22e53f950a74032d334f97705a7c07515f064e0b4c
     # The committed object and mesh cases, drawn through the runtime's mesh pipeline: mesh grids
     # of threadgroups and of threads through a fragment, through the generated observer and without
-    # rasterization, payloads a generated object function writes, and object launches. Two
-    # committed cases are not here: the object function's threadgroup memory, which the runtime
-    # refuses (`mesh_threadgroup_memory`), and a mesh function that numbers its primitive from its
-    # payload, whose mesh function aborts the CPU ICD's compiler.
+    # rasterization, payloads a generated object function writes, object launches, and an object
+    # function's threadgroup memory. One committed case is not here: a mesh function that numbers
+    # its primitive from its payload, whose mesh function aborts the CPU ICD's compiler.
     1d6219e7986db282c136177a4022fefaedcc2630dcb16c4ba09bceb646dc3bd4
     5b444219174a9d7f0f3003e9870f2a475f3faf65d90f5aa299bd3a7cc64e1bde
     20d7c8968b220630ad243281ea88d59d480cb94bb45fcea685ffb490134558e4
@@ -120,6 +115,7 @@ cases=(
     c6dd013ba2c7e2ffe4948bca434b78dbd8985660e0e95a28a126443c45569eb4
     24c597f3747f6f952e6f8424698daa6f89e89dbd29041824d8c0fcb484e9a0a2
     2109b11c31dee33df2532e91067ad15df9be4476f0a19eee198a536dd7306289
+    3ff818075803e437b878bb54eb277e8a490163449f42886a5718d135209016ba
     ed1740cba08777795d5ccea38ac4c41b02cbc0cbc4da94283505073537578194
     d640cb93d7e40d9db7aec9572111a531bf19754883842db35e169f2cc7c34114
     f5e45b933e998870241592c378708306b070488a4a6f0604feadf5d7db40bcb8

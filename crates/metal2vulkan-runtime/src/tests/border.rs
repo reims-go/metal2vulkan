@@ -19,21 +19,19 @@
 //!   samplers clamp to a transparent-black border, does not. `border_black` sampled past the left
 //!   edge through the same view reads Metal's texel where the device reports it from the image.
 //!
-//! The work runs on every device. `llvm-as` assembles the fixtures; without it the test skips
-//! visibly.
+//! The work runs on every device.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
-    use crate::tests::command::on_device::{each_device, finished, Arena};
-    use crate::tests::labels::Label;
+    use crate::tests::command::on_device::{each_device, ran, Arena};
+    use crate::tests::draw::on_device::{fixture, put};
     use crate::{
         ComputePipelineDescriptor, ComputePipelineState, Device, DispatchType, FunctionDescriptor,
-        HostBytes, IndexClass, Library, PixelFormat, PrecisionNote, Region, SamplerAddressMode,
-        SamplerBorderColor, SamplerDescriptor, StageSource, StorageMode, TextureDescriptor,
-        TextureSwizzle, TextureSwizzleChannels, TextureType, TextureUsage,
+        IndexClass, Library, PixelFormat, PrecisionNote, SamplerAddressMode, SamplerBorderColor,
+        SamplerDescriptor, StageSource, StorageMode, TextureDescriptor, TextureSwizzle,
+        TextureSwizzleChannels, TextureType, TextureUsage,
     };
     use ash::vk;
-    use metal2vulkan_devtools::{engine_dir, llvm_assemble, AssembleError};
 
     /// The texture's every texel, in bytes.
     const TEXEL: [u8; 4] = [0x40, 0x80, 0xc0, 0x20];
@@ -46,18 +44,6 @@ mod on_device {
     const RUNTIME_SAMPLER: usize = 2;
     /// `a2_border_color`'s `uint4` of its float texture through `border_black`.
     const BORDER_BLACK: usize = 1;
-
-    /// The owned fixture `name`'s library, or None where `llvm-as` is missing.
-    fn library(name: &str) -> Option<Library> {
-        match llvm_assemble(&engine_dir().join(format!("{name}.ll"))) {
-            Ok(bitcode) => Some(Library::from_air(&bitcode).expect("the library")),
-            Err(AssembleError::Missing(why)) => {
-                eprintln!("SKIPPED: {why}");
-                None
-            }
-            Err(error) => panic!("{name}.ll: {error:?}"),
-        }
-    }
 
     /// A compute pipeline state of `library`'s kernel `name`, its numbered samplers at
     /// `first..`.
@@ -104,12 +90,8 @@ mod on_device {
 
     #[test]
     fn every_device_samples_an_opaque_black_border_through_a_swizzled_view() {
-        let (Some(library), Some(constexprs)) =
-            (library("a2_clamp_to_zero"), library("a2_border_color"))
-        else {
-            return;
-        };
-        each_device(Label::BorderSwizzle, |name, _, device| {
+        let (library, constexprs) = (fixture("a2_clamp_to_zero"), fixture("a2_border_color"));
+        each_device(|name, _, device| {
             let _textures = (device.grant_indices(IndexClass::Texture, 1, 2))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             let _samplers = (device.grant_indices(IndexClass::Sampler, 1, 8))
@@ -143,13 +125,8 @@ mod on_device {
             d.storage_mode = StorageMode::Shared;
             let texture =
                 (device.new_texture(&d, Some(1))).unwrap_or_else(|error| panic!("{name}: {error}"));
-            let whole = Region {
-                origin: [0; 3],
-                size: [SIDE, SIDE, 1],
-            };
             let bytes = TEXEL.repeat((SIDE * SIDE) as usize);
-            (texture.replace_region(whole, 0, 0, HostBytes::from(&bytes[..]), 16, 64))
-                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            put(&texture, 0, 0, &bytes);
             use TextureSwizzle::{Alpha, Green, Red, Zero};
             let swizzle = TextureSwizzleChannels {
                 red: Green,
@@ -220,9 +197,7 @@ mod on_device {
             (encoder.dispatch_threads([1, 1, 1], [1, 1, 1]))
                 .unwrap_or_else(|error| panic!("{name}: the border dispatch: {error}"));
             encoder.end_encoding();
-            command_buffer.commit().expect("a commit");
-            finished("border swizzle", &command_buffer);
-            assert_eq!(command_buffer.error(), None, "{name}");
+            ran(name, &command_buffer);
 
             let contents = out.contents().expect("a Shared buffer");
             // SAFETY: the dispatch that wrote the buffer finished, and its writes reach the host;

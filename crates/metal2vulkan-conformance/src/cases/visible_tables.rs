@@ -84,9 +84,10 @@
 //! and plain Metal's answer was never measured, so every handle every case here places comes from
 //! the state that made the table.
 //!
-//! **A dispatch through a render stage's table.** The two `:stage:` selectors are what this family
-//! reaches, and it reaches them by making the state, taking the handle and making the table. The
-//! vertex and tile *callers* exist as committed fixtures and executing them is a round of its own.
+//! **A dispatch through a tile function's table.** The tile caller exists as a committed fixture,
+//! and the runtime has no tile functions. A draw calls through a vertex and through a fragment
+//! function's table (`visible-tables-draw-*`), each by the rows a compute case asks: the entries in
+//! two orders, which tell the functions apart, a null entry, and no table bound.
 //!
 //! # Why this family is safe
 //!
@@ -130,6 +131,10 @@ const COMPUTE_ENTRY: &str = "visible_table_dispatch";
 /// `:stage:` pair is read off.
 const VERTEX_CALLER: &str = "vft_vertex_caller";
 const VERTEX_ENTRY: &str = "vft_vertex_dispatch";
+
+/// The caller whose **fragment** function calls through a table.
+const FRAGMENT_CALLER: &str = "vft_fragment_caller";
+const FRAGMENT_ENTRY: &str = "vft_fragment_dispatch";
 
 /// The threads a compute case runs, which is also the words it reads back.
 ///
@@ -223,8 +228,46 @@ const fn stage(stage: StageAsked, entries: &'static [Entry<'static>]) -> TableSp
     }
 }
 
+/// A drawing case's spec: a draw of the state `maker` makes of `entry`, through a table of
+/// `entries` bound at its function's table index.
+const fn draw(
+    maker: Maker,
+    entry: &'static str,
+    entries: &'static [Entry<'static>],
+) -> TableSpec<'static> {
+    TableSpec {
+        maker,
+        entry,
+        binding: Binding::Bound,
+        threads: Some(THREADS),
+        ..stage(StageAsked::Vertex, entries)
+    }
+}
+
+/// [`draw`] through the vertex function's table, its points' vertices the threads.
+const fn draw_vertex(entries: &'static [Entry<'static>]) -> TableSpec<'static> {
+    draw(
+        Maker::DrawingStage(StageAsked::Vertex),
+        VERTEX_ENTRY,
+        entries,
+    )
+}
+
+/// [`draw`] through the fragment function's table, its pixels the threads.
+const fn draw_fragment(entries: &'static [Entry<'static>]) -> TableSpec<'static> {
+    draw(Maker::DrawingFragment, FRAGMENT_ENTRY, entries)
+}
+
+/// `spec` with its table bound by the range setter.
+const fn in_range(spec: TableSpec<'static>) -> TableSpec<'static> {
+    TableSpec {
+        binding: Binding::InRange,
+        ..spec
+    }
+}
+
 /// Every case of the family, each named after what it sweeps.
-const CASES: [(&str, TableSpec<'static>); 18] = [
+const CASES: [(&str, TableSpec<'static>); 27] = [
     // The size sweep: every `functionCount` a case may ask, each of which moves the words.
     ("visible-tables-compute-size-0", compute(0, &[])),
     (
@@ -320,36 +363,105 @@ const CASES: [(&str, TableSpec<'static>); 18] = [
         "visible-tables-stage-vertex-and-fragment",
         stage(StageAsked::VertexAndFragment, &[]),
     ),
+    // A draw through each drawing stage's table: two orders, a null entry, and no table bound.
+    ("visible-tables-draw-vertex", draw_vertex(&ADD_MUL)),
+    ("visible-tables-draw-vertex-swapped", draw_vertex(&MUL_ADD)),
+    ("visible-tables-draw-fragment", draw_fragment(&ADD_MUL)),
+    (
+        "visible-tables-draw-fragment-swapped",
+        draw_fragment(&MUL_ADD),
+    ),
+    (
+        "visible-tables-draw-fragment-one-entry-nil",
+        draw_fragment(&[Entry::Function("table_add"), Entry::Nil]),
+    ),
+    (
+        "visible-tables-draw-fragment-table-unbound",
+        TableSpec {
+            binding: Binding::Unbound,
+            ..draw_fragment(&ADD_MUL)
+        },
+    ),
+    // The table bound by the range setters: each answers its single setter's words.
+    (
+        "visible-tables-compute-bound-in-a-range",
+        in_range(compute(2, &ADD_MUL)),
+    ),
+    (
+        "visible-tables-draw-vertex-bound-in-a-range",
+        in_range(draw_vertex(&ADD_MUL)),
+    ),
+    (
+        "visible-tables-draw-fragment-bound-in-a-range",
+        in_range(draw_fragment(&ADD_MUL)),
+    ),
 ];
 
-/// A case over one state, one table and one dispatch.
+/// The kernel that calls entry 0 of its table alone, and the visible function of a library of its
+/// own that the entry holds.
+const WORD_CALLER: Fixture = Fixture {
+    name: "engine/kernel_visible_function_table_word",
+    entry: "kernel_visible_function_table_word",
+};
+const WORD_FUNCTION: Fixture = Fixture {
+    name: "linked/visible_function_add_one",
+    entry: "visible_function_add_one",
+};
+
+/// A case over one state, one table and one dispatch or draw.
 pub struct VisibleTablesCase {
     name: &'static str,
     spec: TableSpec<'static>,
+    /// The caller's library and the functions', where they are not the family's own.
+    libraries: Option<[Fixture; 2]>,
 }
 
 /// Every case of the family.
 pub fn all() -> Vec<VisibleTablesCase> {
+    const ADD_ONE: &str = WORD_FUNCTION.entry;
+    let word = VisibleTablesCase {
+        name: "visible-tables-compute-one-word",
+        spec: TableSpec {
+            entry: WORD_CALLER.entry,
+            linked: LinkedSpec::callable(&[(ADD_ONE, LinkedList::Functions)]),
+            handles: &[ADD_ONE],
+            threads: Some(1),
+            ..compute(1, &[Entry::Function(ADD_ONE)])
+        },
+        libraries: Some([WORD_CALLER, WORD_FUNCTION]),
+    };
     CASES
         .into_iter()
-        .map(|(name, spec)| VisibleTablesCase { name, spec })
+        .map(|(name, spec)| VisibleTablesCase {
+            name,
+            spec,
+            libraries: None,
+        })
+        .chain([word])
         .collect()
 }
 
 impl VisibleTablesCase {
     /// The caller fixture the case's state is made from.
     fn caller(&self) -> Fixture {
+        if let Some([caller, _]) = self.libraries {
+            return caller;
+        }
         Fixture {
             name: match self.spec.maker {
                 Maker::Compute => COMPUTE_CALLER,
                 Maker::DrawingStage(_) | Maker::TileStage(_) => VERTEX_CALLER,
+                Maker::DrawingFragment => FRAGMENT_CALLER,
             },
             entry: self.spec.entry,
         }
     }
 
-    /// The library of visible functions, whose own kernel is its entry point.
+    /// The library of visible functions, whose own kernel is its entry point, or its one function.
     fn functions(&self) -> Fixture {
+        if let Some([_, functions]) = self.libraries {
+            return functions;
+        }
         Fixture {
             name: FUNCTIONS,
             entry: FUNCTIONS,
@@ -415,7 +527,11 @@ impl Case for VisibleTablesCase {
             crate::case::made(sites, FUNCTIONS_LIBRARY, side.library(&functions.source()))?;
         match side.visible_function_table(caller, functions, &self.spec) {
             Ok(outcome) => {
-                sites.push(outcome.node(OUTCOME, self.spec.handles));
+                // A range bind asks what the shader then calls; the other cases ask the rest.
+                sites.push(match self.spec.binding {
+                    Binding::InRange => outcome.ran(Node::branch(OUTCOME, Vec::new())),
+                    _ => outcome.node(OUTCOME, self.spec.handles),
+                });
                 Ok(())
             }
             Err(failure) => {

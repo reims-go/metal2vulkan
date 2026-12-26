@@ -5,7 +5,8 @@ use super::*;
 use crate::budget::Budget;
 use crate::device::profile::DeviceProfile;
 use crate::memory::views::{declare_at, read_word, View};
-use crate::pipeline::sym::{ResourceKind, ResourceSlot, Stage};
+use crate::pipeline::sym::ResourceSlot;
+use crate::pipeline::testing::buffer_slot;
 use crate::spirv::builder::constructs::{ArmEnd, LoopSpec};
 use crate::spirv::builder::{FunctionBuilder, ModuleBuilder};
 use crate::spirv::error::BResult;
@@ -18,14 +19,6 @@ use crate::spirv::testing::{assert_valid, committed_profiles};
 
 fn meter() -> Meter {
     Meter::new(&Budget::default())
-}
-
-fn slot(index: u32) -> ResourceSlot {
-    ResourceSlot {
-        stage: Stage::Kernel,
-        kind: ResourceKind::Buffer,
-        index,
-    }
 }
 
 fn lavapipe() -> DeviceProfile {
@@ -103,9 +96,9 @@ fn uniform_words(mb: &mut ModuleBuilder, sym: ResourceSlot) -> BResult<View> {
 /// `n = in[0]`, `k = in[1]`, then `acc` summed over `n` trips as `shape` says, and `out[0] = acc`.
 fn kernel(shape: Shape) -> TypedModule {
     let mut b = ModuleBuilder::new();
-    let input = declare_at(&mut b, slot(0)).expect("in").global;
-    let p = uniform_words(&mut b, slot(1)).expect("p");
-    let out = declare_at(&mut b, slot(2)).expect("out").global;
+    let input = declare_at(&mut b, buffer_slot(0)).expect("in").global;
+    let p = uniform_words(&mut b, buffer_slot(1)).expect("p");
+    let out = declare_at(&mut b, buffer_slot(2)).expect("out").global;
     let void = b.ty(Type::Void).expect("void");
     let mut f = b.function(void).expect("function");
     let body = |f: &mut FunctionBuilder<'_>| -> BResult<()> {
@@ -247,17 +240,17 @@ fn resources(input: &[u32], p: &[u32]) -> Resources {
     Resources {
         buffers: vec![
             Buffer {
-                slot: Some(slot(0)),
+                slot: Some(buffer_slot(0)),
                 address: None,
                 bytes: bytes(input),
             },
             Buffer {
-                slot: Some(slot(1)),
+                slot: Some(buffer_slot(1)),
                 address: None,
                 bytes: bytes(p),
             },
             Buffer {
-                slot: Some(slot(2)),
+                slot: Some(buffer_slot(2)),
                 address: None,
                 bytes: vec![0; 16 * 4],
             },
@@ -278,6 +271,7 @@ fn hoisted(shape: Shape) -> (u32, TypedModule, TypedModule) {
     let before = kernel(shape);
     let mut after = before.clone();
     let moved = hoist_uniform_loads(&mut after, &mut meter()).expect("hoist");
+    after.rederive().expect("the edited module's records");
     assert_valid(after.clone(), &lavapipe());
     (moved, before, after)
 }
@@ -322,6 +316,20 @@ fn loads_a_trip_or_a_buffer_write_may_change_stay() {
     }
 }
 
+/// A module with a loop and no uniform view has nothing to move, and is not walked.
+#[test]
+fn a_module_without_a_uniform_view_is_not_walked() {
+    let mut m = kernel(Shape::AtTop);
+    for g in &mut m.globals {
+        if g.class == StorageClass::Uniform {
+            g.class = StorageClass::StorageBuffer;
+        }
+    }
+    let mut work = meter();
+    assert_eq!(hoist_uniform_loads(&mut m, &mut work).expect("hoist"), 0);
+    assert_eq!(work.work(), 0);
+}
+
 /// No module holds a `Uniform` resource that is not a `Block` (what `BufferBlock` decorates in
 /// old SPIR-V: a writable buffer; the crate's grammar names no `BufferBlock`): the builder refuses
 /// one. A `Uniform` block is a view.
@@ -354,7 +362,9 @@ fn only_a_block_is_a_uniform_view() {
             layout: Some(layout),
         })
         .expect("struct");
-    assert!(b.resource(slot(1), StorageClass::Uniform, st).is_err());
+    assert!(b
+        .resource(buffer_slot(1), StorageClass::Uniform, st)
+        .is_err());
     let k = kernel(Shape::Guarded);
     let s = Scratch {
         body: Vec::new(),

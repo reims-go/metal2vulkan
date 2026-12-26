@@ -1,9 +1,9 @@
 //! The layouts the device's commands name each image in, recorded for a test that reads them: a
 //! device made while [`RECORDING`] is set has its table of Vulkan commands loaded with this
 //! module's own for each core command rt records that names an image layout (its barriers, its
-//! copies between images and buffers, its blits, its colour clears, dynamic rendering's
-//! attachments and its descriptor writes), each noting the layouts it names, then calling the
-//! driver's. Its copies between images keep each region's aspects too ([`image_copies`]), and its
+//! copies between images and buffers, its blits, its resolves, its colour clears, dynamic
+//! rendering's attachments and its descriptor writes), each noting the layouts it names, then
+//! calling the driver's. Its copies between images keep each region's aspects too ([`image_copies`]), and its
 //! renderings each colour attachment's view and image as made ([`rendered`]). Its barrier
 //! commands are counted too. The core commands that name a layout and that rt does not record get
 //! no entry, so that a call of one panics (ash's stub for a command it did not load) and the test
@@ -26,11 +26,11 @@
 //! its home layout or back for a use (`crate::counters::home_moves`, [`home_moves`]), and those
 //! to or from the attachment feedback layout ([`feedback_moves`]).
 //!
-//! Each command buffer's barriers, copies to a buffer and timestamp writes are kept in the order
-//! recorded, for every command buffer submitted ([`submitted`]). So are each barrier's entries
-//! that move ownership to or from another API's queue family, the external or the foreign one, its
-//! acquires apart from its releases: each image with its old and new layouts, and each buffer
-//! ([`transfers`]).
+//! Each command buffer's barriers, copies to a buffer, dispatches and timestamp writes are kept in
+//! the order recorded, for every command buffer submitted ([`submitted`]). So are each barrier's
+//! entries that move ownership to or from another API's queue family, the external or the foreign
+//! one, its acquires apart from its releases: each image with its old and new layouts, and each
+//! buffer ([`transfers`]).
 //!
 //! The same commands keep each image's moves in the order the queue runs them ([`moves`]): each
 //! command buffer's steps, as recorded, are taken in the order `vkQueueSubmit2` hands the command
@@ -141,8 +141,12 @@ const RESOLVE: &str = "a resolve attachment";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Ordered {
     Barrier,
+    /// `vkCmdBeginRendering` or `vkCmdBeginRenderPass2`.
+    Rendering,
     /// `vkCmdCopyImageToBuffer`.
     CopyToBuffer,
+    /// `vkCmdDispatch`.
+    Dispatch,
     /// `vkCmdWriteTimestamp2` of this query.
     Stamp(u32),
 }
@@ -192,6 +196,7 @@ struct Driver {
     cmd_copy_buffer_to_image: vk::PFN_vkCmdCopyBufferToImage,
     cmd_copy_image_to_buffer: vk::PFN_vkCmdCopyImageToBuffer,
     cmd_blit_image: vk::PFN_vkCmdBlitImage,
+    cmd_resolve_image: vk::PFN_vkCmdResolveImage,
     cmd_clear_color_image: vk::PFN_vkCmdClearColorImage,
     cmd_clear_depth_stencil_image: vk::PFN_vkCmdClearDepthStencilImage,
     cmd_begin_rendering: vk::PFN_vkCmdBeginRendering,
@@ -199,6 +204,7 @@ struct Driver {
     create_framebuffer: vk::PFN_vkCreateFramebuffer,
     cmd_begin_render_pass2: vk::PFN_vkCmdBeginRenderPass2,
     cmd_write_timestamp2: vk::PFN_vkCmdWriteTimestamp2,
+    cmd_dispatch: vk::PFN_vkCmdDispatch,
     map_memory: vk::PFN_vkMapMemory,
     allocate_memory: vk::PFN_vkAllocateMemory,
     bind_image_memory: vk::PFN_vkBindImageMemory,
@@ -209,10 +215,23 @@ struct Driver {
 #[derive(Default)]
 struct Record {
     named: Vec<Named>,
+    /// The command buffers the runtime submits on its own account (`crate::settle`), whose one
+    /// barrier no count holds: a device that completes nothing for five seconds, on a crowded host,
+    /// has it recorded beside whatever a test then counts. They alone may be pending twice at once.
+    own: HashSet<vk::CommandBuffer>,
     /// Each recorded device's `vkCmdPipelineBarrier2` calls.
     barriers: HashMap<vk::Device, u64>,
     /// Of those, each recorded device's on its submit thread ([`submit_thread_barriers`]).
     submit_barriers: HashMap<vk::Device, u64>,
+    /// The calls recorded for a device off its submit thread that name a global memory barrier.
+    global_barriers: HashMap<vk::Device, u64>,
+    /// Those recorded on its submit thread that do ([`submit_thread_global_barriers`]).
+    submit_global_barriers: HashMap<vk::Device, u64>,
+    /// Each recorded device's image barriers, in the order recorded ([`image_barriers`]).
+    image_barriers: HashMap<vk::Device, Vec<ImageBarrier>>,
+    /// The calls recorded for a device whose image barriers have the fragment stages alone wait
+    /// ([`fragment_barriers`]).
+    fragment_barriers: HashMap<vk::Device, u64>,
     /// Each recorded device's image barriers that move an image out of its home layout or back
     /// ([`home_moves`]).
     home_moves: HashMap<vk::Device, u64>,
@@ -361,6 +380,34 @@ pub(crate) fn named(device: vk::Device, image: vk::Image) -> Vec<Named> {
         .collect()
 }
 
+/// Follows an image of one level and one layer whose bytes the commands past the first `kept` of
+/// `named` need, by the layouts they named it in ([`named`]): how many barriers past those moved it
+/// to another layout, and each command past those that named it in another layout than the last
+/// barrier left it in, or moved it from the undefined layout, which drops its bytes. A barrier
+/// between equal layouts moves nothing, and a descriptor's layout is of no command.
+pub(crate) fn followed(named: &[Named], kept: usize) -> (usize, Vec<String>) {
+    let (mut moves, mut broken, mut held) = (0, Vec::new(), None);
+    let mut commands = named.iter().enumerate();
+    while let Some((at, named)) = commands.next() {
+        let to = match named.what {
+            "descriptor" => continue,
+            "a barrier's old layout" => (commands.next()).map(|(_, new)| new.layout),
+            _ => None,
+        };
+        if to == Some(named.layout) {
+            continue;
+        }
+        if at >= kept {
+            moves += usize::from(to.is_some());
+            if held.is_some_and(|held| held != named.layout) {
+                broken.push(named.shown());
+            }
+        }
+        held = to.or(held);
+    }
+    (moves, broken)
+}
+
 /// Checks every image of `device` made while recording with external memory info
 /// (`VkExternalMemoryImageCreateInfo`: a dma-buf's import, memory rt exports, a Direct3D 11
 /// texture's): made in the undefined layout (`VUID-VkImageCreateInfo-pNext-01443`), and named by
@@ -466,6 +513,41 @@ const SUBMIT_THREAD: &str = "m2v-submit";
 /// Of [`barriers`], those recorded for `device` on its submit thread so far.
 pub(crate) fn submit_thread_barriers(device: vk::Device) -> u64 {
     record().submit_barriers.get(&device).copied().unwrap_or(0)
+}
+
+/// Of [`barriers`], those recorded for `device` off its submit thread so far that name a global
+/// memory barrier: every write of the memory, not of images alone.
+pub(crate) fn global_barriers(device: vk::Device) -> u64 {
+    record().global_barriers.get(&device).copied().unwrap_or(0)
+}
+
+/// Of [`submit_thread_barriers`], those that name a global memory barrier.
+pub(crate) fn submit_thread_global_barriers(device: vk::Device) -> u64 {
+    (record().submit_global_barriers.get(&device).copied()).unwrap_or(0)
+}
+
+/// An image barrier as recorded: the levels and layers it names, the layout it moves them from and
+/// the writes it waits for.
+#[derive(Clone, Copy)]
+pub(crate) struct ImageBarrier {
+    pub(crate) range: vk::ImageSubresourceRange,
+    pub(crate) from: vk::ImageLayout,
+    pub(crate) writes: vk::AccessFlags2,
+}
+
+/// The image barriers recorded for `device` so far, in the order recorded.
+pub(crate) fn image_barriers(device: vk::Device) -> Vec<ImageBarrier> {
+    (record().image_barriers.get(&device).cloned()).unwrap_or_default()
+}
+
+/// Of [`barriers`], those recorded for `device` so far that make no stage before the fragments,
+/// no kernel and no copy wait (`crate::unordered`).
+pub(crate) fn fragment_barriers(device: vk::Device) -> u64 {
+    record()
+        .fragment_barriers
+        .get(&device)
+        .copied()
+        .unwrap_or(0)
 }
 
 /// The image barriers recorded for `device` so far that move an image out of its home layout or
@@ -641,7 +723,7 @@ fn take(record: &mut Record, device: vk::Device, command_buffer: vk::CommandBuff
 }
 
 /// The core commands that name an image layout and that rt does not record: none loaded.
-const UNRECORDED: [&CStr; 10] = [
+const UNRECORDED: [&CStr; 9] = [
     c"vkCmdPipelineBarrier",
     c"vkCmdWaitEvents",
     c"vkCmdWaitEvents2",
@@ -649,10 +731,47 @@ const UNRECORDED: [&CStr; 10] = [
     c"vkCmdCopyBufferToImage2",
     c"vkCmdCopyImageToBuffer2",
     c"vkCmdBlitImage2",
-    c"vkCmdResolveImage",
     c"vkCmdResolveImage2",
     c"vkCmdBeginRenderPass",
 ];
+
+/// This module's command of `name`, which calls the driver's, where [`RECORDING`] is set.
+pub(crate) fn ours(name: &CStr) -> Option<*const c_void> {
+    if !RECORDING.load(Ordering::Relaxed) {
+        return None;
+    }
+    let function: *const c_void = match name.to_bytes() {
+        b"vkBeginCommandBuffer" => begin_command_buffer as *const c_void,
+        b"vkCreateImage" => create_image as *const c_void,
+        b"vkGetDeviceQueue" => get_device_queue as *const c_void,
+        b"vkGetDeviceQueue2" => get_device_queue2 as *const c_void,
+        b"vkQueueSubmit2" => queue_submit2 as *const c_void,
+        b"vkAllocateCommandBuffers" => allocate_command_buffers as *const c_void,
+        b"vkCreateImageView" => create_image_view as *const c_void,
+        b"vkUpdateDescriptorSets" => update_descriptor_sets as *const c_void,
+        b"vkCmdPipelineBarrier2" => cmd_pipeline_barrier2 as *const c_void,
+        b"vkCmdCopyImage" => cmd_copy_image as *const c_void,
+        b"vkCmdCopyBufferToImage" => cmd_copy_buffer_to_image as *const c_void,
+        b"vkCmdCopyImageToBuffer" => cmd_copy_image_to_buffer as *const c_void,
+        b"vkCmdBlitImage" => cmd_blit_image as *const c_void,
+        b"vkCmdResolveImage" => cmd_resolve_image as *const c_void,
+        b"vkCmdClearColorImage" => cmd_clear_color_image as *const c_void,
+        b"vkCmdClearDepthStencilImage" => cmd_clear_depth_stencil_image as *const c_void,
+        b"vkCmdBeginRendering" => cmd_begin_rendering as *const c_void,
+        b"vkCreateRenderPass2" => create_render_pass2 as *const c_void,
+        b"vkCreateFramebuffer" => create_framebuffer as *const c_void,
+        b"vkCmdBeginRenderPass2" => cmd_begin_render_pass2 as *const c_void,
+        b"vkCmdWriteTimestamp2" => cmd_write_timestamp2 as *const c_void,
+        b"vkCmdDispatch" => cmd_dispatch as *const c_void,
+        b"vkMapMemory" => map_memory as *const c_void,
+        b"vkAllocateMemory" => allocate_memory as *const c_void,
+        b"vkBindImageMemory" => bind_image_memory as *const c_void,
+        b"vkFlushMappedMemoryRanges" => flush_mapped_memory_ranges as *const c_void,
+        b"vkInvalidateMappedMemoryRanges" => invalidate_mapped_memory_ranges as *const c_void,
+        _ => return None,
+    };
+    Some(function)
+}
 
 /// `device`, made from `instance` just now with `info`, with its commands' layouts recorded, and
 /// `info`'s queue create infos kept ([`queues_asked`]), where [`RECORDING`] is set; else `device`
@@ -733,6 +852,9 @@ pub(crate) unsafe fn recorded(
             cmd_blit_image: std::mem::transmute::<*const c_void, vk::PFN_vkCmdBlitImage>(load(
                 c"vkCmdBlitImage",
             )),
+            cmd_resolve_image: std::mem::transmute::<*const c_void, vk::PFN_vkCmdResolveImage>(
+                load(c"vkCmdResolveImage"),
+            ),
             cmd_clear_color_image: std::mem::transmute::<*const c_void, vk::PFN_vkCmdClearColorImage>(
                 load(c"vkCmdClearColorImage"),
             ),
@@ -756,6 +878,9 @@ pub(crate) unsafe fn recorded(
             cmd_write_timestamp2: std::mem::transmute::<*const c_void, vk::PFN_vkCmdWriteTimestamp2>(
                 load(c"vkCmdWriteTimestamp2"),
             ),
+            cmd_dispatch: std::mem::transmute::<*const c_void, vk::PFN_vkCmdDispatch>(load(
+                c"vkCmdDispatch",
+            )),
             map_memory: std::mem::transmute::<*const c_void, vk::PFN_vkMapMemory>(load(
                 c"vkMapMemory",
             )),
@@ -786,37 +911,6 @@ pub(crate) unsafe fn recorded(
     fresh.imported.retain(|&(device, _)| device != handle);
     fresh.foreign.retain(|&(device, _)| device != handle);
     drop(fresh);
-    let ours = |name: &CStr| -> Option<*const c_void> {
-        let function: *const c_void = match name.to_bytes() {
-            b"vkBeginCommandBuffer" => begin_command_buffer as *const c_void,
-            b"vkCreateImage" => create_image as *const c_void,
-            b"vkGetDeviceQueue" => get_device_queue as *const c_void,
-            b"vkGetDeviceQueue2" => get_device_queue2 as *const c_void,
-            b"vkQueueSubmit2" => queue_submit2 as *const c_void,
-            b"vkAllocateCommandBuffers" => allocate_command_buffers as *const c_void,
-            b"vkCreateImageView" => create_image_view as *const c_void,
-            b"vkUpdateDescriptorSets" => update_descriptor_sets as *const c_void,
-            b"vkCmdPipelineBarrier2" => cmd_pipeline_barrier2 as *const c_void,
-            b"vkCmdCopyImage" => cmd_copy_image as *const c_void,
-            b"vkCmdCopyBufferToImage" => cmd_copy_buffer_to_image as *const c_void,
-            b"vkCmdCopyImageToBuffer" => cmd_copy_image_to_buffer as *const c_void,
-            b"vkCmdBlitImage" => cmd_blit_image as *const c_void,
-            b"vkCmdClearColorImage" => cmd_clear_color_image as *const c_void,
-            b"vkCmdClearDepthStencilImage" => cmd_clear_depth_stencil_image as *const c_void,
-            b"vkCmdBeginRendering" => cmd_begin_rendering as *const c_void,
-            b"vkCreateRenderPass2" => create_render_pass2 as *const c_void,
-            b"vkCreateFramebuffer" => create_framebuffer as *const c_void,
-            b"vkCmdBeginRenderPass2" => cmd_begin_render_pass2 as *const c_void,
-            b"vkCmdWriteTimestamp2" => cmd_write_timestamp2 as *const c_void,
-            b"vkMapMemory" => map_memory as *const c_void,
-            b"vkAllocateMemory" => allocate_memory as *const c_void,
-            b"vkBindImageMemory" => bind_image_memory as *const c_void,
-            b"vkFlushMappedMemoryRanges" => flush_mapped_memory_ranges as *const c_void,
-            b"vkInvalidateMappedMemoryRanges" => invalidate_mapped_memory_ranges as *const c_void,
-            _ => return None,
-        };
-        Some(function)
-    };
     // SAFETY: each entry is the driver's command of its name, or this module's of the same type,
     // which calls the driver's; an unrecorded one is null, which ash loads as a stub that panics.
     unsafe {
@@ -1013,6 +1107,12 @@ unsafe extern "system" fn begin_command_buffer(
     record.steps.remove(&command_buffer);
     record.order.remove(&command_buffer);
     record.transfers.remove(&command_buffer);
+    // SAFETY: the caller's begin info.
+    let own = unsafe { (*info).flags }.contains(vk::CommandBufferUsageFlags::SIMULTANEOUS_USE);
+    match own {
+        true => record.own.insert(command_buffer),
+        false => record.own.remove(&command_buffer),
+    };
     drop(record);
     // SAFETY: the caller's arguments, passed on.
     unsafe { (driver.begin_command_buffer)(command_buffer, info) }
@@ -1183,9 +1283,18 @@ unsafe extern "system" fn cmd_pipeline_barrier2(
     info: *const vk::DependencyInfo<'_>,
 ) {
     let (device, driver) = driver_of(command_buffer);
+    if record().own.contains(&command_buffer) {
+        // SAFETY: the caller's arguments, passed on.
+        return unsafe { (driver.cmd_pipeline_barrier2)(command_buffer, info) };
+    }
     *record().barriers.entry(device).or_default() += 1;
+    // SAFETY: the caller's dependency info.
+    let global = u64::from(unsafe { (*info).memory_barrier_count } > 0);
     if thread::current().name() == Some(SUBMIT_THREAD) {
         *record().submit_barriers.entry(device).or_default() += 1;
+        *(record().submit_global_barriers.entry(device)).or_default() += global;
+    } else {
+        *record().global_barriers.entry(device).or_default() += global;
     }
     ordered(command_buffer, Ordered::Barrier);
     // SAFETY: the caller's dependency info and its image and buffer barriers.
@@ -1208,6 +1317,21 @@ unsafe extern "system" fn cmd_pipeline_barrier2(
         .count() as u64;
     {
         let mut record = record();
+        (record.image_barriers.entry(device).or_default()).extend(barriers.iter().map(|b| {
+            ImageBarrier {
+                range: b.subresource_range,
+                from: b.old_layout,
+                writes: b.src_access_mask,
+            }
+        }));
+        type Stage = vk::PipelineStageFlags2;
+        let fragments = Stage::EARLY_FRAGMENT_TESTS
+            | Stage::LATE_FRAGMENT_TESTS
+            | Stage::FRAGMENT_SHADER
+            | Stage::COLOR_ATTACHMENT_OUTPUT;
+        if !barriers.is_empty() && barriers.iter().all(|b| b.dst_stage_mask == fragments) {
+            *record.fragment_barriers.entry(device).or_default() += 1;
+        }
         *record.home_moves.entry(device).or_default() += crate::counters::home_moves(barriers);
         *record.feedback_moves.entry(device).or_default() += feedback;
     }
@@ -1256,6 +1380,22 @@ unsafe extern "system" fn cmd_pipeline_barrier2(
     unsafe { (driver.cmd_pipeline_barrier2)(command_buffer, info) }
 }
 
+/// Whether one of `regions`, each a level, an offset and a size of the image made as `image`,
+/// covers its whole first level.
+fn covers_first_level(
+    image: (vk::Device, vk::Image),
+    mut regions: impl Iterator<Item = (u32, vk::Offset3D, vk::Extent3D)>,
+) -> bool {
+    let whole = record().extents.get(&image).copied();
+    regions.any(|(level, at, size)| {
+        level == 0
+            && [at.x, at.y, at.z] == [0; 3]
+            && whole.is_some_and(|whole| {
+                [size.width, size.height, size.depth] == [whole.width, whole.height, whole.depth]
+            })
+    })
+}
+
 unsafe extern "system" fn cmd_copy_image(
     command_buffer: vk::CommandBuffer,
     source: vk::Image,
@@ -1289,17 +1429,12 @@ unsafe extern "system" fn cmd_copy_image(
             ),
         ],
     );
-    let extent = record().extents.get(&(device, destination)).copied();
     // SAFETY: the caller's `count` regions.
-    let whole = unsafe { slice(regions, count) }.iter().any(|region| {
-        let at = region.dst_offset;
-        region.dst_subresource.mip_level == 0
-            && [at.x, at.y, at.z] == [0; 3]
-            && extent.is_some_and(|extent| {
-                let size = region.extent;
-                [size.width, size.height, size.depth] == [extent.width, extent.height, extent.depth]
-            })
-    });
+    let regions_of = unsafe { slice(regions, count) }.iter();
+    let whole = covers_first_level(
+        (device, destination),
+        regions_of.map(|r| (r.dst_subresource.mip_level, r.dst_offset, r.extent)),
+    );
     // The destination's step first: a copy between two levels of one image, its destination
     // level moved from undefined, names the image as its source too, which is no step between
     // the discard and the copy that makes it good.
@@ -1383,6 +1518,13 @@ unsafe extern "system" fn cmd_write_timestamp2(
     unsafe { (driver.cmd_write_timestamp2)(command_buffer, stage, pool, query) }
 }
 
+unsafe extern "system" fn cmd_dispatch(command_buffer: vk::CommandBuffer, x: u32, y: u32, z: u32) {
+    let (_, driver) = driver_of(command_buffer);
+    ordered(command_buffer, Ordered::Dispatch);
+    // SAFETY: the caller's arguments, passed on.
+    unsafe { (driver.cmd_dispatch)(command_buffer, x, y, z) }
+}
+
 unsafe extern "system" fn cmd_blit_image(
     command_buffer: vk::CommandBuffer,
     source: vk::Image,
@@ -1419,6 +1561,50 @@ unsafe extern "system" fn cmd_blit_image(
             count,
             regions,
             filter,
+        )
+    }
+}
+
+unsafe extern "system" fn cmd_resolve_image(
+    command_buffer: vk::CommandBuffer,
+    source: vk::Image,
+    source_layout: vk::ImageLayout,
+    destination: vk::Image,
+    destination_layout: vk::ImageLayout,
+    count: u32,
+    regions: *const vk::ImageResolve,
+) {
+    let (device, driver) = driver_of(command_buffer);
+    note(
+        device,
+        [
+            ("a resolve's source", source, source_layout),
+            ("a resolve's destination", destination, destination_layout),
+        ],
+    );
+    // SAFETY: the caller's `count` regions.
+    let regions_of = unsafe { slice(regions, count) }.iter();
+    let whole = covers_first_level(
+        (device, destination),
+        regions_of.map(|r| (r.dst_subresource.mip_level, r.dst_offset, r.extent)),
+    );
+    step(
+        command_buffer,
+        [
+            (destination, Step::ImageCopyIn { whole }),
+            (source, Step::Use("a resolve's source")),
+        ],
+    );
+    // SAFETY: the caller's arguments, passed on.
+    unsafe {
+        (driver.cmd_resolve_image)(
+            command_buffer,
+            source,
+            source_layout,
+            destination,
+            destination_layout,
+            count,
+            regions,
         )
     }
 }
@@ -1567,6 +1753,7 @@ fn began(
     colors: &[vk::ImageView],
 ) {
     step(command_buffer, steps);
+    ordered(command_buffer, Ordered::Rendering);
     note(device, named);
     let mut record = record();
     for view in colors {
@@ -1779,7 +1966,6 @@ fn pass_begun(
 /// plain barrier first is a step before its move home.
 #[test]
 fn a_first_move_from_the_general_layout_is_a_move_home_only_over_another_api_s_memory() {
-    use ash::vk::Handle;
     let general = vk::ImageLayout::GENERAL;
     let barrier = |from: u32, to: u32, level: u32| {
         vk::ImageMemoryBarrier2::default()
@@ -1818,6 +2004,7 @@ fn a_first_move_from_the_general_layout_is_a_move_home_only_over_another_api_s_m
         "from undefined"
     );
 
+    use ash::vk::Handle as _;
     let device = vk::Device::from_raw(1);
     let [over, own] = [2, 3].map(vk::Image::from_raw);
     let command_buffer = vk::CommandBuffer::from_raw(4);
@@ -1989,12 +2176,13 @@ mod on_device {
         barriers, feedback_moves, forget, home_moves, moves, named, submit_thread_barriers,
         submitted, Ordered, Recording, COPY_IN,
     };
-    use crate::tests::command::on_device::{each_device, finished};
-    use crate::tests::labels::Label;
+    use crate::tests::command::on_device::{each_device, finished, ran};
+    use crate::tests::draw::on_device::{put, texels_of};
+    use crate::tests::skips::skipped;
     use crate::texture::TextureObject;
     use crate::{
-        BufferLayout, ClearColor, HostBytes, IndexClass, LoadAction, MemoryClass, PixelFormat,
-        Region, RenderPassDescriptor, StorageMode, StoreAction, TextureDescriptor, TexturePlace,
+        BufferLayout, ClearColor, IndexClass, LoadAction, MemoryClass, PixelFormat, Region,
+        RenderPassDescriptor, StorageMode, StoreAction, TextureDescriptor, TexturePlace,
         TextureType, TextureUsage,
     };
     use ash::vk;
@@ -2017,7 +2205,7 @@ mod on_device {
     #[test]
     fn a_texture_over_a_buffer_in_place_is_in_the_general_layout_in_every_command() {
         let _recording = Recording::start();
-        each_device(Label::Layouts, |name, _, device| {
+        each_device(|name, _, device| {
             let handle = device.core().device.handle();
             let answer = (device.minimum_linear_texture_alignment(PixelFormat::RGBA8Unorm))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
@@ -2042,10 +2230,8 @@ mod on_device {
                 d.usage = TextureUsage::SHADER_READ;
                 texture = (buffer.new_texture(&d, Some(first), 0, pitch))
                     .unwrap_or_else(|error| panic!("{name}: {error}"));
-                println!(
-                    "layouts: {name}: no render target over a buffer in place (the linear \
-                     tiling's answer): the pass is not run"
-                );
+                // The linear tiling's answer.
+                skipped(name, "no render target over a buffer in place");
             }
             assert!(texture.copied_over().is_none(), "{name}: in place");
             let mut plain_d = d;
@@ -2090,9 +2276,7 @@ mod on_device {
                     .unwrap_or_else(|error| panic!("{name}: {error}"));
                 encoder.end_encoding();
             }
-            command_buffer.commit().expect("a commit");
-            finished(name, &command_buffer);
-            assert_eq!(command_buffer.error(), None, "{name}");
+            ran(name, &command_buffer);
             let mut bytes = vec![0; (ROW * u64::from(HEIGHT)) as usize];
             let whole = Region {
                 origin: [0; 3],
@@ -2176,9 +2360,9 @@ mod on_device {
     #[test]
     fn every_barrier_rt_records_is_counted() {
         let _recording = Recording::start();
-        each_device(Label::BarrierCount, |name, _, device| {
+        each_device(|name, _, device| {
             let handle = device.core().device.handle();
-            let unified = device.core().unified_layouts;
+            let unified = device.core().capabilities.unified_layouts;
             let causes = |m: &crate::Metrics| {
                 [
                     m.pass_start_barriers,
@@ -2202,13 +2386,8 @@ mod on_device {
             d.usage = TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET;
             let target = new(&d, first + 2);
             let size = [WIDTH, HEIGHT, 1];
-            let whole = Region {
-                origin: [0; 3],
-                size,
-            };
             let written = vec![0x5Au8; (ROW * u64::from(HEIGHT)) as usize];
-            (a.replace_region(whole, 0, 0, crate::HostBytes::from(&written[..]), ROW, 0))
-                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            put(&a, 0, 0, &written);
             let queue = device.new_command_queue(4).expect("a queue");
             let command_buffer = queue.command_buffer().expect("a command buffer");
             let mut blit = command_buffer.blit_command_encoder().expect("an encoder");
@@ -2224,19 +2403,15 @@ mod on_device {
             let encoder = (command_buffer.render_command_encoder(&pass))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             encoder.end_encoding();
-            command_buffer.commit().expect("a commit");
-            finished(name, &command_buffer);
-            assert_eq!(command_buffer.error(), None, "{name}");
-            let mut read = vec![0u8; written.len()];
-            (b.get_bytes(&mut read, ROW, 0, whole, 0, 0))
-                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            ran(name, &command_buffer);
+            let read = texels_of(&b, 0, 0, written.len());
             assert_eq!(read, written, "{name}: the bytes through the copy");
             let after = (device.counters().metrics(), barriers(handle));
             let recorded = after.1 - before.1;
             // At least: a move home, two for the replace, an upload's end, two for the blit, two
-            // for the pass (its start alone under unified image layouts), the segment's end, two
-            // for the read and its upload's end.
-            let least = if unified { 11 } else { 12 };
+            // for the pass (none under unified image layouts, where it moves nothing after the
+            // blit's last barrier), the segment's end, two for the read and its upload's end.
+            let least = if unified { 10 } else { 12 };
             assert!(
                 recorded >= least,
                 "{name}: {recorded} barrier commands recorded"
@@ -2260,7 +2435,7 @@ mod on_device {
             let pass_home = u64::from(!unified);
             assert_eq!(
                 grown,
-                [1, pass_home, 2, 0, 1, uploads, 0],
+                [pass_home, pass_home, 2, 0, 1, uploads, 0],
                 "{name}: pass start, pass home, blit, dispatch hazard, segment end, upload, other"
             );
             println!(
@@ -2284,9 +2459,9 @@ mod on_device {
     #[test]
     fn every_home_move_rt_records_is_counted() {
         let _recording = Recording::start();
-        each_device(Label::HomeMoves, |name, _, device| {
+        each_device(|name, _, device| {
             let handle = device.core().device.handle();
-            let unified = device.core().unified_layouts;
+            let unified = device.core().capabilities.unified_layouts;
             let before = (device.counters().metrics(), home_moves(handle));
             let looped_before = feedback_moves(handle);
             let mut d =
@@ -2303,13 +2478,8 @@ mod on_device {
             d.usage = TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET;
             let target = new(&d, first + 3);
             let size = [WIDTH, HEIGHT, 1];
-            let whole = Region {
-                origin: [0; 3],
-                size,
-            };
             let written = vec![0x69u8; (ROW * u64::from(HEIGHT)) as usize];
-            (a.replace_region(whole, 0, 0, HostBytes::from(&written[..]), ROW, 0))
-                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            put(&a, 0, 0, &written);
             let queue = device.new_command_queue(4).expect("a queue");
             let command_buffer = queue.command_buffer().expect("a command buffer");
             let mut blit = command_buffer.blit_command_encoder().expect("an encoder");
@@ -2326,12 +2496,8 @@ mod on_device {
             let encoder = (command_buffer.render_command_encoder(&pass))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             encoder.end_encoding();
-            command_buffer.commit().expect("a commit");
-            finished(name, &command_buffer);
-            assert_eq!(command_buffer.error(), None, "{name}");
-            let mut read = vec![0u8; written.len()];
-            (b.get_bytes(&mut read, ROW, 0, whole, 0, 0))
-                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            ran(name, &command_buffer);
+            let read = texels_of(&b, 0, 0, written.len());
             assert_eq!(read, written, "{name}: the bytes through the copy");
             let after = (device.counters().metrics(), home_moves(handle));
             let (counted, recorded) =
@@ -2386,7 +2552,7 @@ mod on_device {
     #[test]
     fn the_submit_thread_s_barriers_are_counted_apart() {
         let _recording = Recording::start();
-        each_device(Label::SubmitBarriers, |name, _, device| {
+        each_device(|name, _, device| {
             let handle = device.core().device.handle();
             // The barriers counted, the submit thread's and those after clears, then the barrier
             // commands seen and the submit thread's.
@@ -2423,9 +2589,7 @@ mod on_device {
             (blit.copy_from_texture(&a, at, size, &b, at))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             blit.end_encoding();
-            command_buffer.commit().expect("a commit");
-            finished(name, &command_buffer);
-            assert_eq!(command_buffer.error(), None, "{name}");
+            ran(name, &command_buffer);
             let [all, submit, clears, recorded, on_submit] = grown(before);
             println!(
                 "submit barriers: {name}: new textures: {recorded} recorded, {on_submit} on the \
@@ -2443,13 +2607,8 @@ mod on_device {
                 "{name}: new textures: the barriers and the submit thread's, against those seen"
             );
             let before = read();
-            let whole = Region {
-                origin: [0; 3],
-                size,
-            };
             let written = vec![0x3Cu8; (ROW * u64::from(HEIGHT)) as usize];
-            (a.replace_region(whole, 0, 0, HostBytes::from(&written[..]), ROW, 0))
-                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            put(&a, 0, 0, &written);
             let command_buffer = queue.command_buffer().expect("a command buffer");
             let mut blit = command_buffer.blit_command_encoder().expect("an encoder");
             (blit.copy_from_texture(&a, at, size, &b, at))
@@ -2463,12 +2622,8 @@ mod on_device {
             let encoder = (command_buffer.render_command_encoder(&pass))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             encoder.end_encoding();
-            command_buffer.commit().expect("a commit");
-            finished(name, &command_buffer);
-            assert_eq!(command_buffer.error(), None, "{name}");
-            let mut bytes = vec![0u8; written.len()];
-            (b.get_bytes(&mut bytes, ROW, 0, whole, 0, 0))
-                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            ran(name, &command_buffer);
+            let bytes = texels_of(&b, 0, 0, written.len());
             assert_eq!(bytes, written, "{name}: the bytes through the copy");
             let [all, submit, clears, recorded, on_submit] = grown(before);
             println!(
@@ -2478,10 +2633,14 @@ mod on_device {
             assert_eq!(clears, 0, "{name}: no texture zeroed");
             // At least the replace's upload's end and the read's.
             assert!(submit >= 2, "{name}: {submit} submit barriers");
-            // At least two for the replace, two for the blit, two for the pass (its start alone
-            // under unified image layouts, where the target moves nothing), the segment's end and
-            // two for the read.
-            let least = if device.core().unified_layouts { 8 } else { 9 };
+            // At least two for the replace, two for the blit, two for the pass (none under
+            // unified image layouts, where the target moves nothing), the segment's end and two
+            // for the read.
+            let least = if device.core().capabilities.unified_layouts {
+                7
+            } else {
+                9
+            };
             assert!(
                 all - submit >= least,
                 "{name}: {} barriers at the calls",
@@ -2507,7 +2666,7 @@ mod on_device {
     #[test]
     fn a_command_buffer_s_end_timestamp_follows_its_tail() {
         let _recording = Recording::start();
-        each_device(Label::EndStamp, |name, _, device| {
+        each_device(|name, _, device| {
             let handle = device.core().device.handle();
             let answer = (device.minimum_linear_texture_alignment(PixelFormat::RGBA8Unorm))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
@@ -2541,9 +2700,7 @@ mod on_device {
             (blit.copy_from_buffer(&source, packed, size, &texture, at))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             blit.end_encoding();
-            command_buffer.commit().expect("a commit");
-            finished(name, &command_buffer);
-            assert_eq!(command_buffer.error(), None, "{name}");
+            ran(name, &command_buffer);
             let submitted = submitted(handle);
             for order in &submitted {
                 let end = order
@@ -2582,7 +2739,7 @@ mod on_device {
     #[test]
     fn an_over_image_is_copied_in_from_undefined_and_back_from_home() {
         let _recording = Recording::start();
-        each_device(Label::OverCopyLayouts, |name, _, device| {
+        each_device(|name, _, device| {
             let handle = device.core().device.handle();
             let answer = (device.minimum_linear_texture_alignment(PixelFormat::RGBA8Unorm))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
@@ -2619,9 +2776,7 @@ mod on_device {
                 done(blit.copy_from_texture(&texture, at, size, &plain, at));
                 done(blit.copy_from_texture(&plain, at, size, &texture, at));
                 blit.end_encoding();
-                command_buffer.commit().expect("a commit");
-                finished(name, &command_buffer);
-                assert_eq!(command_buffer.error(), None, "{name}");
+                ran(name, &command_buffer);
             }
             // Each copy's old layout: the last barrier's for the image before it.
             let (mut old, mut into, mut back) = (None, Vec::new(), Vec::new());
@@ -2640,7 +2795,7 @@ mod on_device {
                     .map(|from| from.map(vk::ImageLayout::as_raw))
                     .collect()
             };
-            let (ins, backs, home) = (shown(&into), shown(&back), over.home.as_raw());
+            let (ins, backs, home) = (shown(&into), shown(&back), over.layout.as_raw());
             println!("over copy layouts: {name}: copies in from {ins:?}, back from {backs:?}, home {home}");
             assert!(
                 into.len() >= 2 && !back.is_empty(),
@@ -2652,7 +2807,7 @@ mod on_device {
                 "{name}: each copy in from undefined (0): {ins:?}"
             );
             assert!(
-                back.iter().all(|&from| from == Some(over.home)),
+                back.iter().all(|&from| from == Some(over.layout)),
                 "{name}: each copy back from home ({home}): {backs:?}"
             );
             let after = moves(handle);
@@ -2679,7 +2834,7 @@ mod on_device {
     #[test]
     fn a_whole_copy_in_moves_from_undefined_through_each_entry_and_a_short_one_from_home() {
         let _recording = Recording::start();
-        each_device(Label::WholeCopyInLayouts, |name, _, device| {
+        each_device(|name, _, device| {
             let handle = device.core().device.handle();
             let block = (device.take_block(MemoryClass::Shared, LEN))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
@@ -2711,16 +2866,9 @@ mod on_device {
             let short = [WIDTH / 2 - 1, HEIGHT / 2, 1];
             done(blit.copy_from_buffer(&source, packed, short, &texture, level(1)));
             blit.end_encoding();
-            command_buffer.commit().expect("a commit");
-            finished(name, &command_buffer);
-            assert_eq!(command_buffer.error(), None, "{name}");
+            ran(name, &command_buffer);
             let texels = vec![0x5a; (ROW * u64::from(HEIGHT)) as usize];
-            let whole = Region {
-                origin: [0; 3],
-                size: [WIDTH, HEIGHT, 1],
-            };
-            (texture.replace_region(whole, 0, 0, HostBytes::from(&texels[..]), ROW, 0))
-                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            put(&texture, 0, 0, &texels);
             // The upload runs ahead of a command buffer committed after it.
             let after = queue.command_buffer().expect("a command buffer");
             after.commit().expect("a commit");
@@ -2750,17 +2898,17 @@ mod on_device {
     }
 
     /// A `Clear` pass over the whole of level 1 of slice 1 of a two-level, two-slice texture of
-    /// shader-read and render-target usage keeps the other three subresources' texels: where the
-    /// pass moves the image out of home, it moves that level and slice alone from the undefined
-    /// layout (`render_encoder::away_discards_old`). Each subresource first takes a `Clear` pass
-    /// of a colour of its own; the last pass clears level 1 of slice 1 to a fifth, and each
-    /// subresource then reads back its own colour. The last pass's first move of the image, where
-    /// it makes one (a device without unified image layouts, whose texture's home is not the
-    /// layout the pass renders in), is from the undefined layout; whether it made one is printed.
+    /// shader-read and render-target usage keeps the other three subresources' texels, and moves
+    /// nothing from the undefined layout. Each subresource first takes a `Clear` pass of a colour
+    /// of its own; the last pass clears level 1 of slice 1 to a fifth, and each subresource then
+    /// reads back its own colour. The last pass's moves of the image, where it makes any (a device
+    /// without unified image layouts, whose texture's home is not the layout the pass renders in),
+    /// are printed by their old layouts: the first is its home's. A barrier of the image between
+    /// equal layouts moves nothing.
     #[test]
     fn a_whole_level_clear_keeps_every_other_level_and_slice() {
         let _recording = Recording::start();
-        each_device(Label::WholeLevelClearKeeps, |name, _, device| {
+        each_device(|name, _, device| {
             let handle = device.core().device.handle();
             let mut d = TextureDescriptor::new(
                 TextureType::Type2DArray,
@@ -2794,14 +2942,14 @@ mod on_device {
                 let encoder = (command_buffer.render_command_encoder(&pass))
                     .unwrap_or_else(|error| panic!("{name}: {error}"));
                 encoder.end_encoding();
-                command_buffer.commit().expect("a commit");
-                finished(name, &command_buffer);
-                assert_eq!(command_buffer.error(), None, "{name}");
+                ran(name, &command_buffer);
             };
             let olds = || {
-                (named(handle, texture.image()).into_iter())
-                    .filter(|n| n.what == "a barrier's old layout")
-                    .map(|n| n.layout)
+                (named(handle, texture.image()).windows(2))
+                    .filter(|pair| {
+                        pair[0].what == "a barrier's old layout" && pair[0].layout != pair[1].layout
+                    })
+                    .map(|pair| pair[0].layout)
                     .collect::<Vec<_>>()
             };
             let reds = [(0, 0, 51), (0, 1, 102), (1, 0, 153), (1, 1, 204)];
@@ -2816,9 +2964,8 @@ mod on_device {
                 .collect();
             println!("whole level clear: {name}: the last pass's moves of the image from {last:?}");
             assert!(
-                (last.first()).is_none_or(|&layout| layout == vk::ImageLayout::UNDEFINED.as_raw()),
-                "{name}: the last pass's first move of the image from the undefined layout (0): \
-                 {last:?}"
+                !last.contains(&vk::ImageLayout::UNDEFINED.as_raw()),
+                "{name}: the last pass moves the image from the undefined layout (0): {last:?}"
             );
             for (level, slice, red) in [(0, 0, 51), (0, 1, 102), (1, 0, 153), (1, 1, 255)] {
                 let [width, height] = [WIDTH >> level, HEIGHT >> level];

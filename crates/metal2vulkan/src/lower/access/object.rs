@@ -3,18 +3,16 @@
 //!
 //! **Object words.** An object's handle load (`memory::provenance::object_handle_load`) reads the
 //! member's field, 8 bytes, as data ([`ObjectWord`], a `u64`): a command buffer's word is its
-//! resource ID, Metal's `gpuResourceID`; a pipeline state's word is the template's token. A handle
-//! load is admitted only when every use of its value is an encoder operand of its class
+//! resource ID, Metal's `gpuResourceID`; a pipeline state's word is the template's token. A load no
+//! encoder operation takes is no handle but its field's bytes (`memory::provenance::objects`). A
+//! handle load is admitted only when every use of its value is an encoder operand of its class
 //! ([`plan_objects`]): the command operand of an encoder operation, the pipeline operand of
-//! `air.set_pipeline_state_{compute,render}_command`, or a copy's source command buffer. Any other
-//! use (an integer, a compare, a store, a merge) leaves the load refused
-//! (`ArgumentBufferObjects`, `pointer::select`), so no other instruction observes the word.
+//! `air.set_pipeline_state_{compute,render}_command`, or a copy's source command buffer. One an
+//! encoder operation takes and another instruction reads too (an integer, a compare, a store, a
+//! merge) leaves the load refused (`ArgumentBufferObjects`, `pointer::select`).
 //!
-//! **Encoder operations** ([`select`]). This module lowers none. Under the identity domains the
-//! operations `icb` lowers (a render command's buffer setters, its indexed triangle draw and a
-//! reset) are selected there, before this module; every other encoder operation is
-//! `Unsupported{GpuEncodedIndirectCommands, NotImplemented}`, and one whose command is not an
-//! object word is `Unsupported{ArgumentBufferObjects, NotImplemented}`.
+//! **Encoder operations** are `access::icb`'s, each lowered or refused there before this module is
+//! asked.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
@@ -22,7 +20,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::air::intrinsics::{AirIntrinsic, IndirectCommand};
 use crate::air::ir::{Callee, Inst, InstId, InstKind, Value, ValueId};
 use crate::budget::{tree_bytes, Meter};
-use crate::error::{Error, Feature, Unsupported};
+use crate::error::Error;
 use crate::lower::emit::EmitCx;
 use crate::lower::select::SelectCx;
 use crate::memory::provenance::{self, HandleClass, Repr};
@@ -77,7 +75,10 @@ fn encoder_operand(op: IndirectCommand, i: usize, class: HandleClass) -> bool {
         (0, HandleClass::Command) => true,
         (2, HandleClass::ComputePipelineState) => op == IndirectCommand::SetComputePipeline,
         (2, HandleClass::RenderPipelineState) => op == IndirectCommand::SetRenderPipeline,
-        (2, HandleClass::Command) => op == IndirectCommand::CopyComputeCommand,
+        (2, HandleClass::Command) => matches!(
+            op,
+            IndirectCommand::CopyComputeCommand | IndirectCommand::CopyRenderCommand
+        ),
         _ => false,
     }
 }
@@ -156,8 +157,7 @@ pub fn lowered_pointer(cx: &SelectCx<'_>, v: Value) -> Option<DemoteTy> {
     }
 }
 
-/// Select the strategy of `inst`: an object word's handle load, or the refusal of an encoder
-/// operation (see the module docs); `None` for any other instruction.
+/// Select the strategy of `inst`: an object word's handle load, `None` for any other instruction.
 pub fn select(
     cx: &mut SelectCx<'_>,
     at: InstId,
@@ -174,13 +174,6 @@ pub fn select(
         } if cx.families.access.objects.contains(&at) => Ok(Some(ObjectWord(dynamic::plan_word(
             cx, *ptr, inst.ty, *align, m,
         )?))),
-        InstKind::Call(call) if encoder(call).is_some() => {
-            let command = call.args.first();
-            if !matches!(command, Some(Value::Inst(i)) if cx.families.access.objects.contains(i)) {
-                return Err(Unsupported::not_implemented(Feature::ArgumentBufferObjects).into());
-            }
-            Err(Unsupported::not_implemented(Feature::GpuEncodedIndirectCommands).into())
-        }
         _ => Ok(None),
     }
 }

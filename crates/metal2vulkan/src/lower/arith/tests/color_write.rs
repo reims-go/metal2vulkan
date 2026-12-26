@@ -683,10 +683,10 @@ fn probe_texels() -> Vec<[f32; 4]> {
 /// `textureWriteRoundingMode`, bit for bit: over the 65,536 texels of the conformance crate's
 /// probe `texture_write_rounding_storage` (`probe_texels`), as `float` texels and rounded to
 /// `half`, the FNV-1a hash of the words (each word's bytes, texel by texel) is the hash of the
-/// texture Metal wrote for the same texels (an Apple M3 Max under macOS 27.0.1, m3-max-82824):
-/// toward zero at the default mode, and at mode 2 (`half_up`, a fragment function's write) each
-/// mantissa rounded half up, the exponent moved up where the largest rounds to 512. The probe's
-/// hashes of its inputs hold the texels to its own.
+/// texture Metal wrote for the same texels (an Apple M3 Max under macOS 27.0.1): toward zero at the
+/// default mode, and at mode 2 (`half_up`, a fragment function's write) each mantissa rounded half
+/// up, the exponent moved up where the largest rounds to 512. The probe's hashes of its inputs hold
+/// the texels to its own.
 #[test]
 fn rgb9e5_words_are_metals_at_either_mode() {
     use crate::float16::{f16_bits_to_f32, f32_to_f16_bits};
@@ -747,6 +747,77 @@ fn rgb9e5_words_are_metals_at_either_mode() {
                 .flat_map(|w| (w[0] as u32).to_le_bytes())
                 .collect();
             assert_eq!(fnv(FNV0, &words), want, "{what}");
+        }
+    }
+}
+
+/// A store to a buffer's `rg11b10f<T>` or `rgb9e5<T>` (`pack::pack`, MSL 2.7) is Metal's word on
+/// every `float` and `half` pixel of [`probe_texels`]: an `rg11b10f` channel the nearest 11-bit or
+/// 10-bit float, ties to even, a denormal kept, a finite value past the largest held there, an
+/// infinity the infinity, a negative value 0 and a NaN the quiet NaN, and an `rgb9e5` word the
+/// shared exponent of the largest clamped channel with each mantissa rounded half up (MSL 8.7.5).
+/// The FNV-1a hash of each kind's words is the hash of those Metal stored for the same pixels, with
+/// safe and with fast math (the conformance crate's probe `packed_float_stores`, an Apple M3 Max
+/// under macOS 27.0.1).
+#[test]
+fn packed_float_stores_are_metals() {
+    use crate::air::intrinsics::PackFormat;
+    use crate::float16::{f16_bits_to_f32, f32_to_f16_bits};
+    use crate::lower::arith::pack;
+    let channel = |x: f32, mantissa: u32| {
+        let code = small_float_nearest_code(x, mantissa, false);
+        code - u32::from(x.is_finite() && code == 31 << mantissa)
+    };
+    let small =
+        |rgb: [f32; 3]| channel(rgb[0], 6) | channel(rgb[1], 6) << 11 | channel(rgb[2], 5) << 22;
+    type Reference<'a> = &'a dyn Fn([f32; 3]) -> u32;
+    let stores: [(PackFormat, Reference<'_>, [u64; 2]); 2] = [
+        (
+            PackFormat::UnormRg11b10f,
+            &small,
+            [0x34b4_4c03_740e_f405, 0xa8ca_cdd0_49ef_9b26],
+        ),
+        (
+            PackFormat::UnormRgb9e5,
+            &rgb9e5_rounded_word,
+            [0x8b88_58e5_7845_7bcb, 0xddfa_a90e_1935_1c42],
+        ),
+    ];
+    let texels = probe_texels();
+    for (format, reference, metal) in stores {
+        for (half, metal) in [false, true].into_iter().zip(metal) {
+            let f = vec(float(if half { 16 } else { 32 }), 3);
+            let pixel = |c: &Case| {
+                [0, 1, 2].map(|l| match half {
+                    true => f16_bits_to_f32(c[0][l] as u16),
+                    false => f32::from_bits(c[0][l] as u32),
+                })
+            };
+            let cases: Vec<Case> = texels
+                .iter()
+                .map(|t| {
+                    let lanes = t[..3].iter().map(|x| match half {
+                        true => u64::from(f32_to_f16_bits(*x)),
+                        false => u64::from(x.to_bits()),
+                    });
+                    vec![lanes.collect()]
+                })
+                .collect();
+            let what = format!("{format:?} of {f:?}");
+            let words: Vec<u8> = cases
+                .iter()
+                .flat_map(|c| reference(pixel(c)).to_le_bytes())
+                .collect();
+            assert_eq!(fnv(FNV0, &words), metal, "{what}: the reference's words");
+            check_accept(
+                &what,
+                &[f],
+                int(32),
+                &|fb, x| pack::pack(fb, format, f, x[0]),
+                &cases,
+                &|c| Some(vec![u64::from(reference(pixel(c)))]),
+                &|g, w| g == w,
+            );
         }
     }
 }
@@ -817,13 +888,13 @@ fn half_and_small_float_words_convert_only_values_in_range() {
 /// crate's probe `texture_buffer_write_rounding` (`probe_texels`, the texels of
 /// `texture_write_rounding_storage`), the FNV-1a hash of the words of each texel (its bytes, texel
 /// by texel) is the hash of the texture buffer Metal wrote for the same texels (an Apple M3 Max
-/// under macOS 27.0.1, m3-max-83395): toward zero at the default mode, and at mode 2 (`half_up`,
-/// a fragment function's write) to nearest even, a half-float channel past the largest finite
-/// value to the infinity, an `RG11B10Float` one held at the largest finite value. Metal's texture
-/// buffer was `RGBA16Float`, which no device holds as words: its texel is the words of
-/// `RG16Float`, the half-float format held as words, of red and green and then of blue and alpha.
-/// `RG11B10Float` is held to Metal's words for `float` texels and for texels rounded to `half`; a
-/// `half` texel into a half-float format is exact at either mode.
+/// under macOS 27.0.1): toward zero at the default mode, and at mode 2 (`half_up`, a fragment
+/// function's write) to nearest even, a half-float channel past the largest finite value to the
+/// infinity, an `RG11B10Float` one held at the largest finite value. Metal's texture buffer was
+/// `RGBA16Float`, which no device holds as words: its texel is the words of `RG16Float`, the
+/// half-float format held as words, of red and green and then of blue and alpha. `RG11B10Float` is
+/// held to Metal's words for `float` texels and for texels rounded to `half`; a `half` texel into a
+/// half-float format is exact at either mode.
 #[test]
 fn half_and_small_float_words_are_metals_at_either_mode() {
     use crate::float16::{f16_bits_to_f32, f32_to_f16_bits};

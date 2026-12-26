@@ -2,42 +2,15 @@
 //! builder: the measured shapes, and the checks a move must pass.
 
 use super::discard_sink::{expand, placement, Facts, Placement};
-use crate::budget::{Budget, Meter};
+use super::tests::air_call;
+use crate::budget::tests::meter;
 use crate::graph::{Cfg, DomTree, PostDomTree};
 use crate::intrinsics::AirIntrinsic;
 use crate::ir::build::{FunctionBuilder, ModuleBuilder};
 use crate::ir::{
-    AddrSpace, Align, BinOp, BlockId, Body, Call, Callee, FastMath, InstId, InstKind, IntPredicate,
-    TailKind, TypeId, Value,
+    AddrSpace, Align, BinOp, BlockId, Body, Callee, FastMath, InstId, InstKind, IntPredicate,
+    TypeId, Value,
 };
-
-fn meter() -> Meter {
-    Meter::new(&Budget::default())
-}
-
-/// A call of the `air.*` intrinsic `name` of type `ret(params)`.
-fn air_call(
-    f: &mut FunctionBuilder<'_>,
-    name: &str,
-    ret: TypeId,
-    params: &[TypeId],
-    args: &[Value],
-) -> Value {
-    let ty = f.module().fn_ty(ret, params);
-    let decl = f.module().declare(name, ty);
-    let op = AirIntrinsic::parse(name).unwrap_or_else(|| panic!("{name}"));
-    f.push(
-        ret,
-        InstKind::Call(Box::new(Call {
-            callee: Callee::Air { decl, op },
-            args: args.into(),
-            fmf: FastMath::NONE,
-            tail: TailKind::None,
-            attrs: None,
-            range: None,
-        })),
-    )
-}
 
 /// The types a body uses.
 struct Types {
@@ -59,11 +32,11 @@ fn body(build: impl FnOnce(&mut FunctionBuilder<'_>, &Types)) -> Body {
     let mut f = m.define("f", fty);
     build(&mut f, &types);
     let id = f.finish();
-    let mut parts = m.finish_parts().expect("body");
+    let parts = m.finish_parts().expect("body");
     parts
         .funcs
-        .get_mut(id)
-        .and_then(|func| func.body.take())
+        .get(id)
+        .and_then(|func| func.body.as_deref().cloned())
         .expect("a defined body")
 }
 
@@ -79,14 +52,7 @@ fn discard(f: &mut FunctionBuilder<'_>, t: &Types) {
 
 /// `a == b`, as an `i1`.
 fn eq(f: &mut FunctionBuilder<'_>, t: &Types, a: Value, b: Value) -> Value {
-    f.push(
-        t.i1,
-        InstKind::ICmp {
-            pred: IntPredicate::Eq,
-            a,
-            b,
-        },
-    )
+    f.push(t.i1, InstKind::icmp(IntPredicate::Eq, a, b))
 }
 
 /// `if (c) discard_fragment();` from the current block, then `join` current.
@@ -225,13 +191,7 @@ fn a_side_effect_between_keeps_the_count() {
         let one = f.module().const_int(t.i32t, 1);
         let zero = f.module().const_int(t.i32t, 0);
         sum(f, t, one);
-        f.push_void(InstKind::Store {
-            val: one,
-            ptr: f.arg(1),
-            align: Align::from_bytes(4),
-            volatile: false,
-            atomic: None,
-        });
+        f.push_void(InstKind::store(one, f.arg(1), Align::from_bytes(4)));
         let c = eq(f, t, f.arg(0), zero);
         guarded(f, t, c);
         f.ret(None);

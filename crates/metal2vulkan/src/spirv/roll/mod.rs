@@ -9,7 +9,7 @@
 //! driver and 12.4 s on lavapipe, each over the 5-second creation ceiling; written once, about half
 //! the time on each.
 //!
-//! On every profile, when the entry's inlined size ([`entry_weight`]: what a driver that inlines
+//! On every profile, when the entry's inlined size ([`weights`]: what a driver that inlines
 //! every call compiles, each call counted as its callee's body) is above [`ROLL_ABOVE`], the pass
 //! finds a run of `k` (2 to [`MAX_TRIPS`]) consecutive regions of one structured sequence that
 //! are the same code, and writes the first once as the body of a loop of `k` trips, deleting the
@@ -42,14 +42,10 @@
 //!   uses becomes the first region's, stored its initializer again at the top of every trip (a
 //!   variable without one holds an undefined value at the region's start, which the previous
 //!   trip's last value is);
-//! - an image a region loads (from its own `UniformConstant` variable) and only writes, reads,
-//!   fetches, or queries is loaded where it is used, in an `OpSwitch` on the trip index with one
-//!   arm per trip, each loading its trip's image;
 //! - an operand that must be a constant ([`switched_operand`]: an image instruction's
 //!   `ConstOffset`) and is another constant in some region is executed in an `OpSwitch` on the
 //!   trip index: the instruction is written once per distinct trip operands, each arm the
-//!   region's own instruction with its own constants (with its trip's image, where that differs
-//!   too), and its result is the arms' phi;
+//!   region's own instruction with its own constant, and its result is the arms' phi;
 //! - a value of a region read after the run is the first region's value where it is the last
 //!   region's (the loop's last trip leaves it); where it is an earlier region's (of a type a
 //!   variable holds), each trip stores the first region's value into a `Function` array at its
@@ -81,15 +77,15 @@ use std::hash::{BuildHasherDefault, Hash, Hasher};
 use std::ops::Range;
 
 use crate::budget::Meter;
-use crate::error::{Error, InternalError, InternalKind};
-use crate::spirv::ids::{BlockId, ConstId, FuncId, GlobalId, TypeId, Value, VarId};
+use crate::error::{invariant, Error};
+use crate::spirv::ids::{BlockId, ConstId, FuncId, TypeId, Value, VarId};
 use crate::spirv::ir::{
-    BinOp, Block, ConstBits, Constant, Contraction, Decl, GlobalKind, Inst, InstNode, LocalVar,
-    LoopMeta, MemAccess, Merge, Phi, Shape, StorageClass, Terminator, Type, TypedModule, Unrolling,
-    ValueDef, ValueOrigin,
+    BinOp, Block, ConstBits, Constant, Contraction, GlobalKind, GlobalVar, Inst, InstNode,
+    LocalVar, LoopMeta, MemAccess, Merge, Phi, Shape, StorageClass, Terminator, Type, TypedModule,
+    Unrolling, ValueOrigin,
 };
 
-/// The entry's inlined size, in instructions ([`entry_weight`]), above which runs are rolled:
+/// The entry's inlined size, in instructions ([`weights`]), above which runs are rolled:
 /// about what Metal compiles in 2.5 seconds on an M3 Max (the 69a35b6f measurement: about 10
 /// instructions a millisecond on M4, 8 on M3 Max). A module below it is written as it was.
 pub const ROLL_ABOVE: u64 = 24_576;
@@ -127,10 +123,6 @@ const MAX_DEPTH: u32 = 8;
 type HashMap<K, V> = std::collections::HashMap<K, V, BuildHasherDefault<Fnv>>;
 type HashSet<K> = std::collections::HashSet<K, BuildHasherDefault<Fnv>>;
 
-fn invariant(detail: impl Into<String>) -> Error {
-    Error::Internal(InternalError::new(InternalKind::Invariant, detail))
-}
-
 /// Roll `m`'s repeated regions while its entry's inlined size is above [`ROLL_ABOVE`], each
 /// region at least [`MIN_CHUNK`], on every profile. Returns the runs written as loops.
 pub fn roll_entry(m: &mut TypedModule, meter: &mut Meter) -> Result<u32, Error> {
@@ -158,21 +150,18 @@ fn roll_kept(
     cache: &mut KeyCache,
     meter: &mut Meter,
 ) -> Result<u32, Error> {
-    let mut weight = entry_weight(m, meter)?;
+    let mut w = weights(m, 1, meter)?;
     let mut loops = 0u32;
-    while weight > above && loops < MAX_LOOPS {
+    while of_entry(m, &w) > above && loops < MAX_LOOPS {
         let mut ledger = 0usize;
-        let found = find(m, min_chunk, cache, meter, &mut ledger);
+        let found = find(m, (&w, min_chunk), cache, meter, &mut ledger);
         meter.release(ledger);
         let Some(plan) = found? else {
             break;
         };
         apply(m, &plan)?;
         loops += 1;
-        weight = entry_weight(m, meter)?;
-    }
-    if loops > 0 {
-        m.rederive()?;
+        w = weights(m, 1, meter)?;
     }
     Ok(loops)
 }
@@ -224,29 +213,33 @@ impl KeyCache {
     }
 }
 
-/// The instructions Metal compiles for `m`'s entry: each block's label and terminator, its
-/// phis, and its instructions, a call counting as its callee's whole body (SPIRV-Cross writes
-/// every function inlined at each call).
+/// The weight of `m`'s entry, each instruction counted once ([`weights`]).
+#[cfg(test)]
 pub fn entry_weight(m: &TypedModule, meter: &mut Meter) -> Result<u64, Error> {
-    let w = weights(m, 1, meter)?;
-    Ok(w.get(m.entry.func.index()).copied().unwrap_or(0))
+    Ok(of_entry(m, &weights(m, 1, meter)?))
 }
 
-/// What the stage bound weighs `m`'s entry at: [`entry_weight`] with each subgroup instruction
+/// What the stage bound weighs `m`'s entry at: its [`weights`] with each subgroup instruction
 /// (`OpGroupNonUniform*`) counted as [`SUBGROUP_WEIGHT`] instructions. The two weights answer two
-/// questions: [`entry_weight`] what a driver compiles, which decides where the roll writes a
-/// region once, and this one what a driver's compile takes, which grows with every subgroup
+/// questions: the one that counts it once what a driver compiles, which decides where the roll
+/// writes a region once, and this one what a driver's compile takes, which grows with every subgroup
 /// instruction many times faster than with any other.
 pub fn bound_weight(m: &TypedModule, meter: &mut Meter) -> Result<u64, Error> {
-    let w = weights(m, SUBGROUP_WEIGHT, meter)?;
-    Ok(w.get(m.entry.func.index()).copied().unwrap_or(0))
+    Ok(of_entry(m, &weights(m, SUBGROUP_WEIGHT, meter)?))
+}
+
+/// The weight of `m`'s entry among its functions' `w`.
+fn of_entry(m: &TypedModule, w: &[u64]) -> u64 {
+    w.get(m.entry.func.index()).copied().unwrap_or(0)
 }
 
 /// The instructions one subgroup instruction counts as in [`bound_weight`].
 pub const SUBGROUP_WEIGHT: u64 = 64;
 
-/// The weight of every function: [`entry_weight`]'s, with each subgroup instruction counted as
-/// `group` instructions.
+/// The weight of every function, the instructions Metal compiles for it: each block's label and
+/// terminator, its phis, and its instructions, a call counting as its callee's whole body
+/// (SPIRV-Cross writes every function inlined at each call) and a subgroup instruction as `group`
+/// instructions.
 fn weights(m: &TypedModule, group: u64, meter: &mut Meter) -> Result<Vec<u64>, Error> {
     let n = m.functions.len();
     let mut w = vec![0u64; n];
@@ -405,14 +398,6 @@ impl Hasher for Fnv {
     fn write_i32(&mut self, x: i32) {
         self.mix(x as u64);
     }
-
-    fn write_i64(&mut self, x: i64) {
-        self.mix(x as u64);
-    }
-
-    fn write_isize(&mut self, x: isize) {
-        self.mix(x as u64);
-    }
 }
 
 /// An item of the spine: instruction `inst` of spine block `spine`, or ([`TAIL`]) the construct
@@ -465,13 +450,6 @@ fn block_mut(m: &mut TypedModule, b: BlockId) -> Result<&mut Block, Error> {
     m.blocks
         .get_mut(b.index())
         .ok_or_else(|| invariant("block"))
-}
-
-fn charge<T>(meter: &mut Meter, ledger: &mut usize, n: usize) -> Result<(), Error> {
-    let bytes = n.saturating_mul(std::mem::size_of::<T>());
-    meter.charge(bytes)?;
-    *ledger = ledger.saturating_add(bytes);
-    Ok(())
 }
 
 /// The structural key of an instruction: the instruction with its value operands erased, and
@@ -570,9 +548,9 @@ fn spine(
         .functions
         .get(func.index())
         .ok_or_else(|| invariant("function"))?;
-    charge::<BlockId>(meter, ledger, f.blocks.len())?;
+    meter.hold::<BlockId>(ledger, f.blocks.len())?;
     let layout = f.blocks.clone();
-    charge::<u32>(meter, ledger, m.blocks.len())?;
+    meter.hold::<u32>(ledger, m.blocks.len())?;
     let mut pos = vec![u32::MAX; m.blocks.len()];
     for (i, b) in layout.iter().enumerate() {
         if let Some(p) = pos.get_mut(b.index()) {
@@ -586,7 +564,7 @@ fn spine(
         let insts = &block(m, *b)?.insts;
         most = most.saturating_add(insts.len()).saturating_add(3);
         meter.tick(u32::try_from(insts.len()).unwrap_or(u32::MAX))?;
-        charge::<u64>(meter, ledger, insts.len())?;
+        meter.hold::<u64>(ledger, insts.len())?;
         let mut k = Vec::with_capacity(insts.len());
         for node in insts {
             k.push(if is_copy(node) {
@@ -597,7 +575,7 @@ fn spine(
         }
         keys.push(k.into_boxed_slice());
     }
-    charge::<Item>(meter, ledger, most)?;
+    meter.hold::<Item>(ledger, most)?;
     let mut sp = Spine {
         pos,
         layout,
@@ -610,7 +588,7 @@ fn spine(
     };
     // The sequences to walk: the first block, the layout position the sequence stays below
     // (its construct's merge), and its depth.
-    charge::<bool>(meter, ledger, sp.layout.len())?;
+    meter.hold::<bool>(ledger, sp.layout.len())?;
     let mut begun = vec![false; sp.layout.len()];
     if let Some(x) = begun.first_mut() {
         *x = true;
@@ -689,7 +667,7 @@ fn spine(
                             .for_each_value(|v| all_fixed &= fixed(m, &sp, lo, &inv, v));
                     }
                     if let (Some(r), true) = (node.result, all_fixed) {
-                        charge::<Value>(meter, ledger, 1)?;
+                        meter.hold::<Value>(ledger, 1)?;
                         inv.insert(r);
                     }
                     if copy {
@@ -755,20 +733,19 @@ struct Cand {
     saving: u64,
 }
 
-/// The best run of `m`'s entry that rolls, if any.
+/// The best run of `m`'s entry that rolls, if any, its functions weighing `w`.
 fn find(
     m: &TypedModule,
-    min_chunk: u64,
+    (w, min_chunk): (&[u64], u64),
     cache: &mut KeyCache,
     meter: &mut Meter,
     ledger: &mut usize,
 ) -> Result<Option<Plan>, Error> {
-    let w = weights(m, 1, meter)?;
     // The entry and every function it calls, heaviest first: a stage's code may sit in a
     // function its entry calls (a fragment function's in the routine its entry point calls
     // between reading its inputs and writing its outputs).
     let n = m.functions.len();
-    charge::<bool>(meter, ledger, n)?;
+    meter.hold::<bool>(ledger, n)?;
     let mut reached = vec![false; n];
     let mut stack = vec![m.entry.func];
     let mut funcs = Vec::new();
@@ -799,7 +776,7 @@ fn find(
         let mut fledger = 0usize;
         let r = find_in(
             m,
-            (f, &w, min_chunk),
+            (f, w, min_chunk),
             cache,
             meter,
             &mut fledger,
@@ -828,7 +805,7 @@ fn find_in(
     let sp = spine(m, (func, w), cache, meter, ledger)?;
     let n = sp.items.len();
     // What each value of the function is through its copies.
-    charge::<u32>(meter, ledger, m.values.len())?;
+    meter.hold::<u32>(ledger, m.values.len())?;
     let mut canon: Vec<u32> = (0..m.values.len())
         .map(|i| u32::try_from(i).unwrap_or(u32::MAX))
         .collect();
@@ -848,7 +825,7 @@ fn find_in(
         return Ok(None);
     }
     let key = |i: usize| sp.items.get(i).map(|it| it.key);
-    charge::<u64>(meter, ledger, n + 1)?;
+    meter.hold::<u64>(ledger, n + 1)?;
     let mut pw = Vec::with_capacity(n + 1);
     pw.push(0u64);
     for it in &sp.items {
@@ -990,19 +967,6 @@ enum Site {
     Term { block: BlockId, operand: usize },
 }
 
-/// An image the first region loads, which differs by trip.
-#[derive(Clone, Debug)]
-struct Handle {
-    /// The load, its result, and its memory operands.
-    load: (BlockId, usize),
-    result: Value,
-    access: MemAccess,
-    /// Each trip's variable.
-    globals: Vec<GlobalId>,
-    /// Each instruction that uses the image (its only image operand, its first).
-    uses: Vec<(BlockId, usize)>,
-}
-
 /// An operand of the first region that reads a value defined before the run, where every other
 /// region reads the previous region's value at one place (the module docs).
 #[derive(Clone, Debug)]
@@ -1063,7 +1027,6 @@ struct Plan {
     /// The instructions of other regions computed before the loop, in order, each with its
     /// result there and its operands read through their copies ([`align`]).
     hoists: Vec<(Value, InstNode)>,
-    handles: Vec<Handle>,
     /// Each constant operand of the first region that differs by trip, with each trip's.
     switched: Vec<(Site, Vec<Value>)>,
     /// The variables of the other regions, which leave.
@@ -1164,23 +1127,10 @@ fn region_insts(b: &Block, range: Range<usize>) -> Vec<(usize, &InstNode)> {
 fn varying_ok(inst: &Inst, operand: usize) -> bool {
     match inst {
         Inst::Store { .. } => operand == 1,
-        Inst::Unary { .. }
-        | Inst::Binary { .. }
-        | Inst::Select { .. }
-        | Inst::Convert { .. }
-        | Inst::CompositeConstruct { .. }
-        | Inst::CompositeExtract { .. }
-        | Inst::CompositeInsert { .. }
-        | Inst::VectorExtractDynamic { .. }
-        | Inst::VectorInsertDynamic { .. }
-        | Inst::VectorShuffle { .. }
-        | Inst::BitFieldInsert { .. }
-        | Inst::BitFieldExtract { .. }
-        | Inst::Glsl { .. }
-        | Inst::Call { .. } => true,
+        Inst::Glsl { .. } | Inst::Call { .. } => true,
         Inst::ImageWrite { .. } => operand == 1 || operand == 2,
         Inst::ImageRead { .. } | Inst::ImageFetch { .. } => operand == 1,
-        _ => false,
+        _ => inst.is_computation(),
     }
 }
 
@@ -1190,17 +1140,6 @@ fn rollable(inst: &Inst) -> bool {
     !matches!(
         inst,
         Inst::BeginInterlock | Inst::EndInterlock | Inst::SetMeshOutputs { .. }
-    )
-}
-
-/// Whether an instruction may use a trip's image, as its first operand.
-fn image_use(inst: &Inst) -> bool {
-    matches!(
-        inst,
-        Inst::ImageWrite { .. }
-            | Inst::ImageRead { .. }
-            | Inst::ImageFetch { .. }
-            | Inst::ImageQuery { .. }
     )
 }
 
@@ -1240,19 +1179,19 @@ struct Compare<'m> {
     chain_at: HashMap<Site, usize>,
     lifts: Vec<Lift>,
     lift_at: HashMap<(BlockId, usize), usize>,
-    handles: Vec<(Site, Vec<GlobalId>)>,
-    handle_at: HashMap<Site, usize>,
     /// Each constant operand that differs by trip ([`switched_operand`]), with each trip's.
     switched: Vec<(Site, Vec<Value>)>,
     switched_at: HashMap<Site, usize>,
     /// Each other region's variable and the first region's that replaces it.
-    var_to: HashMap<VarId, VarId>,
-    var_from: HashMap<(usize, VarId), VarId>,
-    global_to: HashMap<GlobalId, GlobalId>,
-    global_from: HashMap<(usize, GlobalId), GlobalId>,
+    held_to: HashMap<Value, Value>,
+    held_from: HashMap<(usize, Value), Value>,
     reinit: Vec<(Value, Value)>,
     reinit_seen: HashSet<Value>,
 }
+
+/// A `Function` or `Private` variable of a region: its pointer's value, what it holds and its first
+/// value.
+type Held = (Value, TypeId, Option<ConstId>);
 
 impl Compare<'_> {
     fn canon(&self, v: Value) -> Value {
@@ -1280,17 +1219,8 @@ impl Compare<'_> {
     }
 
     /// Whether operand `v` of region `j` stands where `w` stands in the first region, recording
-    /// what differs. `data_ok`: any value of the type may stand there; `handle_ok`: the operand
-    /// is a load's pointer.
-    fn operand(
-        &mut self,
-        j: usize,
-        v: Value,
-        w: Value,
-        site: Site,
-        data_ok: bool,
-        handle_ok: bool,
-    ) -> bool {
+    /// what differs. `data_ok`: any value of the type may stand there.
+    fn operand(&mut self, j: usize, v: Value, w: Value, site: Site, data_ok: bool) -> bool {
         let (v, w) = (self.canon(v), self.canon(w));
         let (dv, dw) = (self.def(v), self.def(w));
         if dv == j + 1 {
@@ -1309,28 +1239,20 @@ impl Compare<'_> {
             return true;
         }
         match (self.origin(v), self.origin(w)) {
-            (Some(ValueOrigin::Var(a)), Some(ValueOrigin::Var(b))) => self.pair_var(j, a, b),
+            (Some(ValueOrigin::Var(a)), Some(ValueOrigin::Var(b))) => {
+                self.pair(j, self.local(a), self.local(b))
+            }
             (Some(ValueOrigin::Global(a)), Some(ValueOrigin::Global(b))) => {
                 let (Some(ga), Some(gb)) =
                     (self.m.globals.get(a.index()), self.m.globals.get(b.index()))
                 else {
                     return false;
                 };
-                let private = |g: &crate::spirv::ir::GlobalVar| {
-                    g.class == StorageClass::Private && g.kind == GlobalKind::Plain
-                };
+                let private =
+                    |g: &GlobalVar| g.class == StorageClass::Private && g.kind == GlobalKind::Plain;
                 if private(ga) && private(gb) {
-                    self.pair_global(j, a, b)
-                } else if handle_ok
-                    && ga.class == StorageClass::UniformConstant
-                    && gb.class == StorageClass::UniformConstant
-                    && ga.pointee == gb.pointee
-                    && matches!(
-                        self.m.types.facts(ga.pointee).map(|f| f.shape),
-                        Ok(Shape::Opaque)
-                    )
-                {
-                    self.handle(j, site, a, b)
+                    let held = |g: &GlobalVar| (g.value, g.pointee, g.init);
+                    self.pair(j, Some(held(ga)), Some(held(gb)))
                 } else {
                     false
                 }
@@ -1339,10 +1261,7 @@ impl Compare<'_> {
                 let (Some(tv), Some(tw)) = (self.ty(v), self.ty(w)) else {
                     return false;
                 };
-                let data = self.m.types.facts(tv).is_ok_and(|f| {
-                    matches!(f.shape, Shape::Plain | Shape::Implicit | Shape::Explicit)
-                        && !f.runtime_sized
-                });
+                let data = self.m.types.facts(tv).is_ok_and(|f| f.whole_data());
                 data_ok && tv == tw && data && self.data(j, site, v, w)
             }
         }
@@ -1459,25 +1378,6 @@ impl Compare<'_> {
         )
     }
 
-    fn handle(&mut self, j: usize, site: Site, a: GlobalId, b: GlobalId) -> bool {
-        let k = self.k;
-        let i = match self.handle_at.get(&site) {
-            Some(i) => *i,
-            None => {
-                self.handles.push((site, vec![b; k]));
-                self.handle_at.insert(site, self.handles.len() - 1);
-                self.handles.len() - 1
-            }
-        };
-        match self.handles.get_mut(i).and_then(|s| s.1.get_mut(j)) {
-            Some(x) => {
-                *x = a;
-                true
-            }
-            None => false,
-        }
-    }
-
     /// Whether constant `v` of region `j` may stand where constant `w` stands in the first
     /// region, at an operand [`switched_operand`] names, recording it.
     fn switched(&mut self, j: usize, site: Site, v: Value, w: Value) -> bool {
@@ -1508,55 +1408,28 @@ impl Compare<'_> {
         self.home.get(&v) == Some(&j)
     }
 
-    /// Variable `a` of region `j` stands for the first region's `b`.
-    fn pair_var(&mut self, j: usize, a: VarId, b: VarId) -> bool {
-        let (Some(va), Some(vb)) = (self.m.vars.get(a.index()), self.m.vars.get(b.index())) else {
-            return false;
-        };
-        if va.pointee != vb.pointee
-            || va.init != vb.init
-            || !self.homed(va.value, j)
-            || !self.homed(vb.value, 0)
-        {
-            return false;
-        }
-        if *self.var_to.entry(a).or_insert(b) != b || *self.var_from.entry((j, b)).or_insert(a) != a
-        {
-            return false;
-        }
-        if let Some(c) = vb.init {
-            if self.reinit_seen.insert(vb.value) {
-                match self.m.const_value(c) {
-                    Ok(cv) => self.reinit.push((vb.value, cv)),
-                    Err(_) => return false,
-                }
-            }
-        }
-        true
+    /// `Function` variable `v`.
+    fn local(&self, v: VarId) -> Option<Held> {
+        (self.m.vars.get(v.index())).map(|v| (v.value, v.pointee, v.init))
     }
 
-    /// `Private` variable `a` of region `j` stands for the first region's `b`.
-    fn pair_global(&mut self, j: usize, a: GlobalId, b: GlobalId) -> bool {
-        let (Some(ga), Some(gb)) = (self.m.globals.get(a.index()), self.m.globals.get(b.index()))
-        else {
+    /// Variable `a` of region `j` stands for the first region's `b`.
+    fn pair(&mut self, j: usize, a: Option<Held>, b: Option<Held>) -> bool {
+        let (Some((a, a_ty, a_init)), Some((b, b_ty, b_init))) = (a, b) else {
             return false;
         };
-        if ga.pointee != gb.pointee
-            || ga.init != gb.init
-            || !self.homed(ga.value, j)
-            || !self.homed(gb.value, 0)
+        if (a_ty, a_init) != (b_ty, b_init) || !self.homed(a, j) || !self.homed(b, 0) {
+            return false;
+        }
+        if *self.held_to.entry(a).or_insert(b) != b
+            || *self.held_from.entry((j, b)).or_insert(a) != a
         {
             return false;
         }
-        if *self.global_to.entry(a).or_insert(b) != b
-            || *self.global_from.entry((j, b)).or_insert(a) != a
-        {
-            return false;
-        }
-        if let Some(c) = gb.init {
-            if self.reinit_seen.insert(gb.value) {
+        if let Some(c) = b_init {
+            if self.reinit_seen.insert(b) {
                 match self.m.const_value(c) {
-                    Ok(cv) => self.reinit.push((gb.value, cv)),
+                    Ok(cv) => self.reinit.push((b, cv)),
                     Err(_) => return false,
                 }
             }
@@ -1576,7 +1449,6 @@ impl Compare<'_> {
         y.inst.for_each_value(|v| ops.push(v));
         let mut xi = x.inst.clone();
         let (mut i, mut ok) = (0usize, true);
-        let load = matches!(y.inst, Inst::Load { .. });
         let switched = switched_operand(&y.inst);
         xi.for_each_value_mut(|v| {
             match ops.get(i) {
@@ -1587,7 +1459,7 @@ impl Compare<'_> {
                         operand: i,
                     };
                     let data_ok = varying_ok(&y.inst, i);
-                    if self.operand(j, *v, w, site, data_ok, load && i == 0)
+                    if self.operand(j, *v, w, site, data_ok)
                         || (switched == Some(i) && self.switched(j, site, *v, w))
                     {
                         *v = w;
@@ -1722,7 +1594,7 @@ fn var_uses(
         }
         b.term.for_each_value(|v| note(v, None));
     }
-    charge::<VarUse>(meter, ledger, out.len())?;
+    meter.hold::<VarUse>(ledger, out.len())?;
     Ok(out)
 }
 
@@ -1773,8 +1645,8 @@ fn verify(
     let g = Geometry { k, first, cut, n };
     let fst = |j: usize| g.first.get(j).copied().unwrap_or(usize::MAX);
     let nvalues = m.values.len();
-    charge::<u16>(meter, ledger, nvalues)?;
-    charge::<u32>(meter, ledger, nvalues)?;
+    meter.hold::<u16>(ledger, nvalues)?;
+    meter.hold::<u32>(ledger, nvalues)?;
     let mut cmp = Compare {
         m,
         k,
@@ -1788,14 +1660,10 @@ fn verify(
         chain_at: HashMap::default(),
         lifts: Vec::new(),
         lift_at: HashMap::default(),
-        handles: Vec::new(),
-        handle_at: HashMap::default(),
         switched: Vec::new(),
         switched_at: HashMap::default(),
-        var_to: HashMap::default(),
-        var_from: HashMap::default(),
-        global_to: HashMap::default(),
-        global_from: HashMap::default(),
+        held_to: HashMap::default(),
+        held_from: HashMap::default(),
         reinit: Vec::new(),
         reinit_seen: HashSet::default(),
     };
@@ -1856,7 +1724,7 @@ fn verify(
             let Some(order) = align(m, &mut cmp, (&xs, kx), (&ys, ky), &mut hoists)? else {
                 return Ok(None);
             };
-            charge::<(usize, usize)>(meter, ledger, order.len())?;
+            meter.hold::<(usize, usize)>(ledger, order.len())?;
             for &(xi, yi) in &order {
                 let (Some((_, x)), Some((_, y))) = (xs.get(xi), ys.get(yi)) else {
                     return Err(invariant("aligned instruction"));
@@ -1922,7 +1790,7 @@ fn verify(
                             phi: pi,
                             incoming: ii,
                         };
-                        if !same_target(*bx, *by) || !cmp.operand(j, *vx, *vy, site, true, false) {
+                        if !same_target(*bx, *by) || !cmp.operand(j, *vx, *vy, site, true) {
                             return Ok(None);
                         }
                     }
@@ -1973,7 +1841,7 @@ fn verify(
                     match (lx.exit_sel, ly.exit_sel) {
                         (None, None) => {}
                         (Some(sx), Some(sy)) => {
-                            if sx != sy && !cmp.pair_var(j, sx, sy) {
+                            if sx != sy && !cmp.pair(j, cmp.local(sx), cmp.local(sy)) {
                                 return Ok(None);
                             }
                         }
@@ -2014,7 +1882,7 @@ fn verify(
                     block: id0,
                     operand,
                 };
-                if !cmp.operand(j, *x, *y, site, true, false) {
+                if !cmp.operand(j, *x, *y, site, true) {
                     return Ok(None);
                 }
             }
@@ -2080,72 +1948,7 @@ fn verify(
             carried_reads.push((v, v0, j));
         }
     }
-    // Each image that differs by trip is loaded once and used only by image instructions.
-    let mut handles = Vec::new();
-    for (site, globals) in &cmp.handles {
-        let Site::Inst {
-            block: lb, index, ..
-        } = *site
-        else {
-            return Ok(None);
-        };
-        let load = block(m, lb)?
-            .insts
-            .get(index)
-            .ok_or_else(|| invariant("handle load"))?;
-        let (Some(result), Inst::Load { access, .. }) = (load.result, &load.inst) else {
-            return Ok(None);
-        };
-        if m.non_uniform.contains(&result) {
-            return Ok(None);
-        }
-        let mut uses = Vec::new();
-        for t in 0..n {
-            let id0 = sp.at(fst(0) + t)?;
-            let b0 = block(m, id0)?;
-            let mut bad = false;
-            if t > 0 {
-                for p in &b0.phis {
-                    bad |= p.incoming.iter().any(|(v, _)| *v == result);
-                }
-            }
-            if t + 1 < n {
-                b0.term.for_each_value(|v| bad |= v == result);
-            }
-            let r0 = g.insts(0, t, b0.insts.len());
-            let start = r0.start;
-            for (i, node) in b0.insts.get(r0).unwrap_or(&[]).iter().enumerate() {
-                let mut count = (0usize, false);
-                let mut operand = 0usize;
-                node.inst.for_each_value(|v| {
-                    if v == result {
-                        count.0 += 1;
-                        count.1 |= operand == 0;
-                    }
-                    operand += 1;
-                });
-                match count {
-                    (0, _) => {}
-                    (1, true) if image_use(&node.inst) && !conts.contains(&id0) => {
-                        uses.push((id0, start + i));
-                    }
-                    _ => bad = true,
-                }
-            }
-            if bad {
-                return Ok(None);
-            }
-        }
-        handles.push(Handle {
-            load: (lb, index),
-            result,
-            access: *access,
-            globals: globals.clone(),
-            uses,
-        });
-    }
-    // An instruction with a constant that differs by trip is split as a handle's use is: not
-    // in a continue block.
+    // An instruction with a constant that differs by trip is split, not in a continue block.
     if cmp.switched.iter().any(|(site, _)| match site {
         Site::Inst { block, .. } => conts.contains(block),
         _ => true,
@@ -2160,7 +1963,12 @@ fn verify(
     {
         return Ok(None);
     }
-    let mut drop_vars: Vec<VarId> = cmp.var_to.keys().copied().collect();
+    let mut drop_vars: Vec<VarId> = (cmp.held_to.keys())
+        .filter_map(|v| match cmp.origin(*v) {
+            Some(ValueOrigin::Var(v)) => Some(v),
+            _ => None,
+        })
+        .collect();
     drop_vars.sort_unstable();
     let (s, e, u) = (sp.at(fst(0))?, sp.at(fst(1))?, sp.at(fst(k))?);
     Ok(Some(Plan {
@@ -2179,7 +1987,6 @@ fn verify(
         chains: cmp.chains,
         lifts: cmp.lifts,
         hoists,
-        handles,
         switched: cmp.switched,
         drop_vars,
         reinit: cmp.reinit,
@@ -2189,53 +1996,20 @@ fn verify(
     }))
 }
 
-/// Intern type `t`, declaring it when new.
-fn ty(m: &mut TypedModule, t: Type) -> Result<TypeId, Error> {
-    let (id, fresh) = m.types.intern(t, &m.consts)?;
-    if fresh {
-        m.decls.push(Decl::Type(id));
-    }
-    Ok(id)
-}
-
-fn new_value(m: &mut TypedModule, ty: TypeId, origin: ValueOrigin) -> Result<Value, Error> {
-    let v = Value::new(u32::try_from(m.values.len()).map_err(|_| invariant("value ids"))?);
-    m.values.push(ValueDef { ty, origin });
-    Ok(v)
-}
-
-/// Plain constant `c`, declared when new.
-fn constant_id(m: &mut TypedModule, c: Constant) -> Result<ConstId, Error> {
-    let ty = c.ty();
-    let (id, fresh) = m.consts.intern(c, &m.types)?;
-    if fresh {
-        if id.index() != m.const_values.len() {
-            return Err(invariant("constant ids"));
-        }
-        let v = new_value(m, ty, ValueOrigin::Const(id))?;
-        m.const_values.push(v);
-        m.decls.push(Decl::Const(id));
-    }
-    Ok(id)
-}
-
 /// The value of plain constant `c`, declaring it when new.
 fn constant(m: &mut TypedModule, c: Constant) -> Result<Value, Error> {
-    let id = constant_id(m, c)?;
+    let id = m.constant(c)?;
     Ok(m.const_value(id)?)
 }
 
 /// A new `Function` variable of the entry holding `pointee`; its pointer.
 fn local(m: &mut TypedModule, entry: FuncId, pointee: TypeId) -> Result<Value, Error> {
-    let ptr_ty = ty(
-        m,
-        Type::Pointer {
-            class: StorageClass::Function,
-            pointee,
-        },
-    )?;
+    let ptr_ty = m.ty(Type::Pointer {
+        class: StorageClass::Function,
+        pointee,
+    })?;
     let var = VarId::new(u32::try_from(m.vars.len()).map_err(|_| invariant("variable ids"))?);
-    let value = new_value(m, ptr_ty, ValueOrigin::Var(var))?;
+    let value = m.new_value(ptr_ty, ValueOrigin::Var(var))?;
     m.vars.push(LocalVar {
         func: entry,
         pointee,
@@ -2266,12 +2040,19 @@ fn new_block(m: &mut TypedModule, func: FuncId) -> Result<BlockId, Error> {
 
 /// Append an instruction with a result of type `ty` to `b`.
 fn push(m: &mut TypedModule, b: BlockId, ty: TypeId, inst: Inst) -> Result<Value, Error> {
-    let r = new_value(m, ty, ValueOrigin::Inst(b))?;
+    let r = m.new_value(ty, ValueOrigin::Inst(b))?;
     block_mut(m, b)?.insts.push(InstNode {
         result: Some(r),
         inst,
     });
     Ok(r)
+}
+
+/// Mark `again`, made by the instruction that made `value`, non-uniform where `value` is.
+fn marked_as(m: &mut TypedModule, value: Value, again: Value) {
+    if m.non_uniform.contains(&value) {
+        m.non_uniform.insert(again);
+    }
 }
 
 fn push_void(m: &mut TypedModule, b: BlockId, inst: Inst) -> Result<(), Error> {
@@ -2404,14 +2185,11 @@ fn stride_value(
 fn apply(m: &mut TypedModule, plan: &Plan) -> Result<(), Error> {
     let k = plan.k;
     let entry = plan.func;
-    let u32_ = ty(
-        m,
-        Type::Int {
-            width: 32,
-            signed: false,
-        },
-    )?;
-    let bool_ = ty(m, Type::Bool)?;
+    let u32_ = m.ty(Type::Int {
+        width: 32,
+        signed: false,
+    })?;
+    let bool_ = m.ty(Type::Bool)?;
     let mut trip = Vec::with_capacity(k + 1);
     for t in 0..=k {
         trip.push(constant(
@@ -2480,7 +2258,7 @@ fn apply(m: &mut TypedModule, plan: &Plan) -> Result<(), Error> {
         let mut inst = node.inst.clone();
         inst.for_each_value_mut(|v| remap(&moved, v));
         let ty = m.value(*orig)?.ty;
-        let r = new_value(m, ty, ValueOrigin::Inst(plan.s))?;
+        let r = m.new_value(ty, ValueOrigin::Inst(plan.s))?;
         hoist.push(InstNode {
             result: Some(r),
             inst,
@@ -2493,7 +2271,7 @@ fn apply(m: &mut TypedModule, plan: &Plan) -> Result<(), Error> {
         for inst in &lift.insts {
             let mut inst = inst.clone();
             inst.for_each_value_mut(|v| remap(&moved, v));
-            let r = new_value(m, lift.ty, ValueOrigin::Inst(plan.s))?;
+            let r = m.new_value(lift.ty, ValueOrigin::Inst(plan.s))?;
             hoist.push(InstNode {
                 result: Some(r),
                 inst,
@@ -2660,32 +2438,23 @@ fn apply(m: &mut TypedModule, plan: &Plan) -> Result<(), Error> {
     for (orig, r) in &moved {
         escapes.entry(*orig).or_insert(*r);
     }
-    let len = constant_id(
-        m,
-        Constant::Scalar {
-            ty: u32_,
-            bits: ConstBits(k as u64),
-        },
-    )?;
+    let len = m.constant(Constant::Scalar {
+        ty: u32_,
+        bits: ConstBits(k as u64),
+    })?;
     let mut reads: Vec<(Value, TypeId, Value, Vec<usize>)> = Vec::new();
     for (v0, trips) in &plan.carries {
         let elem = m.value(*v0)?.ty;
-        let arr = ty(
-            m,
-            Type::Array {
-                elem,
-                len,
-                stride: None,
-            },
-        )?;
+        let arr = m.ty(Type::Array {
+            elem,
+            len,
+            stride: None,
+        })?;
         let base = local(m, entry, arr)?;
-        let pel = ty(
-            m,
-            Type::Pointer {
-                class: StorageClass::Function,
-                pointee: elem,
-            },
-        )?;
+        let pel = m.ty(Type::Pointer {
+            class: StorageClass::Function,
+            pointee: elem,
+        })?;
         let at = push(
             m,
             plan.e,
@@ -2747,6 +2516,9 @@ fn apply(m: &mut TypedModule, plan: &Plan) -> Result<(), Error> {
             f: x,
         };
     }
+    // Region 1's first construct left the module with its region, and with it the switch its first
+    // block, this one, ended in.
+    m.switches_at_use.retain(|h| *h != plan.e);
     block_mut(m, brk)?.term = Terminator::Branch(mg);
     block_mut(m, x)?.term = Terminator::Branch(cont);
     block_mut(m, cont)?.term = Terminator::Branch(h);
@@ -2892,18 +2664,10 @@ fn apply(m: &mut TypedModule, plan: &Plan) -> Result<(), Error> {
         .get_mut(entry.index())
         .ok_or_else(|| invariant("function"))?
         .blocks = order;
-    // Each image that differs by trip: the load leaves, and each use loads its trip's; each
-    // instruction whose constant operand differs by trip executes its trip's. Both in a switch
-    // on the trip index.
-    if !plan.handles.is_empty() || !plan.switched.is_empty() {
-        let mut loads: Vec<(BlockId, usize)> = Vec::new();
-        let mut splits: HashMap<(BlockId, usize), Split<'_>> = HashMap::default();
-        for hd in &plan.handles {
-            loads.push(moved.inst(hd.load.0, hd.load.1));
-            for u in &hd.uses {
-                splits.entry(moved.inst(u.0, u.1)).or_default().handle = Some(hd);
-            }
-        }
+    // Each instruction whose constant operand differs by trip executes its trip's in a switch on the
+    // trip index.
+    if !plan.switched.is_empty() {
+        let mut splits = Vec::with_capacity(plan.switched.len());
         for (site, values) in &plan.switched {
             let Site::Inst {
                 block: sb,
@@ -2913,27 +2677,12 @@ fn apply(m: &mut TypedModule, plan: &Plan) -> Result<(), Error> {
             else {
                 return Err(invariant("switched operand"));
             };
-            splits
-                .entry(moved.inst(sb, index))
-                .or_default()
-                .operands
-                .push((operand, values));
-        }
-        let mut splits: Vec<((BlockId, usize), Split<'_>)> = splits.into_iter().collect();
-        loads.sort_unstable();
-        for (b, i) in loads.iter().rev() {
-            let node = block_mut(m, *b)?.insts.remove(*i);
-            removed(m, node.result.into_iter());
-            for ((ub, ui), _) in &mut splits {
-                if *ub == *b && *ui > *i {
-                    *ui -= 1;
-                }
-            }
+            splits.push((moved.inst(sb, index), (operand, values.as_slice())));
         }
         splits.sort_unstable_by_key(|(at, _)| *at);
         let mut sampled = Vec::new();
-        for ((b, i), split) in splits.into_iter().rev() {
-            sampled.extend(split_by_trip(m, b, i, iv, k, &split)?);
+        for ((b, i), switched) in splits.into_iter().rev() {
+            sampled.extend(split_by_trip(m, b, i, iv, k, switched)?);
         }
         drop_unused(m, entry, &sampled)?;
     }
@@ -3032,56 +2781,33 @@ fn set_operand(m: &mut TypedModule, site: Site, v: Value, moved: Moved) -> Resul
     Ok(())
 }
 
-/// How the arms of an instruction split by trip differ ([`split_by_trip`]): trip `t`'s loads its
-/// image from `handle`'s `globals[t]` as the instruction's operand 0, and sets each switched
-/// operand to its `values[t]`.
-#[derive(Default)]
-struct Split<'p> {
-    handle: Option<&'p Handle>,
-    operands: Vec<(usize, &'p Vec<Value>)>,
-}
-
-/// Split block `b` at instruction `i`, an instruction whose image or constant operands differ by
-/// trip ([`Split`]): the block ends in an `OpSwitch` on trip index `iv` with an arm per distinct
-/// trip operands (the last trip's the default), each executing the instruction on its own (and
-/// loading its image first), and a new block after the arms takes the instructions after it, the
-/// block's merge and terminator, and (as a phi) the instruction's result. An `OpSampledImage` of
-/// `b` that the instruction or one after it consumes is written again in each arm and in the new
-/// block (SPIR-V: a sampled image is consumed in its own block); returns those of `b`, which may
-/// now be unused ([`drop_unused`]).
+/// Split block `b` at instruction `i`, an instruction whose constant operand `at` differs by trip,
+/// `values[t]` trip `t`'s: the block ends in an `OpSwitch` on trip index `iv` with an arm per
+/// distinct constant (the last trip's the default), each executing the instruction with its own, and
+/// a new block after the arms takes the instructions after it, the block's merge and terminator, and
+/// (as a phi) the instruction's result. An `OpSampledImage` of `b` that the instruction or one after
+/// it consumes is written again in each arm and in the new block (SPIR-V: a sampled image is
+/// consumed in its own block); returns those of `b`, which may now be unused ([`drop_unused`]).
 fn split_by_trip(
     m: &mut TypedModule,
     b: BlockId,
     i: usize,
     iv: Value,
     k: usize,
-    split: &Split<'_>,
+    (at, values): (usize, &[Value]),
 ) -> Result<Vec<Value>, Error> {
-    // Each trip's arm: trips that load the same image and set the same constants share one.
-    let mut arm_keys: Vec<(Option<GlobalId>, Vec<Value>)> = Vec::new();
+    // Each trip's arm: trips of one constant share one.
+    let mut arm_keys: Vec<Value> = Vec::new();
     let mut arm_of = Vec::with_capacity(k);
     for t in 0..k {
-        let global = match split.handle {
-            Some(hd) => Some(
-                *hd.globals
-                    .get(t)
-                    .ok_or_else(|| invariant("handle variable"))?,
-            ),
-            None => None,
-        };
-        let mut values = Vec::with_capacity(split.operands.len());
-        for (_, vs) in &split.operands {
-            values.push(*vs.get(t).ok_or_else(|| invariant("switched value"))?);
-        }
-        let key = (global, values);
-        let at = match arm_keys.iter().position(|x| *x == key) {
-            Some(at) => at,
+        let value = *values.get(t).ok_or_else(|| invariant("switched value"))?;
+        arm_of.push(match arm_keys.iter().position(|x| *x == value) {
+            Some(arm) => arm,
             None => {
-                arm_keys.push(key);
+                arm_keys.push(value);
                 arm_keys.len() - 1
             }
-        };
-        arm_of.push(at);
+        });
     }
     let entry = block(m, b)?.func;
     let (node, rest) = {
@@ -3115,11 +2841,12 @@ fn split_by_trip(
     let mut again: HashMap<Value, Value> = HashMap::default();
     for (r, ty, inst) in &sampled {
         if rest.iter().any(|x| uses(&x.inst, *r)) {
-            let nr = new_value(m, *ty, ValueOrigin::Inst(y))?;
+            let nr = m.new_value(*ty, ValueOrigin::Inst(y))?;
             head.push(InstNode {
                 result: Some(nr),
                 inst: inst.clone(),
             });
+            marked_as(m, *r, nr);
             again.insert(*r, nr);
         }
     }
@@ -3137,39 +2864,16 @@ fn split_by_trip(
     }
     block_mut(m, y)?.insts = head;
     move_tail(m, b, y)?;
-    let image_ty = match split.handle {
-        Some(hd) => Some(m.value(hd.result)?.ty),
-        None => None,
-    };
     let mut arms = Vec::with_capacity(arm_keys.len());
     let mut incoming = Vec::new();
-    for (global, values) in &arm_keys {
+    for value in &arm_keys {
         let arm = new_block(m, entry)?;
-        let img = match (global, split.handle, image_ty) {
-            (Some(g), Some(hd), Some(image_ty)) => {
-                let gv = m
-                    .globals
-                    .get(g.index())
-                    .ok_or_else(|| invariant("handle variable"))?
-                    .value;
-                Some(push(
-                    m,
-                    arm,
-                    image_ty,
-                    Inst::Load {
-                        ptr: gv,
-                        access: hd.access,
-                    },
-                )?)
-            }
-            (None, None, None) => None,
-            _ => return Err(invariant("handle arm")),
-        };
         let mut inst = node.inst.clone();
         let mut own: HashMap<Value, Value> = HashMap::default();
         for (r, ty, si) in &sampled {
             if uses(&inst, *r) {
                 let nr = push(m, arm, *ty, si.clone())?;
+                marked_as(m, *r, nr);
                 own.insert(*r, nr);
             }
         }
@@ -3178,13 +2882,8 @@ fn split_by_trip(
             if let Some(n) = own.get(v) {
                 *v = *n;
             }
-            if let (0, Some(img)) = (operand, img) {
-                *v = img;
-            }
-            for ((at, _), value) in split.operands.iter().zip(values) {
-                if *at == operand {
-                    *v = *value;
-                }
+            if operand == at {
+                *v = *value;
             }
             operand += 1;
         });

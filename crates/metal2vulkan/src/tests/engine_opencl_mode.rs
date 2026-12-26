@@ -17,7 +17,6 @@ use crate::library::Library;
 use crate::lower::select::LowerInputs;
 use crate::metal::{BindingAccess, BindingType, DataType};
 use crate::pipeline::facts::RuntimeFact;
-use crate::pipeline::testing::AssembleError;
 use crate::pipeline::{ComputePipelineDescriptor, FunctionDescriptor, StageSource};
 
 use crate::pipeline::testing::device;
@@ -256,23 +255,16 @@ attributes #2 = { nounwind readonly willreturn }\n\
 !7 = !{i32 2, i32 9, i32 0}\n\
 !8 = !{!\"Metal\", i32 1, i32 1, i32 0}\n";
 
-/// The kernel's function, or `None` (a skip) without `llvm-as`.
-fn kernel() -> Option<FunctionDescriptor> {
+/// The kernel's function.
+fn kernel() -> FunctionDescriptor {
     function(MODULE, "__entry_k")
 }
 
-/// Function `entry` of the module `text`, or `None` (a skip) without `llvm-as`.
-fn function(text: &str, entry: &str) -> Option<FunctionDescriptor> {
-    let bitcode = match metal2vulkan_devtools::llvm_assemble_text(text) {
-        Ok(b) => b,
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            return None;
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected the module: {why}"),
-    };
+/// Function `entry` of the module `text`.
+fn function(text: &str, entry: &str) -> FunctionDescriptor {
+    let bitcode = metal2vulkan_devtools::llvm_assemble_text(text);
     let lib = Library::from_air(&bitcode).expect("library");
-    Some(FunctionDescriptor::new(lib.function(entry).expect(entry)))
+    FunctionDescriptor::new(lib.function(entry).expect("the function"))
 }
 
 /// The compute descriptor of `kernel`, in OpenCL mode where `open_cl_mode`.
@@ -318,9 +310,7 @@ fn rows(d: &ComputePipelineDescriptor) -> Vec<Row> {
 
 #[test]
 fn an_opencl_mode_pipeline_reflects_its_arguments_past_the_hidden_buffers() {
-    let Some(k) = kernel() else {
-        return;
-    };
+    let k = kernel();
     let buffer = |name: &str, index, access, size, align, ty| {
         (
             name.to_owned(),
@@ -375,7 +365,7 @@ fn an_opencl_mode_pipeline_reflects_its_arguments_past_the_hidden_buffers() {
     );
     // Without the mode the arguments are where their nodes put them, and no buffer is hidden.
     assert_eq!(
-        rows(&descriptor(StageSource::Function(k.clone()), false)),
+        rows(&descriptor(StageSource::Function(k), false)),
         [
             buffer("a", 0, BindingAccess::ReadOnly, 4, 4, float),
             buffer("c", 1, BindingAccess::ReadWrite, 4, 4, float),
@@ -383,28 +373,45 @@ fn an_opencl_mode_pipeline_reflects_its_arguments_past_the_hidden_buffers() {
             buffer("n", 2, BindingAccess::ReadOnly, 4, 4, DataType::UInt),
         ]
     );
-    // Its slot writes name the same slots: the kernel's at their moved indices, then the hidden
-    // buffers'.
-    let writes = descriptor(StageSource::Function(k), true)
-        .slot_writes(&Budget::standard())
-        .expect("slot writes");
-    let indices: Vec<_> = writes
-        .kernel_slots()
+}
+
+/// A vector of 8 or 16, a `double` and a pointer to `void` reflect as Metal answers them on an M3 Max
+/// (macOS 27.0.1, the conformance crate's probe `opencl_kernel_forms.m`): the first by data types no
+/// header declares, the last of size 0, alignment 0 (4 of a `__constant` one) and data type 0.
+#[test]
+fn an_opencl_mode_pipeline_reflects_wide_double_and_untyped_arguments() {
+    use metal2vulkan_devtools::opencl_arguments::{arguments, module, retyped};
+    let types = [
+        ("float8", Some((32, 32))),
+        ("uchar16", Some((16, 16))),
+        ("double", Some((8, 8))),
+        ("double3", Some((32, 32))),
+        ("half16", Some((32, 32))),
+        ("void", None),
+        ("ulong16", Some((128, 128))),
+        ("void", None),
+    ];
+    let text = retyped(&module(&arguments(6, 2)), &types);
+    let k = function(&text, "__entry_many");
+    let answers: Vec<_> = (rows(&descriptor(StageSource::Function(k), true))
         .iter()
-        .map(|w| (w.name.clone(), w.index))
-        .collect();
-    assert_eq!(
-        indices,
-        [
-            ("a".to_owned(), Some(3)),
-            ("c".to_owned(), Some(4)),
-            ("tmp".to_owned(), Some(0)),
-            ("n".to_owned(), Some(5)),
-            ("__global_offset_and_num_dims".to_owned(), Some(0)),
-            ("__printf_buffer".to_owned(), Some(1)),
-            ("__image_order_data_type_table".to_owned(), Some(2)),
-        ]
-    );
+        .take(8))
+    .map(|(_, _, index, _, _, buffer)| {
+        let (size, align, ty) = buffer.expect("a buffer");
+        (*index, size, align, ty.as_raw())
+    })
+    .collect();
+    let want = [
+        (3, 32, 32, 93),
+        (4, 16, 16, 108),
+        (5, 8, 8, 89),
+        (6, 32, 32, 91),
+        (7, 32, 32, 96),
+        (8, 0, 0, 0),
+        (9, 128, 128, 112),
+        (10, 0, 4, 0),
+    ];
+    assert_eq!(answers, want);
 }
 
 /// In OpenCL mode the kernel compiles, its key apart from the plain one's, and its artifact
@@ -414,9 +421,7 @@ fn an_opencl_mode_pipeline_reflects_its_arguments_past_the_hidden_buffers() {
 /// kernel.
 #[test]
 fn an_opencl_mode_kernel_compiles_in_its_mode_alone() {
-    let Some(k) = kernel() else {
-        return;
-    };
+    let k = kernel();
     let dev = device("moltenvk-m3");
     let b = Budget::standard();
     let cl = dev
@@ -458,9 +463,7 @@ fn an_opencl_mode_kernel_compiles_in_its_mode_alone() {
 /// (size 8, alignment 4 for `struct { float; int; }`). The kernel compiles.
 #[test]
 fn an_opencl_mode_argument_by_value_reflects_as_a_constant_buffer_of_its_type() {
-    let Some(v) = function(BY_VALUE, "__entry_v") else {
-        return;
-    };
+    let v = function(BY_VALUE, "__entry_v");
     let rows = rows(&descriptor(StageSource::Function(v.clone()), true));
     let own: Vec<_> = rows[..3]
         .iter()
@@ -584,9 +587,7 @@ attributes #3 = { nounwind willreturn }\n\
 #[test]
 fn an_opencl_mode_pipeline_reflects_its_images_as_the_textures_bound_of_no_data_type() {
     use crate::metal::TextureType;
-    let Some(f) = function(IMAGES, "__entry_images") else {
-        return;
-    };
+    let f = function(IMAGES, "__entry_images");
     let d = descriptor(StageSource::Function(f), true);
     let r = d.reflection(&Budget::standard()).expect("reflection");
     let textures: Vec<_> = (r.bindings().iter())
@@ -635,9 +636,7 @@ fn an_opencl_mode_pipeline_reflects_its_images_as_the_textures_bound_of_no_data_
 /// Max answers; a kernel without one answers the profile's 1024.
 #[test]
 fn a_required_work_group_size_caps_the_threadgroup() {
-    let (Some(wg), Some(k)) = (function(WG, "__entry_wg"), kernel()) else {
-        return;
-    };
+    let (wg, k) = (function(WG, "__entry_wg"), kernel());
     let dev = device("moltenvk-m3");
     let b = Budget::standard();
     let maxima = |f: FunctionDescriptor| {
@@ -662,9 +661,7 @@ fn a_required_work_group_size_caps_the_threadgroup() {
 fn an_opencl_mode_kernel_binds_its_1d_images_as_2d_textures() {
     use crate::metal::TextureType;
     use crate::pipeline::interface::SlotInterface;
-    let Some(k) = function(LINES, "__entry_lines") else {
-        return;
-    };
+    let k = function(LINES, "__entry_lines");
     let dev = device("moltenvk-m3");
     let b = Budget::standard();
     let p = dev
@@ -707,9 +704,8 @@ fn an_opencl_mode_kernel_binds_its_1d_images_as_2d_textures() {
 /// consumer's refusal (the runtime's `Gap::OpenClLineTexture`).
 #[test]
 fn an_opencl_mode_kernels_1d_images_read_their_2d_textures_under_the_identity_domains() {
-    use super::engine_word_phases::{bounds_word, identity_profiles, slot_word, ZERO_UNMAPPED};
+    use super::engine_word_phases::{bounds_word, identity_profiles, slot_word};
     use crate::lower::dispatch::region_bytes;
-    use crate::pipeline::interface::PushLoc;
     use crate::pipeline::link::{link, LinkInputs};
     use crate::pipeline::sym::{
         HandleClass, ImageAccess, ImageDim, ImageHandleClass, PushField, ResourceKind, SampledType,
@@ -722,14 +718,7 @@ fn an_opencl_mode_kernels_1d_images_read_their_2d_textures_under_the_identity_do
     const B: u32 = 5;
     // The output buffer's index, past the three hidden buffers an OpenCL-mode kernel takes first.
     const HIDDEN: u32 = 3;
-    let bitcode = match metal2vulkan_devtools::llvm_assemble_text(LINE_READS) {
-        Ok(b) => b,
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            return;
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected the module: {why}"),
-    };
+    let bitcode = metal2vulkan_devtools::llvm_assemble_text(LINE_READS);
     let mut inputs = LowerInputs::new();
     inputs.open_cl_mode = true;
     let profiles = identity_profiles();
@@ -778,33 +767,24 @@ fn an_opencl_mode_kernels_1d_images_read_their_2d_textures_under_the_identity_do
         ) else {
             panic!("{stem}: the classes' slots");
         };
-        let mut push = vec![0u8; plan.push.push_range.map_or(0, |(_, end)| end as usize)];
-        for f in &plan.push.fields {
-            let PushLoc::Push { offset } = f.loc else {
-                panic!("{stem}: {f:?} spilled");
-            };
-            let o = offset as usize;
-            match f.field {
-                PushField::SlotGuestBase(s) => {
-                    let word = match (s.class, s.index) {
-                        (SlotClass::Texture, 0) => u64::from(A),
-                        (SlotClass::Texture, 1) => u64::from(B),
-                        (SlotClass::Buffer, HIDDEN) => slot_word(OUT),
-                        _ => panic!("{stem}: unexpected slot {s:?}"),
-                    };
-                    push[o..o + 8].copy_from_slice(&word.to_le_bytes());
-                }
-                PushField::SlotBounds(_) => push[o..o + 8].copy_from_slice(&bounds_word(32, 0)),
-                PushField::ZeroAddress => {
-                    push[o..o + 8].copy_from_slice(&ZERO_UNMAPPED.to_le_bytes())
-                }
-                PushField::DispatchRegion => {
-                    let region = region_bytes([0; 3], [1; 3], [1; 3]).expect("packs");
-                    push[o..o + 32].copy_from_slice(&region);
-                }
-                other => panic!("{stem}: unexpected push field {other:?}"),
+        let push = super::identity_harness::push_block(&plan, |field| match field {
+            PushField::SlotGuestBase(s) => {
+                let word = match (s.class, s.index) {
+                    (SlotClass::Texture, 0) => u64::from(A),
+                    (SlotClass::Texture, 1) => u64::from(B),
+                    (SlotClass::Buffer, HIDDEN) => slot_word(OUT),
+                    _ => panic!("{stem}: unexpected slot {s:?}"),
+                };
+                Some(word.to_le_bytes().to_vec())
             }
-        }
+            PushField::SlotBounds(_) => Some(bounds_word(32, 0).to_vec()),
+            PushField::DispatchRegion => Some(
+                region_bytes([0; 3], [1; 3], [1; 3])
+                    .expect("packs")
+                    .to_vec(),
+            ),
+            _ => None,
+        });
         let mut images: Vec<Image> = (0..A)
             .map(|e| Image::new(*plane, [1, 1, 1], 1, 1, 1).at_element(e))
             .collect();
@@ -901,9 +881,7 @@ fn an_opencl_mode_half_store_records_the_devices_nan_encoding() {
     let b = Budget::standard();
     let mut checked = 0;
     for entry in ["__entry_vsh", "__entry_trunc"] {
-        let Some(k) = function(HALF_STORES, entry) else {
-            return;
-        };
+        let k = function(HALF_STORES, entry);
         for (stem, dev) in crate::metal::format::tests::committed_devices() {
             let what = format!("{entry} on {stem}");
             let p = match dev
@@ -1113,9 +1091,7 @@ fn an_opencl_mode_barrier_orders_the_memory_its_opencl_flags_name() {
     ];
     let mut compiled = std::collections::BTreeSet::new();
     for (route, calls, defs) in barrier_routes() {
-        let Some(k) = function(&barrier_kernel(&calls, &defs), "__entry_b") else {
-            return;
-        };
+        let k = function(&barrier_kernel(&calls, &defs), "__entry_b");
         for (stem, dev) in &devices {
             for (open_cl_mode, want) in [(true, &opencl), (false, &metal)] {
                 let what = format!("{route}, OpenCL mode {open_cl_mode}, on {stem}");
@@ -1158,9 +1134,7 @@ fn an_opencl_mode_barrier_of_a_flag_opencl_does_not_name_is_refused() {
         ("wrapper", wrapper_calls(&[4]), BARRIER_TWO_OPERANDS),
     ];
     for (route, calls, defs) in routes {
-        let Some(k) = function(&barrier_kernel(&calls, defs), "__entry_b") else {
-            return;
-        };
+        let k = function(&barrier_kernel(&calls, defs), "__entry_b");
         let refused = dev
             .compile_compute_pipeline(&descriptor(StageSource::Function(k.clone()), true), &b)
             .map(|_| ());
@@ -1194,9 +1168,7 @@ fn an_opencl_mode_simdgroup_barrier_keeps_metals_flags() {
         .expect("the 780M's profile");
     let calls = "  tail call void @air.simdgroup.barrier(i32 2, i32 4) #5\n";
     let defs = "declare void @air.simdgroup.barrier(i32, i32) #5\n";
-    let Some(k) = function(&barrier_kernel(calls, defs), "__entry_b") else {
-        return;
-    };
+    let k = function(&barrier_kernel(calls, defs), "__entry_b");
     for open_cl_mode in [true, false] {
         let p = dev
             .compile_compute_pipeline(
@@ -1208,5 +1180,129 @@ fn an_opencl_mode_simdgroup_barrier_keeps_metals_flags() {
             .map(|(_, _, storage, _)| storage)
             .collect();
         assert_eq!(storage, [0x100], "OpenCL mode {open_cl_mode}");
+    }
+}
+
+/// The pipeline of OpenCL mode of the kernel of `pointers` pointers and `values` values
+/// (`metal2vulkan_devtools::opencl_arguments`).
+fn many(pointers: usize, values: usize) -> ComputePipelineDescriptor {
+    use metal2vulkan_devtools::opencl_arguments::{arguments, module};
+    let f = function(&module(&arguments(pointers, values)), "__entry_many");
+    descriptor(StageSource::Function(f), true)
+}
+
+/// A kernel of OpenCL mode takes its buffer arguments at plain indices however many there are, as
+/// its AIR states them: 3 past each argument's own, past Metal's 31 included. It compiles for
+/// every kind of device, one that binds a kernel's buffers and one that addresses them, and
+/// reaches every slot past the table at its address: set 0 binds slots of the table alone. The
+/// limit is 1,024 arguments, and one more is `AbiError::SlotPastTable`, which a plain pipeline
+/// answers past 31.
+#[test]
+fn an_opencl_mode_kernel_takes_arguments_past_metals_buffer_table() {
+    use crate::air::error::{AbiError, InputErrorKind};
+    use crate::pipeline::sym::{PushField, SlotClass};
+    use crate::pipeline::BindingSource;
+    let b = Budget::standard();
+    let mut forms = [0; 2];
+    for stem in [
+        "moltenvk-m3",
+        "lavapipe",
+        "amd-780m-radv",
+        "nvidia-rtx50-linux",
+        "intel-irisxe-anv",
+    ] {
+        let dev = device(stem);
+        let binds = dev.profile().binds_kernel_buffers();
+        forms[usize::from(binds)] += 1;
+        for (pointers, values) in [
+            (28, 0),
+            (29, 0),
+            (31, 0),
+            (32, 0),
+            (36, 0),
+            (2, 34),
+            (200, 56),
+        ] {
+            let what = format!("{stem}: {pointers} pointers, {values} values");
+            let d = many(pointers, values);
+            let own = rows(&d)
+                .iter()
+                .filter(|(name, ..)| name.starts_with('a'))
+                .map(|(_, _, index, ..)| *index)
+                .collect::<Vec<_>>();
+            let want: Vec<u32> = (3..3 + (pointers + values) as u32).collect();
+            assert_eq!(own, want, "{what}: reflected indices");
+            let made = (dev.compile_compute_pipeline(&d, &b))
+                .unwrap_or_else(|error| panic!("{what}: {error}"));
+            let slots = &made.interface.slots;
+            for index in want {
+                assert!(
+                    slots
+                        .keys()
+                        .any(|s| s.class == SlotClass::Buffer && s.index == index),
+                    "{what}: slot {index} is no slot of the interface"
+                );
+            }
+            let bound: Vec<u32> = (made.layout.sets.iter())
+                .filter(|set| set.set == 0)
+                .flat_map(|set| &set.bindings)
+                .filter_map(|binding| match binding.source {
+                    BindingSource::Buffer(slot) => Some(slot.index),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(!bound.is_empty(), binds, "{what}: {bound:?}");
+            assert!(bound.iter().all(|&slot| slot < 31), "{what}: {bound:?}");
+            let addressed = |index: u32| {
+                (made.interface.push.iter().flat_map(|p| &p.fields))
+                    .any(|f| matches!(f.field, PushField::SlotGuestBase(s) if s.index == index))
+            };
+            for index in 31..3 + (pointers + values) as u32 {
+                assert!(addressed(index), "{what}: slot {index} has no address");
+            }
+        }
+    }
+    println!("devices that address and that bind a kernel's buffers: {forms:?}");
+    assert!(forms[0] > 0 && forms[1] > 0, "{forms:?}");
+    let dev = device("moltenvk-m3");
+    let compiled = |d: &ComputePipelineDescriptor| dev.compile_compute_pipeline(d, &b).map(|_| ());
+    let past = |d: &ComputePipelineDescriptor| match compiled(d) {
+        Err(Error::InvalidInput(e)) => e.kind == InputErrorKind::Abi(AbiError::SlotPastTable),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(compiled(&many(1, 1023)), Ok(()));
+    assert!(past(&many(1, 1024)));
+    let mut plain = many(32, 0);
+    plain.open_cl_mode_enabled = false;
+    assert!(past(&plain));
+}
+
+/// A kernel that reads 200 buffers in turn loads each one's address and limit from the parameter
+/// block where it reads the buffer, not all at its top, where a driver would hold them in
+/// registers it does not have.
+#[test]
+fn a_kernel_of_many_buffers_loads_each_address_where_it_reads_the_buffer() {
+    use metal2vulkan_devtools::opencl_arguments::fold_module;
+    for stem in ["lavapipe", "amd-780m-radv", "nvidia-rtx50-linux"] {
+        let f = function(&fold_module(200, false), "__entry_many");
+        let d = descriptor(StageSource::Function(f), true);
+        let made = (device(stem).compile_compute_pipeline(&d, &Budget::standard()))
+            .unwrap_or_else(|error| panic!("{stem}: {error}"));
+        let insts = crate::pipeline::testing::spirv_insts(&made.stage.spirv);
+        let load = crate::spv::Op::Load as u32;
+        // A line of the block is a load aligned to 16; a word of a buffer, one aligned to 4.
+        let mut held = 0i32;
+        let mut most = 0;
+        let mut lines = 0;
+        for inst in insts.iter().filter(|inst| inst[0] & 0xFFFF == load) {
+            match inst.get(5) {
+                Some(16) => (held, lines) = (held + 1, lines + 1),
+                Some(4) => held -= 1,
+                _ => {}
+            }
+            most = most.max(held);
+        }
+        assert!(lines >= 169, "{stem}: {lines} lines of the block");
+        assert!(most <= 34, "{stem}: {most} lines loaded ahead of the reads");
     }
 }

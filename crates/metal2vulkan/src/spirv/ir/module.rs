@@ -10,12 +10,12 @@ use crate::device::subgroup::SubgroupRequirement;
 use crate::pipeline::sym::{PushField, ResourceSlot, VaryingKey};
 use crate::spirv::error::{BResult, BuildError, Dangling};
 use crate::spirv::ids::{BlockId, ConstId, FuncId, GlobalId, TypeId, Value, VarId};
-use crate::spirv::ir::constant::Consts;
+use crate::spirv::ir::constant::{Constant, Consts};
 use crate::spirv::ir::inst::{
     AtomicOp, BinOp, Contraction, ConvOp, DerivOp, GlslOp, GroupInst, ImageOperands, ImageQuery,
     ModelNeed, RayQueryInst, SampleForm, Scope, ScopeId, SemanticsId, TexelMemory, UnOp,
 };
-use crate::spirv::ir::types::{IoDir, StorageClass, Types};
+use crate::spirv::ir::types::{IoDir, StorageClass, Type, Types};
 
 /// Where an SSA value comes from.
 #[non_exhaustive]
@@ -183,7 +183,7 @@ impl MemAccess {
     }
 }
 
-/// An instruction. A closed enum over the opcodes the new core emits; there is no generic
+/// An instruction. A closed enum over the opcodes the translator emits; there is no generic
 /// operand-list escape hatch. Opcodes are grouped by family; each family enum in
 /// [`inst`](super::inst) names one opcode per variant.
 #[non_exhaustive]
@@ -411,7 +411,75 @@ pub enum Inst {
     RayQuery(RayQueryInst),
 }
 
+/// The memory an instruction writes ([`Inst::memory_write`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemoryWrite {
+    /// Through a pointer (a store, memory copy destination, or atomic).
+    Pointer(Value),
+    /// Through an image value (`OpImageWrite`).
+    Image(Value),
+}
+
 impl Inst {
+    /// What the instruction writes, if anything. The match is exhaustive on purpose: a new
+    /// instruction must be classified here, so a write is never mistaken for a read (and its
+    /// variable decorated `NonWritable`). A call writes nothing itself.
+    pub fn memory_write(&self) -> Option<MemoryWrite> {
+        match self {
+            Inst::Store { ptr, .. }
+            | Inst::AtomicStore { ptr, .. }
+            | Inst::Atomic { ptr, .. }
+            | Inst::AtomicCompareExchange { ptr, .. } => Some(MemoryWrite::Pointer(*ptr)),
+            Inst::ImageWrite { image, .. } => Some(MemoryWrite::Image(*image)),
+            // Initializing, proceeding, and confirming update the query's own state.
+            Inst::RayQuery(
+                RayQueryInst::Initialize { query, .. }
+                | RayQueryInst::Proceed { query }
+                | RayQueryInst::Confirm { query },
+            ) => Some(MemoryWrite::Pointer(*query)),
+            Inst::RayQuery(RayQueryInst::Get { .. }) => None,
+            Inst::Load { .. }
+            | Inst::Unary { .. }
+            | Inst::Binary { .. }
+            | Inst::Select { .. }
+            | Inst::BitFieldInsert { .. }
+            | Inst::BitFieldExtract { .. }
+            | Inst::Convert { .. }
+            | Inst::CompositeConstruct { .. }
+            | Inst::CompositeExtract { .. }
+            | Inst::CompositeInsert { .. }
+            | Inst::VectorExtractDynamic { .. }
+            | Inst::VectorInsertDynamic { .. }
+            | Inst::VectorShuffle { .. }
+            | Inst::Undef
+            | Inst::AccessChain { .. }
+            | Inst::ArrayLength { .. }
+            | Inst::Call { .. }
+            | Inst::AtomicLoad { .. }
+            | Inst::ImageTexelPointer { .. }
+            | Inst::ControlBarrier { .. }
+            | Inst::MemoryBarrier { .. }
+            | Inst::SampledImage { .. }
+            | Inst::Image(_)
+            | Inst::ImageSample { .. }
+            | Inst::ColorAttachmentRead { .. }
+            | Inst::ImageFetch { .. }
+            | Inst::ImageGather { .. }
+            | Inst::ImageDrefGather { .. }
+            | Inst::ImageRead { .. }
+            | Inst::ImageQuery { .. }
+            | Inst::ImageQueryLod { .. }
+            | Inst::Derivative { .. }
+            | Inst::Group { .. }
+            | Inst::Glsl { .. }
+            | Inst::BeginInterlock
+            | Inst::EndInterlock
+            | Inst::DemoteToHelperInvocation
+            | Inst::IsHelperInvocation
+            | Inst::SetMeshOutputs { .. } => None,
+        }
+    }
+
     /// The heap bytes of the instruction's boxed operand list, for the byte ledger.
     pub fn heap_bytes(&self) -> usize {
         match self {
@@ -424,6 +492,27 @@ impl Inst {
             | Inst::VectorShuffle { components: v, .. } => std::mem::size_of_val::<[u32]>(v),
             _ => 0,
         }
+    }
+
+    /// Whether the instruction computes its result from its operands alone, reading no memory and
+    /// with no effect, and is defined for every operand value (a division by zero gives an undefined
+    /// value, not undefined behavior). GLSL's functions are not among them: some interpolate.
+    pub fn is_computation(&self) -> bool {
+        matches!(
+            self,
+            Inst::Unary { .. }
+                | Inst::Binary { .. }
+                | Inst::Select { .. }
+                | Inst::Convert { .. }
+                | Inst::BitFieldInsert { .. }
+                | Inst::BitFieldExtract { .. }
+                | Inst::CompositeConstruct { .. }
+                | Inst::CompositeExtract { .. }
+                | Inst::CompositeInsert { .. }
+                | Inst::VectorExtractDynamic { .. }
+                | Inst::VectorInsertDynamic { .. }
+                | Inst::VectorShuffle { .. }
+        )
     }
 
     /// Whether the instruction is tangled: its result depends on which invocations execute it
@@ -1015,13 +1104,64 @@ impl Inst {
         }
     }
 
+    /// The opcode the instruction is written as.
+    pub fn opcode(&self) -> crate::spv::Op {
+        use crate::spv::Op;
+        match self {
+            Inst::Load { .. } => Op::Load,
+            Inst::Store { .. } => Op::Store,
+            Inst::Unary { op, .. } => op.to_spirv(),
+            Inst::Binary { op, .. } => op.to_spirv(),
+            Inst::Select { .. } => Op::Select,
+            Inst::BitFieldInsert { .. } => Op::BitFieldInsert,
+            Inst::BitFieldExtract { signed: true, .. } => Op::BitFieldSExtract,
+            Inst::BitFieldExtract { signed: false, .. } => Op::BitFieldUExtract,
+            Inst::Convert { op, .. } => op.to_spirv(),
+            Inst::CompositeConstruct { .. } => Op::CompositeConstruct,
+            Inst::CompositeExtract { .. } => Op::CompositeExtract,
+            Inst::CompositeInsert { .. } => Op::CompositeInsert,
+            Inst::VectorExtractDynamic { .. } => Op::VectorExtractDynamic,
+            Inst::VectorInsertDynamic { .. } => Op::VectorInsertDynamic,
+            Inst::VectorShuffle { .. } => Op::VectorShuffle,
+            Inst::Undef => Op::Undef,
+            Inst::AccessChain { .. } => Op::AccessChain,
+            Inst::ArrayLength { .. } => Op::ArrayLength,
+            Inst::Call { .. } => Op::FunctionCall,
+            Inst::AtomicLoad { .. } => Op::AtomicLoad,
+            Inst::AtomicStore { .. } => Op::AtomicStore,
+            Inst::Atomic { op, .. } => op.to_spirv(),
+            Inst::AtomicCompareExchange { .. } => Op::AtomicCompareExchange,
+            Inst::ImageTexelPointer { .. } => Op::ImageTexelPointer,
+            Inst::ControlBarrier { .. } => Op::ControlBarrier,
+            Inst::MemoryBarrier { .. } => Op::MemoryBarrier,
+            Inst::SampledImage { .. } => Op::SampledImage,
+            Inst::Image(_) => Op::Image,
+            Inst::ImageSample { form, .. } => form.to_spirv(),
+            Inst::ImageFetch { .. } => Op::ImageFetch,
+            Inst::ImageGather { .. } => Op::ImageGather,
+            Inst::ImageDrefGather { .. } => Op::ImageDrefGather,
+            Inst::ImageRead { .. } => Op::ImageRead,
+            Inst::ColorAttachmentRead { .. } => Op::ColorAttachmentReadEXT,
+            Inst::ImageWrite { .. } => Op::ImageWrite,
+            Inst::ImageQuery { query, .. } => query.to_spirv(),
+            Inst::ImageQueryLod { .. } => Op::ImageQueryLod,
+            Inst::Derivative { op, .. } => op.to_spirv(),
+            Inst::Group { op, .. } => op.to_spirv(),
+            Inst::Glsl { .. } => Op::ExtInst,
+            Inst::BeginInterlock => Op::BeginInvocationInterlockEXT,
+            Inst::EndInterlock => Op::EndInvocationInterlockEXT,
+            Inst::DemoteToHelperInvocation => Op::DemoteToHelperInvocation,
+            Inst::IsHelperInvocation => Op::IsHelperInvocationEXT,
+            Inst::SetMeshOutputs { .. } => Op::SetMeshOutputsEXT,
+            Inst::RayQuery(op) => op.to_spirv(),
+        }
+    }
+
     /// What the instruction needs from the entry point's execution model, if anything.
     pub fn model_need(&self) -> Option<ModelNeed> {
         match self {
-            Inst::ImageSample { form, .. } if form.implicit => Some(ModelNeed::ImplicitDerivatives),
-            Inst::ImageQueryLod { .. } | Inst::Derivative { .. } => {
-                Some(ModelNeed::ImplicitDerivatives)
-            }
+            Inst::ImageSample { form, .. } if form.implicit => Some(ModelNeed::Fragment),
+            Inst::ImageQueryLod { .. } | Inst::Derivative { .. } => Some(ModelNeed::Fragment),
             Inst::DemoteToHelperInvocation | Inst::IsHelperInvocation => Some(ModelNeed::Fragment),
             Inst::Glsl {
                 op:
@@ -1061,10 +1201,9 @@ pub struct InstNode {
 
 // Every instruction is as large as the largest variant of [`Inst`], so a field added to one form,
 // or to an operand struct several forms hold, grows every instruction of every module and the
-// translation's peak memory with it (four texel fields in `ImageOperands` made it 104 bytes, and
-// the ledger peak of about 9,600 corpus rows grew). The size is pinned here; growing it is a
-// decision to record, not a side effect. (Pointer-width bound: the boxed slices of `Inst::Call` and
-// others make it 8-byte aligned.)
+// translation's peak memory with it (four texel fields in `ImageOperands` make it 104 bytes). The
+// size is pinned here; growing it is a decision to record, not a side effect. (Pointer-width bound:
+// the boxed slices of `Inst::Call` and others make it 8-byte aligned.)
 #[cfg(target_pointer_width = "64")]
 const _: () = {
     assert!(std::mem::size_of::<Inst>() == 88);
@@ -1161,27 +1300,20 @@ impl Terminator {
         }
     }
 
-    /// Call `f` on every block the terminator may branch to, in operand order.
-    pub fn for_each_target(&self, mut f: impl FnMut(BlockId)) {
-        match self {
-            Terminator::Branch(t) => f(*t),
-            Terminator::CondBranch { t, f: e, .. } => {
-                f(*t);
-                f(*e);
-            }
-            Terminator::Switch { default, cases, .. } => {
-                f(*default);
-                for (_, c) in cases {
-                    f(*c);
-                }
-            }
+    /// The blocks the terminator may branch to, in operand order, with duplicates.
+    pub fn targets(&self) -> impl Iterator<Item = BlockId> + '_ {
+        let (a, b, cases): (Option<BlockId>, Option<BlockId>, &[(u64, BlockId)]) = match self {
+            Terminator::Branch(x) => (Some(*x), None, &[]),
+            Terminator::CondBranch { t, f, .. } => (Some(*t), Some(*f), &[]),
+            Terminator::Switch { default, cases, .. } => (Some(*default), None, cases.as_slice()),
             Terminator::Return
             | Terminator::ReturnValue(_)
             | Terminator::Kill
             | Terminator::TerminateInvocation
             | Terminator::Unreachable
-            | Terminator::EmitMeshTasks { .. } => {}
-        }
+            | Terminator::EmitMeshTasks { .. } => (None, None, &[]),
+        };
+        a.into_iter().chain(b).chain(cases.iter().map(|c| c.1))
     }
 
     /// Call `f` on every block the terminator may branch to, in operand order.
@@ -1216,6 +1348,18 @@ pub struct Block {
     pub insts: Vec<InstNode>,
     pub merge: Option<Merge>,
     pub term: Terminator,
+}
+
+impl Block {
+    /// Record the place of each of the block's instruction results in `places`
+    /// ([`TypedModule::places`]).
+    pub(in crate::spirv) fn place(&self, places: &mut [u32]) {
+        for (i, n) in self.insts.iter().enumerate() {
+            if let Some(place) = n.result.and_then(|r| places.get_mut(r.index())) {
+                *place = u32::try_from(i).unwrap_or(u32::MAX);
+            }
+        }
+    }
 }
 
 /// A function.
@@ -1289,7 +1433,7 @@ impl Unrolling {
     }
 }
 
-/// The execution models the new core emits.
+/// The execution models the translator emits.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ExecModel {
@@ -1333,7 +1477,6 @@ pub enum ExecMode {
         y: u32,
         z: u32,
     },
-    DerivativeGroupLinear,
     SignedZeroInfNanPreserve {
         width: u8,
     },
@@ -1441,9 +1584,6 @@ pub struct TypedModule {
     /// User varyings decorated `PerPrimitiveEXT` (`ModuleBuilder::per_primitive`): a mesh entry's
     /// primitive outputs, and the fragment inputs that read them.
     pub(in crate::spirv) per_primitive: std::collections::BTreeSet<GlobalId>,
-    /// The `InterpolateAtOffset` offsets are Metal's moved by 7/16
-    /// (`ModuleBuilder::offsets_from_seven_sixteenths`).
-    pub(in crate::spirv) offsets_from_seven_sixteenths: bool,
     /// Resources decorated `Coherent`: every storage buffer and storage image resource of a
     /// module built with `ModuleBuilder::coherent_resources`.
     pub(in crate::spirv) coherent: std::collections::BTreeSet<GlobalId>,
@@ -1454,6 +1594,14 @@ pub struct TypedModule {
     /// walk finds no write to the binding.
     pub(in crate::spirv) unwritten_buffers:
         std::collections::BTreeSet<crate::pipeline::sym::ResourceSlot>,
+    /// Buffer bindings whose memory no other binding or address reaches
+    /// (`ModuleBuilder::unaliased_buffer`): the storage view of one that has a single view is not
+    /// decorated `Aliased`.
+    pub(in crate::spirv) unaliased_buffers:
+        std::collections::BTreeSet<crate::pipeline::sym::ResourceSlot>,
+    /// Storage image arrays whose elements the module reaches through no other array
+    /// (`ModuleBuilder::apart`).
+    pub(in crate::spirv) apart: std::collections::BTreeSet<GlobalId>,
     /// The enabling capability chosen for a builtin whose registry offers alternatives
     /// (`ModuleBuilder::enable_builtin`).
     pub(in crate::spirv) enabling: std::collections::BTreeMap<GlobalId, crate::spv::Capability>,
@@ -1501,6 +1649,69 @@ impl TypedModule {
             Some(def) => Ok(def),
             None => Err(BuildError::Dangling(Dangling::Value(v))),
         }
+    }
+
+    /// Intern type `t`, declaring it when new.
+    pub(in crate::spirv) fn ty(&mut self, t: Type) -> BResult<TypeId> {
+        let (id, fresh) = self.types.intern(t, &self.consts)?;
+        if fresh {
+            self.decls.push(Decl::Type(id));
+        }
+        Ok(id)
+    }
+
+    /// A new value of type `ty`.
+    pub(in crate::spirv) fn new_value(
+        &mut self,
+        ty: TypeId,
+        origin: ValueOrigin,
+    ) -> BResult<Value> {
+        let v = u32::try_from(self.values.len()).map_err(|_| BuildError::IdSpaceExhausted)?;
+        self.values.push(ValueDef { ty, origin });
+        Ok(Value::new(v))
+    }
+
+    /// Plain constant `c`, declared with a value of its own when new.
+    pub(in crate::spirv) fn constant(&mut self, c: Constant) -> BResult<ConstId> {
+        let ty = c.ty();
+        let (id, fresh) = self.consts.intern(c, &self.types)?;
+        if fresh {
+            if id.index() != self.const_values.len() {
+                return Err(BuildError::Dangling(Dangling::Const(id)));
+            }
+            let v = self.new_value(ty, ValueOrigin::Const(id))?;
+            self.const_values.push(v);
+            self.decls.push(Decl::Const(id));
+        }
+        Ok(id)
+    }
+
+    /// The storage class and pointee of pointer value `v`.
+    pub fn pointer(&self, v: Value) -> BResult<(StorageClass, TypeId)> {
+        match self.types.get(self.value(v)?.ty)? {
+            Type::Pointer { class, pointee } => Ok((*class, *pointee)),
+            _ => Err(BuildError::Dangling(Dangling::Value(v))),
+        }
+    }
+
+    /// Where each instruction's result lies in its block, by [`Value`] (`u32::MAX` for a value no
+    /// instruction defines).
+    pub(in crate::spirv) fn places(&self) -> Vec<u32> {
+        let mut places = vec![u32::MAX; self.values.len()];
+        for b in &self.blocks {
+            b.place(&mut places);
+        }
+        places
+    }
+
+    /// The instruction that defines `v`, found by [`TypedModule::places`].
+    pub(in crate::spirv) fn placed(&self, places: &[u32], v: Value) -> Option<&InstNode> {
+        let ValueOrigin::Inst(b) = self.values.get(v.index())?.origin else {
+            return None;
+        };
+        let at = usize::try_from(*places.get(v.index())?).ok()?;
+        let node = self.blocks.get(b.index())?.insts.get(at)?;
+        (node.result == Some(v)).then_some(node)
     }
 
     /// Every value definition, indexed by [`Value`].

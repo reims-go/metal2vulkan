@@ -1,9 +1,9 @@
 //! Vertex-format and step-function mapping.
 //!
-//! [`attribute_fetch`] checks a Metal vertex attribute's format and step function. Link also
-//! checks its layout. Where its offset or static stride does not fit fixed-function vertex
-//! input, the shader pulls the attribute's own bytes from the buffer and decodes them. Widening
-//! a 3-component 8/16-bit format to 4 components would read past the attribute.
+//! `fetch_as` checks a Metal vertex attribute's format and step function. Link also
+//! checks its layout and the class the shader reads. Where the layout does not fit fixed-function
+//! input or the device lacks the scaled format for an integer read as float, the shader pulls
+//! the attribute's own bytes. Widening a 3-component format would read past the attribute.
 
 use crate::device::requirements::{FormatUsage, VkFeature, VkLimit};
 use crate::device::DeviceProfile;
@@ -117,20 +117,15 @@ pub(crate) fn vk_scaled_vertex_format(format: VertexFormat) -> Option<vk::Format
 /// in `format` ("Vertex Input Address Calculation", `VUID-vkCmdDraw-format-10389`/`-10390`): the
 /// [`vk::FormatBlock::vertex_alignment`] of its Vulkan format, the component size or the whole
 /// word of a packed format. It is the one alignment table: link pulls a static layout it does not
-/// divide, and the binder checks bind offsets and per-bind strides against the same blocks.
+/// divide, and a bind offset or a per-bind stride it does not divide is the consumer's to refuse.
 pub fn vertex_alignment(format: VertexFormat) -> Result<u32, Error> {
     let f = vk_vertex_format(format)?;
     f.block().and_then(|b| b.vertex_alignment()).ok_or_else(|| {
-        Error::Internal(crate::error::InternalError::new(
-            crate::error::InternalKind::Invariant,
-            format!("vertex format {format:?} maps to {f:?}, which has no vertex alignment"),
+        crate::error::invariant(format!(
+            "vertex format {format:?} maps to {f:?}, which has no vertex alignment"
         ))
     })
 }
-
-/// The largest [`vertex_alignment`] of any Metal vertex format: a bind offset this divides meets
-/// every attribute's alignment.
-pub const MAX_VERTEX_ALIGNMENT: u32 = 4;
 
 /// How an attribute's data reaches the shader.
 #[non_exhaustive]
@@ -150,9 +145,10 @@ pub enum AttributeFetch {
     Pulled,
 }
 
-/// How an attribute of `format`, in a buffer layout stepped by `step`/`step_rate`, is fetched on
-/// `profile`, read into an attribute of the format's own numeric class (an integer format read into
-/// a float attribute is fetched in its `USCALED` or `SSCALED` form).
+/// How an attribute fixed-function input would deliver in `vk_format`, in a buffer layout stepped
+/// by `step`/`step_rate`, is fetched on `profile`: [`vk_vertex_format`]'s format, or
+/// [`vk_scaled_vertex_format`]'s for an integer format read into a float attribute
+/// (`pipeline::link::vertex`), which the shader fetches where the device lacks it.
 ///
 /// - `PerPatch`/`PerPatchControlPoint`: tessellation, refused. A `PerInstance` rate of 0 is an
 ///   invalid descriptor.
@@ -176,65 +172,55 @@ pub enum AttributeFetch {
 /// what it needs: a per-instance rate above 1 ([`Feature::VertexStepRate`], with the missing
 /// `vertexAttributeInstanceRateDivisor` feature or the `maxVertexAttribDivisor` limit; a device
 /// that lacks only `supportsNonZeroFirstInstance` takes the divisor, and the consumer refuses a
-/// draw through it at a base instance other than 0), a format
-/// the profile cannot fetch as `VERTEX_BUFFER` ([`Feature::Format`], with that format usage), and
-/// `FloatRGB9E5`, whose fixed-function fetch a conformant device's answer differs from
-/// (`Feature::Format`, not implemented).
-pub fn attribute_fetch(
-    format: VertexFormat,
-    step: VertexStepFunction,
-    step_rate: u32,
-    profile: &DeviceProfile,
-) -> Result<AttributeFetch, Error> {
-    fetch_as(vk_vertex_format(format)?, step, step_rate, profile)
-}
-
-/// [`attribute_fetch`] of an attribute fixed-function input would deliver in `vk_format`:
-/// [`vk_vertex_format`]'s, or [`vk_scaled_vertex_format`]'s for an integer format read into a
-/// float attribute (`pipeline::link::vertex`).
+/// draw through it at a base instance other than 0), and a format
+/// the profile cannot fetch as `VERTEX_BUFFER` ([`Feature::Format`], with that format usage).
+///
+/// `FloatRGB9E5` is pulled on every device ([`fixed_function_format`]). What the pulled fetch
+/// refuses too ([`pulled_as`]) is refused first.
 pub(crate) fn fetch_as(
     vk_format: vk::Format,
     step: VertexStepFunction,
     step_rate: u32,
     profile: &DeviceProfile,
 ) -> Result<AttributeFetch, Error> {
+    let pulled = pulled_as(step, step_rate)?;
+    if !fixed_function_format(vk_format) {
+        return Ok(pulled);
+    }
     let f = profile.fields();
     let (input_rate, divisor) = match step {
-        VertexStepFunction::PerVertex => (vk::VertexInputRate::VERTEX, 1),
-        VertexStepFunction::PerInstance => match step_rate {
-            0 => {
-                return Err(Error::InvalidDescriptor(DescriptorError::VertexStepRate {
-                    step_rate,
-                }))
-            }
-            1 => (vk::VertexInputRate::INSTANCE, 1),
-            // A Metal draw may have a nonzero base instance, and a divisor other than 1 takes a
-            // nonzero `firstInstance` only where the device reports `supportsNonZeroFirstInstance`
-            // (VUID-vkCmdDraw-pNext-09461). Where it does not, the divisor still: the consumer
-            // refuses each draw through it at a base instance other than 0.
-            n if f.fragment.vertex_attribute_divisor && n <= f.limits.max_vertex_attrib_divisor => {
-                (vk::VertexInputRate::INSTANCE, n)
-            }
-            n => return Err(divided(profile, n).into()),
-        },
-        // A vertex-rate binding that link emits with a stride of 0:
+        VertexStepFunction::PerInstance if step_rate <= 1 => (vk::VertexInputRate::INSTANCE, 1),
+        // A Metal draw may have a nonzero base instance, and a divisor other than 1 takes a
+        // nonzero `firstInstance` only where the device reports `supportsNonZeroFirstInstance`
+        // (VUID-vkCmdDraw-pNext-09461). Where it does not, the divisor still: the consumer
+        // refuses each draw through it at a base instance other than 0.
+        VertexStepFunction::PerInstance
+            if f.fragment.vertex_attribute_divisor
+                && step_rate <= f.limits.max_vertex_attrib_divisor =>
+        {
+            (vk::VertexInputRate::INSTANCE, step_rate)
+        }
+        VertexStepFunction::PerInstance => return Err(divided(profile, step_rate).into()),
+        // The constant step is a vertex-rate binding that link emits with a stride of 0:
         // its address is `bufferBindingAddress + vertexIndex * 0 + attribDesc.offset` for every
         // vertex and instance (the Vulkan specification's "Vertex Input Address Calculation"),
         // the layout's first element, which is what Metal's constant step reads. A stride of 0 is
         // legal on any binding outside the portability subset: its only other rule,
         // VUID-VkVertexInputBindingDescription-stride-00619, bounds it above, and
         // VUID-vkCmdBindVertexBuffers2-pStrides-06209 names 0 among the strides a bind may set.
-        VertexStepFunction::Constant => (vk::VertexInputRate::VERTEX, 1),
-        VertexStepFunction::PerPatch | VertexStepFunction::PerPatchControlPoint => {
-            return Err(Unsupported::tessellation(TessellationCause::PatchStep).into())
-        }
+        _ => (vk::VertexInputRate::VERTEX, 1),
     };
     // No buffer robustness is enabled, so nothing bounds fixed-function input
     // (VUID-vkCmdDraw-None-02721): the device's own bounds stand.
-    if !fixed_function_format(vk_format) {
-        return Err(Unsupported::not_implemented(Feature::Format).into());
-    }
     if !profile.supports_format(vk_format, FormatUsage::VertexBuffer) {
+        // Each integer component of a scaled input fits exactly in f32. The pulled fetch
+        // converts the same 8 or 16 bits in the shader. The step still has to be valid above.
+        if matches!(
+            vk_format.block().and_then(|b| b.color),
+            Some(vk::NumericFormat::Uscaled | vk::NumericFormat::Sscaled)
+        ) {
+            return Ok(pulled);
+        }
         return Err(Unsupported::needs(
             Feature::Format,
             Capability::Format {
@@ -249,6 +235,26 @@ pub(crate) fn fetch_as(
         input_rate,
         divisor,
     })
+}
+
+/// The fetch of an attribute the shader pulls whatever the device's fixed-function input offers.
+///
+/// It decodes every vertex format from the buffer's bytes and divides the instance index itself,
+/// from the draw's base instance (`lower::stage_io::fetch`), so no format and no per-instance rate
+/// is refused for what `VERTEX_BUFFER` or the divisor lacks. A per-instance step at rate 0 is an
+/// invalid descriptor, and the per-patch steps are refused as [`fetch_as`] refuses them.
+pub(crate) fn pulled_as(step: VertexStepFunction, step_rate: u32) -> Result<AttributeFetch, Error> {
+    match step {
+        VertexStepFunction::PerInstance if step_rate == 0 => {
+            Err(Error::InvalidDescriptor(DescriptorError::VertexStepRate {
+                step_rate,
+            }))
+        }
+        VertexStepFunction::PerPatch | VertexStepFunction::PerPatchControlPoint => {
+            Err(Unsupported::tessellation(TessellationCause::PatchStep).into())
+        }
+        _ => Ok(AttributeFetch::Pulled),
+    }
 }
 
 /// The refusal of Metal's per-instance step at rate `n` above 1 where fixed-function input cannot
@@ -299,7 +305,7 @@ pub(crate) fn vertex_formats_queried() -> Vec<vk::Format> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::device::description::FormatProperties;
     use crate::device::requirements::{VkExtension, VkFeature};
@@ -405,31 +411,15 @@ mod tests {
         assert_eq!(n, 16);
     }
 
-    /// The one alignment table: each Metal vertex format's alignment is its component size read
-    /// from the byte encoding the pulled fetch decodes (the whole word of a packed format), and
-    /// `MAX_VERTEX_ALIGNMENT` is the largest.
-    #[test]
-    fn vertex_alignment_is_the_component_or_packed_word() {
-        use crate::lower::stage_io::fetch::{encoding, Encoding};
-        let mut max = 0;
-        for &v in VertexFormat::ALL {
-            if v == VertexFormat::Invalid {
-                assert!(vertex_alignment(v).is_err());
-                continue;
-            }
-            let expected = match encoding(v).unwrap() {
-                Encoding::Int { bits, .. } => u32::from(bits / 8),
-                Encoding::Half { .. } => 2,
-                Encoding::Bgra8Unorm => 1,
-                Encoding::Float { .. }
-                | Encoding::Rgb10A2 { .. }
-                | Encoding::Rg11B10Float
-                | Encoding::Rgb9E5Float => 4,
-            };
-            assert_eq!(vertex_alignment(v).unwrap(), expected, "{v:?}");
-            max = max.max(expected);
-        }
-        assert_eq!(max, MAX_VERTEX_ALIGNMENT);
+    /// [`fetch_as`] of `format`'s own Vulkan format, as link asks it of an attribute read in the
+    /// format's own numeric class.
+    pub(crate) fn attribute_fetch(
+        format: VertexFormat,
+        step: VertexStepFunction,
+        step_rate: u32,
+        profile: &DeviceProfile,
+    ) -> Result<AttributeFetch, Error> {
+        fetch_as(vk_vertex_format(format)?, step, step_rate, profile)
     }
 
     fn floor() -> crate::device::DeviceDescription {
@@ -438,6 +428,61 @@ mod tests {
             .find(|(s, _)| s == "runtime-floor")
             .unwrap()
             .1
+    }
+
+    /// Scaled vertex input is optional. Its absence changes the fetch, leaving the step checks
+    /// and the format requirements for ordinary integer inputs intact.
+    #[test]
+    fn scaled_integer_input_pulls_only_without_vertex_support() {
+        use VertexStepFunction as S;
+        let mut desc = floor();
+        desc.features
+            .remove(&VkFeature::VertexAttributeInstanceRateDivisor);
+        desc.formats.formats.clear();
+        let missing = Device::from_queries(desc.clone()).unwrap();
+        for &v in VertexFormat::ALL {
+            let Some(format) = vk_scaled_vertex_format(v) else {
+                continue;
+            };
+            let fetch = |step, rate| fetch_as(format, step, rate, missing.profile());
+            assert_eq!(fetch(S::PerVertex, 1), Ok(AttributeFetch::Pulled), "{v:?}");
+            assert_eq!(
+                fetch(S::PerInstance, 1),
+                Ok(AttributeFetch::Pulled),
+                "{v:?}"
+            );
+            assert_eq!(
+                fetch(S::PerInstance, 0),
+                Err(Error::InvalidDescriptor(DescriptorError::VertexStepRate {
+                    step_rate: 0
+                }))
+            );
+            assert_eq!(
+                fetch(S::PerInstance, 2),
+                Err(divided(missing.profile(), 2).into())
+            );
+            assert!(
+                matches!(attribute_fetch(v, S::PerVertex, 1, missing.profile()),
+                    Err(Error::Unsupported(u)) if u.feature == Feature::Format
+                )
+            );
+            desc.formats.formats.insert(
+                format,
+                FormatProperties {
+                    buffer: vk::FormatFeatureFlags2::VERTEX_BUFFER,
+                    ..FormatProperties::default()
+                },
+            );
+            let native = Device::from_queries(desc.clone()).unwrap();
+            assert_eq!(
+                fetch_as(format, S::PerVertex, 1, native.profile()),
+                Ok(AttributeFetch::FixedFunction {
+                    format,
+                    input_rate: vk::VertexInputRate::VERTEX,
+                    divisor: 1,
+                })
+            );
+        }
     }
 
     /// Under the identity domains an attribute is fixed function exactly where the profile fetches
@@ -527,11 +572,11 @@ mod tests {
         );
     }
 
-    /// Under the identity domains `FloatRGB9E5` is refused at every step on a device that reports
-    /// `E5B9G9R9_UFLOAT_PACK32`'s `VERTEX_BUFFER` (`fixed_function_format`), while `FloatRG11B10`,
-    /// the other packed float format, is fixed function there.
+    /// `FloatRGB9E5` is pulled at every step and rate, on a device that reports
+    /// `E5B9G9R9_UFLOAT_PACK32`'s `VERTEX_BUFFER` too (`fixed_function_format`), while
+    /// `FloatRG11B10`, the other packed float format, is fixed function there.
     #[test]
-    fn shared_exponent_attributes_are_not_fixed_function_where_the_device_fetches_them() {
+    fn shared_exponent_attributes_are_pulled_where_the_device_fetches_them_too() {
         let mut desc = floor();
         for f in [
             vk::Format::E5B9G9R9_UFLOAT_PACK32,
@@ -551,10 +596,17 @@ mod tests {
             FormatUsage::VertexBuffer
         ));
         use VertexStepFunction as S;
+        for (step, rate) in [(S::Constant, 1), (S::PerInstance, u32::MAX)] {
+            assert_eq!(
+                attribute_fetch(VertexFormat::FloatRGB9E5, step, rate, dev.profile()),
+                Ok(AttributeFetch::Pulled),
+                "{step:?}"
+            );
+        }
         for (step, rate) in [(S::PerVertex, 1), (S::PerInstance, 1)] {
             assert_eq!(
                 attribute_fetch(VertexFormat::FloatRGB9E5, step, rate, dev.profile()),
-                Err(Unsupported::not_implemented(Feature::Format).into()),
+                Ok(AttributeFetch::Pulled),
                 "{step:?}"
             );
             assert!(matches!(

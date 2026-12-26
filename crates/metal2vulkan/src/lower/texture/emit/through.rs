@@ -8,9 +8,7 @@ use crate::metal::sampler::SamplerWord;
 use crate::spirv::builder::FunctionBuilder;
 use crate::spirv::error::BResult;
 use crate::spirv::ids::Value as SValue;
-use crate::spirv::ir::{
-    BinOp, ConstBits, Constant, Dim, GlslOp, ImageQuery, ImageUsage, Type as SType, UnOp,
-};
+use crate::spirv::ir::{BinOp, Constant, Dim, GlslOp, ImageQuery, ImageUsage, Type as SType, UnOp};
 
 use super::super::{ImageDecl, ImageRef, Read, ReadSampler};
 use super::{compose, coord_len, u32s};
@@ -58,7 +56,7 @@ pub(in crate::lower::texture) struct State {
 }
 
 /// The state of `s` in the function: a constexpr sampler's as constants, a runtime one's read from
-/// its word (`SamplerWord::READ_STATE`'s fields), a slot's pushed resource ID's or an argument
+/// its word, a slot's pushed resource ID's or an argument
 /// buffer's sampler's.
 pub(in crate::lower::texture) fn state(
     cx: &mut EmitCx<'_>,
@@ -372,7 +370,13 @@ fn border_bits(
             let h = cx.operand(fb, handle)?;
             let heap = cx.plan.families.texture.heap.get(&group);
             let buffer = heap.and_then(|h| h.decl).map(|d| d.dim) == Some(Dim::Buffer);
-            super::heap_border_texels(fb, h, buffer)
+            let bits = super::heap_border_texels(fb, h, buffer)?;
+            if let Some(photo) = super::padded_test(cx, fb, ImageRef::Heap { group, handle })? {
+                let mask = super::u32s(fb, 1, !(7 << 6))?;
+                let restored = fb.binary(BinOp::BitwiseAnd, bits, mask)?;
+                return fb.select(photo, restored, bits);
+            }
+            Ok(bits)
         }
     }
 }
@@ -398,11 +402,7 @@ pub(in crate::lower::texture) fn border_texel(
         SType::Int { width: 32, .. } => 1,
         _ => return Err(cx.fail("a border texel of a texel neither float nor 32-bit integer")),
     };
-    let one = fb.module().constant(Constant::Scalar {
-        ty: elem,
-        bits: ConstBits(one),
-    })?;
-    let one = fb.module().const_value(one)?;
+    let one = fb.scalar_value(elem, one)?;
     let nil = fb.module().constant(Constant::Null { ty: elem })?;
     let nil = fb.module().const_value(nil)?;
     let low = u32s(fb, 1, 1)?;

@@ -1,10 +1,9 @@
 //! The emulated filters' arithmetic after the fetches, as module routines that every sample of the
 //! module calls: one definition per module, whatever the number of samples.
 //!
-//! Each routine takes the bound format's `BicubicTexels` bits (or its `TexelFormat` class) as an
-//! argument, the texture slot's specialization constant at every call, so once a device
-//! specializes the module and inlines a call, the paths of the other formats fold away. They are
-//! plain functions.
+//! Each routine takes the bound format's `BicubicTexels` bits as an argument, the texture slot's
+//! specialization constant at every call, so once a device specializes the module and inlines a
+//! call, the paths of the other formats fold away. They are plain functions.
 //!
 //! - [`Plane`] (a 2D bicubic sample): the Catmull-Rom weights (`a = -1/2`) of each axis's fraction
 //!   `k / 256` in `f32`, the footprint's sixteen taps summed row by row and then the rows, in the
@@ -234,11 +233,8 @@ struct Tys {
 }
 
 fn types(mb: &mut ModuleBuilder) -> BResult<Tys> {
-    let f = mb.ty(Type::Float { width: 32 })?;
-    let u = mb.ty(Type::Int {
-        width: 32,
-        signed: false,
-    })?;
+    let f = mb.f32_ty()?;
+    let u = mb.uint_ty(32)?;
     let b = mb.ty(Type::Bool)?;
     let vf = mb.ty(Type::Vector {
         elem: f,

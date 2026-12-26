@@ -1,29 +1,33 @@
 //! Ray intersection lowers through `VK_KHR_ray_query`.
 //!
-//! Every module is written here, assembled with `llvm-as` (a missing tool skips visibly), and
-//! compiled by the engine for every committed profile. A profile with `rayQuery`,
-//! `accelerationStructure`, and `bufferDeviceAddress` translates an intersector over an entry
-//! argument's acceleration structure, and `spirv-val` accepts the module for that profile; a
-//! profile without them refuses it as `RayTracing`, naming what is missing, at the structure's
-//! argument. Refusals the device does not decide (an intersection function table, motion,
-//! reading primitive data) are the same everywhere.
+//! Every module is written here, assembled with `llvm-as`, and compiled by the engine for every
+//! committed profile. A profile with `rayQuery`, `accelerationStructure`, and `bufferDeviceAddress`
+//! translates an intersector over an entry argument's acceleration structure, and `spirv-val`
+//! accepts the module for that profile; a profile without them refuses it as `RayTracing`, naming
+//! what is missing, at the structure's argument. Refusals the device does not decide (an
+//! intersection function table, motion, reading primitive data) are the same everywhere.
 //!
 //! The CPU interpreter (`spirv::interp`) cannot trace rays: it has no acceleration structure and
 //! reports every ray query instruction unmodelled, so what the translation computes is measured
 //! on a device (the measurement plan), not here.
 //!
-//! A structure's instance count is the binder's push field: it translates on every profile, and the
-//! interpreter runs it over the binder's instantiated push bytes.
+//! A structure's instance count is the consumer's push field: it translates on every profile, and
+//! the interpreter runs it over the consumer's instantiated push bytes.
 
+use crate::budget::{Budget, SPIRV_WORDS};
 use crate::device::requirements::VkFeature;
 use crate::device::DeviceProfile;
 use crate::error::{
     Capability, DiagName, Error, Feature, Location, LowerFamily, Needs, Unsupported,
 };
-use crate::pipeline::testing::{compile, llvm_assemble, AssembleError, Scratch};
+use crate::library::{FunctionConstantValues, FunctionStage, Library};
+use crate::lower::select::LowerInputs;
+use crate::pipeline::compile::{compile_bitcode_linked, EntryRef, LinkedSource};
+use crate::pipeline::testing::{
+    compile, device, engine_fixture, llvm_assemble, llvm_assemble_text, meter, HEADER,
+};
+use crate::pipeline::{ComputePipelineDescriptor, FunctionDescriptor, StageSource};
 use crate::spirv::testing::committed_profiles;
-
-const HEADER: &str = "target datalayout = \"e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32\"\ntarget triple = \"air64_v28-apple-macosx26.0.0\"\n\n";
 
 /// The version metadata every module below ends with.
 const VERSIONS: &str = "!air.version = !{!90}\n!air.language_version = !{!91}\n\
@@ -36,21 +40,9 @@ const RAY_FEATURES: [VkFeature; 3] = [
     VkFeature::BufferDeviceAddress,
 ];
 
-/// `text` (after [`HEADER`]) assembled from a scratch file, or `None` when `llvm-as` is missing.
-fn assemble(tag: &str, text: &str) -> Option<Vec<u8>> {
-    let scratch = Scratch::new(&format!("m2v-engine-ray-{tag}"));
-    let dir = scratch.path();
-    let path = dir.join("module.ll");
-    std::fs::write(&path, format!("{HEADER}{text}{VERSIONS}")).expect("write");
-    let bc = llvm_assemble(&path);
-    match bc {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected {tag}: {why}"),
-    }
+/// `text` (after [`HEADER`]) assembled.
+fn assemble(text: &str) -> Vec<u8> {
+    llvm_assemble_text(&format!("{HEADER}{text}{VERSIONS}"))
 }
 
 /// A device buffer argument at parameter and `[[buffer]]` index `i`.
@@ -205,9 +197,7 @@ fn refusal(bitcode: &[u8], entry: &str) -> Unsupported {
 fn intersector_level_follows_the_structure() {
     let text =
         instanced_kernel().replace("air.instance_acceleration", "air.primitive_acceleration");
-    let Some(bc) = assemble("level", &text) else {
-        return;
-    };
+    let bc = assemble(&text);
     let u = refusal(&bc, "k");
     assert_eq!(u.feature, Feature::RayTracing, "{u}");
     assert_eq!(u.needs, Needs::NotImplemented, "{u}");
@@ -249,9 +239,7 @@ fn a_table_argument_read_otherwise_is_refused() {
     let extra = "  %q = icmp eq ptr addrspace(1) %2, null\n  %z = zext i1 %q to i32\n  %p = \
                  getelementptr i32, ptr addrspace(1) %0, i64 1\n  store i32 %z, ptr \
                  addrspace(1) %p, align 4\n";
-    let Some(bc) = assemble("table-compared", &table_kernel(extra)) else {
-        return;
-    };
+    let bc = assemble(&table_kernel(extra));
     let u = refusal(&bc, "k");
     assert_eq!(u.feature, Feature::IntersectionFunctionTable, "{u}");
     assert_eq!(u.needs, Needs::NotImplemented, "{u}");
@@ -283,9 +271,7 @@ fn a_table_written_by_set_buffer_is_refused_at_the_call() {
          !\"intersection_function_table<>\", !\"air.arg_name\", !\"t\"}}\n",
         buffer(0, "air.read", "data"),
     );
-    let Some(bc) = assemble("table-set-buffer", &text) else {
-        return;
-    };
+    let bc = assemble(&text);
     for (stem, p) in committed_profiles().expect("committed profiles") {
         let u = match compile(&bc, "k", &p) {
             Err(Error::Unsupported(u)) => u,
@@ -318,9 +304,7 @@ fn motion_is_not_representable() {
         buffer(0, "air.read_write", "out"),
         structure(1, "primitive"),
     );
-    let Some(bc) = assemble("motion", &text) else {
-        return;
-    };
+    let bc = assemble(&text);
     let u = refusal(&bc, "k");
     assert_eq!(u.feature, Feature::RayTracing, "{u}");
     assert_eq!(u.needs, Needs::NotRepresentable, "{u}");
@@ -424,9 +408,7 @@ fn reading_primitive_data_is_refused() {
         ),
     ] {
         let text = data_kernel(&format!("{extra}  ret void\n"));
-        let Some(bc) = assemble(tag, &text) else {
-            return;
-        };
+        let bc = assemble(&text);
         let u = refusal(&bc, "k");
         assert_eq!(u.feature, Feature::RayTracing, "{tag}: {u}");
         assert_eq!(u.needs, Needs::NotImplemented, "{tag}: {u}");
@@ -460,9 +442,7 @@ fn a_pointer_cycle_bounds_nothing() {
          br i1 %more, label %loop, label %done\ndone:\n  %o = getelementptr i32, ptr \
          addrspace(1) %0, i64 5\n  store i32 %v, ptr addrspace(1) %o, align 4\n  ret void\n"
     ));
-    let Some(bc) = assemble("pointer-cycle", &text) else {
-        return;
-    };
+    let bc = assemble(&text);
     let u = refusal(&bc, "k");
     assert_eq!(u.feature, Feature::RayTracing, "{u}");
     assert_eq!(u.needs, Needs::NotImplemented, "{u}");
@@ -521,9 +501,7 @@ const SETTINGS_TYPES: &str = "i32, i32, i32, i32, i32, i32, i32, i32, i32, i1";
 /// The refusal of `text` on every profile that traces rays: `feature`, not implemented, naming
 /// `callee` when it is given.
 fn assert_ray_refusal(tag: &str, text: &str, feature: Feature, callee: Option<&str>) {
-    let Some(bc) = assemble(tag, text) else {
-        return;
-    };
+    let bc = assemble(text);
     let u = refusal(&bc, "k");
     assert_eq!(u.feature, feature, "{tag}: {u}");
     assert_eq!(u.needs, Needs::NotImplemented, "{tag}: {u}");
@@ -586,9 +564,7 @@ fn motion_through_a_function_buffer_is_not_representable() {
         &call_body(result, callee, &args),
         &call_decls(result, callee, &operands),
     );
-    let Some(bc) = assemble("function-buffer-motion", &text) else {
-        return;
-    };
+    let bc = assemble(&text);
     let u = refusal(&bc, "k");
     assert_eq!(u.feature, Feature::RayTracing, "{u}");
     assert_eq!(u.needs, Needs::NotRepresentable, "{u}");
@@ -702,9 +678,7 @@ fn a_null_table_read_otherwise_is_refused() {
             &body.replace("  ret void\n", &format!("{read}  ret void\n")),
             &call_decls(result, callee, &operands),
         );
-        let Some(bc) = assemble(tag, &text) else {
-            return;
-        };
+        let bc = assemble(&text);
         let u = refusal(&bc, "k");
         assert_eq!(u.feature, Feature::IntersectionFunctionTable, "{tag}: {u}");
         assert_eq!(u.needs, Needs::NotImplemented, "{tag}: {u}");
@@ -749,9 +723,7 @@ fn structure_arrays_and_computed_structures_are_refused() {
         &body,
         &call_decls(result, callee, &operands),
     );
-    let Some(bc) = assemble("array", &text) else {
-        return;
-    };
+    let bc = assemble(&text);
     let u = refusal(&bc, "k");
     assert_eq!(u.feature, Feature::RayTracing, "{u}");
     assert_eq!(u.needs, Needs::NotImplemented, "{u}");
@@ -777,9 +749,7 @@ fn structure_arrays_and_computed_structures_are_refused() {
         &body,
         &call_decls(result, callee, &operands),
     );
-    let Some(bc) = assemble("computed", &text) else {
-        return;
-    };
+    let bc = assemble(&text);
     let u = refusal(&bc, "k");
     assert_eq!(u.feature, Feature::RayTracing, "{u}");
     assert_eq!(u.needs, Needs::NotImplemented, "{u}");
@@ -815,9 +785,7 @@ fn the_table_setter_is_an_intersection_function_table() {
         ),
         &format!("declare void @{callee}(ptr addrspace(1), ptr addrspace(1), i32)"),
     );
-    let Some(bc) = assemble("setter", &text) else {
-        return;
-    };
+    let bc = assemble(&text);
     for (stem, p) in committed_profiles().expect("committed profiles") {
         let u = match compile(&bc, "k", &p) {
             Err(Error::Unsupported(u)) => u,
@@ -848,9 +816,7 @@ fn a_structures_other_queries_stay_refused() {
         buffer(0, "air.read_write", "out"),
         structure(1, "instance"),
     );
-    let Some(bc) = assemble("other-query", &text) else {
-        return;
-    };
+    let bc = assemble(&text);
     let u = refusal(&bc, "k");
     assert_eq!(u.feature, Feature::RayTracing, "{u}");
     assert_eq!(u.needs, Needs::NotImplemented, "{u}");
@@ -882,7 +848,7 @@ fn count_of(name: &str, structure: &str) -> String {
     )
 }
 
-/// A count of a structure that is not an entry argument has no slot the binder knows, so it is
+/// A count of a structure that is not an entry argument has no slot the consumer knows, so it is
 /// refused, typed, on every committed profile, never translated: through a `select` or a `phi`
 /// of two arguments (where the device traces rays, the merge itself; elsewhere the arguments,
 /// which then need their descriptors), through a `getelementptr` (a handle used as a pointer),
@@ -971,9 +937,7 @@ fn a_count_of_anything_but_an_instance_argument_is_refused() {
         ),
     ];
     for (tag, text, tracing, elsewhere) in cases {
-        let Some(bc) = assemble(tag, &text) else {
-            return;
-        };
+        let bc = assemble(&text);
         for (stem, p) in committed_profiles().expect("committed profiles") {
             let u = match compile(&bc, "k", &p) {
                 Err(Error::Unsupported(u)) => u,
@@ -1012,5 +976,121 @@ fn a_count_of_anything_but_an_instance_argument_is_refused() {
                 assert_eq!(u.symbol, Some(DiagName::new(call)), "{tag} on {stem}: {u}");
             }
         }
+    }
+}
+
+/// The public fixture whose one function is `[[intersection(triangle, instancing,
+/// triangle_data)]] bool accept_near_second_vertex(float2 [[barycentric_coord]])`, as Apple's
+/// compiler writes it.
+fn hit_filter() -> Vec<u8> {
+    llvm_assemble(&linked_dir().join("triangle_hit_filter.ll"))
+}
+
+/// The public modules a pipeline links.
+fn linked_dir() -> std::path::PathBuf {
+    metal2vulkan_devtools::fixtures_dir().join("linked")
+}
+
+/// A bitcode library lists an intersection function as one, and no function of a linked fixture
+/// that holds none. It is no stage: a pipeline of it is the typed refusal a metallib's has, naming it, not
+/// invalid input.
+#[test]
+fn a_library_lists_an_intersection_function() {
+    let name = "accept_near_second_vertex";
+    let lib = Library::from_air(&hit_filter()).expect("library");
+    let listed: Vec<_> = lib.functions().map(|f| (f.name, f.stage)).collect();
+    assert_eq!(listed, [(name, FunctionStage::Intersection)]);
+    for file in std::fs::read_dir(linked_dir()).expect("fixtures") {
+        let path = file.expect("fixture").path();
+        let file = path.to_string_lossy();
+        if !file.ends_with(".ll") || file.ends_with(".air.ll") {
+            continue;
+        }
+        let lib = Library::from_air(&llvm_assemble(&path)).expect("library");
+        assert_eq!(
+            lib.functions()
+                .any(|f| f.stage == FunctionStage::Intersection),
+            file.ends_with("triangle_hit_filter.ll") || file.ends_with("api_intersections.ll"),
+            "{file}"
+        );
+    }
+    let f = lib.function(name).expect("listed");
+    let properties = f.properties(&Budget::standard()).expect("properties");
+    assert_eq!(
+        properties.function_type(),
+        crate::metal::FunctionType::Intersection
+    );
+    let want = Unsupported::not_implemented(Feature::Stage(6)).naming(DiagName::new(name));
+    let d = ComputePipelineDescriptor::new(StageSource::Function(FunctionDescriptor::new(f)));
+    assert_eq!(
+        device("moltenvk-m3")
+            .compile_compute_pipeline(&d, &Budget::standard())
+            .map(|_| ()),
+        Err(Error::Unsupported(want))
+    );
+}
+
+/// Every fixture entry that takes an intersection function table is an intersection function table
+/// refusal where the stage links an intersection function, on every profile that traces rays: the
+/// entry's case is not implemented. Where it links none, a linked visible function being no entry
+/// of such a table, the table lowers (it holds nulls and Metal's opaque function alone), and the
+/// refusal left is the identity domains' of the structure, a resource bound through a descriptor.
+#[test]
+fn a_table_that_may_hold_an_intersection_function_is_refused() {
+    let none = FunctionConstantValues::defaults();
+    let (filter, visible) = (hit_filter(), engine_fixture("linked_visible_functions"));
+    let filter = LinkedSource::new("accept_near_second_vertex", &filter, &none);
+    let visible = LinkedSource::new("linked_scale", &visible, &none);
+    let public = metal2vulkan_devtools::fixtures_dir();
+    let mut taken = Vec::new();
+    for dir in [public.clone(), public.join("engine")] {
+        for file in std::fs::read_dir(&dir).expect("fixtures") {
+            let path = file.expect("fixture").path();
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
+            let name = name.expect("a name");
+            if !name.ends_with(".ll") || name.ends_with(".air.ll") {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).expect("fixture");
+            if text.contains("!\"air.intersection_function_table\"") {
+                taken.push((name, llvm_assemble(&path)));
+            }
+        }
+    }
+    taken.sort();
+    assert!(taken.len() >= 3, "{}", taken.len());
+    for (name, bitcode) in &taken {
+        let mut traced = 0;
+        for (stem, p) in committed_profiles().expect("committed profiles") {
+            if !traces(&p) {
+                continue;
+            }
+            traced += 1;
+            let refused = |linked: &[LinkedSource<'_>]| {
+                let r = compile_bitcode_linked(
+                    bitcode,
+                    EntryRef::Index(0),
+                    (&none, linked),
+                    &p,
+                    &LowerInputs::new(),
+                    &mut meter(),
+                    SPIRV_WORDS,
+                );
+                match r {
+                    Err(Error::Unsupported(u)) => (u.feature, u.needs),
+                    r => panic!("{name} on {stem}: {:?}", r.map(|_| ())),
+                }
+            };
+            for (linked, feature) in [
+                (&[][..], Feature::IdentityDomains),
+                (&[visible], Feature::IdentityDomains),
+                (&[filter], Feature::IntersectionFunctionTable),
+                (&[visible, filter], Feature::IntersectionFunctionTable),
+            ] {
+                let want = (feature, Needs::NotImplemented);
+                assert_eq!(refused(linked), want, "{name} on {stem}");
+            }
+        }
+        assert!(traced > 0, "{name}");
     }
 }

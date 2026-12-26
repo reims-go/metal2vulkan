@@ -109,7 +109,7 @@
 //! area**, every vertex inside the clip volume, every depth inside `[0, 1]`, and no multisampling.
 
 use crate::allowance::Allowance;
-use crate::case::{call, made, Abort, Case, Failure, Handle, Input, MetalSource, Side};
+use crate::case::{call, made, Abort, Case, Handle, Input, MetalSource, Side};
 use crate::fixture::{Fixture, METAL_TEXT, RUNTIME_TEXT};
 use crate::recording::ShaderRef;
 use crate::render::{
@@ -117,7 +117,7 @@ use crate::render::{
     RenderStep, RenderWork, ScissorBox, StageFunction, TargetSpec, ViewportRect,
 };
 use crate::transcript::{
-    Aspect, ByteLayout, Digest, Element, Gaps, Node, Observed, Region, Sites, Value,
+    Aspect, ByteLayout, Digest, Element, FloatWidth, Gaps, Node, Observed, Sites, Value,
 };
 use crate::values::{LoadAction, StoreAction};
 use metal2vulkan::metal::state::{DepthStencilDescriptor, StencilDescriptor};
@@ -265,24 +265,14 @@ fn color_layout() -> ByteLayout {
 /// The layout a plane of `texel` bytes an element is read under.
 fn plane_layout(aspect: Aspect, element: Element, texel: u32) -> ByteLayout {
     let row_pitch = texel * SIDE;
-    ByteLayout {
-        region: Region::Texture {
-            level: 0,
-            slice: 0,
-            aspect,
-            sample: 0,
-            origin: [0, 0, 0],
-            size: [SIDE, SIDE, 1],
-        },
+    ByteLayout::image(
+        aspect,
+        [SIDE, SIDE],
         element,
-        row_offset: 0,
-        row_elements: SIDE,
+        SIDE,
         row_pitch,
-        rows: SIDE,
-        image_pitch: row_pitch * SIDE,
-        images: 1,
-        gaps: Gaps::Compared,
-    }
+        Gaps::Compared,
+    )
 }
 
 /// The colour attachment: a single-sampled render target of **shared** storage, so the host may
@@ -407,6 +397,21 @@ impl ColorCell {
             })
             .map(|(x, y)| (y * SIDE + x) * COLOR_TEXEL)
             .collect()
+    }
+
+    /// What pass A makes of the texel at byte `at` of the plane, before its store action: its
+    /// fragment's value where its draw reaches, else its load action's. Its render area is the
+    /// whole attachment, so a `Clear` reaches every texel.
+    fn rendered_by_a(&self, at: u32) -> f32 {
+        let at = at / COLOR_TEXEL;
+        let (x, y) = (u64::from(at % SIDE), u64::from(at / SIDE));
+        let drawn = (A_RECT.x..A_RECT.x + A_RECT.width).contains(&x)
+            && (A_RECT.y..A_RECT.y + A_RECT.height).contains(&y);
+        match (drawn, self.a_load) {
+            (true, _) => a_drawn(at),
+            (false, LoadAction::Load) => host(at),
+            (false, _) => A_CLEAR as f32,
+        }
     }
 }
 
@@ -856,11 +861,11 @@ impl Case for SequenceActions {
 
     fn allowances(&self) -> Vec<Allowance> {
         // One set of values is loosened: in a colour cell whose pass A stores `DontCare`, the
-        // texels that hold what that store left (`ColorCell::dont_care_texels`), unchecked
-        // (`DONT_CARE_TEXELS`). Apple's page for `MTLStoreAction.dontCare` lets the GPU replace the
-        // attachment's contents with arbitrary data: Metal's answer on the M3 Max (the texels it
-        // held before pass A) is one outcome of that, the runtime's (what pass A rendered)
-        // another. Every other texel compares exactly.
+        // texels that hold what that store left (`ColorCell::dont_care_texels`), which may hold
+        // what pass A rendered there and nothing else (`DONT_CARE_TEXELS`). Apple's page for
+        // `MTLStoreAction.dontCare` lets the GPU replace the attachment's contents with arbitrary
+        // data: Metal's answer on the M3 Max (the texels it held before pass A) is one outcome of
+        // that, the runtime's (what pass A rendered) another. Every other texel compares exactly.
         let mut allowances = Vec::new();
         if self.cross == Cross::Color {
             for cell in color_cells() {
@@ -868,7 +873,10 @@ impl Case for SequenceActions {
                 allowances.extend(cell.dont_care_texels().into_iter().map(|at| {
                     Allowance::new(
                         format!("case/planes/{site}/{at}"),
-                        crate::allowance::Loosening::Unchecked,
+                        crate::allowance::Loosening::AnyOf(vec![Value::Float {
+                            bits: u64::from(cell.rendered_by_a(at).to_bits()),
+                            width: FloatWidth::Single,
+                        }]),
                         crate::allowance::Justification::accepted(DONT_CARE_TEXELS),
                     )
                 }));
@@ -887,19 +895,12 @@ impl Case for SequenceActions {
     }
 
     fn inputs(&self) -> Result<Vec<Input>, String> {
-        let mut inputs = vec![
-            Input {
-                name: "air".to_owned(),
-                digest: Digest::sha256(Fixture::new(COLOR_FIXTURE).text(RUNTIME_TEXT)?.as_bytes()),
-            },
-            Input {
-                name: "air-typed".to_owned(),
-                digest: Digest::sha256(Fixture::new(COLOR_FIXTURE).text(METAL_TEXT)?.as_bytes()),
-            },
+        let mut inputs = Fixture::new(COLOR_FIXTURE).inputs()?;
+        inputs.extend([
             Input::bytes("width", &width_bytes()),
             Input::bytes("a-rect", &A_RECT.words()),
             Input::bytes("b-rect", &B_RECT.words()),
-        ];
+        ]);
         match self.cross {
             Cross::Color => {
                 inputs.push(Input::bytes("host", &host_bytes()));
@@ -1031,11 +1032,7 @@ impl SequenceActions {
     /// The colour case: one command buffer a cell, each of two passes over one host-written
     /// attachment, and one blit a cell.
     fn run_color(&self, side: &mut dyn Side, sites: &mut Sites) -> Result<(), Abort> {
-        let loaded = Fixture::new(COLOR_FIXTURE).loaded().map_err(|why| Abort {
-            at: "library".to_owned(),
-            failure: Failure::named("FixtureNotRead", why),
-        })?;
-        let library = made(sites, "library", side.library(&loaded.source()))?;
+        let library = Fixture::new(COLOR_FIXTURE).library(side, sites, "library")?;
         let states = colors();
         let pipeline = made(
             sites,
@@ -1121,16 +1118,9 @@ impl SequenceActions {
     /// The aspect case: one command buffer a cell, a priming pass and two passes over a
     /// `Depth32Float` beside a `Stencil8`, and one blit an attachment.
     fn run_aspects(&self, side: &mut dyn Side, sites: &mut Sites) -> Result<(), Abort> {
-        let triangle = Fixture::new(COLOR_FIXTURE).loaded().map_err(|why| Abort {
-            at: "library".to_owned(),
-            failure: Failure::named("FixtureNotRead", why),
-        })?;
-        let fragment = Fixture::new(ASPECT_FIXTURE).loaded().map_err(|why| Abort {
-            at: "library:aspects".to_owned(),
-            failure: Failure::named("FixtureNotRead", why),
-        })?;
-        let vertex_library = made(sites, "library", side.library(&triangle.source()))?;
-        let fragment_library = made(sites, "library:aspects", side.library(&fragment.source()))?;
+        let vertex_library = Fixture::new(COLOR_FIXTURE).library(side, sites, "library")?;
+        let fragment_library =
+            Fixture::new(ASPECT_FIXTURE).library(side, sites, "library:aspects")?;
         let pipeline = made(
             sites,
             "pipeline",
@@ -1277,7 +1267,7 @@ impl SequenceActions {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::transcript::Transcript;
+    use crate::recording::only_outcome;
     use std::collections::BTreeSet;
 
     /// Whether `rect` holds the texel `(x, y)`.
@@ -1301,13 +1291,8 @@ mod tests {
         /// and what pass B's load and draw then did.
         fn expected(&self, x: u32, y: u32) -> f32 {
             let at = y * SIDE + x;
-            // Pass A: its fragment where its draw reached, else its load action's answer. Its render
-            // area is the whole attachment, so a `Clear` reaches every texel.
-            let after_a = match (inside(A_RECT, x, y), self.a_load) {
-                (true, _) => a_drawn(at),
-                (false, LoadAction::Load) => host(at),
-                (false, _) => A_CLEAR as f32,
-            };
+            // Pass A.
+            let after_a = self.rendered_by_a(at * COLOR_TEXEL);
             // Pass A's store action: `Store` keeps what the pass made of the attachment, and
             // `DontCare` keeps the texels it held **before** the pass -- so the clear and the draw
             // are both gone, which is the one answer this cell is for.
@@ -1368,27 +1353,9 @@ mod tests {
         }
     }
 
-    /// The one outcome of `case`'s recording, where the tree holds one.
-    ///
-    /// **Eight runs folding into one outcome is part of the claim here**, not a detail: a
-    /// `DontCare` store is the one action Metal's own documentation leaves to the GPU, so a case
-    /// whose answer moved between runs would be the finding and not an answer.
-    fn only_outcome(case: &str) -> Option<Transcript> {
-        let recording = crate::recording::read(case).ok()?;
-        let answer = recording.answers.first()?;
-        assert_eq!(
-            answer.outcomes.len(),
-            1,
-            "{case}: {} outcomes over {} runs, so the case's answer moved between runs",
-            answer.outcomes.len(),
-            answer.runs
-        );
-        Some(answer.outcomes[0].transcript.clone())
-    }
-
     /// The bytes of a `planes/<site>` leaf, or of its `<aspect>` child where it has one.
     fn recorded(case: &str, site: &str, aspect: Option<&str>) -> Option<Vec<u8>> {
-        let transcript = only_outcome(case)?;
+        let transcript = only_outcome(case);
         let node = transcript.root.child("planes").and_then(|node| {
             let held = node.child(site)?;
             match aspect {
@@ -1419,8 +1386,7 @@ mod tests {
         for cell in color_cells() {
             let site = cell.site();
             let Some(bytes) = recorded(case, &site, None) else {
-                println!("{case}: no recording of {site} in the tree yet");
-                return;
+                panic!("{case}: no recording of {site} in the tree");
             };
             assert_eq!(bytes.len(), COLOR_PLANE as usize);
             for at in 0..TEXELS {
@@ -1436,7 +1402,7 @@ mod tests {
         }
     }
 
-    /// **A `DontCare` store moves only the texels the rt-only declaration leaves unchecked**:
+    /// **A `DontCare` store moves only the texels the rt-only declaration loosens**:
     /// Metal's recorded plane of each cell whose pass A stores `DontCare` equals its `Store`
     /// twin's at every texel outside `ColorCell::dont_care_texels`, so the declaration loosens no
     /// texel pass A's store action does not decide, and some cell's store does move a texel.
@@ -1456,11 +1422,20 @@ mod tests {
                 recorded(case, &cell.site(), None),
                 recorded(case, &twin.site(), None),
             ) else {
-                println!("{case}: no recording of {} in the tree yet", cell.site());
-                return;
+                panic!("{case}: no recording of {} in the tree", cell.site());
             };
             let leaves = cell.dont_care_texels();
             for at in 0..TEXELS {
+                // What the declaration takes there is what the `Store` twin's pass A left.
+                if leaves.contains(&(at * COLOR_TEXEL)) {
+                    let rendered = cell.rendered_by_a(at * COLOR_TEXEL);
+                    assert_eq!(
+                        word(&stored, at).to_bits(),
+                        rendered.to_bits(),
+                        "{}: texel {at} of the Store twin is not what pass A rendered",
+                        cell.site()
+                    );
+                }
                 if word(&left, at).to_bits() != word(&stored, at).to_bits() {
                     assert!(
                         leaves.contains(&(at * COLOR_TEXEL)),
@@ -1488,8 +1463,7 @@ mod tests {
         for cell in aspect_cells() {
             let site = cell.site();
             let Some(depth) = recorded(case, &site, Some("depth")) else {
-                println!("{case}: no recording of {site} in the tree yet");
-                return;
+                panic!("{case}: no recording of {site} in the tree");
             };
             let stencil = recorded(case, &site, Some("stencil")).expect("the stencil plane");
             assert_eq!(depth.len(), (4 * TEXELS) as usize);

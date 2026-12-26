@@ -19,12 +19,12 @@
 //!   of it and a draw sampling its view read them.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
-mod on_device {
+pub(crate) mod on_device {
     use crate::tests::command::on_device::each_device;
+    use crate::tests::command::on_device::ran;
     use crate::tests::draw::on_device::{
-        descriptor, examples, pass, read, run, target, vertices, Buffers, CONSTEXPR, SIDE,
+        descriptor, examples, pass, read, target, vertices, Buffers, CONSTEXPR, SIDE,
     };
-    use crate::tests::labels::Label;
     use crate::texture::TextureObject;
     use crate::{
         Buffer, BufferLayout, CommandQueue, Device, Error, IndexClass, MemoryClass, PixelFormat,
@@ -87,7 +87,7 @@ mod on_device {
     }
 
     /// What a draw sampling `view` writes into a target of its size, packed.
-    fn sampled(
+    pub(crate) fn sampled(
         name: &str,
         device: &Device,
         queue: &CommandQueue,
@@ -107,7 +107,7 @@ mod on_device {
         draw(encoder.set_fragment_texture(Some(view), 0));
         draw(encoder.draw_primitives(PrimitiveType::Triangle, 3, 3, 1, 0));
         encoder.end_encoding();
-        run(name, &command_buffer);
+        ran(name, &command_buffer);
         read(&color, 4)
     }
 
@@ -129,7 +129,7 @@ mod on_device {
         ))
         .unwrap_or_else(|error| panic!("{name}: a copy out: {error}"));
         encoder.end_encoding();
-        run(name, &command_buffer);
+        ran(name, &command_buffer);
         rows_of(out, 0, ROW)
     }
 
@@ -151,7 +151,7 @@ mod on_device {
         ))
         .unwrap_or_else(|error| panic!("{name}: a copy in: {error}"));
         encoder.end_encoding();
-        run(name, &command_buffer);
+        ran(name, &command_buffer);
     }
 
     /// A view of `texture` in `format` at `index`.
@@ -162,11 +162,9 @@ mod on_device {
 
     #[test]
     fn every_device_views_retargets_and_copies_a_texture_made_in_place_with_no_index() {
-        let Some(library) = examples() else {
-            return;
-        };
+        let library = examples();
         let sd = descriptor(&library, "sampled_fragment", PixelFormat::RGBA8Unorm);
-        each_device(Label::InPlaceViews, |name, _, device| {
+        each_device(|name, _, device| {
             (device.grant_indices(IndexClass::Texture, FIRST, 8))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             (device.grant_indices(IndexClass::Sampler, 1, 4))
@@ -263,7 +261,7 @@ mod on_device {
                 ))
                 .unwrap_or_else(|error| panic!("{label}: a copy out of it: {error}"));
                 encoder.end_encoding();
-                run(&label, &command_buffer);
+                ran(&label, &command_buffer);
                 let moved = view(&label, &from, PixelFormat::RGBA8Unorm, FIRST);
                 drop(own);
                 assert_eq!(

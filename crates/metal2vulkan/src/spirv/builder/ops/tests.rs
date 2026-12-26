@@ -9,9 +9,9 @@ use crate::spirv::ids::{TypeId, Value};
 use crate::spirv::ir::{
     natural_layout, AtomicOp, BinOp, ConstBits, Constant, Contraction, ConvOp, DerivOp, Dim,
     ExecMode, ExecModel, GlslOp, GroupArith, ImageOperandKind as K, ImageOperands, ImageQuery,
-    ImageType, ImageUsage, Inst, IoDir, LayoutRule, MemAccess, MemberLayout, MemoryOrder,
-    ModelNeed, QuadDirection, Scope, Semantics, ShuffleOp, StorageClass, StructLayout, TexelMemory,
-    Type, UnOp,
+    ImageType, ImageUsage, Inst, IoDir, LayoutRule, MemAccess, MemoryOrder, ModelNeed,
+    QuadDirection, Scope, Semantics, ShuffleOp, StorageClass, StructLayout, TexelMemory, Type,
+    UnOp,
 };
 
 use crate::spv::{ImageFormat, Op};
@@ -694,7 +694,7 @@ fn def_of(f: &FunctionBuilder<'_>, v: Value) -> Inst {
 }
 
 /// A device place is the access chain to member 0 of a one-member `Block { T }` at offset 0,
-/// reached by converting the address; the block takes the pointee's rule, at most std430.
+/// reached by converting the address; the block takes the pointee's rule.
 #[test]
 fn device_places_are_block_members_at_offset_zero() {
     in_fn(|f, t| {
@@ -704,11 +704,7 @@ fn device_places_are_block_members_at_offset_zero() {
                 rule,
                 block: true,
                 non_writable: false,
-                members: [MemberLayout {
-                    offset: 0,
-                    matrix_stride: None,
-                }]
-                .into(),
+                offsets: [0].into(),
             };
             mty(
                 f,
@@ -1789,7 +1785,7 @@ fn implicit_sample(f: &mut FunctionBuilder<'_>, t: Tys) {
 }
 
 #[test]
-fn implicit_derivatives_need_fragment_or_a_derivative_group() {
+fn implicit_derivatives_need_fragment() {
     let local = vec![ExecMode::LocalSize { x: 2, y: 2, z: 1 }];
     let deriv = |f: &mut FunctionBuilder<'_>, t: Tys| {
         let x = f.undef(t.f32_).expect("undef");
@@ -1804,9 +1800,6 @@ fn implicit_derivatives_need_fragment_or_a_derivative_group() {
         Err(BuildError::Entry(EntryRule::InstructionForModel(Op::DPdx)))
     );
     entry_with(ExecModel::Fragment, vec![], deriv).expect("fragment derivative");
-    let mut linear = local.clone();
-    linear.push(ExecMode::DerivativeGroupLinear);
-    entry_with(ExecModel::GLCompute, linear, deriv).expect("compute derivative group");
     let interlock = |f: &mut FunctionBuilder<'_>, _: Tys| {
         f.begin_interlock().expect("begin");
         f.end_interlock().expect("end");
@@ -1854,7 +1847,7 @@ fn tangled_and_model_needs_are_classified() {
                 .expect("instruction")
         };
         assert!(find(d).is_tangled());
-        assert_eq!(find(d).model_need(), Some(ModelNeed::ImplicitDerivatives));
+        assert_eq!(find(d).model_need(), Some(ModelNeed::Fragment));
         assert!(find(e).is_tangled());
         assert_eq!(find(e).model_need(), None);
         assert!(!find(a).is_tangled());
@@ -1945,12 +1938,6 @@ fn glsl_instructions_check_their_contracts() {
         );
         let r = f.glsl(GlslOp::Length, &[v3]).expect("length");
         assert_eq!(ty(f, r), t.f32_);
-        let r = f.glsl(GlslOp::Cross, &[v3, v3]).expect("cross");
-        assert_eq!(ty(f, r), t.vec3);
-        assert_eq!(
-            f.glsl(GlslOp::Cross, &[v2, v2]),
-            ext_err(GlslOp::Cross, OperandRule::Category(0))
-        );
         assert_eq!(
             f.glsl(GlslOp::FindUMsb, &[u16v]),
             ext_err(GlslOp::FindUMsb, OperandRule::Width(0))
@@ -1976,20 +1963,6 @@ fn glsl_instructions_check_their_contracts() {
             },
         );
         assert_eq!(ty(f, r), want);
-        let r = f.glsl(GlslOp::Refract, &[v3, v3, x]).expect("refract");
-        assert_eq!(ty(f, r), t.vec3);
-        let m32 = mty(
-            f,
-            Type::Matrix {
-                col: t.vec3,
-                cols: 2,
-            },
-        );
-        let m = p(f, m32);
-        assert_eq!(
-            f.glsl(GlslOp::Determinant, &[m]),
-            ext_err(GlslOp::Determinant, OperandRule::Category(0))
-        );
         let priv_ptr = mty(
             f,
             Type::Pointer {
@@ -2053,16 +2026,9 @@ fn undef_takes_data_types() {
 
 mod folding {
     use super::*;
+    use crate::pipeline::testing::buffer_slot;
     use crate::spirv::interp::{run, Buffer, Config, Resources};
     use crate::spirv::ir::TypedModule;
-
-    fn slot(index: u32) -> ResourceSlot {
-        ResourceSlot {
-            stage: Stage::Kernel,
-            kind: ResourceKind::Buffer,
-            index,
-        }
-    }
 
     /// A `u32` storage buffer at `slot(index)`.
     fn buffer(b: &mut ModuleBuilder, index: u32) -> crate::spirv::ids::GlobalId {
@@ -2080,7 +2046,7 @@ mod folding {
                 layout: Some(layout),
             })
             .expect("block");
-        b.resource(slot(index), StorageClass::StorageBuffer, block)
+        b.resource(buffer_slot(index), StorageClass::StorageBuffer, block)
             .expect("resource")
     }
 
@@ -2219,12 +2185,12 @@ mod folding {
         let res = Resources {
             buffers: vec![
                 Buffer {
-                    slot: Some(slot(0)),
+                    slot: Some(buffer_slot(0)),
                     address: None,
                     bytes: vec![0; 4 * words as usize],
                 },
                 Buffer {
-                    slot: Some(slot(1)),
+                    slot: Some(buffer_slot(1)),
                     address: None,
                     bytes: input.iter().flat_map(|w| w.to_le_bytes()).collect(),
                 },

@@ -2,11 +2,12 @@
 //! cfg's kind, each pass an 8 by 8 `RGBA8Unorm` target that `colored_vertex` and
 //! `colored_fragment` draw into, its visibility result buffer starting as `0xaa` bytes:
 //!
-//! - `Counting` and `Boolean` write the samples their draws pass, the CPU's count of the pixels
-//!   each triangle covers at one sample: 64 for the whole target, 32 for its top half, three
-//!   instances three times that, 0 for a triangle that covers no pixel and for a mode with no
-//!   draw; `Disabled` counts nothing, and an offset no mode took keeps its bytes, a second pass
-//!   rewriting only its own offset.
+//! - `Counting` writes the samples its draws pass, the CPU's count of the pixels each triangle
+//!   covers at one sample: 64 for the whole target, 32 for its top half, three instances three
+//!   times that, 0 for a triangle that covers no pixel and for a mode with no draw. `Boolean`
+//!   writes a nonzero word where a sample passed, else 0, and its queries are not begun precise,
+//!   as those of `Counting` are. `Disabled` counts nothing, and an offset no mode took keeps its
+//!   bytes, a second pass rewriting only its own offset.
 //! - A command buffer takes its occlusion queries from pools the device lends it and takes back as
 //!   it retires, or as it drops uncommitted: 17 held at once are 17 pools, of which the device
 //!   keeps 16 free and destroys the rest; a later command buffer of 300 modes takes two of them
@@ -14,44 +15,28 @@
 //! - 200 command buffers, one after another, each a pass that sets a `Counting` mode and draws,
 //!   take one pool again and again: the pools read 1 after the 100th and the 200th, and 0 once
 //!   the device drops.
-//! - What Metal refuses is refused, the encoder's mode unchanged: a mode with no visibility result
-//!   buffer, at an offset off a multiple of 8 or past the buffer, at an offset the encoder took
-//!   before, and at a byte of the buffer's allocation off a multiple of 8.
 //! - A mode's result counts every draw of its segment across memory barriers after draws that
 //!   wrote memory, which end the rendering: `Counting` and `Boolean` across one barrier, across two,
 //!   across two barriers with no draw after the second, after a barrier before its first draw, and
 //!   in an `Accumulate` pass of the same command buffer, added into the word; each barrier while a
 //!   query counted splits it (`Metrics::visibility_queries_split`), and each summed result is a
 //!   record of the sum kernel (`Metrics::visibility_results_summed`).
-//! - A draw that reads its pass's attachment through a texture while a mode's query counts, which
-//!   ends the rendering first (a move to the feedback layout, or a copy into the attachment's
-//!   shadow), splits the query, and its samples count in the mode's word; a read in place ends
-//!   nothing and splits none. After a memory barrier, a read at the fragment's own pixel that a
-//!   by-region barrier inside the rendering orders (through the loop, or in place) splits the
-//!   query around that barrier, so no query spans it, and every draw's samples count: a
-//!   `Counting` mode's, and a `Boolean` mode's whose samples all pass before the barrier.
-//! - Sums past a page of the ring: an `Accumulate` pass of 2,100 modes, and a mode split by 8,200
-//!   memory barriers, each through two pages.
-//! - An `Accumulate` pass adds a `Counting` result into its word's low 32 bits, which wrap there,
-//!   its high 32 bits kept, and ORs a `Boolean` one into it; a mode with no draw, or of a draw that
-//!   passes no sample, keeps its word; a second `Accumulate` pass, in the same command buffer and
-//!   in the next, adds to the first's words, and a `Reset` pass after them writes in place.
-//!
-//! `llvm-as` assembles the fixtures; without it a device test skips visibly.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
+    use crate::tests::command::on_device::ran;
     use crate::tests::command::on_device::{each_device, within};
     use crate::tests::draw::on_device::{
-        descriptor, examples, floats, library, pass, readable, run, state, target, Buffers, BLUE,
+        descriptor, examples, floats, library, pass, readable, state, target, Buffers, BLUE,
     };
-    use crate::tests::labels::Label;
     use crate::texture::TextureObject;
+    use crate::visibility::BEGINS;
     use crate::{
         Buffer, ColorAttachmentDescriptor, Error, FunctionDescriptor, IndexClass, PixelFormat,
         PrimitiveType, Refusal, RenderCommandEncoder, RenderPipelineDescriptor, StageSource,
         TextureUsage, VisibilityResultMode, VisibilityResultType,
     };
+    use ash::vk;
     use metal2vulkan_devtools::engine_dir;
 
     /// A word no mode wrote.
@@ -87,6 +72,16 @@ mod on_device {
             .collect()
     }
 
+    /// [`words`], those at the places `booleans` as 1 where they are nonzero: a `Boolean` mode's
+    /// word where a sample passed is the device's choice.
+    fn with_booleans(buffer: &Buffer, count: usize, booleans: &[usize]) -> Vec<u64> {
+        let mut words = words(buffer, count);
+        for &at in booleans {
+            words[at] = u64::from(words[at] != 0);
+        }
+        words
+    }
+
     /// `result` as text, for comparing errors.
     fn text(result: Result<(), Error>) -> String {
         format!("{result:?}")
@@ -97,16 +92,15 @@ mod on_device {
         text(Err(Error::Refused(refusal)))
     }
 
-    /// `Counting` and `Boolean` count the samples their draws pass; `Disabled` counts none; an
-    /// offset no mode took keeps its bytes; offsets 0 to 32, one run, and 56, another, are copied
+    /// `Counting` counts the samples its draws pass, in precise queries; `Boolean` writes whether
+    /// one passed, in queries that are not; `Disabled` counts none; an offset no mode took keeps
+    /// its bytes; offsets 0 to 32, one run, and 56, another, are copied
     /// at the pass's end; a second pass rewrites its own offset alone.
     #[test]
     fn every_device_counts_the_samples_each_mode_s_draws_pass() {
-        let Some(library) = examples() else {
-            return;
-        };
+        let library = examples();
         let d = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
-        each_device(Label::VisibilityCounts, |name, _, device| {
+        each_device(|name, _, device| {
             let state = state(name, &device, &d);
             let mut buffers = Buffers::new(&device);
             let (positions, colors) = triangles(&device, &mut buffers);
@@ -138,6 +132,7 @@ mod on_device {
             );
             let command_buffer = queue.command_buffer().expect("a command buffer");
             let mut e = encoder(&command_buffer);
+            BEGINS.with(|begins| begins.borrow_mut().clear());
             ok(e.set_visibility_result_mode(counting, 0));
             draw(&mut e, WHOLE, 1);
             ok(e.set_visibility_result_mode(counting, 8));
@@ -153,11 +148,20 @@ mod on_device {
             ok(e.set_visibility_result_mode(counting, 56));
             draw(&mut e, WHOLE, 3);
             e.end_encoding();
-            run(name, &command_buffer);
-            // `Boolean` writes the count, nonzero exactly where a sample passed.
-            let first = [64, 96, 64, 0, 0, UNWRITTEN, UNWRITTEN, 192];
+            let begins = BEGINS.with(|begins| begins.take());
+            let precise: Vec<bool> = (begins.iter())
+                .map(|&control| control == vk::QueryControlFlags::PRECISE)
+                .collect();
             assert_eq!(
-                words(&visibility, 8),
+                precise,
+                [true, true, false, false, true, true],
+                "{name}: which queries are precise, of the modes at offsets 0 to 32 and 56"
+            );
+            ran(name, &command_buffer);
+            // `Boolean` writes a nonzero word, read here as 1, where a sample passed.
+            let first = [64, 96, 1, 0, 0, UNWRITTEN, UNWRITTEN, 192];
+            assert_eq!(
+                with_booleans(&visibility, 8, &[2, 3]),
                 first,
                 "{name}: the first pass's words"
             );
@@ -166,10 +170,10 @@ mod on_device {
             ok(e.set_visibility_result_mode(counting, 48));
             draw(&mut e, TOP, 1);
             e.end_encoding();
-            run(name, &command_buffer);
-            let second = [64, 96, 64, 0, 0, UNWRITTEN, 32, 192];
+            ran(name, &command_buffer);
+            let second = [64, 96, 1, 0, 0, UNWRITTEN, 32, 192];
             assert_eq!(
-                words(&visibility, 8),
+                with_booleans(&visibility, 8, &[2, 3]),
                 second,
                 "{name}: the second pass's words"
             );
@@ -185,7 +189,7 @@ mod on_device {
     /// retires the device holds 16 again, and none once it drops.
     #[test]
     fn every_device_takes_back_and_bounds_its_occlusion_pools() {
-        each_device(Label::VisibilityPools, |name, _, device| {
+        each_device(|name, _, device| {
             let mut buffers = Buffers::new(&device);
             let visibility = buffers.of(&device, &[0xaa; 8 * 301]);
             let color = target(
@@ -216,7 +220,7 @@ mod on_device {
             assert_eq!(pools(), 16, "{name}: the pools kept free");
             let command_buffer = encode(300);
             assert_eq!(pools(), 16, "{name}: 300 queries from two free pools");
-            run(name, &command_buffer);
+            ran(name, &command_buffer);
             drop(command_buffer);
             within("the pools' return", || pools() == 16);
             let mut want = vec![0; 300];
@@ -232,11 +236,9 @@ mod on_device {
     /// device drops.
     #[test]
     fn every_device_s_occlusion_pools_stay_flat_over_200_passes_and_end_with_it() {
-        let Some(library) = examples() else {
-            return;
-        };
+        let library = examples();
         let d = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
-        each_device(Label::VisibilityPoolsFlat, |name, _, device| {
+        each_device(|name, _, device| {
             let state = state(name, &device, &d);
             let mut buffers = Buffers::new(&device);
             let (positions, colors) = triangles(&device, &mut buffers);
@@ -262,7 +264,7 @@ mod on_device {
                 ok(e.set_visibility_result_mode(VisibilityResultMode::Counting, 0));
                 ok(e.draw_primitives(PrimitiveType::Triangle, WHOLE, 3, 1, 0));
                 e.end_encoding();
-                run(name, &command_buffer);
+                ran(name, &command_buffer);
                 if iteration == 100 || iteration == 200 {
                     at.push(counters.gauges().occlusion_pools);
                 }
@@ -290,11 +292,9 @@ mod on_device {
     /// with no buffer. The mode set after them counts the encoder's draw.
     #[test]
     fn every_device_refuses_what_metal_refuses_of_a_visibility_mode() {
-        let Some(library) = examples() else {
-            return;
-        };
+        let library = examples();
         let d = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
-        each_device(Label::VisibilityRefusals, |name, _, device| {
+        each_device(|name, _, device| {
             let state = state(name, &device, &d);
             let mut buffers = Buffers::new(&device);
             let (positions, colors) = triangles(&device, &mut buffers);
@@ -319,7 +319,7 @@ mod on_device {
                 "{name}: no buffer"
             );
             e.end_encoding();
-            run(name, &command_buffer);
+            ran(name, &command_buffer);
             // A buffer whose allocation byte is off a multiple of 8.
             let command_buffer = queue.command_buffer().expect("a command buffer");
             let mut d = pass(&color, None);
@@ -336,7 +336,7 @@ mod on_device {
                 "{name}: a skewed buffer"
             );
             e.end_encoding();
-            run(name, &command_buffer);
+            ran(name, &command_buffer);
             // Offsets off 8, past the buffer and taken again.
             let command_buffer = queue.command_buffer().expect("a command buffer");
             let mut d = pass(&color, None);
@@ -364,7 +364,7 @@ mod on_device {
             ok(e.set_visibility_result_mode(counting, 8));
             ok(e.draw_primitives(PrimitiveType::Triangle, TOP, 3, 1, 0));
             e.end_encoding();
-            run(name, &command_buffer);
+            ran(name, &command_buffer);
             assert_eq!(words(&visibility, 2), [64, 32], "{name}: the words");
             println!("{name}: Metal's refusals of a visibility mode refused");
         });
@@ -387,17 +387,15 @@ mod on_device {
 
     /// A mode's result counts every draw of its segment, each a whole 8 by 8 target, across memory
     /// barriers after draws that wrote memory, which end the pass's rendering: `Counting` across
-    /// one (128) and two (192), `Boolean` across one (the count, 128), `Counting` across two
+    /// one (128) and two (192), `Boolean` across one (nonzero), `Counting` across two
     /// barriers with no draw after them (64), and after a barrier that orders nothing, before its
     /// first draw (64); then an `Accumulate` pass in the same command buffer adds a `Counting`
     /// result across a barrier (128) to the first word. The fragment function wrote its word.
     #[test]
     fn every_device_counts_a_mode_s_draws_across_memory_barriers() {
-        let Some(library) = library(&engine_dir().join("cfb_tile_shadows.ll")) else {
-            return;
-        };
+        let library = library(&engine_dir().join("cfb_tile_shadows.ll"));
         let d = writing(&library);
-        each_device(Label::VisibilitySplit, |name, _, device| {
+        each_device(|name, _, device| {
             let state = state(name, &device, &d);
             let counters = device.counters();
             let before = counters.metrics();
@@ -460,10 +458,10 @@ mod on_device {
             ok(e.memory_barrier());
             draw(&mut e);
             e.end_encoding();
-            run(name, &command_buffer);
+            ran(name, &command_buffer);
             assert_eq!(
-                words(&visibility, 6),
-                [256, 128, 64, 64, 192, UNWRITTEN],
+                with_booleans(&visibility, 6, &[1]),
+                [256, 1, 64, 64, 192, UNWRITTEN],
                 "{name}: the words"
             );
             assert_eq!(words(&out, 1), [0xa533_0000], "{name}: the fragment's word");
@@ -491,20 +489,18 @@ mod on_device {
     const WRAP: u64 = u64::MAX - 7;
 
     /// An `Accumulate` pass adds each `Counting` result into its word's low 32 bits, which wrap
-    /// there, its high 32 bits kept, and ORs each `Boolean` result (the count) into its word; a
-    /// mode with no draw, or whose draw passes no sample, keeps the word. A second `Accumulate`
+    /// there, its high 32 bits kept, and ORs each `Boolean` result (a nonzero word) into its word;
+    /// a mode with no draw, or whose draw passes no sample, keeps the word. A second `Accumulate`
     /// pass in the same command buffer, and a third in the next, add to the words the first left,
     /// and a `Reset` pass after them writes its result in place.
     #[test]
     fn every_device_adds_an_accumulate_pass_s_results_into_their_words() {
-        let Some(library) = examples() else {
-            return;
-        };
+        let library = examples();
         let d = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
-        each_device(Label::VisibilitySums, |name, _, device| {
+        each_device(|name, _, device| {
             let state = state(name, &device, &d);
             let counters = device.counters();
-            let before = counters.metrics().visibility_results_summed;
+            let before = counters.metrics();
             let mut buffers = Buffers::new(&device);
             let (positions, colors) = triangles(&device, &mut buffers);
             let start: [u64; 8] = [100, 5, 7, CARRY, WRAP, 0, 2, 9];
@@ -559,10 +555,10 @@ mod on_device {
             ok(e.set_visibility_result_mode(boolean, 48));
             draw(&mut e, TOP);
             e.end_encoding();
-            run(name, &command_buffer);
-            let first = [196, 5, 7, 56, 0xffff_ffff_0000_0038, 64, 34, 9];
+            ran(name, &command_buffer);
+            let first = [196, 5, 7, 56, 0xffff_ffff_0000_0038, 1, 1, 9];
             assert_eq!(
-                words(&visibility, 8),
+                with_booleans(&visibility, 8, &[5, 6]),
                 first,
                 "{name}: the first command buffer's words"
             );
@@ -575,16 +571,20 @@ mod on_device {
             ok(e.set_visibility_result_mode(counting, 8));
             draw(&mut e, TOP);
             e.end_encoding();
-            run(name, &command_buffer);
-            let second = [260, 32, 7, 56, 0xffff_ffff_0000_0038, 64, 34, 9];
+            ran(name, &command_buffer);
+            let second = [260, 32, 7, 56, 0xffff_ffff_0000_0038, 1, 1, 9];
             assert_eq!(
-                words(&visibility, 8),
+                with_booleans(&visibility, 8, &[5, 6]),
                 second,
                 "{name}: the second command buffer's words"
             );
             // Each mode of the three `Accumulate` passes; the `Reset` pass's is copied in place.
-            let summed = counters.metrics().visibility_results_summed - before;
+            let after = counters.metrics();
+            let summed = after.visibility_results_summed - before.visibility_results_summed;
             assert_eq!(summed, 11, "{name}: the results summed");
+            // The first pass's end made the sum kernel's pipeline, for the later passes too.
+            let waits = after.first_use_own_waits - before.first_use_own_waits;
+            assert_eq!(waits, 1, "{name}: waits for a kernel of the runtime's own");
             println!("{name}: Accumulate passes summed into {second:x?}");
         });
     }
@@ -596,11 +596,9 @@ mod on_device {
     /// going on in a second page that adds to the first's sum.
     #[test]
     fn every_device_sums_results_past_a_page() {
-        let Some(library) = library(&engine_dir().join("cfb_tile_shadows.ll")) else {
-            return;
-        };
+        let library = library(&engine_dir().join("cfb_tile_shadows.ll"));
         let d = writing(&library);
-        each_device(Label::VisibilityPages, |name, _, device| {
+        each_device(|name, _, device| {
             let state = state(name, &device, &d);
             let counters = device.counters();
             let before = counters.metrics();
@@ -649,7 +647,7 @@ mod on_device {
             }
             draw(&mut e);
             e.end_encoding();
-            run(name, &command_buffer);
+            ran(name, &command_buffer);
             let want: Vec<u64> = (0..MODES).map(|n| n + 64).collect();
             assert_eq!(
                 words(&modes, MODES as usize),
@@ -686,15 +684,14 @@ mod on_device {
     /// attachment's shadow), splits the query, and its samples count in the mode's word with the
     /// draw's before it (128); after the next mode set the same read ends the rendering, if at
     /// all, before its query begins (64). A read in place, on a device without the loop whose
-    /// target takes the input usage, ends nothing, so it splits no query.
+    /// target takes the input usage, ends no rendering, but the barrier inside it that orders the
+    /// pass's clear before the first such read splits the query too; the second owes none.
     #[test]
     fn every_device_counts_an_attachment_read_while_a_mode_counts() {
-        let Some(library) = examples() else {
-            return;
-        };
+        let library = examples();
         let plain = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
         let own = descriptor(&library, "own_pixel_fragment", PixelFormat::RGBA8Unorm);
-        each_device(Label::VisibilityAttachmentRead, |name, _, device| {
+        each_device(|name, _, device| {
             (device.grant_indices(IndexClass::Texture, 4096, 1))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             let plain = state(name, &device, &plain);
@@ -703,7 +700,7 @@ mod on_device {
             let (positions, colors) = triangles(&device, &mut buffers);
             let visibility = buffers.of(&device, &[0xaa; 16]);
             let color = readable(&device, PixelFormat::RGBA8Unorm, 1, 4096);
-            let in_place = !device.core().feedback_loop && color.takes_input();
+            let in_place = !device.core().capabilities.feedback_loop && color.takes_input();
             let queue = device.new_command_queue(4).expect("a queue");
             let counters = device.counters();
             let before = counters.metrics().visibility_queries_split;
@@ -728,12 +725,12 @@ mod on_device {
             ok(e.set_visibility_result_mode(counting, 8));
             read(&mut e);
             e.end_encoding();
-            run(name, &command_buffer);
+            ran(name, &command_buffer);
             let splits = counters.metrics().visibility_queries_split - before;
-            assert_eq!(splits, u64::from(!in_place), "{name}: the queries split");
+            assert_eq!(splits, 1, "{name}: the queries split");
             assert_eq!(words(&visibility, 2), [128, 64], "{name}: the words");
             match in_place {
-                true => println!("{name}: an attachment read in place while a mode counted"),
+                true => println!("{name}: a clear's barrier split a mode's query, both counted"),
                 false => println!("{name}: an attachment read split a mode's query, both counted"),
             }
         });
@@ -747,21 +744,21 @@ mod on_device {
     /// of the whole target, a memory barrier between the reads: its word holds 192, the three
     /// draws' samples. A `Boolean` mode after it, after a further memory barrier, counts an
     /// own-pixel read of the whole target, then, after another, one of a triangle of no area: its
-    /// word is nonzero, as a sample passed before the barrier, and holds 64, the count the runtime
-    /// writes. The queries split, and the by-region barriers: through the loop, 3 (the first read's
-    /// move ends the rendering, the `Counting` mode's second read's barrier splits, and the
-    /// `Boolean` mode's second read's) and 3; in place, 2 and 3 (the first read owes no barrier);
+    /// word is nonzero, as a sample passed before the barrier. The queries split, and the by-region
+    /// barriers: through the loop, 3 (the first read's move ends the rendering, the `Counting`
+    /// mode's second read's barrier splits, and the `Boolean` mode's second read's) and 3; in
+    /// place, 3 and 4 (the `Counting` mode's first read's barrier, for the pass's clear, splits
+    /// too, and the `Boolean` mode's first read's does not), or 1 and 1, the clear's, where the
+    /// reading pipeline orders its reads after earlier draws (`floor::Capabilities::raster_order`);
     /// through a copy, 3 (each read's copy ends the rendering while a query counts, the `Boolean`
     /// mode's first read's before its query begins) and 0. Neither mode's first read after a mode
     /// set splits a query, as none has begun.
     #[test]
     fn every_device_splits_a_counting_query_around_a_barrier_inside_the_rendering() {
-        let Some(library) = examples() else {
-            return;
-        };
+        let library = examples();
         let plain = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
         let own = descriptor(&library, "own_pixel_fragment", PixelFormat::RGBA8Unorm);
-        each_device(Label::VisibilityBarrierInRendering, |name, _, device| {
+        each_device(|name, _, device| {
             (device.grant_indices(IndexClass::Texture, 4096, 1))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             let plain = state(name, &device, &plain);
@@ -770,7 +767,7 @@ mod on_device {
             let (positions, colors) = triangles(&device, &mut buffers);
             let visibility = buffers.of(&device, &[0xaa; 16]);
             let color = readable(&device, PixelFormat::RGBA8Unorm, 1, 4096);
-            let looped = device.core().feedback_loop;
+            let looped = device.core().capabilities.feedback_loop;
             let in_place = !looped && color.takes_input();
             let queue = device.new_command_queue(4).expect("a queue");
             let counters = device.counters();
@@ -797,11 +794,12 @@ mod on_device {
             ok(e.memory_barrier());
             ok(e.draw_primitives(PrimitiveType::Triangle, NONE, 3, 1, 0));
             e.end_encoding();
-            run(name, &command_buffer);
+            ran(name, &command_buffer);
             let after = counters.metrics();
             let want = match (looped, in_place) {
                 (true, _) => (3, 3),
-                (false, true) => (2, 3),
+                (false, true) if device.core().capabilities.raster_order => (1, 1),
+                (false, true) => (3, 4),
                 (false, false) => (3, 0),
             };
             assert_eq!(
@@ -813,10 +811,14 @@ mod on_device {
                 "{name}: the queries split and the barriers inside the rendering, the loop \
                  {looped}, in place {in_place}"
             );
-            assert_eq!(words(&visibility, 2), [192, 64], "{name}: the words");
+            assert_eq!(
+                with_booleans(&visibility, 2, &[1]),
+                [192, 1],
+                "{name}: the words"
+            );
             println!(
                 "{name}: a Counting mode counted three draws, 192 samples, and a Boolean mode \
-                 64 before its last read's barrier; the queries split {} times around {} \
+                 saw one pass before its last read's barrier; the queries split {} times around {} \
                  barriers inside the rendering, the loop {looped}, in place {in_place}",
                 want.0, want.1
             );

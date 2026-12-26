@@ -7,9 +7,9 @@
 //! (`VkProperty::DeviceSampling`, recorded as `PrecisionNote::DeviceSampling`).
 //!
 //! **Two-plane YCbCr textures** (`YCBCR8_420_2P` and its kin). A format's view holds each channel
-//! of the converted color as Metal reads it, a step `k / D` (alpha 1) on its field's grid: `2048`
-//! (`PackedTexels::YCbCr2048`), `8192` (`PackedTexels::YCbCr8192`), or `8192` signed within
-//! `[-2, 2]` (`PackedTexels::YCbCrExtended8192`). Metal's 2D linear sample sums the steps on the
+//! of the converted color as Metal reads it, a step `k / D` (alpha 1): `D` is `2048`
+//! for a converted format and `8192` for an `_sRGB` twin or, signed, for an extended-range one.
+//! Metal's 2D linear sample sums the steps on the
 //! grid, each term truncated; the device's sampler filters the view's texels its own way
 //! (`PrecisionNote::DeviceSampling`).
 
@@ -19,11 +19,11 @@ use crate::spirv::error::BResult;
 use crate::spirv::ids::Value as SValue;
 use crate::spirv::ir::BinOp;
 
-use super::bicubic::{scalar, value, Tap, Tys};
+use super::bicubic::{Tap, Tys};
 
 /// The census words a runtime sampler's emulation adds once per sample: the word's filter test and
-/// each axis's mode test (`reaches_word`), each axis's mode and the coordinates' extraction, the
-/// border color's selection, and a 3D sample's reflected-axis test, with their constants.
+/// each axis's mode test, each axis's mode and the coordinates' extraction, the border color's
+/// selection, and a 3D sample's reflected-axis test, with their constants.
 pub(super) const WORD_WORDS: u32 = 448;
 
 /// The census words a runtime sampler's tap adds to a constexpr sampler's: the tap's index under
@@ -61,7 +61,6 @@ pub(super) fn merged(
         let both = fb.binary(BinOp::LogicalEqual, x, y)?;
         same = fb.binary(BinOp::LogicalAnd, same, both)?;
     }
-    let zero = scalar(fb, t.u32_, 0)?;
-    let zero = value(fb, zero)?;
+    let zero = fb.scalar_value(t.u32_, 0)?;
     fb.select(same, zero, k)
 }

@@ -1,5 +1,5 @@
 //! A submission's segments in submit infos: consecutive segments share one where no event wait
-//! or signal separates them.
+//! or signal separates them and the later one copies into no depth.
 
 use crate::submit::{infos, Staged};
 use ash::vk::{self, Handle};
@@ -78,4 +78,63 @@ fn segments_share_a_submit_info_until_an_event_wait_or_signal() {
         [(vec![], vec![1], vec![9])]
     );
     assert!(shape(&[]).is_empty());
+}
+
+/// A segment's command buffers go in one info, in the order recorded: the copies ahead of all its
+/// commands, those that came before its last, and that one.
+#[test]
+fn a_segment_of_several_command_buffers_goes_in_one_submit_info() {
+    let of = |raws: &[u64]| raws.iter().filter_map(|&raw| command(raw)).collect();
+    let segments = [
+        Staged {
+            command: command(1),
+            ..Staged::default()
+        },
+        Staged {
+            ahead: command(2),
+            before: of(&[3, 4]),
+            command: command(5),
+            signals: vec![semaphore(9, 1)],
+            ..Staged::default()
+        },
+    ];
+    assert_eq!(shape(&segments), [(vec![], vec![1, 2, 3, 4, 5], vec![9])]);
+}
+
+/// A segment that copies into a depth texture begins an info where a command buffer goes before
+/// it, and only there: the waits stay with the first info, the signals with the last, and the
+/// segments behind it join it.
+#[test]
+fn a_segment_that_copies_into_a_depth_shares_no_info_with_a_command_buffer_before_it() {
+    let staged = |waits: &[u64], raw: Option<u64>, depth_copied: bool, signals: &[u64]| Staged {
+        waits: waits.iter().map(|&w| semaphore(w, 1)).collect(),
+        command: raw.and_then(command),
+        depth_copied,
+        signals: signals.iter().map(|&s| semaphore(s, 1)).collect(),
+        ..Staged::default()
+    };
+    // The upload, a command buffer, two that copy into a depth, and one more with the progress
+    // semaphore (9); the first waits on 8.
+    let segments = [
+        staged(&[8], Some(1), false, &[]),
+        staged(&[], Some(2), false, &[]),
+        staged(&[], Some(3), true, &[]),
+        staged(&[], Some(4), true, &[]),
+        staged(&[], Some(5), false, &[9]),
+    ];
+    assert_eq!(
+        shape(&segments),
+        [
+            (vec![8], vec![1, 2], vec![]),
+            (vec![], vec![3], vec![]),
+            (vec![], vec![4, 5], vec![9]),
+        ]
+    );
+    // Nothing goes before the first of a submission, or behind a segment of no commands.
+    let segments = [
+        staged(&[], None, false, &[]),
+        staged(&[], Some(1), true, &[]),
+        staged(&[], Some(2), false, &[9]),
+    ];
+    assert_eq!(shape(&segments), [(vec![], vec![1, 2], vec![9])]);
 }

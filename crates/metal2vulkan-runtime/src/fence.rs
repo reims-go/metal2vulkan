@@ -3,6 +3,7 @@
 
 use crate::device::{Core, Device};
 use crate::error::{Error, Refusal};
+use crate::kept::empty;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
@@ -68,6 +69,9 @@ impl Fence {
     }
 }
 
+/// The most fences each list of a command buffer's keeps room for past its retirement.
+const KEPT: usize = 16;
+
 /// The fences a command buffer's encoders wait on and update, each once, kept until it retires.
 /// Empty, with nothing allocated, for a command buffer that uses none.
 #[derive(Default)]
@@ -77,6 +81,12 @@ pub(crate) struct Fences {
 }
 
 impl Fences {
+    /// Releases every fence, keeping room for a few.
+    pub(crate) fn clear(&mut self) {
+        empty(&mut self.waited, KEPT);
+        empty(&mut self.updated, KEPT);
+    }
+
     /// An encoder waits on `fence`.
     pub(crate) fn wait(&mut self, fence: &Fence) {
         if !self.waited.iter().any(|kept| kept.is(fence)) {
@@ -88,6 +98,17 @@ impl Fences {
     pub(crate) fn update(&mut self, fence: &Fence) {
         if !self.updated.iter().any(|kept| kept.is(fence)) {
             self.updated.push(fence.clone());
+        }
+    }
+
+    /// An encoder of the command buffer that waits on and updates `before` goes on in this one:
+    /// each fence is waited on and updated here too.
+    pub(crate) fn carry(&mut self, before: &Fences) {
+        for fence in &before.waited {
+            self.wait(fence);
+        }
+        for fence in &before.updated {
+            self.update(fence);
         }
     }
 

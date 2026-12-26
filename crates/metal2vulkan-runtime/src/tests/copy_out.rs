@@ -179,10 +179,10 @@ fn a_depth_or_stencil_copy_out_is_one_region() {
 mod on_device {
     use crate::copy_out::{row_power, SPLIT};
     use crate::tests::command::on_device::{each_device, finished};
-    use crate::tests::labels::Label;
+    use crate::tests::draw::on_device::put;
     use crate::{
-        BufferLayout, Device, IndexClass, MemoryClass, PixelFormat, Region, StorageMode,
-        TextureDescriptor, TexturePlace, TextureType, TextureUsage,
+        BufferLayout, Device, IndexClass, MemoryClass, PixelFormat, StorageMode, TextureDescriptor,
+        TexturePlace, TextureType, TextureUsage,
     };
     use std::sync::atomic::Ordering;
 
@@ -248,20 +248,8 @@ mod on_device {
         let contents = buffer.contents().expect("contents");
         // SAFETY: the buffer is mapped, `at` bytes long at least, and no work uses it yet.
         unsafe { std::ptr::write_bytes(contents.as_ptr(), 0xcd, at as usize) };
-        let region = Region {
-            origin: [0; 3],
-            size: [w, w, 1],
-        };
         for &(s, _) in &places {
-            (texture.replace_region(
-                region,
-                0,
-                s,
-                tight(s).as_slice().into(),
-                bx * block,
-                bx * block * bx,
-            ))
-            .expect("replace_region");
+            put(&texture, 0, s, tight(s).as_slice());
         }
         let queue = device.new_command_queue(4).expect("a queue");
         let command_buffer = queue.command_buffer().expect("a command buffer");
@@ -308,7 +296,7 @@ mod on_device {
     /// split count shows.
     #[test]
     fn every_device_copies_a_textures_rows_out_at_their_stride() {
-        each_device(Label::CopyOutRows, |name, _, device| {
+        each_device(|name, _, device| {
             let _grant = (device.grant_indices(IndexClass::Texture, 1, 256)).expect("indices");
             let (mut index, mut class) = (0, 0);
             let before = SPLIT.load(Ordering::SeqCst);

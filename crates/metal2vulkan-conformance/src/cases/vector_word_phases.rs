@@ -9,7 +9,11 @@
 //! `vwp_words`'s at 0 and `vwp_vec16`'s 4 and 8 bytes past a multiple of 16
 //! (`VEC16_AT_WORDS`): `float4` arguments (alignment 16) at multiples of 4 only, which Metal's API
 //! validation refuses ("must be a multiple of 16") and plain Metal runs, each element at its own
-//! address (`probes/misaligned_buffer_binds.m`). Every buffer's bytes are read back whole, the bytes before
+//! address (`probes/misaligned_buffer_binds.m`). Two more, `vector-word-phases-stated-16-64` and
+//! `vector-word-phases-stated-4-8`, run `sal_vec16` (the owned fixture `stated_alignments`) in its
+//! place at those offsets: the same accesses through `float4 *` pointers cast from `float`
+//! arguments, whose alignment is 4, so that the second is a bind Metal's API validation takes too.
+//! Every buffer's bytes are read back whole, the bytes before
 //! the bind offset and past the kernels' regions included, so an access placed anywhere but its
 //! own address shows as words that moved. The inputs and the bind offsets are
 //! `metal2vulkan_devtools::vector_word_phases`'s, whose `answer_at` is every access at its own
@@ -20,27 +24,29 @@
 //! device, and every byte compares exactly. Nothing here can fault a GPU: one pass of two
 //! dispatches of 64 threads, each access inside its buffer, no loop.
 
-use crate::allowance::Allowance;
-use crate::case::{made, Abort, Case, Failure, Input, MetalSource, Side};
+use crate::case::{made, Abort, Case, Input, MetalSource, Side};
 use crate::compute_pass::{ComputePass, ComputeStep, Dispatching};
-use crate::fixture::{Fixture, METAL_TEXT, RUNTIME_TEXT};
+use crate::fixture::Fixture;
 use crate::recording::ShaderRef;
-use crate::transcript::{ByteLayout, Digest, Element, Gaps, Node, Observed, Region, Sites};
+use crate::transcript::{ByteLayout, Element, Gaps, Node, Observed, Region, Sites};
 use metal2vulkan_devtools::vector_word_phases::{
-    inputs, vec16_offsets, FIXTURE, OFFSETS, THREADS, VEC16, VEC16_AT_WORDS, WORDS,
+    inputs, vec16_offsets, FIXTURE, OFFSETS, STATED, STATED_FIXTURE, THREADS, VEC16,
+    VEC16_AT_WORDS, WORDS,
 };
 
-/// The case: `vwp_words`'s buffers bound at `offset`, `vwp_vec16`'s at `vec16`.
+/// The case: `vwp_words`'s buffers bound at `offset`, `vwp_vec16`'s, or with `stated`
+/// `sal_vec16`'s, at `vec16`.
 pub struct VectorWordPhases {
     name: &'static str,
     offset: u64,
     vec16: (u64, u64),
+    stated: bool,
 }
 
 /// The case whose `vwp_vec16` buffers are bound at multiples of 4 only ([`VEC16_AT_WORDS`]).
 pub const VEC16_AT_WORDS_CASE: &str = "vector-word-phases-vec16-4-8";
 
-/// One case per word phase, then [`VEC16_AT_WORDS_CASE`].
+/// One case per word phase, then [`VEC16_AT_WORDS_CASE`], then the two of `sal_vec16`.
 pub fn all() -> Vec<VectorWordPhases> {
     let names = [
         "vector-word-phases-0",
@@ -55,13 +61,26 @@ pub fn all() -> Vec<VectorWordPhases> {
             name,
             offset,
             vec16: vec16_offsets(offset),
+            stated: false,
         })
         .collect();
     cases.push(VectorWordPhases {
         name: VEC16_AT_WORDS_CASE,
         offset: 0,
         vec16: VEC16_AT_WORDS,
+        stated: false,
     });
+    for (name, vec16) in [
+        ("vector-word-phases-stated-16-64", vec16_offsets(0)),
+        ("vector-word-phases-stated-4-8", VEC16_AT_WORDS),
+    ] {
+        cases.push(VectorWordPhases {
+            name,
+            offset: 0,
+            vec16,
+            stated: true,
+        });
+    }
     cases
 }
 
@@ -95,6 +114,17 @@ fn layout(length: usize) -> ByteLayout {
 }
 
 impl VectorWordPhases {
+    /// The kernel over `a` and `b`, in its fixture.
+    fn second(&self) -> Fixture {
+        match self.stated {
+            true => Fixture {
+                name: STATED_FIXTURE,
+                entry: STATED,
+            },
+            false => fixture(VEC16),
+        }
+    }
+
     /// The pass: `vwp_words` with `src` and `dst` at the case's offset, then `vwp_vec16` with `a`
     /// and `b` at the case's `vec16` offsets, each one threadgroup of [`THREADS`].
     fn steps(
@@ -139,39 +169,23 @@ impl Case for VectorWordPhases {
         MetalSource::Run
     }
 
-    fn allowances(&self) -> Vec<Allowance> {
-        // One declaration, which loosens no value: a kernel the case runs holds SIMD-group access
-        // pairs, which the runtime's pipelines note on every device
-        // (`crate::replay::simdgroup_access_order_notice`).
-        vec![crate::replay::simdgroup_access_order_notice()]
-    }
-
     fn shaders(&self) -> Result<Vec<ShaderRef>, String> {
         let mut shaders = Vec::new();
-        for entry in [WORDS, VEC16] {
-            for extension in [RUNTIME_TEXT, METAL_TEXT] {
-                shaders.push(ShaderRef {
-                    fixture: format!("{FIXTURE}{extension}"),
-                    entry: entry.to_owned(),
-                    source_sha256: crate::sha256_hex(fixture(entry).text(extension)?.as_bytes()),
-                });
-            }
+        for f in [fixture(WORDS), self.second()] {
+            shaders.extend(f.shaders(&[f.entry])?);
         }
         Ok(shaders)
     }
 
     fn inputs(&self) -> Result<Vec<Input>, String> {
         let f = fixture(WORDS);
-        let mut inputs = vec![
-            Input {
-                name: "air".to_owned(),
-                digest: Digest::sha256(f.text(RUNTIME_TEXT)?.as_bytes()),
-            },
-            Input {
-                name: "air-typed".to_owned(),
-                digest: Digest::sha256(f.text(METAL_TEXT)?.as_bytes()),
-            },
-        ];
+        let mut inputs = f.inputs()?;
+        if self.stated {
+            for mut input in self.second().inputs()? {
+                input.name = format!("stated:{}", input.name);
+                inputs.push(input);
+            }
+        }
         for (name, bytes) in BUFFERS.iter().zip(Self::bytes()) {
             inputs.push(Input::bytes(format!("buffer:{name}"), &bytes));
         }
@@ -191,20 +205,21 @@ impl Case for VectorWordPhases {
     }
 
     fn run(&self, side: &mut dyn Side, sites: &mut Sites) -> Result<(), Abort> {
-        let loaded = fixture(WORDS).loaded().map_err(|why| Abort {
-            at: "library".to_owned(),
-            failure: Failure::named("FixtureNotRead", why),
-        })?;
-        let library = made(sites, "library", side.library(&loaded.source()))?;
+        let library = fixture(WORDS).library(side, sites, "library")?;
         let words = made(
             sites,
             "pipeline/words",
             side.compute_pipeline(library, WORDS),
         )?;
+        let second = self.second();
+        let library = match self.stated {
+            true => second.library(side, sites, "library/stated")?,
+            false => library,
+        };
         let vec16 = made(
             sites,
             "pipeline/vec16",
-            side.compute_pipeline(library, VEC16),
+            side.compute_pipeline(library, second.entry),
         )?;
         let bytes = Self::bytes();
         let mut buffers = [crate::case::Handle(0); 4];
@@ -299,7 +314,8 @@ mod tests {
     }
 
     /// The four phase cases bind at the four word phases, with `vwp_vec16`'s buffers at
-    /// multiples of 16, and the last binds those 4 and 8 bytes past one, under distinct names.
+    /// multiples of 16, the next binds those 4 and 8 bytes past one, and `sal_vec16`'s two bind at
+    /// each, under distinct names.
     #[test]
     fn the_cases_take_each_word_phase() {
         let cases = all();
@@ -311,6 +327,8 @@ mod tests {
                 (4, (32, 48)),
                 (8, (48, 32)),
                 (12, (64, 16)),
+                (0, (4, 8)),
+                (0, (16, 64)),
                 (0, (4, 8))
             ]
         );

@@ -3,7 +3,7 @@
 //! and an object grid's launch, whole within the task limits and in pieces past them, on the
 //! committed profiles' task grids.
 
-use crate::error::{DrawKind, Error, Gap, Limit, Refusal, WorkGroupLimit};
+use crate::error::{Error, Limit, Refusal, WorkGroupLimit};
 use crate::mesh_draw::{launch, records, Launch, MeshCall, MeshGrid, RECORD};
 use crate::render::MeshThreads;
 use metal2vulkan::pipeline::{nonuniform_region_bytes, region_bytes, Stage};
@@ -14,6 +14,9 @@ const RADV: ([u32; 3], u32) = ([65_535; 3], 4_194_304);
 
 /// The task grid of the RTX 50 profiles: 4,194,304 along `x`, 65,535 along `y` and `z`.
 const NVIDIA: ([u32; 3], u32) = ([4_194_304, 65_535, 65_535], 4_194_304);
+
+/// A threadgroup of 2^64 + 4 threads.
+const PAST_64_BITS: [u32; 3] = [769_546, 494_770, 48_448_661];
 
 /// The refusal of a call's result, where it is one.
 fn refused<T>(result: Result<T, Error>) -> Option<Refusal> {
@@ -36,6 +39,7 @@ fn limited<T>(result: Result<T, Error>) -> Option<Limit> {
 /// its width), on the 780M's task grid.
 fn threads(metal: [u32; 2], held: [u32; 2]) -> MeshThreads {
     MeshThreads {
+        topology: metal2vulkan::vk::PrimitiveTopology::TRIANGLE_LIST,
         object: (metal[0] > 0).then(|| metal[0].min(held[0])),
         mesh: metal[1].min(held[1]),
         workgroups: [metal[0].min(held[0]), metal[1].min(held[1])],
@@ -47,6 +51,7 @@ fn threads(metal: [u32; 2], held: [u32; 2]) -> MeshThreads {
             (WorkGroupLimit::Invocations, held[1]),
         ],
         task_grid: RADV,
+        layers: None,
     }
 }
 
@@ -63,6 +68,8 @@ fn a_mesh_threadgroup_past_metal_s_maximum_or_the_device_s_is_refused_by_its_own
         ([0, 1, 1], [1; 3], Stage::Object, [0, 1, 1]),
         ([1; 3], [1025, 1, 1], Stage::Mesh, [1025, 1, 1]),
         ([32, 32, 2], [1; 3], Stage::Object, [32, 32, 2]),
+        // 2^64 + 4 threads.
+        ([1; 3], PAST_64_BITS, Stage::Mesh, PAST_64_BITS),
     ] {
         let max = 128;
         assert_eq!(
@@ -236,26 +243,33 @@ fn an_object_grid_past_the_task_limits_runs_in_pieces() {
         limited(launch(grid, RADV)),
         Some(Limit::ObjectThreadgroups { groups: grid, max })
     );
+    // Counts whose product passes 64 bits: 2^64 and 2^64 + 4.
+    for grid in [[1 << 22, 1 << 21, 1 << 21], PAST_64_BITS] {
+        assert_eq!(
+            limited(launch(grid, RADV)),
+            Some(Limit::ObjectThreadgroups { groups: grid, max }),
+            "{grid:?}"
+        );
+    }
     let bytes = records([65_535, 64, 1], 3);
     assert_eq!(bytes.len(), 3 * RECORD as usize);
     assert_eq!(bytes[12..16], 65_535u32.to_le_bytes());
     assert_eq!(bytes[16..20], 64u32.to_le_bytes());
 }
 
-/// An indirect draw of a state with an object function is refused at the draw, before anything is
-/// recorded: its object grid is the GPU's, and one past the device's task limits runs in pieces
-/// whose count only the host's counts decide.
+/// An indirect draw of a state with an object function launches its arguments, whose counts the
+/// host does not know: its regions are a draw of threadgroups', and it is never empty.
 #[test]
-fn an_indirect_draw_of_an_object_function_is_refused_at_the_draw() {
+fn an_indirect_draw_of_an_object_function_launches_its_arguments() {
     let object = threads([1024, 1024], [1024, 1024]);
-    let drawn = MeshCall::of(&object, MeshGrid::Indirect, [4, 1, 1], [4, 2, 1]);
-    assert!(
-        matches!(
-            drawn,
-            Err(Error::Unsupported(Gap::Draw {
-                kind: DrawKind::IndirectObjectGrid
-            }))
-        ),
-        "{drawn:?}"
-    );
+    let drawn = MeshCall::of(&object, MeshGrid::Indirect, [4, 1, 1], [4, 2, 1]).expect("a call");
+    let direct = MeshCall::of(
+        &object,
+        MeshGrid::Threadgroups([7, 1, 1]),
+        [4, 1, 1],
+        [4, 2, 1],
+    )
+    .expect("a call");
+    assert_eq!(drawn.regions, direct.regions);
+    assert_eq!((drawn.launch, drawn.empty), (Launch::Arguments, false));
 }

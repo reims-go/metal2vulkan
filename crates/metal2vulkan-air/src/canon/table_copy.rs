@@ -28,7 +28,7 @@ use crate::ir::{AddrSpace, ArgIdx, Body, Call, Callee, FuncId};
 use crate::ir::{InstId, InstKind, Layout, ModuleParts, Type, TypeId, TypeLayouts, Value};
 
 use super::pieces::{int, offset_from, replace, Piece, Replacement};
-use super::rewrite::invariant;
+use super::rewrite::{entry_params, invariant};
 
 /// The bytes of one handle (the AIR datalayout's `p:64` in every address space).
 const HANDLE_BYTES: u64 = 8;
@@ -42,13 +42,7 @@ pub(super) fn expand<'a>(
     tables: impl Iterator<Item = &'a ParamBinding>,
     m: &mut Meter,
 ) -> Result<(), Error> {
-    let f = parts
-        .funcs
-        .get(func)
-        .ok_or_else(|| invariant("entry out of range"))?;
-    let Some(Type::Function { params, .. }) = parts.types.get(f.ty) else {
-        return Err(invariant("the entry has no function type"));
-    };
+    let params = entry_params(parts, func)?;
     // Each table: its parameter, its handle's address space, and its handles.
     let mut found: Vec<(ArgIdx, AddrSpace, u64)> = Vec::new();
     for b in tables {
@@ -71,7 +65,7 @@ pub(super) fn expand<'a>(
         return Ok(());
     }
     let mut handles = Vec::new();
-    m.reserve(&mut handles, found.len())?;
+    m.reserve_exact(&mut handles, found.len())?;
     for &(_, space, _) in &found {
         handles.push(parts.types.intern(Type::Ptr { space }, m)?);
     }
@@ -119,7 +113,7 @@ fn copies(
             continue;
         };
         let mut pieces = Vec::new();
-        m.reserve(&mut pieces, usize::try_from(n).unwrap_or(usize::MAX))?;
+        m.reserve_exact(&mut pieces, usize::try_from(n).unwrap_or(usize::MAX))?;
         for k in 0..n {
             pieces.push(Piece {
                 at: k * HANDLE_BYTES,
@@ -145,11 +139,6 @@ fn table_copy(
     let Callee::Llvm {
         op:
             LlvmIntrinsic::Memcpy {
-                dst: AddrSpace::Thread,
-                src: AddrSpace::Thread,
-                ..
-            }
-            | LlvmIntrinsic::Memmove {
                 dst: AddrSpace::Thread,
                 src: AddrSpace::Thread,
                 ..

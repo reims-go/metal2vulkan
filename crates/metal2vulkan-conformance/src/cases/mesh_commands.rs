@@ -39,11 +39,9 @@ use crate::case::{
     Abort, Case, CommandDraw, Failure, Input, MeshCommand, MeshFunctions, MetalSource, Side,
     TARGET_TEXEL,
 };
-use crate::fixture::{Fixture, METAL_TEXT, RUNTIME_TEXT};
+use crate::fixture::Fixture;
 use crate::recording::ShaderRef;
-use crate::transcript::{
-    Aspect, ByteLayout, Digest, Element, Gaps, Node, Observed, Region, Sites, Value,
-};
+use crate::transcript::{Aspect, ByteLayout, Element, Gaps, Node, Observed, Region, Sites, Value};
 
 /// The case's name.
 pub const CPU_OWN_COMMANDS: &str = "mesh-commands-own-state";
@@ -106,12 +104,16 @@ impl MeshCommands {
                 mesh: "mesh_draws_mesh",
                 fragment: FRAGMENT,
                 attachments: ATTACHMENTS,
+                depth: false,
+                constants: None,
             },
             MeshFunctions {
                 object: None,
                 mesh: "mesh_draws_grid",
                 fragment: FRAGMENT,
                 attachments: ATTACHMENTS,
+                depth: false,
+                constants: None,
             },
         ]
     }
@@ -120,24 +122,14 @@ impl MeshCommands {
 /// The layout one attachment's texels are read under: the whole 8x8 of level 0 of slice 0, four
 /// 32-bit words a texel, packed, so a diff names the texel's row and the word inside it.
 fn attachment_layout() -> ByteLayout {
-    ByteLayout {
-        region: Region::Texture {
-            level: 0,
-            slice: 0,
-            aspect: Aspect::Color,
-            sample: 0,
-            origin: [0, 0, 0],
-            size: [SIDE, SIDE, 1],
-        },
-        element: Element::U32,
-        row_offset: 0,
-        row_elements: SIDE * TARGET_TEXEL / 4,
-        row_pitch: SIDE * TARGET_TEXEL,
-        rows: SIDE,
-        image_pitch: SIDE * SIDE * TARGET_TEXEL,
-        images: 1,
-        gaps: Gaps::Compared,
-    }
+    ByteLayout::image(
+        Aspect::Color,
+        [SIDE, SIDE],
+        Element::U32,
+        SIDE * TARGET_TEXEL / 4,
+        SIDE * TARGET_TEXEL,
+        Gaps::Compared,
+    )
 }
 
 /// The texels any attachment holds a non-zero word in: the probe's `drawn=`.
@@ -166,16 +158,7 @@ impl Case for MeshCommands {
 
     fn shaders(&self) -> Result<Vec<ShaderRef>, String> {
         let fixture = self.fixture();
-        [RUNTIME_TEXT, METAL_TEXT]
-            .into_iter()
-            .map(|extension| {
-                Ok(ShaderRef {
-                    fixture: format!("{FIXTURE}{extension}"),
-                    entry: "mesh_draws_mesh".to_owned(),
-                    source_sha256: crate::sha256_hex(fixture.text(extension)?.as_bytes()),
-                })
-            })
-            .collect()
+        fixture.shaders(&["mesh_draws_mesh"])
     }
 
     fn inputs(&self) -> Result<Vec<Input>, String> {
@@ -188,31 +171,21 @@ impl Case for MeshCommands {
             commands.extend(functions.mesh.as_bytes());
             commands.extend(format!(",{draw:?}\n").into_bytes());
         }
-        Ok(vec![
-            Input {
-                name: "air".to_owned(),
-                digest: Digest::sha256(fixture.text(RUNTIME_TEXT)?.as_bytes()),
-            },
-            Input {
-                name: "air-typed".to_owned(),
-                digest: Digest::sha256(fixture.text(METAL_TEXT)?.as_bytes()),
-            },
+        let mut inputs = fixture.inputs()?;
+        inputs.extend([
             Input::bytes("buffer:object:0", &control),
             Input::bytes(
                 "render-targets",
                 format!("{ATTACHMENTS}x RGBA32Uint {SIDE}x{SIDE} cleared to zero").as_bytes(),
             ),
             Input::bytes("commands", &commands),
-        ])
+        ]);
+        Ok(inputs)
     }
 
     fn run(&self, side: &mut dyn Side, sites: &mut Sites) -> Result<(), Abort> {
         let stop = |at: String, failure: Failure| Abort { at, failure };
-        let loaded = self.fixture().loaded().map_err(|why| Abort {
-            at: "library".to_owned(),
-            failure: Failure::named("FixtureNotRead", why),
-        })?;
-        let library = crate::case::made(sites, "library", side.library(&loaded.source()))?;
+        let library = self.fixture().library(side, sites, "library")?;
         let [object, grid] = Self::functions();
         let object = crate::case::made(
             sites,
@@ -406,24 +379,14 @@ fn cover_layout() -> ByteLayout {
 /// The layout the whole attachment is read under: level 0 of slice 0, 8 by 8 texels of four
 /// 32-bit words each, rows adjacent, so a diff names the texel and the word inside it.
 fn whole_layout() -> ByteLayout {
-    ByteLayout {
-        region: Region::Texture {
-            level: 0,
-            slice: 0,
-            aspect: Aspect::Color,
-            sample: 0,
-            origin: [0, 0, 0],
-            size: [SIDE, SIDE, 1],
-        },
-        element: Element::U32,
-        row_offset: 0,
-        row_elements: SIDE * TARGET_TEXEL / 4,
-        row_pitch: SIDE * TARGET_TEXEL,
-        rows: SIDE,
-        image_pitch: SIDE * SIDE * TARGET_TEXEL,
-        images: 1,
-        gaps: Gaps::Compared,
-    }
+    ByteLayout::image(
+        Aspect::Color,
+        [SIDE, SIDE],
+        Element::U32,
+        SIDE * TARGET_TEXEL / 4,
+        SIDE * TARGET_TEXEL,
+        Gaps::Compared,
+    )
 }
 
 /// The runs the racy row's recording stands on.
@@ -460,12 +423,16 @@ impl UnorderedDraws {
                 mesh: "mesh_barrier_writer",
                 fragment: BARRIER_FRAGMENT,
                 attachments: 1,
+                depth: false,
+                constants: None,
             },
             MeshFunctions {
                 object: Some("mesh_barrier_object"),
                 mesh: "mesh_barrier_mesh",
                 fragment: BARRIER_FRAGMENT,
                 attachments: 1,
+                depth: false,
+                constants: None,
             },
         ]
     }
@@ -480,22 +447,17 @@ impl Case for UnorderedDraws {
         MetalSource::Run
     }
 
+    fn answers_vary(&self) -> bool {
+        true
+    }
+
     fn record_runs(&self) -> u32 {
         UNORDERED_RUNS
     }
 
     fn shaders(&self) -> Result<Vec<ShaderRef>, String> {
         let fixture = self.fixture();
-        [RUNTIME_TEXT, METAL_TEXT]
-            .into_iter()
-            .map(|extension| {
-                Ok(ShaderRef {
-                    fixture: format!("{BARRIER_FIXTURE}{extension}"),
-                    entry: BARRIER_FRAGMENT.to_owned(),
-                    source_sha256: crate::sha256_hex(fixture.text(extension)?.as_bytes()),
-                })
-            })
-            .collect()
+        fixture.shaders(&[BARRIER_FRAGMENT])
     }
 
     fn inputs(&self) -> Result<Vec<Input>, String> {
@@ -511,31 +473,21 @@ impl Case for UnorderedDraws {
             commands.extend(functions.mesh.as_bytes());
             commands.extend(format!(",{ONE_DRAW:?},no-barrier\n").into_bytes());
         }
-        Ok(vec![
-            Input {
-                name: "air".to_owned(),
-                digest: Digest::sha256(fixture.text(RUNTIME_TEXT)?.as_bytes()),
-            },
-            Input {
-                name: "air-typed".to_owned(),
-                digest: Digest::sha256(fixture.text(METAL_TEXT)?.as_bytes()),
-            },
+        let mut inputs = fixture.inputs()?;
+        inputs.extend([
             Input::bytes("buffer:0", &control),
             Input::bytes(
                 "render-targets",
                 format!("1x RGBA32Uint {SIDE}x{SIDE} cleared to zero").as_bytes(),
             ),
             Input::bytes("commands", &commands),
-        ])
+        ]);
+        Ok(inputs)
     }
 
     fn run(&self, side: &mut dyn Side, sites: &mut Sites) -> Result<(), Abort> {
         let stop = |at: String, failure: Failure| Abort { at, failure };
-        let loaded = self.fixture().loaded().map_err(|why| Abort {
-            at: "library".to_owned(),
-            failure: Failure::named("FixtureNotRead", why),
-        })?;
-        let library = crate::case::made(sites, "library", side.library(&loaded.source()))?;
+        let library = self.fixture().library(side, sites, "library")?;
         let [writes, reads] = Self::functions();
         let writes = crate::case::made(
             sites,

@@ -40,7 +40,9 @@
 //! cargo nextest run -p metal2vulkan --all-features --run-ignored ignored-only -E 'test(bless_golden_hashes)'
 //! ```
 //!
-//! Rows of a fixture whose assembler is not installed (`metal-as` off macOS) are skipped visibly.
+//! Rows of a fixture whose assembler is not installed (`metal-as` off macOS) are skipped visibly. A
+//! library of visible functions alone has no row: no pipeline is made of one, and the case that
+//! links it compiles its functions.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -49,44 +51,29 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use sha2::{Digest, Sha256};
 
 use crate::device::{Device, DeviceDescription};
-use crate::error::{Error, Needs};
+use crate::error::Error;
 use crate::library::{CompiledFunction, FunctionStage, Library};
 use crate::metal::format::storage_image_choice;
 use crate::metal::{PixelFormat, VertexFormat};
-use crate::pipeline::testing::{
-    engine_dir, fixtures_dir, link_standalone, llvm_assemble, metal_assemble, AssembleError,
-};
+use crate::pipeline::testing::{link_standalone, AssembleError};
 use crate::pipeline::{
     ColorAttachmentDescriptor, ComputePipelineDescriptor, FunctionDescriptor, LoweringInputs,
     RenderPipelineDescriptor, SlotClass, SlotRef, Stage, StageSource, StorageImageClass,
     TileRenderPipelineDescriptor, VertexAttributeDescriptor, VertexBufferLayoutDescriptor,
     VertexDescriptor,
 };
+use crate::spirv::testing::first_of_each_compile;
 use crate::Budget;
 
-/// One golden table: where it is committed and the fixtures it takes. Its devices compile under
-/// the default policy, the runtime's.
-#[derive(Clone, Copy)]
-struct Golden {
-    /// The committed table, relative to the crate root.
-    table: &'static str,
-    /// The first lines of its header, before the bless command.
-    title: &'static str,
-    /// Whether it takes a fixture, by its source text.
-    takes: fn(&str) -> bool,
-}
+use super::public_fixtures_engine::{assemble, fixtures, refusal};
 
-/// The table of every fixture under the default policy.
-const DEFAULT: Golden = Golden {
-    table: "tests/golden_hashes.tsv",
-    title: "# Golden output hashes of the engine over the public fixtures x the committed\n\
-            # profiles (src/tests/golden_hashes.rs). Written by the bless; do not edit:\n",
-    takes: every,
-};
+/// The committed table, relative to the crate root.
+const TABLE: &str = "tests/golden_hashes.tsv";
 
-fn every(_: &str) -> bool {
-    true
-}
+/// The first lines of its header, before the bless command.
+const TITLE: &str =
+    "# Golden output hashes of the engine over the public fixtures x the committed\n\
+                     # profiles (src/tests/golden_hashes.rs). Written by the bless; do not edit:\n";
 
 const BLESS: &str = "cargo nextest run -p metal2vulkan --all-features --run-ignored ignored-only \
                      -E 'test(bless_golden_hashes)'";
@@ -337,7 +324,7 @@ fn multisampled_descriptor(
 
 /// Every committed profile as a device under the default policy, by stem.
 fn devices() -> Vec<(String, Device)> {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../metal2vulkan-validation/profiles");
+    let dir = metal2vulkan_devtools::profiles_dir();
     let mut out = Vec::new();
     for entry in std::fs::read_dir(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display())) {
         let path = entry.expect("profile directory entry").path();
@@ -358,34 +345,6 @@ fn devices() -> Vec<(String, Device)> {
     out
 }
 
-/// `.ll` files directly in `dir`, sorted by name.
-fn ll_files(dir: &Path) -> Vec<PathBuf> {
-    let mut paths = std::fs::read_dir(dir)
-        .unwrap_or_else(|e| panic!("read {}: {e}", dir.display()))
-        .map(|entry| entry.expect("read fixture directory entry").path())
-        .filter(|p| p.extension().is_some_and(|x| x == "ll"))
-        .collect::<Vec<_>>();
-    paths.sort();
-    paths
-}
-
-/// Every fixture `golden` takes as (table name, path), named as the engine inventory names them.
-fn fixture_paths(golden: Golden) -> Vec<(String, PathBuf)> {
-    let mut out = Vec::new();
-    for (prefix, dir) in [("", fixtures_dir()), ("engine/", engine_dir())] {
-        for p in ll_files(&dir) {
-            let text =
-                std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
-            if !(golden.takes)(&text) {
-                continue;
-            }
-            let name = p.file_name().unwrap().to_string_lossy().into_owned();
-            out.push((format!("{prefix}{name}"), p));
-        }
-    }
-    out
-}
-
 /// A fixture ready to compile.
 struct Fixture {
     name: String,
@@ -393,19 +352,14 @@ struct Fixture {
     source: String,
     /// `None` when the assembler is not installed (the reason is printed).
     library: Option<Library>,
-    /// (subject name, subject); empty when skipped.
+    /// (subject name, subject); empty when skipped, and for a library of visible functions alone.
     subjects: Vec<(String, Subject)>,
 }
 
 fn load(name: String, path: &Path) -> Fixture {
     let text = std::fs::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     let source = hex16(&Sha256::digest(&text));
-    let assembled = if name.ends_with(".air.ll") {
-        metal_assemble(path)
-    } else {
-        llvm_assemble(path)
-    };
-    let bitcode = match assembled {
+    let bitcode = match assemble(path) {
         Ok(b) => b,
         Err(AssembleError::Missing(why)) => {
             eprintln!("SKIPPED {name}: {why}; its rows are not compared");
@@ -440,8 +394,10 @@ fn load(name: String, path: &Path) -> Fixture {
         }
     };
     let mut subjects = Vec::new();
+    let mut visible = false;
     for (index, info) in (0u32..).zip(library.functions()) {
         if info.stage == FunctionStage::Visible {
+            visible = true;
             continue;
         }
         subjects.push((
@@ -452,7 +408,7 @@ fn load(name: String, path: &Path) -> Fixture {
             },
         ));
     }
-    assert!(!subjects.is_empty(), "{name}: no entry points");
+    assert!(!subjects.is_empty() || visible, "{name}: no function");
     subjects.extend(pipelines(&name));
     let names: BTreeSet<&str> = subjects.iter().map(|(s, _)| s.as_str()).collect();
     assert_eq!(
@@ -470,7 +426,8 @@ fn load(name: String, path: &Path) -> Fixture {
 
 // ---- Cells ----
 
-fn hex16(digest: &[u8]) -> String {
+/// The first 64 bits of a digest.
+pub(super) fn hex16(digest: &[u8]) -> String {
     digest[..8].iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -485,25 +442,6 @@ fn digest(modules: &[Vec<u32>]) -> String {
         }
     }
     hex16(&Sha256::digest(&bytes))
-}
-
-/// The cell of a refusal, as the engine inventory writes it; `None` for an outcome that is a
-/// translator bug.
-fn refusal(e: &Error) -> Option<String> {
-    Some(match e {
-        Error::Unsupported(u) => {
-            let needs = match &u.needs {
-                Needs::AnyOf(alts) => format!("AnyOf{alts:?}"),
-                Needs::NotImplemented => "NotImplemented".to_owned(),
-                Needs::NotRepresentable => "NotRepresentable".to_owned(),
-            };
-            format!("Unsupported{{{:?}; {needs}}}", u.feature)
-        }
-        Error::NeedsInput(i) => format!("NeedsInput{{{i:?}}}"),
-        Error::InvalidInput(i) => format!("InvalidInput{{{:?}}}", i.kind),
-        Error::LimitExceeded(l) => format!("LimitExceeded{{{l:?}}}"),
-        _ => return None,
-    })
 }
 
 /// The final stage modules of `subject` on `dev`. No deadline: a cell must not depend on host
@@ -607,6 +545,13 @@ fn cell(fixture: &Fixture, subject: &Subject, stem: &str, dev: &Device, what: &s
                              `FunctionBuilder::integer_words` takes apart",
                             fixture.name
                         );
+                        let misread = super::engine_access::constants_a_wide_add_misreads(words);
+                        assert!(
+                            misread.is_empty(),
+                            "{} {what} on {stem}: translator bug: a 64-bit add or subtraction of \
+                             {misread:x?}, which AMD's Windows compiler sign-extends from 32 bits",
+                            fixture.name
+                        );
                     }
                     digest(&modules)
                 }
@@ -618,8 +563,7 @@ fn cell(fixture: &Fixture, subject: &Subject, stem: &str, dev: &Device, what: &s
     }
 }
 
-/// Run `f` over `0..n` on every available CPU, results in index order. The engine inventory's
-/// bless (`public_fixtures_engine`) observes the same fixtures the same way.
+/// Run `f` over `0..n` on every available CPU, results in index order.
 pub(super) fn parallel<T: Send>(n: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
     let threads = std::thread::available_parallelism().map_or(4, |t| t.get());
     let next = AtomicUsize::new(0);
@@ -681,9 +625,9 @@ impl Table {
         out
     }
 
-    fn render(&self, golden: Golden) -> String {
+    fn render(&self) -> String {
         let mut s = String::new();
-        s.push_str(golden.title);
+        s.push_str(TITLE);
         s.push_str(&format!("#   {BLESS}\n"));
         s.push_str(
             "# A cell is the first 64 bits of SHA-256 over the final SPIR-V of its subject, or its\n\
@@ -760,14 +704,16 @@ impl Table {
     }
 }
 
-fn table_path(golden: Golden) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join(golden.table)
+fn table_path() -> PathBuf {
+    metal2vulkan_devtools::workspace_dir()
+        .join("crates/metal2vulkan")
+        .join(TABLE)
 }
 
 /// The committed table; `None` before the first bless.
-fn committed(golden: Golden) -> Option<Table> {
-    let text = std::fs::read_to_string(table_path(golden)).ok()?;
-    Some(Table::parse(&text).unwrap_or_else(|e| panic!("{}: {e}", golden.table)))
+fn committed() -> Option<Table> {
+    let text = std::fs::read_to_string(table_path()).ok()?;
+    Some(Table::parse(&text).unwrap_or_else(|e| panic!("{TABLE}: {e}")))
 }
 
 /// The observed table and the fixtures that were skipped.
@@ -776,19 +722,22 @@ struct Observed {
     skipped: BTreeSet<String>,
 }
 
-fn observe(golden: Golden, devices: &[(String, Device)]) -> Observed {
-    let paths = fixture_paths(golden);
+fn observe(devices: &[(String, Device)]) -> Observed {
+    let paths = fixtures();
     let fixtures = parallel(paths.len(), |i| load(paths[i].0.clone(), &paths[i].1));
     let skipped = fixtures
         .iter()
-        .filter(|f| f.subjects.is_empty())
+        .filter(|f| f.library.is_none() && f.subjects.is_empty())
         .map(|f| f.name.clone())
         .collect();
+    let firsts = first_of_each_compile(devices.iter().map(|(_, dev)| dev.profile()));
+    let compiled: Vec<usize> = (0..devices.len()).filter(|&d| firsts[d] == d).collect();
     let jobs: Vec<(usize, usize, usize)> = fixtures
         .iter()
         .enumerate()
         .flat_map(|(fi, f)| {
-            (0..f.subjects.len()).flat_map(move |si| (0..devices.len()).map(move |d| (fi, si, d)))
+            let compiled = &compiled;
+            (0..f.subjects.len()).flat_map(move |si| compiled.iter().map(move |&d| (fi, si, d)))
         })
         .collect();
     let cells = parallel(jobs.len(), |j| {
@@ -799,15 +748,20 @@ fn observe(golden: Golden, devices: &[(String, Device)]) -> Observed {
         cell(f, subject, stem, dev, name)
     });
     let mut rows: BTreeMap<(String, String), Row> = BTreeMap::new();
-    for ((fi, si, _), c) in jobs.iter().zip(cells) {
-        let f = &fixtures[*fi];
-        rows.entry((f.name.clone(), f.subjects[*si].0.clone()))
-            .or_insert_with(|| Row {
+    for (jobs, cells) in jobs
+        .chunks(compiled.len())
+        .zip(cells.chunks(compiled.len()))
+    {
+        let (fi, si, _) = jobs[0];
+        let f = &fixtures[fi];
+        let of = |d: &usize| cells[compiled.partition_point(|at| at < d)].clone();
+        rows.insert(
+            (f.name.clone(), f.subjects[si].0.clone()),
+            Row {
                 source: f.source.clone(),
-                cells: Vec::new(),
-            })
-            .cells
-            .push(c);
+                cells: firsts.iter().map(of).collect(),
+            },
+        );
     }
     let profiles = devices
         .iter()
@@ -830,6 +784,8 @@ struct Diff {
     changed: Vec<String>,
     /// Cells that are new, gone, or re-keyed (their fixture source or profile changed).
     stale: Vec<String>,
+    /// The lines of both whose cell went from a module to a refusal, or back.
+    crossed: Vec<String>,
 }
 
 fn diff(committed: &Table, observed: &Observed) -> Diff {
@@ -844,6 +800,9 @@ fn diff(committed: &Table, observed: &Observed) -> Diff {
         match old.get(&(fixture, subject, stem)) {
             None => d.stale.push(format!("new: {at}: {cell}")),
             Some(&(s, f, c)) => {
+                if crosses(c, cell) {
+                    d.crossed.push(format!("{at}: {c} -> {cell}"));
+                }
                 if s == source && f == fp {
                     if c != cell {
                         d.changed.push(format!("{at}: {c} -> {cell}"));
@@ -898,12 +857,28 @@ fn stale_counts(stale: &[String]) -> String {
     )
 }
 
-fn shown(lines: &[String]) -> String {
+/// Whether one of two cells is a module's hash and the other is not.
+fn crosses(was: &str, now: &str) -> bool {
+    let hash = |c: &str| c.len() == 16 && c.bytes().all(|b| b.is_ascii_hexdigit());
+    hash(was) != hash(now)
+}
+
+/// The lines a failure prints: every one of `crossed`, under its count, then at most [`SHOWN`] of
+/// `lines`, with a count of the rest.
+fn shown(lines: &[String], crossed: &[String]) -> String {
     let mut s = String::new();
+    if !crossed.is_empty() {
+        let n = crossed.len();
+        s.push_str(&format!(
+            "  {n} went from a module to a refusal, or back:\n"
+        ));
+        for l in crossed {
+            s.push_str(&format!("    {l}\n"));
+        }
+        s.push_str("  all of this kind:\n");
+    }
     for l in lines.iter().take(SHOWN) {
-        s.push_str("  ");
-        s.push_str(l);
-        s.push('\n');
+        s.push_str(&format!("  {l}\n"));
     }
     if lines.len() > SHOWN {
         s.push_str(&format!("  ... and {} more\n", lines.len() - SHOWN));
@@ -955,7 +930,7 @@ fn check_storage_pair(observed: &Table, devices: &[(String, Device)]) -> usize {
 #[test]
 fn golden_hashes_match_the_table() {
     let devices = devices();
-    let observed = observe(DEFAULT, &devices);
+    let observed = observe(&devices);
     if !observed.skipped.contains(STORAGE_FIXTURE) {
         let swizzled = check_storage_pair(&observed.table, &devices);
         assert!(
@@ -963,7 +938,7 @@ fn golden_hashes_match_the_table() {
             "no committed profile swizzles a bgra8 storage texture"
         );
     }
-    matches_the_table(DEFAULT, &devices, &observed);
+    matches_the_table(&devices, &observed);
 }
 
 /// Every public fixture's subjects on every committed profile under the default policy, the
@@ -975,7 +950,7 @@ fn golden_hashes_match_the_table() {
 #[test]
 fn every_public_fixture_compiles_on_every_profile_without_a_translator_bug() {
     let devices = devices();
-    let observed = observe(DEFAULT, &devices);
+    let observed = observe(&devices);
     eprintln!(
         "{} rows x {} profiles compiled with no translator bug ({} fixture(s) skipped)",
         observed.table.rows.len(),
@@ -984,53 +959,52 @@ fn every_public_fixture_compiles_on_every_profile_without_a_translator_bug() {
     );
 }
 
-/// `golden`'s committed table holds `observed` cell for cell.
-fn matches_the_table(golden: Golden, devices: &[(String, Device)], observed: &Observed) {
-    let table = golden.table;
+/// The committed table holds `observed` cell for cell.
+fn matches_the_table(devices: &[(String, Device)], observed: &Observed) {
     if !observed.skipped.is_empty() {
         eprintln!(
             "SKIPPED {} fixture(s) whose assembler is not installed",
             observed.skipped.len()
         );
     }
-    let Some(committed) = committed(golden) else {
-        panic!("{table} is missing: bless it with\n  {BLESS}");
+    let Some(committed) = committed() else {
+        panic!("{TABLE} is missing: bless it with\n  {BLESS}");
     };
     let d = diff(&committed, observed);
     if !d.changed.is_empty() {
         let (was, now) = (committed.semantics, observed.table.semantics);
         match missing_bump(&committed, &observed.table) {
             true => panic!(
-                "{table}: SEMANTICS bump missing: output changed under an unchanged key: {} \
+                "{TABLE}: SEMANTICS bump missing: output changed under an unchanged key: {} \
                  cell(s) changed while their fixture source and profile fingerprint did not, and \
                  cache::SEMANTICS_VERSION (src/cache/mod.rs) is {now}, the table's at its last \
                  bless, so a cached artifact under the same key is stale. Bump it, and bless:\n  \
                  {BLESS}\n{}",
                 d.changed.len(),
-                shown(&d.changed)
+                shown(&d.changed, &d.crossed)
             ),
             false => panic!(
-                "{table}: bless due: output changed under an unchanged key: {} cell(s) changed \
+                "{TABLE}: bless due: output changed under an unchanged key: {} cell(s) changed \
                  while their fixture source and profile fingerprint did not, under \
                  cache::SEMANTICS_VERSION {now}, above the table's {was}. Bless it with\n  \
                  {BLESS}\n{}",
                 d.changed.len(),
-                shown(&d.changed)
+                shown(&d.changed, &d.crossed)
             ),
         }
     }
     if !d.stale.is_empty() {
         panic!(
-            "{table} is stale: {} cell(s) are new, gone, or under a changed fixture source or \
+            "{TABLE} is stale: {} cell(s) are new, gone, or under a changed fixture source or \
              profile (their keys changed, so no SEMANTICS_VERSION bump is needed): {}. Bless it \
              with\n  {BLESS}\n{}",
             d.stale.len(),
             stale_counts(&d.stale),
-            shown(&d.stale)
+            shown(&d.stale, &d.crossed)
         );
     }
     eprintln!(
-        "{table}: {} rows x {} profiles match",
+        "{TABLE}: {} rows x {} profiles match",
         observed.table.rows.len(),
         devices.len()
     );
@@ -1042,35 +1016,31 @@ fn matches_the_table(golden: Golden, devices: &[(String, Device)], observed: &Ob
 #[test]
 #[ignore]
 fn bless_golden_hashes() {
-    {
-        let golden = DEFAULT;
-        let table = golden.table;
-        let devices = devices();
-        let observed = observe(golden, &devices);
+    let devices = devices();
+    let observed = observe(&devices);
+    assert!(
+        observed.skipped.is_empty(),
+        "refusing to bless without every assembler (skipped: {:?}); bless on macOS",
+        observed.skipped
+    );
+    if let Some(committed) = committed() {
+        let d = diff(&committed, &observed);
         assert!(
-            observed.skipped.is_empty(),
-            "refusing to bless without every assembler (skipped: {:?}); bless on macOS",
-            observed.skipped
-        );
-        if let Some(committed) = committed(golden) {
-            let d = diff(&committed, &observed);
-            assert!(
-                d.changed.is_empty() || !missing_bump(&committed, &observed.table),
-                "refusing to bless: SEMANTICS bump missing: {} cell(s) changed under an unchanged \
-                 key while cache::SEMANTICS_VERSION is {}, the table's at its last bless; bump it \
-                 first\n{}",
-                d.changed.len(),
-                committed.semantics,
-                shown(&d.changed)
-            );
-        }
-        std::fs::write(table_path(golden), observed.table.render(golden)).expect("write the table");
-        eprintln!(
-            "{table}: blessed {} rows x {} profiles",
-            observed.table.rows.len(),
-            devices.len()
+            d.changed.is_empty() || !missing_bump(&committed, &observed.table),
+            "refusing to bless: SEMANTICS bump missing: {} cell(s) changed under an unchanged \
+             key while cache::SEMANTICS_VERSION is {}, the table's at its last bless; bump it \
+             first\n{}",
+            d.changed.len(),
+            committed.semantics,
+            shown(&d.changed, &d.crossed)
         );
     }
+    std::fs::write(table_path(), observed.table.render()).expect("write the table");
+    eprintln!(
+        "{TABLE}: blessed {} rows x {} profiles",
+        observed.table.rows.len(),
+        devices.len()
+    );
 }
 
 /// A stale line names the key that moved, and says nothing about a cell that did not move.
@@ -1126,6 +1096,46 @@ fn a_stale_cell_names_the_key_that_moved_and_not_an_unmoved_cell() {
     assert_eq!(d.changed, ["f.ll | main | a-gpu: was -> now"]);
 }
 
+/// A failure names every cell that went from a module to a refusal, or back, whatever the number
+/// of the others: a refusal where a module was is what a review reads first.
+#[test]
+fn a_failure_names_every_cell_that_became_a_refusal_first() {
+    let cells = 2 * SHOWN;
+    let table = |cell: &dyn Fn(usize) -> String| Table {
+        semantics: 1,
+        profiles: vec![("p".to_owned(), "f".to_owned())],
+        rows: (0..cells)
+            .map(|i| {
+                let row = Row {
+                    source: "s".to_owned(),
+                    cells: vec![cell(i)],
+                };
+                ((format!("{i:03}.ll"), "k".to_owned()), row)
+            })
+            .collect(),
+    };
+    let last = cells - 1;
+    let observed = Observed {
+        table: table(&|i| match i == last {
+            true => "Unsupported{Format; NotImplemented}".to_owned(),
+            false => "22".repeat(8),
+        }),
+        skipped: BTreeSet::new(),
+    };
+    let d = diff(&table(&|_| "11".repeat(8)), &observed);
+    assert_eq!((d.changed.len(), d.crossed.len()), (cells, 1));
+    let text = shown(&d.changed, &d.crossed);
+    let named = text.lines().nth(1).unwrap_or_default();
+    assert!(
+        named.contains(&format!("{last:03}.ll")) && named.contains("Unsupported{Format"),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("... and {} more", cells - SHOWN)),
+        "{text}"
+    );
+}
+
 #[test]
 fn the_table_format_round_trips() {
     let mut rows = BTreeMap::new();
@@ -1147,9 +1157,9 @@ fn the_table_format_round_trips() {
         ],
         rows,
     };
-    assert_eq!(Table::parse(&t.render(DEFAULT)), Ok(t.clone()));
+    assert_eq!(Table::parse(&t.render()), Ok(t.clone()));
     // A table with no semantics line is refused: it would make every change a bless due.
-    let unversioned: String = (t.render(DEFAULT).lines())
+    let unversioned: String = (t.render().lines())
         .filter(|line| !line.starts_with("semantics\t"))
         .map(|line| format!("{line}\n"))
         .collect();

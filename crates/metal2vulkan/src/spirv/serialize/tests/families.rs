@@ -304,6 +304,7 @@ fn binary_operations() {
 /// undecorated, and no other `GLSL.std.450` instruction takes it.
 #[test]
 fn no_contraction_decorates_float_arithmetic() {
+    use crate::pipeline::testing::spirv_insts;
     use crate::spirv::error::{BuildError, OperandRule};
     let mut decorated = Vec::new();
     let mut plain = Vec::new();
@@ -351,24 +352,23 @@ fn no_contraction_decorates_float_arithmetic() {
     let (mut targets, mut arith) = (Vec::new(), Vec::new());
     let (mut fmas, mut constants) = (Vec::new(), std::collections::BTreeMap::new());
     const GLSL_FMA: u32 = 50;
-    let mut i = 5;
-    while i < words.len() {
-        let (len, opcode) = ((words[i] >> 16) as usize, words[i] & 0xFFFF);
+    for inst in spirv_insts(&words) {
+        let opcode = inst[0] & 0xFFFF;
         if opcode == crate::spv::Op::Decorate as u32
-            && words[i + 2] == crate::spv::Decoration::NoContraction as u32
+            && inst[2] == crate::spv::Decoration::NoContraction as u32
         {
-            targets.push(words[i + 1]);
+            targets.push(inst[1]);
         }
         if opcode == crate::spv::Op::Constant as u32 {
-            constants.insert(words[i + 2], words[i + len - 1]);
+            constants.insert(inst[2], inst[inst.len() - 1]);
         }
         if opcode == crate::spv::Op::ConstantComposite as u32 {
-            if let Some(&w) = constants.get(&words[i + 3]) {
-                constants.insert(words[i + 2], w);
+            if let Some(&w) = constants.get(&inst[3]) {
+                constants.insert(inst[2], w);
             }
         }
-        if opcode == crate::spv::Op::ExtInst as u32 && words[i + 4] == GLSL_FMA {
-            fmas.push((words[i + 2], words[i + 7]));
+        if opcode == crate::spv::Op::ExtInst as u32 && inst[4] == GLSL_FMA {
+            fmas.push((inst[2], inst[7]));
         }
         if [
             crate::spv::Op::FAdd,
@@ -381,9 +381,8 @@ fn no_contraction_decorates_float_arithmetic() {
         .iter()
         .any(|o| *o as u32 == opcode)
         {
-            arith.push(words[i + 2]);
+            arith.push(inst[2]);
         }
-        i += len;
     }
     assert!(plain_fma.is_some());
     // Results are emitted in order, each operand's group holding its four decorated results,
@@ -611,11 +610,11 @@ fn glsl_extended_instructions() {
     let m = compute(
         |t| {
             vec![
-                t.f32_, t.vec4, t.vec3, t.f16, t.f64_, t.i32_, t.u32_, t.ivec4, t.vec2,
+                t.f32_, t.vec4, t.f16, t.f64_, t.i32_, t.u32_, t.ivec4, t.vec2,
             ]
         },
         |f, p, _| {
-            let [x, xv, x3, h, d, i, u, iv, x2] = p else {
+            let [x, xv, h, d, i, u, iv, x2] = p else {
                 unreachable!()
             };
             use GlslOp::*;
@@ -632,9 +631,6 @@ fn glsl_extended_instructions() {
                     Fract,
                     Sqrt,
                     InverseSqrt,
-                    Normalize,
-                    Radians,
-                    Degrees,
                     Sin,
                     Cos,
                     Tan,
@@ -652,20 +648,18 @@ fn glsl_extended_instructions() {
                     Exp2,
                     Log2,
                     Length,
-                    ModfStruct,
                     FrexpStruct,
                 ] {
                     f.glsl(op, &[*a]).unwrap_or_else(|e| panic!("{op:?}: {e}"));
                 }
-                for op in [Atan2, Pow, FMin, FMax, NMin, NMax, Step, Reflect, Distance] {
+                for op in [Atan2, Pow, FMin, FMax, NMin, NMax] {
                     f.glsl(op, &[*a, *a])
                         .unwrap_or_else(|e| panic!("{op:?}: {e}"));
                 }
-                for op in [FClamp, NClamp, FMix, SmoothStep, Fma, FaceForward] {
+                for op in [FClamp, NClamp, FMix, Fma] {
                     f.glsl(op, &[*a, *a, *a])
                         .unwrap_or_else(|e| panic!("{op:?}: {e}"));
                 }
-                f.glsl(Refract, &[*a, *a, *x]).expect("refract");
             }
             for a in [h, d] {
                 for op in [FAbs, Floor, Sqrt, Fract] {
@@ -676,12 +670,9 @@ fn glsl_extended_instructions() {
             }
             f.glsl(Ldexp, &[*x, *i]).expect("ldexp");
             f.glsl(Ldexp, &[*xv, *iv]).expect("ldexp vec");
-            f.glsl(Cross, &[*x3, *x3]).expect("cross");
             for a in [i, iv] {
                 f.glsl(SAbs, &[*a]).expect("sabs");
-                f.glsl(SSign, &[*a]).expect("ssign");
                 f.glsl(FindILsb, &[*a]).expect("findilsb");
-                f.glsl(FindSMsb, &[*a]).expect("findsmsb");
                 f.glsl(SMin, &[*a, *a]).expect("smin");
                 f.glsl(SMax, &[*a, *a]).expect("smax");
                 f.glsl(SClamp, &[*a, *a, *a]).expect("sclamp");
@@ -704,18 +695,6 @@ fn glsl_extended_instructions() {
             ] {
                 f.glsl(op, &[*u]).unwrap_or_else(|e| panic!("{op:?}: {e}"));
             }
-        },
-    );
-    assert_spirv_valid(m);
-}
-
-#[test]
-fn glsl_matrix_instructions() {
-    let m = compute(
-        |t| vec![t.mat4],
-        |f, p, _| {
-            f.glsl(GlslOp::Determinant, &[p[0]]).expect("determinant");
-            f.glsl(GlslOp::MatrixInverse, &[p[0]]).expect("inverse");
         },
     );
     assert_spirv_valid(m);

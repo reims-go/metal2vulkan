@@ -1,4 +1,4 @@
-//! Images: bound images, texel addressing, and the image instructions the new core emits for
+//! Images: bound images, texel addressing, and the image instructions the translator emits for
 //! textures (`OpImageFetch`, `OpImageRead`, `OpImageWrite`, `OpImageQuery*`). A combined image
 //! sampler binds its image, and `OpImage` of it is that image (a pixel sampler's exact fetch); an
 //! `OpSampledImage` of an image and a sampler (one of the identity domains' sampler arrays) is the
@@ -332,7 +332,6 @@ pub(super) fn exec(
                 Ok(i) => Some(Val::P(Ptr {
                     root: Root::Texel(k),
                     off: i as u64,
-                    ms: None,
                 })),
                 _ => return Err(unmodelled()),
             }

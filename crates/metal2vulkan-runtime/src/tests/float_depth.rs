@@ -10,20 +10,17 @@
 //!   Pro 5300M and an Intel UHD Graphics 630, which keep every uploaded `float` and compare it
 //!   unclamped.
 //! - Each upload carries `Texture::FLOAT_DEPTH_UPLOAD_NOTE`, `PrecisionNote::RestrictedDepthUpload`.
-//!
-//! `llvm-as` assembles the fixture; without it the test skips visibly.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
-    use crate::tests::command::on_device::{each_device, finished};
-    use crate::tests::draw::on_device::{floats, Buffers};
-    use crate::tests::labels::Label;
+    use crate::tests::command::on_device::{each_device, ran};
+    use crate::tests::draw::on_device::{bytes_of, floats, Buffers};
     use crate::{
-        Buffer, BufferLayout, CompareFunction, ComputePipelineDescriptor, DispatchType,
-        FunctionDescriptor, HostBytes, IndexClass, Library, PixelFormat, Region, SamplerDescriptor,
-        StageSource, StorageMode, TextureDescriptor, TexturePlace, TextureType, TextureUsage,
+        BufferLayout, CompareFunction, ComputePipelineDescriptor, DispatchType, FunctionDescriptor,
+        HostBytes, IndexClass, Library, PixelFormat, Region, SamplerDescriptor, StageSource,
+        StorageMode, TextureDescriptor, TexturePlace, TextureType, TextureUsage,
     };
-    use metal2vulkan_devtools::{engine_dir, llvm_assemble, AssembleError};
+    use metal2vulkan_devtools::{engine_dir, llvm_assemble};
 
     /// The texture's side.
     const SIDE: u32 = 4;
@@ -56,27 +53,14 @@ mod on_device {
         out
     }
 
-    /// A Shared buffer's bytes, as the host reads them.
-    fn read(buffer: &Buffer) -> Vec<u8> {
-        let contents = buffer.contents().expect("a Shared buffer");
-        // SAFETY: the buffer is alive, `length` bytes long, and no GPU work uses it.
-        unsafe { std::slice::from_raw_parts(contents.as_ptr(), buffer.length() as usize) }.to_vec()
-    }
-
     #[test]
     fn every_device_compares_and_reads_back_an_uploaded_float_depth() {
-        let library = match llvm_assemble(&engine_dir().join("rrp_mirror_clamp.ll")) {
-            Ok(bitcode) => Library::from_air(&bitcode).expect("the library"),
-            Err(AssembleError::Missing(why)) => {
-                eprintln!("SKIPPED: {why}");
-                return;
-            }
-            Err(error) => panic!("rrp_mirror_clamp.ll: {error:?}"),
-        };
+        let library = Library::from_air(&llvm_assemble(&engine_dir().join("rrp_mirror_clamp.ll")))
+            .expect("the library");
         let depths: Vec<f32> = (0..SIDE * SIDE).map(depth).collect();
         let bytes = floats(&depths);
         let lanes = lanes();
-        each_device(Label::FloatDepthUpload, |name, _, device| {
+        each_device(|name, _, device| {
             let ok = |result: Result<(), crate::Error>, what: &str| {
                 result.unwrap_or_else(|error| panic!("{name}: {what}: {error}"))
             };
@@ -174,16 +158,14 @@ mod on_device {
                     .unwrap_or_else(|error| panic!("{name}: the dispatch: {error}"));
             }
             encoder.end_encoding();
-            command_buffer.commit().expect("a commit");
-            finished("float depth upload", &command_buffer);
-            assert_eq!(command_buffer.error(), None, "{name}");
+            ran(name, &command_buffer);
 
             for (way, (back, out)) in ["blit", "replace_region"]
                 .iter()
                 .zip(backs.iter().zip(&outs))
             {
-                assert_eq!(read(back), bytes, "{name}: {way}: the depths read back");
-                let words = read(out);
+                assert_eq!(bytes_of(back), bytes, "{name}: {way}: the depths read back");
+                let words = bytes_of(out);
                 let compared = |lane: usize| {
                     let at = 16 * PER_LANE * lane;
                     f32::from_le_bytes(words[at..at + 4].try_into().expect("a word"))

@@ -2,10 +2,10 @@
 
 use std::collections::BTreeSet;
 
-use crate::air::ir::InstId;
+use crate::air::ir::{InstId, ValueId};
 use crate::lower::emit::EmitCx;
 use crate::memory::contain;
-use crate::memory::leaf::{self, k32, u32_op, Leaf, Units, WordMem, WordOps};
+use crate::memory::leaf::{self, u32_op, Leaf, Units, WordMem, WordOps};
 use crate::memory::views::{self, UnitViews, View};
 use crate::pipeline::sym::PushField;
 use crate::spirv::builder::constructs::{ArmEnd, ArmFn};
@@ -16,6 +16,7 @@ use crate::spirv::ir::{
     AtomicOp, BinOp, ConstKind, Constant, MemAccess, Scope, Semantics, Type, UnOp, ValueOrigin,
 };
 
+use super::dynamic::DynStrategy;
 use super::psb::{self, PsbMem};
 use super::{
     Access, AccessStrategy, Gep, IndexForm, PtrOp, PtrSide, SlotLowering, Target, BLOB_ROOT,
@@ -125,7 +126,7 @@ impl WordMem for ViewMem {
         off: SValue,
         value: SValue,
     ) -> BResult<()> {
-        let four = k32(fb, 4)?;
+        let four = fb.u32_value(4)?;
         let index = u32_op(fb, BinOp::ShiftRightLogical, off, four)?;
         self.write_vec(fb, 4, index, value)
     }
@@ -138,12 +139,23 @@ impl WordMem for ViewMem {
         bits: SValue,
     ) -> BResult<()> {
         let p = views::word_ptr(fb, self.0, word)?;
-        let keep = fb.unary(UnOp::Not, mask)?;
-        let clear = fb.binary(BinOp::BitwiseOr, keep, bits)?;
-        fb.atomic(AtomicOp::And, p, Scope::Device, Semantics::RELAXED, clear)?;
-        fb.atomic(AtomicOp::Or, p, Scope::Device, Semantics::RELAXED, bits)?;
-        Ok(())
+        replace_bits(fb, p, mask, bits)
     }
+}
+
+/// Replace the bits `mask` of the word at `p` by `bits`, as [`WordMem::write_bits`] states: one
+/// atomic clears them, but for those `bits` sets, and one sets those.
+pub(super) fn replace_bits(
+    fb: &mut FunctionBuilder<'_>,
+    p: SValue,
+    mask: SValue,
+    bits: SValue,
+) -> BResult<()> {
+    let keep = fb.unary(UnOp::Not, mask)?;
+    let clear = fb.binary(BinOp::BitwiseOr, keep, bits)?;
+    fb.atomic(AtomicOp::And, p, Scope::Device, Semantics::RELAXED, clear)?;
+    fb.atomic(AtomicOp::Or, p, Scope::Device, Semantics::RELAXED, bits)?;
+    Ok(())
 }
 
 /// The word memory of one target: a descriptor view or a device address.
@@ -161,144 +173,12 @@ impl Mem {
             Mem::Psb(m) => Mem::Psb(m.with(ops)),
         }
     }
-}
 
-impl WordMem for Mem {
-    fn read(&mut self, fb: &mut FunctionBuilder<'_>, word: SValue) -> BResult<SValue> {
+    /// Its words, whichever memory holds them.
+    pub(super) fn words(&mut self) -> &mut dyn WordMem {
         match self {
-            Mem::View(m) => m.read(fb, word),
-            Mem::Psb(m) => m.read(fb, word),
-        }
-    }
-
-    fn write(&mut self, fb: &mut FunctionBuilder<'_>, word: SValue, value: SValue) -> BResult<()> {
-        match self {
-            Mem::View(m) => m.write(fb, word, value),
-            Mem::Psb(m) => m.write(fb, word, value),
-        }
-    }
-
-    fn write_bits(
-        &mut self,
-        fb: &mut FunctionBuilder<'_>,
-        word: SValue,
-        mask: SValue,
-        bits: SValue,
-    ) -> BResult<()> {
-        match self {
-            Mem::View(m) => m.write_bits(fb, word, mask, bits),
-            Mem::Psb(m) => m.write_bits(fb, word, mask, bits),
-        }
-    }
-
-    fn units(&self) -> Units {
-        match self {
-            Mem::View(m) => m.units(),
-            Mem::Psb(m) => m.units(),
-        }
-    }
-
-    fn read_vec(
-        &mut self,
-        fb: &mut FunctionBuilder<'_>,
-        lanes: u32,
-        index: SValue,
-    ) -> BResult<SValue> {
-        match self {
-            Mem::View(m) => m.read_vec(fb, lanes, index),
-            Mem::Psb(m) => m.read_vec(fb, lanes, index),
-        }
-    }
-
-    fn write_vec(
-        &mut self,
-        fb: &mut FunctionBuilder<'_>,
-        lanes: u32,
-        index: SValue,
-        value: SValue,
-    ) -> BResult<()> {
-        match self {
-            Mem::View(m) => m.write_vec(fb, lanes, index, value),
-            Mem::Psb(m) => m.write_vec(fb, lanes, index, value),
-        }
-    }
-
-    fn read_unit(
-        &mut self,
-        fb: &mut FunctionBuilder<'_>,
-        bytes: u32,
-        index: SValue,
-    ) -> BResult<SValue> {
-        match self {
-            Mem::View(m) => m.read_unit(fb, bytes, index),
-            Mem::Psb(m) => m.read_unit(fb, bytes, index),
-        }
-    }
-
-    fn write_unit(
-        &mut self,
-        fb: &mut FunctionBuilder<'_>,
-        bytes: u32,
-        index: SValue,
-        value: SValue,
-    ) -> BResult<()> {
-        match self {
-            Mem::View(m) => m.write_unit(fb, bytes, index, value),
-            Mem::Psb(m) => m.write_unit(fb, bytes, index, value),
-        }
-    }
-
-    fn whole(&self) -> bool {
-        match self {
-            Mem::View(m) => m.whole(),
-            Mem::Psb(m) => m.whole(),
-        }
-    }
-
-    fn sixteen(&mut self, fb: &mut FunctionBuilder<'_>, off: SValue) -> BResult<Option<SValue>> {
-        match self {
-            Mem::View(m) => m.sixteen(fb, off),
-            Mem::Psb(m) => m.sixteen(fb, off),
-        }
-    }
-
-    fn write_sixteen(
-        &mut self,
-        fb: &mut FunctionBuilder<'_>,
-        off: SValue,
-        value: SValue,
-    ) -> BResult<()> {
-        match self {
-            Mem::View(m) => m.write_sixteen(fb, off, value),
-            Mem::Psb(m) => m.write_sixteen(fb, off, value),
-        }
-    }
-
-    fn read_whole(
-        &mut self,
-        fb: &mut FunctionBuilder<'_>,
-        off: SValue,
-        at: u32,
-        ty: TypeId,
-        align: u32,
-    ) -> BResult<SValue> {
-        match self {
-            Mem::View(m) => m.read_whole(fb, off, at, ty, align),
-            Mem::Psb(m) => m.read_whole(fb, off, at, ty, align),
-        }
-    }
-
-    fn write_whole(
-        &mut self,
-        fb: &mut FunctionBuilder<'_>,
-        off: SValue,
-        at: u32,
-        value: SValue,
-        align: u32,
-    ) -> BResult<()> {
-        match self {
-            Mem::View(m) => m.write_whole(fb, off, at, value, align),
-            Mem::Psb(m) => m.write_whole(fb, off, at, value, align),
+            Mem::View(m) => m,
+            Mem::Psb(m) => m,
         }
     }
 }
@@ -309,10 +189,9 @@ impl WordMem for Mem {
 pub(super) struct Prepared {
     pub(super) mem: Mem,
     pub(super) off: SValue,
+    /// Whether the access is in range, where it is checked: a store or an atomic sits in
+    /// `if_(inb)`.
     pub(super) inb: Option<SValue>,
-    /// A store needs `if_(inb)`: a view's out-of-bounds offset is not redirected (a PSB access
-    /// already points at the sink), nor is a store's under the identity domains.
-    pub(super) guard_store: bool,
     /// A load out of bounds already reads zeros: its units' places select the zero range
     /// (`PsbMem::outside`), so its value takes no select.
     pub(super) reads_zero: bool,
@@ -330,7 +209,7 @@ pub(super) struct Prepared {
 /// and made once per function (`EmitCx::slot_limit`), the normative check (`contain::in_bounds`)
 /// in `u32`. So an offset before the bind offset is inside where the
 /// buffer holds it, as Metal reads it, and outside before the buffer's start. A load outside reads
-/// each unit at `ZeroAddress`, 16 bytes of zeros, with one select of the unit's address and none
+/// each unit at `ZeroAddress`, a range of zeros, with one select of the unit's address and none
 /// of its value; a store or atomic outside is in the closed `if_(inb)` and runs nothing. Nil and a
 /// slot shorter than one access push a length the check fails for every offset, so neither reads
 /// nor writes there.
@@ -379,7 +258,7 @@ fn prepare_access(
     let lowering = cx.plan.families.access.slots.get(t.slot).copied().flatten();
     let ops = WordOps::of(crate::lower::sync::memory_model::coherence(cx.plan));
     if let Some(SlotLowering::Psb { .. }) = lowering {
-        // A slot whose address the binder holds to an alignment is reached from that address as
+        // A slot whose address the consumer holds to an alignment is reached from that address as
         // it is (its biased word), a leaf at an offset proven a multiple of 8 or 16 accessed at
         // that alignment up to the address's; any other from the word below each access.
         let aligned = cx.plan.families.access.aligned.get(&t.slot).copied();
@@ -409,15 +288,13 @@ fn prepare_access(
                 mem: Mem::Psb(mem),
                 off: a.off,
                 inb: Some(inb),
-                guard_store: true,
                 reads_zero: read,
             });
         }
         return Ok(Prepared {
             mem: Mem::Psb(mem),
             off: a.off,
-            inb: a.inb,
-            guard_store: false,
+            inb: None,
             reads_zero: false,
         });
     }
@@ -446,28 +323,25 @@ fn prepare_access(
             mem: Mem::View(ViewMem(view, ops, units)),
             off,
             inb: None,
-            guard_store: false,
             reads_zero: false,
         });
     }
     let size = views::storage_bytes(fb, view)?;
     let inb = contain::in_bounds(fb, off, size, u64::from(n))?;
     // Read at a clamped offset (word 0 exists: a bound range is never empty).
-    let zero = k32(fb, 0)?;
+    let zero = fb.u32_value(0)?;
     let off = fb.select(inb, off, zero)?;
     Ok(Prepared {
         mem: Mem::View(ViewMem(view, ops, units)),
         off,
         inb: Some(inb),
-        guard_store: true,
         reads_zero: false,
     })
 }
 
 /// Load `leaf` from `p`, contained: the value, or 0 out of bounds.
-fn load_one(fb: &mut FunctionBuilder<'_>, leaf: &Leaf, p: Prepared) -> BResult<SValue> {
-    let mut mem = p.mem;
-    let v = leaf::load(fb, &mut mem, leaf, p.off)?;
+fn load_one(fb: &mut FunctionBuilder<'_>, leaf: &Leaf, mut p: Prepared) -> BResult<SValue> {
+    let v = leaf::load(fb, p.mem.words(), leaf, p.off)?;
     match p.inb {
         None => Ok(v),
         Some(_) if p.reads_zero => Ok(v),
@@ -477,21 +351,24 @@ fn load_one(fb: &mut FunctionBuilder<'_>, leaf: &Leaf, p: Prepared) -> BResult<S
 
 /// Store `v` as `leaf` at `p`, contained. Returns whether the store merges a partial word
 /// ([`leaf::store`]).
-fn store_one(fb: &mut FunctionBuilder<'_>, leaf: &Leaf, p: Prepared, v: SValue) -> BResult<bool> {
-    let mut mem = p.mem;
-    match (p.inb, p.guard_store) {
-        (Some(inb), true) => {
+fn store_one(
+    fb: &mut FunctionBuilder<'_>,
+    leaf: &Leaf,
+    mut p: Prepared,
+    v: SValue,
+) -> BResult<bool> {
+    match p.inb {
+        Some(inb) => {
             let leaf = *leaf;
             let then: ArmFn<'_, bool> = Box::new(move |fb, merged| {
-                let mut mem = p.mem;
-                *merged = leaf::store(fb, &mut mem, &leaf, p.off, v)?;
+                *merged = leaf::store(fb, p.mem.words(), &leaf, p.off, v)?;
                 Ok(ArmEnd::FallThrough(Vec::new()))
             });
             let mut merged = false;
             fb.if_(&mut merged, inb, then, None)?;
             Ok(merged)
         }
-        _ => leaf::store(fb, &mut mem, leaf, p.off, v),
+        None => leaf::store(fb, p.mem.words(), leaf, p.off, v),
     }
 }
 
@@ -571,53 +448,28 @@ pub(super) fn access_at(
     let leaf = a.leaf;
     // A pointer that may point into the blob reads it under `BLOB_ROOT` (never stored).
     let blob = match a.blob {
-        true => match cx.decl.families.access.blob {
-            Some(decl) => Some(decl),
-            None => return Err(cx.fail("the constant blob is not declared")),
-        },
+        true => Some(super::blob::words_of(cx, fb)?),
         false => None,
     };
-    if let Some(decl) = blob {
-        if stored.is_some() {
-            return Err(cx.fail("a store through a pointer into the constant blob"));
-        }
-        let root = fat_part(fb, p, 0)?;
-        let mut cases: Vec<(Vec<u32>, ArmFn<'_, ()>)> = Vec::with_capacity(prepared.len() + 1);
-        for (r, _, prep) in prepared.iter().copied() {
-            let arm: ArmFn<'_, ()> = Box::new(move |fb, _| {
-                let v = load_one(fb, &leaf, prep)?;
-                Ok(ArmEnd::FallThrough(leaf::carried(fb, &leaf, Some(v))?))
-            });
-            cases.push((vec![r], arm));
-        }
-        let arm: ArmFn<'_, ()> = Box::new(move |fb, _| {
-            let v = super::blob::load_decl(fb, decl, &leaf, m)?;
-            Ok(ArmEnd::FallThrough(leaf::carried(fb, &leaf, Some(v))?))
-        });
-        cases.push((vec![BLOB_ROOT], arm));
-        let default: ArmFn<'_, ()> =
-            Box::new(move |fb, _| Ok(ArmEnd::FallThrough(leaf::carried(fb, &leaf, None)?)));
-        let merged = fb.switch_at_use(&mut (), root, cases, default)?;
-        return leaf::merged(fb, &leaf, &merged.0).map(Some);
-    }
-    match (prepared.as_slice(), stored) {
+    match (prepared.as_slice(), stored, blob) {
+        (_, Some(_), Some(_)) => Err(cx.fail("a store through a pointer into the constant blob")),
         // No candidate slot: only null, whose dereference Metal leaves undefined.
-        ([], None) => Ok(Some(leaf::zero(fb, &leaf)?)),
-        ([], Some(_)) => Ok(None),
+        ([], None, None) => Ok(Some(leaf::zero(fb, &leaf)?)),
+        ([], Some(_), None) => Ok(None),
         // One candidate: a null root dereferences it at the null pointer's offset, which Metal
         // leaves undefined and containment keeps inside the slot.
-        ([(_, _, one)], None) => Ok(Some(load_one(fb, &leaf, *one)?)),
-        ([(_, slot, one)], Some(v)) => {
+        ([(_, _, one)], None, None) => Ok(Some(load_one(fb, &leaf, *one)?)),
+        ([(_, slot, one)], Some(v), None) => {
             if store_one(fb, &leaf, *one, v)? {
                 cx.merged.insert(*slot);
             }
             Ok(None)
         }
-        (many, stored) => {
+        (many, stored, blob) => {
             let root = fat_part(fb, p, 0)?;
             // The slots whose arm's store merged a partial word.
             type Slots = BTreeSet<usize>;
-            let mut cases: Vec<(Vec<u32>, ArmFn<'_, Slots>)> = Vec::with_capacity(many.len());
+            let mut cases: Vec<(Vec<u32>, ArmFn<'_, Slots>)> = Vec::with_capacity(many.len() + 1);
             for (r, slot, prep) in many.iter().copied() {
                 let arm: ArmFn<'_, Slots> = Box::new(move |fb, merged| match stored {
                     None => {
@@ -632,6 +484,13 @@ pub(super) fn access_at(
                     }
                 });
                 cases.push((vec![r], arm));
+            }
+            if let Some(decl) = blob {
+                let arm: ArmFn<'_, Slots> = Box::new(move |fb, _| {
+                    let v = super::blob::load_decl(fb, decl, &leaf, m)?;
+                    Ok(ArmEnd::FallThrough(leaf::carried(fb, &leaf, Some(v))?))
+                });
+                cases.push((vec![BLOB_ROOT], arm));
             }
             let default: ArmFn<'_, Slots> = Box::new(move |fb, _| match stored {
                 None => Ok(ArmEnd::FallThrough(leaf::carried(fb, &leaf, None)?)),
@@ -648,6 +507,69 @@ pub(super) fn access_at(
     }
 }
 
+/// A `getelementptr`'s `u32` offset: `base`, the constant `konst` past it, and each term's index
+/// times its stride, mod 2^32. With `limits`, one a term, an index past its limit, its array's last
+/// element, makes the offset the sink's, `u32::MAX`, which no arena holds: the containment check of
+/// an access there makes it a zero load or no store.
+pub(super) fn gep_offset(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    base: SValue,
+    (konst, terms): (u32, &[(ValueId, u32, IndexForm)]),
+    limits: Option<&[u32]>,
+) -> BResult<SValue> {
+    let mut off = base;
+    if konst != 0 {
+        let c = fb.u32_value(konst)?;
+        off = fb.binary(BinOp::IAdd, off, c)?;
+    }
+    let mut inside = None;
+    for (k, &(v, stride, form)) in terms.iter().enumerate() {
+        let x = cx.operand(fb, v)?;
+        let mut x = index_u32(fb, x, form)?;
+        if let Some(limit) = limits.and_then(|l| l.get(k)) {
+            let l = fb.u32_value(*limit)?;
+            let fits = fb.binary(BinOp::ULessThanEqual, x, l)?;
+            inside = Some(match inside {
+                None => fits,
+                Some(all) => fb.binary(BinOp::LogicalAnd, all, fits)?,
+            });
+        }
+        if stride != 1 {
+            let s = fb.u32_value(stride)?;
+            x = fb.binary(BinOp::IMul, x, s)?;
+        }
+        off = fb.binary(BinOp::IAdd, off, x)?;
+    }
+    match inside {
+        Some(inside) => {
+            let sink = fb.u32_value(u32::MAX)?;
+            fb.select(inside, off, sink)
+        }
+        None => Ok(off),
+    }
+}
+
+/// The entry a load of an argument array at byte offset `off` reads, of elements of `size` bytes:
+/// element `k = off / size`, clamped to `[lo, hi]`, is entry `first + (k - lo)`.
+pub(super) fn table_entry(
+    fb: &mut FunctionBuilder<'_>,
+    off: SValue,
+    size: u32,
+    (first, [lo, hi]): (u32, [u32; 2]),
+) -> BResult<SValue> {
+    let size = fb.u32_value(size)?;
+    let k = fb.binary(BinOp::UDiv, off, size)?;
+    let (lo, hi) = (fb.u32_value(lo)?, fb.u32_value(hi)?);
+    let below = fb.binary(BinOp::ULessThan, k, lo)?;
+    let k = fb.select(below, lo, k)?;
+    let above = fb.binary(BinOp::ULessThan, hi, k)?;
+    let k = fb.select(above, hi, k)?;
+    let delta = fb.binary(BinOp::ISub, k, lo)?;
+    let base = fb.u32_value(first)?;
+    fb.binary(BinOp::IAdd, base, delta)
+}
+
 /// The index operand `x` (held in `form`) as the index value mod 2^32.
 pub(super) fn index_u32(
     fb: &mut FunctionBuilder<'_>,
@@ -657,18 +579,18 @@ pub(super) fn index_u32(
     match form {
         IndexForm::Word | IndexForm::WordZero => Ok(x),
         IndexForm::Narrow { bits } => {
-            let s = k32(fb, 32 - u32::from(bits))?;
+            let s = fb.u32_value(32 - u32::from(bits))?;
             let up = fb.binary(BinOp::ShiftLeftLogical, x, s)?;
             fb.binary(BinOp::ShiftRightArithmetic, up, s)
         }
         IndexForm::Bool => {
-            let ones = k32(fb, u32::MAX)?;
-            let zero = k32(fb, 0)?;
+            let ones = fb.u32_value(u32::MAX)?;
+            let zero = fb.u32_value(0)?;
             fb.select(x, ones, zero)
         }
         IndexForm::BoolZero => {
-            let one = k32(fb, 1)?;
-            let zero = k32(fb, 0)?;
+            let one = fb.u32_value(1)?;
+            let zero = fb.u32_value(0)?;
             fb.select(x, one, zero)
         }
         // A `u64`.
@@ -680,12 +602,12 @@ fn gep(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, g: &Gep) -> BResult<SV
     let p = cx.operand(fb, g.base)?;
     let root = fat_part(fb, p, 0)?;
     let mut off = fat_part(fb, p, 1)?;
-    let c = k32(fb, g.konst)?;
+    let c = fb.u32_value(g.konst)?;
     off = u32_op(fb, BinOp::IAdd, off, c)?;
     for (v, stride, form) in &g.terms {
         let x = cx.operand(fb, *v)?;
         let x = index_u32(fb, x, *form)?;
-        let s = k32(fb, *stride)?;
+        let s = fb.u32_value(*stride)?;
         let x = u32_op(fb, BinOp::IMul, x, s)?;
         off = u32_op(fb, BinOp::IAdd, off, x)?;
     }
@@ -703,25 +625,24 @@ pub(super) fn side(
     match s {
         PtrSide::Fat(v) => cx.operand(fb, v),
         PtrSide::Null => {
-            let u = fb.module().ty(Type::Int {
-                width: 32,
-                signed: false,
-            })?;
+            let u = fb.uint_ty(32)?;
             let v2 = fb.module().ty(Type::Vector { elem: u, len: 2 })?;
-            let zero = k32(fb, 0)?;
+            let zero = fb.u32_value(0)?;
             fat(fb, v2, zero, zero)
         }
         PtrSide::Blob(p) => {
-            let off = super::blob::ptr_value(cx, fb, p)?;
-            let root = k32(fb, BLOB_ROOT)?;
-            let u = fb.module().ty(Type::Int {
-                width: 32,
-                signed: false,
-            })?;
-            let v2 = fb.module().ty(Type::Vector { elem: u, len: 2 })?;
-            fat(fb, v2, root, off)
+            let off = super::local::ptr_value(cx, fb, p)?;
+            blob_side(fb, off)
         }
     }
+}
+
+/// The fat pointer `(BLOB_ROOT, off)` of blob offset `off`.
+pub(super) fn blob_side(fb: &mut FunctionBuilder<'_>, off: SValue) -> BResult<SValue> {
+    let root = fb.u32_value(BLOB_ROOT)?;
+    let u = fb.uint_ty(32)?;
+    let v2 = fb.module().ty(Type::Vector { elem: u, len: 2 })?;
+    fat(fb, v2, root, off)
 }
 
 /// Emit strategy `s` of instruction `at` into the open block.
@@ -750,13 +671,17 @@ pub fn emit(
             cx.define(vid, r);
             Ok(())
         }
-        AccessStrategy::Load(a) => match access(cx, fb, a, None)? {
-            Some(v) => {
-                cx.define(vid, v);
-                Ok(())
-            }
-            None => Err(cx.fail("a load without a value")),
-        },
+        AccessStrategy::Load(a) => {
+            let v = match cx.plan.families.access.joined.of(at) {
+                Some(group) => Some(super::joined::emit(cx, fb, a, group)?),
+                None => access(cx, fb, a, None)?,
+            };
+            let Some(v) = v else {
+                return Err(cx.fail("a load without a value"));
+            };
+            cx.define(vid, v);
+            Ok(())
+        }
         AccessStrategy::Store(a) => {
             let Some(val) = a.value else {
                 return Err(cx.fail("a store without a value"));
@@ -771,14 +696,22 @@ pub fn emit(
         AccessStrategy::Blob(b) => super::blob::emit(cx, fb, vid, b),
         AccessStrategy::Memory(m) => super::copy::emit(cx, fb, vid, m),
         AccessStrategy::Table(t) => super::buffer_table::emit(cx, fb, vid, t),
-        AccessStrategy::Dynamic(d) => super::dynamic::emit(cx, fb, vid, d),
+        AccessStrategy::Dynamic(d) => {
+            let group = cx.plan.families.access.joined.of(at);
+            if let (DynStrategy::Load(a), Some(group)) = (d, group) {
+                let v = super::joined::emit_wide(cx, fb, a, group)?;
+                cx.define(vid, v);
+                return Ok(());
+            }
+            super::dynamic::emit(cx, fb, vid, d)
+        }
         AccessStrategy::Handle(h) => super::handle::emit(cx, fb, vid, h),
         AccessStrategy::Value(p) => super::pointer::emit(cx, fb, vid, p),
         AccessStrategy::Cell(c) => super::cell::emit(cx, fb, vid, c),
         AccessStrategy::Imageblock(i) => super::imageblock::emit(cx, fb, vid, i),
         AccessStrategy::Object(o) => super::object::emit(cx, fb, vid, o),
         AccessStrategy::Commands(c) => super::icb::emit(cx, fb, c),
+        AccessStrategy::CommandCount(c) => super::icb::emit_count(cx, fb, vid, c),
         AccessStrategy::FunctionTable(t) => super::function_table::emit(cx, fb, vid, t),
-        AccessStrategy::AbsentRead(a) => super::absent::emit(cx, fb, vid, a),
     }
 }

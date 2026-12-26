@@ -15,9 +15,8 @@
 //! predecessor, and one of them begins (past its phis and such instructions) with three stores
 //! at `S`'s address plus 4, 8 and 12, `S` moves from the block to the start of both successors,
 //! after their phis. Every path runs the stores it ran, in the same order with every other access,
-//! and the successor that holds the three now holds a quad. It runs on the ordered entry, after
-//! the lockstep pass found its pairs, which it orders none of (`lower::simd::lockstep`), and
-//! before the memory plan, which sees the moved store.
+//! and the successor that holds the three now holds a quad. It runs on the specialized
+//! entry, before the memory plan, which sees the moved store.
 //!
 //! **The store** (`emit`). Where the slot's memory stores 16-byte units (`WordMem::sixteen`: a
 //! descriptor slot's `uvec4` view, which the quad declares, or a device address), each invocation
@@ -60,37 +59,32 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::air::ir::gep::Step;
 use crate::air::ir::{
-    AddrSpace, BinOp, Block, BlockId, Body, CastOp, Const, Idx, Inst, InstId, InstKind, Module,
-    Type, TypeId, TypeLayouts, Value,
+    AddrSpace, BinOp, Block, BlockId, Body, CastOp, Idx, Inst, InstId, InstKind, Module, Type,
+    TypeId, TypeLayouts, Value,
 };
 use crate::air::Entry;
 use crate::budget::Meter;
 use crate::device::subgroup::OpBits;
-use crate::error::{Error, InternalError, InternalKind};
+use crate::error::{invariant, Error};
 use crate::lower::emit::EmitCx;
 use crate::lower::select::SelectCx;
 use crate::lower::strategy::Strategy;
-use crate::memory::leaf::{self, k32, Path, Units, WordMem, WordOps};
-use crate::memory::provenance::Root;
+use crate::memory::leaf::{self, Path, Units, WordOps};
+use crate::memory::provenance::{self, Root};
 use crate::pipeline::sym::Stage;
 use crate::spirv::builder::constructs::{ArmEnd, ArmFn};
 use crate::spirv::builder::FunctionBuilder;
 use crate::spirv::error::BResult;
 use crate::spirv::ids::Value as SValue;
-use crate::spirv::ir::{
-    BinOp as SBinOp, ConstBits, Constant, IoDir, MemAccess, ShuffleOp, Type as SType, UnOp,
-};
+use crate::spirv::ir::{BinOp as SBinOp, IoDir, MemAccess, ShuffleOp, Type as SType, UnOp};
 
 use super::emit::{access, fat_part, prepare, Mem, Prepared};
 use super::{Access, AccessStrategy};
 
 /// How far an address or index is followed through the instructions that compute it.
 const DEPTH: u32 = 12;
-
-fn invariant(what: &'static str) -> Error {
-    Error::Internal(InternalError::new(InternalKind::Invariant, what))
-}
 
 /// Four 4-byte stores of one block at consecutive words of one slot ([`plan`]), in address order:
 /// emitted together where the last of them in the block stands.
@@ -176,7 +170,7 @@ impl Address {
 
 /// Whether `kind` reads and writes no memory and orders nothing: arithmetic, comparisons, casts,
 /// selects, vector and aggregate element operations, and address arithmetic.
-fn pure(kind: &InstKind) -> bool {
+pub(crate) fn pure(kind: &InstKind) -> bool {
     matches!(
         kind,
         InstKind::BinOp { .. }
@@ -222,13 +216,7 @@ impl Shapes<'_> {
 
     /// The bits of integer constant `v`.
     fn int(&self, v: Value) -> Option<u64> {
-        let Value::Const(c) = v else {
-            return None;
-        };
-        match self.e.module.consts().get(c)?.value {
-            Const::Int(x) => Some(x),
-            _ => None,
-        }
+        self.e.module.int(v)
     }
 
     /// The value and pointer of a plain store of an `i32` or a `float` through a device pointer at
@@ -256,37 +244,6 @@ impl Shapes<'_> {
             return None;
         }
         matches!(self.ty(*val), Some(Type::Int(32) | Type::Float)).then_some((*val, *ptr))
-    }
-
-    /// The trailing bits of `i32` or `i64` value `v` known to be zero, at most 32.
-    fn zeros(&self, v: Value, depth: u32) -> u32 {
-        if let Some(x) = self.int(v) {
-            return (x as u32).trailing_zeros();
-        }
-        if depth == 0 || !self.word_or_wide(v) {
-            return 0;
-        }
-        let d = depth - 1;
-        match self.inst(v).map(|i| &i.kind) {
-            Some(InstKind::BinOp { op, a, b, .. }) => match op {
-                BinOp::Shl => match self.int(*b) {
-                    Some(k) if k < 32 => (self.zeros(*a, d) + k as u32).min(32),
-                    Some(_) => 32,
-                    None => 0,
-                },
-                BinOp::Mul => (self.zeros(*a, d) + self.zeros(*b, d)).min(32),
-                BinOp::And => self.zeros(*a, d).max(self.zeros(*b, d)),
-                BinOp::Add | BinOp::Sub | BinOp::Or | BinOp::Xor => {
-                    self.zeros(*a, d).min(self.zeros(*b, d))
-                }
-                _ => 0,
-            },
-            Some(InstKind::Cast {
-                op: CastOp::ZExt | CastOp::SExt | CastOp::Trunc,
-                v: x,
-            }) if self.word_or_wide(*x) => self.zeros(*x, d),
-            _ => 0,
-        }
     }
 
     /// `i32` or `i64` value `v` modulo 2^32 ([`Linear`]).
@@ -327,8 +284,7 @@ impl Shapes<'_> {
 
     /// Whether constant `k` has no bit that `v` may have set.
     fn disjoint(&self, v: Value, k: u64, depth: u32) -> bool {
-        let z = self.zeros(v, depth);
-        z >= 64 || k >> z == 0
+        k >> provenance::low_zeros(self.e, v, depth, 32) == 0
     }
 
     /// Pointer `p` as its base pointer's byte offset: through GEPs whose every index is an `i32` or
@@ -354,32 +310,18 @@ impl Shapes<'_> {
 
     /// The byte offset a GEP over `src_ty` adds with `indices`.
     fn gep(&self, src_ty: TypeId, indices: &[Value]) -> Option<Linear> {
-        let types = self.e.module.types();
         let mut out = Linear::default();
-        let mut cur = src_ty;
-        for (n, &i) in indices.iter().enumerate() {
-            let scale = if n == 0 {
-                self.layouts.alloc_size(src_ty)?
-            } else {
-                match types.get(cur)? {
-                    Type::Struct { fields, .. } => {
-                        let k = usize::try_from(self.int(i)?).ok()?;
-                        let off = *self.layouts.field_offsets(cur)?.get(k)?;
-                        out = out.plus(&Linear::konst(off as u32), 1);
-                        cur = *fields.get(k)?;
-                        continue;
+        for step in self.e.module.gep_steps(self.layouts, src_ty, indices) {
+            match step? {
+                Step::Field(offset) => out = out.plus(&Linear::konst(offset as u32), 1),
+                Step::Elements { index, elem, .. } => {
+                    let scale = self.layouts.alloc_size(elem)?;
+                    if !self.word_or_wide(index) {
+                        return None;
                     }
-                    Type::Array { elem, .. } | Type::Vector { elem, .. } => {
-                        cur = *elem;
-                        self.layouts.alloc_size(*elem)?
-                    }
-                    _ => return None,
+                    out = out.plus(&self.linear(index, DEPTH), scale as u32);
                 }
-            };
-            if !self.word_or_wide(i) {
-                return None;
             }
-            out = out.plus(&self.linear(i, DEPTH), scale as u32);
         }
         Some(out)
     }
@@ -485,15 +427,11 @@ pub fn sink(mut e: Entry, m: &mut Meter) -> Result<Entry, Error> {
             .ok_or_else(|| invariant("the entry has no body"))?;
         moved(body, &moves, m)?
     };
-    if let Some(old) = parts
+    parts
         .funcs
         .get_mut(e.func)
         .ok_or_else(|| invariant("entry out of range"))?
-        .body
-        .replace(out)
-    {
-        old.release(m);
-    }
+        .set_body(out, m);
     e.module = Module::new(parts, m)?;
     Ok(e)
 }
@@ -525,7 +463,7 @@ fn moved(body: &Body, moves: &[(InstId, [BlockId; 2])], m: &mut Meter) -> Result
     };
     // Each old instruction's id in the output: `None` for a moved store, which nothing reads.
     let mut map: Vec<Option<InstId>> = Vec::new();
-    m.reserve(&mut map, body.insts.len())?;
+    m.reserve_exact(&mut map, body.insts.len())?;
     let mut next = 0u32;
     let bump = |next: &mut u32, by: usize| -> Result<u32, Error> {
         let at = *next;
@@ -561,22 +499,13 @@ fn moved(body: &Body, moves: &[(InstId, [BlockId; 2])], m: &mut Meter) -> Result
     };
     let copy = |inst: &Inst| -> Result<Inst, Error> {
         let mut kind = inst.kind.clone();
-        let mut failed = None;
-        kind.for_each_value_mut(|val| match remap(*val) {
-            Ok(n) => *val = n,
-            Err(e) => {
-                failed.get_or_insert(e);
-            }
-        });
-        match failed {
-            Some(e) => Err(e),
-            None => Ok(Inst { ty: inst.ty, kind }),
-        }
+        kind.try_map_values(remap)?;
+        Ok(Inst { ty: inst.ty, kind })
     };
     let mut out = Body::with_capacity(next as usize, body.blocks.len(), m)?;
     for (b, block) in body.blocks.iter() {
         m.tick(1)?;
-        let start = InstId::new(u32::try_from(out.insts.len()).map_err(|_| invariant("ids"))?);
+        let start = out.next_inst()?;
         let copies = heads.get(&b).map(Vec::as_slice).unwrap_or(&[]);
         let head = head_of(block, copies.len())?;
         for (pos, id) in block.inst_ids().enumerate() {
@@ -598,15 +527,7 @@ fn moved(body: &Body, moves: &[(InstId, [BlockId; 2])], m: &mut Meter) -> Result
                 .ok_or_else(|| invariant("a block names a missing instruction"))?;
             out.push_inst(copy(inst)?, m)?;
         }
-        let end = InstId::new(u32::try_from(out.insts.len()).map_err(|_| invariant("ids"))?);
-        out.blocks.push(
-            Block {
-                start,
-                end,
-                name: block.name,
-            },
-            m,
-        )?;
+        out.push_block(start, block.name, m)?;
     }
     m.release(crate::budget::vec_bytes(&map));
     Ok(out)
@@ -821,7 +742,7 @@ fn reached(
 ) -> Result<Vec<bool>, Error> {
     let n = cfg.node_count();
     let mut seen = Vec::new();
-    m.reserve(&mut seen, n)?;
+    m.reserve_exact(&mut seen, n)?;
     seen.resize(n, false);
     let mut stack: Vec<BlockId> = Vec::new();
     let next = |b: BlockId, stack: &mut Vec<BlockId>, m: &mut Meter| -> Result<(), Error> {
@@ -975,22 +896,19 @@ pub(super) fn emit<'c>(cx: &mut EmitCx<'c>, fb: &mut FunctionBuilder<'_>, q: &Qu
         .with(WordOps::of(crate::lower::sync::memory_model::coherence(
             cx.plan,
         )));
-    let Some(aligned) = at.mem.sixteen(fb, at.off)? else {
+    let Some(aligned) = at.mem.words().sixteen(fb, at.off)? else {
         return four(cx, fb, q, &values);
     };
     let c = match at.inb {
         Some(inb) => fb.binary(SBinOp::LogicalAnd, aligned, inb)?,
         None => aligned,
     };
-    let u32_ = fb.module().ty(SType::Int {
-        width: 32,
-        signed: false,
-    })?;
+    let u32_ = fb.uint_ty(32)?;
     let uvec4 = fb.module().ty(SType::Vector { elem: u32_, len: 4 })?;
     let x = fb.composite_construct(uvec4, &words)?;
     let then: ArmFn<'_, EmitCx<'c>> = Box::new(move |fb, _| {
         let mut mem = at.mem;
-        mem.write_sixteen(fb, at.off, x)?;
+        mem.words().write_sixteen(fb, at.off, x)?;
         Ok(ArmEnd::FallThrough(Vec::new()))
     });
     // The exchange is the descriptor view's form alone: a slot at its device address keeps the four
@@ -1031,17 +949,14 @@ fn exchanged<'c>(
     let [w0, w1, w2, w3] = words else {
         return Err(cx.fail("a quad's store of other than four words"));
     };
-    let u32_ = fb.module().ty(SType::Int {
-        width: 32,
-        signed: false,
-    })?;
+    let u32_ = fb.uint_ty(32)?;
     let uvec4 = fb.module().ty(SType::Vector { elem: u32_, len: 4 })?;
     let lane = subgroup_builtin(fb, crate::spv::BuiltIn::SubgroupLocalInvocationId, u32_)?;
     let size = subgroup_builtin(fb, crate::spv::BuiltIn::SubgroupSize, u32_)?;
     let t = true_(fb)?;
     let ballot = fb.group_ballot(t)?;
-    let one = k32(fb, 1)?;
-    let zero = k32(fb, 0)?;
+    let one = fb.u32_value(1)?;
+    let zero = fb.u32_value(0)?;
     // The neighbour above where it is in the subgroup and executes this, else the lane itself.
     let up = leaf::u32_op(fb, SBinOp::IAdd, lane, one)?;
     let inside = fb.binary(SBinOp::ULessThan, up, size)?;
@@ -1064,13 +979,13 @@ fn exchanged<'c>(
     let mine = fb.composite_construct(uvec4, &[key, *w0, *w1, *w2])?;
     let theirs = fb.group_shuffle(ShuffleOp::Shuffle, mine, above)?;
     let their_key = fb.composite_extract(theirs, &[0])?;
-    let k16 = k32(fb, 16)?;
+    let k16 = fb.u32_value(16)?;
     let next = leaf::u32_op(fb, SBinOp::IAdd, at.off, k16)?;
     let follows = fb.binary(SBinOp::IEqual, their_key, next)?;
-    let k15 = k32(fb, 15)?;
+    let k15 = fb.u32_value(15)?;
     let within = leaf::u32_op(fb, SBinOp::BitwiseAnd, at.off, k15)?;
     let past = fb.binary(SBinOp::INotEqual, within, zero)?;
-    let k3 = k32(fb, 3)?;
+    let k3 = fb.u32_value(3)?;
     let low = leaf::u32_op(fb, SBinOp::BitwiseAnd, at.off, k3)?;
     let words_at = fb.binary(SBinOp::IEqual, low, zero)?;
     let mut joins = up_live;
@@ -1085,7 +1000,7 @@ fn exchanged<'c>(
     let stored_below = fb.binary(SBinOp::INotEqual, from_below, zero)?;
     let covered = fb.binary(SBinOp::LogicalAnd, down_live, stored_below)?;
     // `s`, and the unit the lane stores: its last `s` words, then its neighbour's first `4 - s`.
-    let k2 = k32(fb, 2)?;
+    let k2 = fb.u32_value(2)?;
     let shifted = leaf::u32_op(fb, SBinOp::ShiftRightLogical, at.off, k2)?;
     let s = leaf::u32_op(fb, SBinOp::BitwiseAnd, shifted, k3)?;
     let mut n = Vec::with_capacity(3);
@@ -1097,8 +1012,8 @@ fn exchanged<'c>(
     };
     let unit = [(*w3, *w2, *w1), (n0, *w3, *w2), (n1, n0, *w3), (n2, n1, n0)];
     let store: ArmFn<'_, EmitCx<'c>> = Box::new(move |fb, _| {
-        let one = k32(fb, 1)?;
-        let two = k32(fb, 2)?;
+        let one = fb.u32_value(1)?;
+        let two = fb.u32_value(2)?;
         let s1 = fb.binary(SBinOp::IEqual, s, one)?;
         let s2 = fb.binary(SBinOp::IEqual, s, two)?;
         let mut parts = Vec::with_capacity(4);
@@ -1106,25 +1021,22 @@ fn exchanged<'c>(
             let other = fb.select(s2, at2, at3)?;
             parts.push(fb.select(s1, at1, other)?);
         }
-        let u32_ = fb.module().ty(SType::Int {
-            width: 32,
-            signed: false,
-        })?;
+        let u32_ = fb.uint_ty(32)?;
         let uvec4 = fb.module().ty(SType::Vector { elem: u32_, len: 4 })?;
         let x = fb.composite_construct(uvec4, &parts)?;
-        let keep = k32(fb, !15)?;
+        let keep = fb.u32_value(!15)?;
         let start = leaf::u32_op(fb, SBinOp::BitwiseAnd, at.off, keep)?;
-        let k16 = k32(fb, 16)?;
+        let k16 = fb.u32_value(16)?;
         let base = leaf::u32_op(fb, SBinOp::IAdd, start, k16)?;
         let mut mem = at.mem;
-        mem.write_sixteen(fb, base, x)?;
+        mem.words().write_sixteen(fb, base, x)?;
         Ok(ArmEnd::FallThrough(Vec::new()))
     });
     fb.if_(cx, joins, store, None)?;
     // Word `i` is its unit's last where `s + i < 4`, stored by the lane below where it joined, and
     // the next unit's first otherwise, stored by this lane where it joined.
     for (i, (a, v)) in q.stores.iter().zip(values).enumerate() {
-        let left = k32(fb, 4 - i as u32)?;
+        let left = fb.u32_value(4 - i as u32)?;
         let head = fb.binary(SBinOp::ULessThan, s, left)?;
         let held = fb.select(head, covered, joins)?;
         let free = fb.unary(UnOp::LogicalNot, held)?;
@@ -1152,26 +1064,22 @@ fn subgroup_builtin(
 /// Whether subgroup lane `lane` has its bit in `ballot` (a `uvec4` ballot): word `lane >> 5`'s bit
 /// `lane & 31`.
 fn live(fb: &mut FunctionBuilder<'_>, ballot: SValue, lane: SValue) -> BResult<SValue> {
-    let k5 = k32(fb, 5)?;
-    let k31 = k32(fb, 31)?;
+    let k5 = fb.u32_value(5)?;
+    let k31 = fb.u32_value(31)?;
     let at = leaf::u32_op(fb, SBinOp::ShiftRightLogical, lane, k5)?;
     let word = fb.vector_extract_dynamic(ballot, at)?;
     let bit = leaf::u32_op(fb, SBinOp::BitwiseAnd, lane, k31)?;
     let moved = leaf::u32_op(fb, SBinOp::ShiftRightLogical, word, bit)?;
-    let one = k32(fb, 1)?;
+    let one = fb.u32_value(1)?;
     let set = leaf::u32_op(fb, SBinOp::BitwiseAnd, moved, one)?;
-    let zero = k32(fb, 0)?;
+    let zero = fb.u32_value(0)?;
     fb.binary(SBinOp::INotEqual, set, zero)
 }
 
 /// The `bool` constant `true`.
 fn true_(fb: &mut FunctionBuilder<'_>) -> BResult<SValue> {
     let b = fb.module().ty(SType::Bool)?;
-    let c = fb.module().constant(Constant::Scalar {
-        ty: b,
-        bits: ConstBits(1),
-    })?;
-    fb.module().const_value(c)
+    fb.scalar_value(b, 1)
 }
 
 /// The four stores of `q` as selected, of `values`.
@@ -1189,8 +1097,8 @@ fn four(
 
 /// The test of a 16-byte unit at byte offset `off`: `(off & 15) == 0`.
 pub(super) fn multiple_of_16(fb: &mut FunctionBuilder<'_>, off: SValue) -> BResult<SValue> {
-    let k = k32(fb, 15)?;
+    let k = fb.u32_value(15)?;
     let low = leaf::u32_op(fb, SBinOp::BitwiseAnd, off, k)?;
-    let zero = k32(fb, 0)?;
+    let zero = fb.u32_value(0)?;
     fb.binary(SBinOp::IEqual, low, zero)
 }

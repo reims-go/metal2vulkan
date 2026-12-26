@@ -47,7 +47,7 @@
 use std::collections::BTreeMap;
 
 use crate::budget::Meter;
-use crate::error::{Error, InternalError, InternalKind};
+use crate::error::{invariant, Error};
 use crate::spirv::ids::{BlockId, FuncId, TypeId, Value};
 use crate::spirv::ir::{
     Block, Function, Inst, InstNode, LocalVar, MemAccess, Merge, Terminator, TypedModule, ValueDef,
@@ -59,10 +59,6 @@ const NONE: u32 = u32::MAX;
 
 /// The bytes one entry of a `BTreeMap<Value, u32>` is charged.
 const MAP_ENTRY: usize = 32;
-
-fn invariant(detail: impl Into<String>) -> Error {
-    Error::Internal(InternalError::new(InternalKind::Invariant, detail))
-}
 
 /// Write the stores of the module docs into every function of `m` that has a marked variable.
 /// Returns the stores written.
@@ -151,13 +147,6 @@ fn ends(
     r
 }
 
-/// Charge `bytes` to `meter`, held until [`ends`] returns.
-fn hold(meter: &mut Meter, held: &mut usize, bytes: usize) -> Result<(), Error> {
-    meter.charge(bytes)?;
-    *held = held.saturating_add(bytes);
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests;
 
@@ -221,7 +210,7 @@ fn select(
     let (mut edges, mut insts) = (0usize, 0usize);
     for i in 0..n {
         let b = block_of(m, func, i)?;
-        b.term.for_each_target(|_| edges += 1);
+        edges += b.term.targets().count();
         insts += b.insts.len();
     }
     tick(meter, n.saturating_add(insts))?;
@@ -234,7 +223,7 @@ fn select(
         .saturating_add(edges.saturating_mul(2 * 4))
         .saturating_add(insts.saturating_mul(std::mem::size_of::<Event>() + 4))
         .saturating_add(marked.len().saturating_mul(MAP_ENTRY + 2 * vec + 1));
-    hold(meter, held, bytes)?;
+    meter.hold::<u8>(held, bytes)?;
 
     // Local block numbers, in layout order.
     let mut local = vec![NONE; m.blocks.len()];
@@ -261,20 +250,16 @@ fn select(
             Some(r) if !*r => *r = true,
             _ => continue,
         }
-        block_of(m, func, i)?.term.for_each_target(|t| {
-            if let Some(j) = at(t) {
-                stack.push(j);
-            }
-        });
+        stack.extend(block_of(m, func, i)?.term.targets().filter_map(at));
     }
     let reached = |i: usize| reach.get(i).copied().unwrap_or(false);
     let mut preds: Vec<Vec<u32>> = vec![Vec::new(); n];
     for i in (0..n).filter(|&i| reached(i)) {
-        block_of(m, func, i)?.term.for_each_target(|t| {
+        for t in block_of(m, func, i)?.term.targets() {
             if let Some(p) = at(t).and_then(|j| preds.get_mut(j)) {
                 p.push(u32_of(i));
             }
-        });
+        }
     }
     let preds_of = |i: usize| preds.get(i).map(Vec::as_slice).unwrap_or_default();
 
@@ -313,7 +298,7 @@ fn select(
             tick(meter, 1 + p.len())?;
             stack.extend(p.iter().map(|&p| p as usize));
         }
-        hold(meter, held, body.len().saturating_mul(4))?;
+        meter.hold::<u8>(held, body.len().saturating_mul(4))?;
         for x in body {
             if let Some(of) = loops_of.get_mut(x) {
                 of.push(l);

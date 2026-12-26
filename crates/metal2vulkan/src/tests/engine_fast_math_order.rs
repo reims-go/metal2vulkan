@@ -25,15 +25,13 @@
 //! back is that float (`FunctionBuilder::convert`), and a narrowed constant is a 16-bit constant.
 //! Without `shaderFloat16` the `fast` chain is held at `float` precision
 //! (`lower::arith::half_chain`).
-//!
-//! `llvm-as` assembles the modules; without it the tests skip visibly.
 
 use std::collections::BTreeSet;
 
 use crate::pipeline::artifact::PrecisionNote;
 use crate::pipeline::sym::{ResourceKind, ResourceSlot, Stage};
 use crate::pipeline::testing::{
-    compile, link_and_validate, llvm_assemble, typed_module, AssembleError, Scratch,
+    compile, link_and_validate, llvm_assemble_text, spirv_insts, typed_module,
 };
 use crate::spirv::interp::{run, Buffer, Config, Order, Resources};
 use crate::spirv::testing::committed_profiles;
@@ -222,22 +220,8 @@ const ROUNDED: u32 = 0x3C00;
 /// The chain's `half` held at `float` and rounded once.
 const HELD: u32 = 0x3C01;
 
-fn assemble() -> Option<Vec<u8>> {
-    assemble_text(MODULE)
-}
-
-fn assemble_text(text: &str) -> Option<Vec<u8>> {
-    let scratch = Scratch::new("m2v-fast-math-order");
-    let ll = scratch.path().join("k.ll");
-    std::fs::write(&ll, text).expect("write");
-    match llvm_assemble(&ll) {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected the module: {why}"),
-    }
+fn assemble() -> Vec<u8> {
+    llvm_assemble_text(MODULE)
 }
 
 /// The float arithmetic of `words`: the results of every `OpFAdd`, `OpFSub` and `OpFMul`, of
@@ -258,33 +242,28 @@ fn arith(words: &[u32]) -> Arith {
         no_contraction: BTreeSet::new(),
     };
     let mut negative_zeros = Vec::new();
-    let mut i = 5;
-    while i < words.len() {
-        let (len, opcode) = ((words[i] >> 16) as usize, words[i] & 0xFFFF);
-        assert!(len > 0 && i + len <= words.len(), "malformed module");
+    for inst in spirv_insts(words) {
+        let opcode = inst[0] & 0xFFFF;
         let op = |o: crate::spv::Op| opcode == o as u32;
-        if op(crate::spv::Op::Decorate)
-            && words[i + 2] == crate::spv::Decoration::NoContraction as u32
-        {
-            out.no_contraction.insert(words[i + 1]);
+        if op(crate::spv::Op::Decorate) && inst[2] == crate::spv::Decoration::NoContraction as u32 {
+            out.no_contraction.insert(inst[1]);
         }
-        if op(crate::spv::Op::Constant) && len == 4 && words[i + 3] == 0x8000_0000 {
-            negative_zeros.push(words[i + 2]);
+        if op(crate::spv::Op::Constant) && inst.len() == 4 && inst[3] == 0x8000_0000 {
+            negative_zeros.push(inst[2]);
         }
         if op(crate::spv::Op::FAdd) || op(crate::spv::Op::FSub) || op(crate::spv::Op::FMul) {
-            out.sums_and_products.push(words[i + 2]);
+            out.sums_and_products.push(inst[2]);
         }
         if op(crate::spv::Op::FmaKHR) {
-            out.fused.push(words[i + 2]);
+            out.fused.push(inst[2]);
         }
-        if op(crate::spv::Op::ExtInst) && words[i + 4] == GLSL_FMA {
-            if negative_zeros.contains(&words[i + 7]) {
-                out.sums_and_products.push(words[i + 2]);
+        if op(crate::spv::Op::ExtInst) && inst[4] == GLSL_FMA {
+            if negative_zeros.contains(&inst[7]) {
+                out.sums_and_products.push(inst[2]);
             } else {
-                out.fused.push(words[i + 2]);
+                out.fused.push(inst[2]);
             }
         }
-        i += len;
     }
     out
 }
@@ -334,9 +313,7 @@ fn interpret(
 /// AIR's grouping, not the leaves' load order or the pair fused.
 #[test]
 fn float_arithmetic_keeps_the_airs_order_and_flags() {
-    let Some(bc) = assemble() else {
-        return;
-    };
+    let bc = assemble();
     // The operands tell the groupings apart.
     for (entry, _, ours, other, _) in FORMS {
         assert_ne!(ours, other, "{entry}: the operands name no grouping");
@@ -375,9 +352,7 @@ fn float_arithmetic_keeps_the_airs_order_and_flags() {
 /// fuse where the device does not) each note `FastMathRewrites`; the sum without a flag does not.
 #[test]
 fn chained_fast_math_notes_fast_math_rewrites() {
-    let Some(bc) = assemble() else {
-        return;
-    };
+    let bc = assemble();
     for (stem, p) in committed_profiles().expect("profiles") {
         for (entry, _, _, _, _) in FORMS {
             let a = compile(&bc, entry, &p).unwrap_or_else(|e| panic!("{stem} {entry}: {e}"));
@@ -402,26 +377,23 @@ fn narrowings_of_halves(words: &[u32]) -> (Vec<u32>, usize) {
     let mut ty_of = std::collections::BTreeMap::new();
     let mut constants = BTreeSet::new();
     let mut converts = Vec::new();
-    let mut i = 5;
-    while i < words.len() {
-        let (len, opcode) = ((words[i] >> 16) as usize, words[i] & 0xFFFF);
-        assert!(len > 0 && i + len <= words.len(), "malformed module");
+    for inst in spirv_insts(words) {
+        let opcode = inst[0] & 0xFFFF;
         let op = |o: Op| opcode == o as u32;
         if op(Op::TypeFloat) {
-            width.insert(words[i + 1], words[i + 2]);
+            width.insert(inst[1], inst[2]);
         } else if op(Op::TypeVector) {
-            vector.insert(words[i + 1], words[i + 2]);
+            vector.insert(inst[1], inst[2]);
         } else if op(Op::Constant) || op(Op::ConstantComposite) || op(Op::ConstantNull) {
-            constants.insert(words[i + 2]);
+            constants.insert(inst[2]);
         } else if op(Op::FConvert) {
-            converts.push((words[i + 1], words[i + 2], words[i + 3]));
+            converts.push((inst[1], inst[2], inst[3]));
         }
-        if len > 2
+        if inst.len() > 2
             && (op(Op::FAdd) || op(Op::FSub) || op(Op::FMul) || op(Op::FConvert) || op(Op::ExtInst))
         {
-            ty_of.insert(words[i + 2], words[i + 1]);
+            ty_of.insert(inst[2], inst[1]);
         }
-        i += len;
     }
     let bits = |ty: u32| width.get(vector.get(&ty).unwrap_or(&ty)).copied();
     let narrowed: BTreeSet<u32> = converts
@@ -446,9 +418,8 @@ fn narrowings_of_halves(words: &[u32]) -> (Vec<u32>, usize) {
         .map(|(_, id, _)| *id)
         .collect();
     let mut sixteen = 0;
-    let mut i = 5;
-    while i < words.len() {
-        let (len, opcode) = ((words[i] >> 16) as usize, words[i] & 0xFFFF);
+    for inst in spirv_insts(words) {
+        let opcode = inst[0] & 0xFFFF;
         let arith = [
             crate::spv::Op::FAdd,
             crate::spv::Op::FSub,
@@ -456,10 +427,9 @@ fn narrowings_of_halves(words: &[u32]) -> (Vec<u32>, usize) {
         ]
         .iter()
         .any(|o| opcode == *o as u32);
-        if arith && bits(words[i + 1]) == Some(16) {
+        if arith && bits(inst[1]) == Some(16) {
             sixteen += 1;
         }
-        i += len;
     }
     (bad, sixteen)
 }
@@ -471,9 +441,7 @@ fn narrowings_of_halves(words: &[u32]) -> (Vec<u32>, usize) {
 /// arithmetic, so the check is not vacuous.
 #[test]
 fn half_operations_read_their_16_bit_operands_directly() {
-    let Some(bc) = assemble_text(HALF_MODULE) else {
-        return;
-    };
+    let bc = llvm_assemble_text(HALF_MODULE);
     let mut sixteen_bit = 0;
     for (stem, p) in committed_profiles().expect("profiles") {
         let held = crate::lower::arith::narrow::quantize_form(&p)
@@ -510,16 +478,12 @@ fn half_operations_read_their_16_bit_operands_directly() {
 /// `fast` chain notes `FastMathRewrites`.
 #[test]
 fn half_chains_without_float16_round_at_their_exits_by_default() {
-    let Some(bc) = assemble_text(HALF_MODULE) else {
-        return;
-    };
+    let bc = llvm_assemble_text(HALF_MODULE);
     let quantizes = |words: &[u32]| {
         let mut n = 0;
-        let mut i = 5;
-        while i < words.len() {
-            let (len, opcode) = ((words[i] >> 16) as usize, words[i] & 0xFFFF);
+        for inst in spirv_insts(words) {
+            let opcode = inst[0] & 0xFFFF;
             n += usize::from(opcode == crate::spv::Op::QuantizeToF16 as u32);
-            i += len;
         }
         n
     };

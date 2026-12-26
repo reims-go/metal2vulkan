@@ -49,9 +49,16 @@
 //! integer of its bits) between pools, or out of any memory into a pool, is among its loads'
 //! pointers. A pointer that is `Dynamic` among them makes the loads `Dynamic`, and every access
 //! through them then opens every alloca, as above. The lowered pool holds each thread pointer as
-//! its `u32` arena offset (`lower::access::cell`); a load of bytes no pointer wrote reads whatever
-//! they hold, an arena offset that Metal's pointer of those bytes would not have, both undefined to
-//! dereference.
+//! its `u32` arena offset and a zero word (`lower::access::cell`), the bytes its data reads there; a
+//! load of bytes no pointer wrote reads whatever they hold, an arena offset that Metal's pointer of
+//! those bytes would not have, both undefined to dereference.
+//!
+//! **Spilled pointers**. A `ptrtoint` of a thread pointer whose integer is observed, or stored where
+//! no cell forwards it, lets the integer go anywhere, computed on as well as copied
+//! ([`Cells::spills`]): the pointer leaks at an unknown offset. A thread pointer an `inttoptr` makes
+//! of an integer no cell forwards is, in such a function, one of the pointers that leak, at an
+//! unknown offset, or null ([`Cx::spilled`]): no other object's address was ever data, so Metal
+//! defines no pointer to one. In a function that spills none it stays `Dynamic`.
 //!
 //! **Slot copies**. A `memcpy` or `memmove` of a translation-time constant length between two
 //! pointers into forwarding cells at constant offsets moves each source pointer slot that lies
@@ -104,6 +111,7 @@ use crate::air::ir::{
 };
 use crate::budget::{tree_bytes, Meter};
 use crate::error::Error;
+use crate::memory::union_find::UnionFind;
 
 use super::{grow, map_entry_bytes, push_working, Cx, Extent, OffsetRange, PtrFact, Root};
 
@@ -145,7 +153,7 @@ impl CopyEnds {
 }
 
 /// The alloca roots of a forwarding pointer's root set.
-fn allocas(roots: &[Root]) -> Vec<InstId> {
+pub(super) fn allocas(roots: &[Root]) -> Vec<InstId> {
     roots
         .iter()
         .filter_map(|r| match r {
@@ -182,6 +190,8 @@ pub struct CellFacts {
     /// `inttoptr`s: each is a load of the slot's pointer, held as that pointer's lowered
     /// representation, and each `inttoptr` a copy of it.
     pub words: BTreeMap<InstId, InstId>,
+    /// Some thread pointer's bits are observed as an integer (module doc, **Spilled pointers**).
+    pub spilled: bool,
 }
 
 impl CellFacts {
@@ -225,74 +235,47 @@ impl CellFacts {
     }
 }
 
-/// The union-find that forms the slot groups of the cell accesses ([`CellFacts::groups`]): each
-/// root is its group's smallest access, so a group's name does not depend on the union order.
+/// The slot groups of the cell accesses ([`CellFacts::groups`]) as they form.
 pub(crate) struct SlotGroups {
-    /// The accesses, sorted.
+    /// The accesses, sorted, and which of them share a group, by index.
     ids: Vec<InstId>,
-    parent: Vec<u32>,
-    /// Ledger bytes of `ids` and `parent`.
-    bytes: usize,
+    sets: UnionFind,
 }
 
 impl SlotGroups {
     pub(crate) fn new(accesses: &BTreeSet<InstId>, m: &mut Meter) -> Result<SlotGroups, Error> {
-        let n = accesses.len();
-        let bytes = n.saturating_mul(std::mem::size_of::<InstId>() + std::mem::size_of::<u32>());
-        m.charge(bytes)?;
-        let parent = (0..n)
-            .map(|i| u32::try_from(i).unwrap_or(u32::MAX))
-            .collect();
+        m.charge(std::mem::size_of::<InstId>().saturating_mul(accesses.len()))?;
         Ok(SlotGroups {
             ids: accesses.iter().copied().collect(),
-            parent,
-            bytes,
+            sets: UnionFind::with_len(accesses.len(), m)?,
         })
     }
 
-    fn find(&mut self, mut i: usize) -> usize {
-        while let Some(&p) = self.parent.get(i) {
-            let p = p as usize;
-            if p == i {
-                break;
-            }
-            let grand = self.parent.get(p).copied().unwrap_or(p as u32);
-            if let Some(slot) = self.parent.get_mut(i) {
-                *slot = grand;
-            }
-            i = p;
-        }
-        i
-    }
-
     /// Put accesses `a` and `b` in one group (an id that is no access is ignored).
-    pub(crate) fn union(&mut self, a: InstId, b: InstId) {
-        let (Ok(i), Ok(j)) = (self.ids.binary_search(&a), self.ids.binary_search(&b)) else {
-            return;
-        };
-        let (ri, rj) = (self.find(i), self.find(j));
-        let (lo, hi) = (ri.min(rj), ri.max(rj));
-        if let (Some(slot), Ok(lo)) = (self.parent.get_mut(hi), u32::try_from(lo)) {
-            *slot = lo;
+    pub(crate) fn union(&mut self, a: InstId, b: InstId, m: &mut Meter) -> Result<(), Error> {
+        match (self.ids.binary_search(&a), self.ids.binary_search(&b)) {
+            (Ok(i), Ok(j)) => self.sets.union(i as u32, j as u32, m),
+            _ => Ok(()),
         }
     }
 
-    /// Each access's group, named by its smallest access.
+    /// Each access's group, named by its smallest access, so the name does not depend on the
+    /// order of the unions.
     pub(crate) fn finish(mut self, m: &mut Meter) -> Result<BTreeMap<InstId, InstId>, Error> {
-        m.charge(
-            self.ids
-                .len()
-                .saturating_mul(map_entry_bytes::<InstId, InstId>()),
-        )?;
+        let n = self.ids.len();
+        m.charge(n.saturating_mul(map_entry_bytes::<InstId, InstId>()))?;
+        let names_bytes = n.saturating_mul(std::mem::size_of::<Option<InstId>>());
+        m.charge(names_bytes)?;
+        let mut names: Vec<Option<InstId>> = vec![None; n];
         let mut out = BTreeMap::new();
-        for i in 0..self.ids.len() {
+        for (i, &a) in self.ids.iter().enumerate() {
             m.tick(1)?;
-            let root = self.find(i);
-            if let (Some(&a), Some(&r)) = (self.ids.get(i), self.ids.get(root)) {
-                out.insert(a, r);
+            let root = self.sets.find(i as u32, m)?;
+            if let Some(name) = names.get_mut(root as usize) {
+                out.insert(a, *name.get_or_insert(a));
             }
         }
-        m.release(self.bytes);
+        m.release(names_bytes + n * std::mem::size_of::<InstId>() + self.sets.charged());
         Ok(out)
     }
 }
@@ -330,6 +313,10 @@ pub(crate) struct Cells {
     /// (`ptrtoint`, an aggregate or vector built of it, a call other than an intrinsic's, an
     /// atomic's value, a return), found once ([`escapes`]): data may carry it into a pool.
     pub(crate) escapes: Vec<Value>,
+    /// Every `ptrtoint` of a thread pointer, with the pointer, and the pointer index of every
+    /// `inttoptr` to one, each found once (module doc, **Spilled pointers**).
+    pub(crate) spills: Vec<(InstId, Value)>,
+    made: Vec<u32>,
     /// The join of every pointer whose bytes data may carry into a pool (module doc, **Pools**);
     /// `None` while there is none.
     leaked: Option<PtrFact>,
@@ -357,6 +344,11 @@ impl Cells {
         self.zeros.clear();
         self.leaked = None;
         self.settled = false;
+    }
+
+    /// Whether some load or `inttoptr` may read a pointer data carries.
+    fn reads_leaks(&self) -> bool {
+        !self.facts.pooled.is_empty() || !(self.spills.is_empty() || self.made.is_empty())
     }
 
     /// Add the zero bytes `[lo, hi)` to cell `a`; whether they are new.
@@ -408,13 +400,7 @@ impl Cx<'_> {
         if !self.cells.facts.forwards(roots) {
             return Ok(None);
         }
-        let cells: Vec<InstId> = roots
-            .iter()
-            .filter_map(|r| match r {
-                Root::Alloca(a) => Some(*a),
-                _ => None,
-            })
-            .collect();
+        let cells = allocas(roots);
         let slot = Slot::of(f.range);
         let mut out = PtrFact::BOTTOM;
         let mut zeroed = false;
@@ -429,12 +415,7 @@ impl Cx<'_> {
             for (&(_, s), x) in self.cells.contents.range(all) {
                 m.tick(1)?;
                 if pooled || slot == Slot::Any || s == Slot::Any || s == slot {
-                    out = PtrFact {
-                        roots: self.sets.join(out.roots, x.roots, m)?,
-                        range: out.range.join(x.range),
-                        shape: out.shape.join(x.shape),
-                        align: out.align.min(x.align),
-                    };
+                    out = out.join(*x, &mut self.sets, m)?;
                 }
             }
         }
@@ -450,10 +431,25 @@ impl Cx<'_> {
         Ok(Some(out))
     }
 
+    /// Join `f` into slot `slot` of cell `a`; whether its contents grew.
+    fn hold(&mut self, a: InstId, slot: Slot, f: PtrFact, m: &mut Meter) -> Result<bool, Error> {
+        let old = self.cells.contents.get(&(a, slot)).copied();
+        let new = self.join(old.unwrap_or(PtrFact::BOTTOM), f, m)?;
+        if Some(new) == old {
+            return Ok(false);
+        }
+        if old.is_none() {
+            self.cells.charge(CONTENT_BYTES, m)?;
+        }
+        self.cells.contents.insert((a, slot), new);
+        Ok(true)
+    }
+
     /// Join every stored pointer into the slots its store writes, and add each zero fill's bytes
     /// to the cells it writes; the loads of every cell whose contents grew, to revisit.
     pub(super) fn store_pass(&mut self, m: &mut Meter) -> Result<Vec<u32>, Error> {
         let mut grew: Vec<InstId> = Vec::new();
+        let leaked = self.cells.leaked;
         for i in 0..self.cells.stores.len() {
             m.tick(1)?;
             let Some(&(val, ptr)) = self.cells.stores.get(i) else {
@@ -468,20 +464,12 @@ impl Cx<'_> {
             if !self.cells.facts.forwards(roots) {
                 // A thread-space pointer stored where no cell forwards it: data read back from
                 // there may carry it into a pool.
-                if !self.cells.facts.pooled.is_empty()
-                    && self.space_of_value(val) == Some(AddrSpace::Thread)
-                {
+                if self.cells.reads_leaks() && self.space_of_value(val) == Some(AddrSpace::Thread) {
                     self.leak(vf, m)?;
                 }
                 continue;
             }
-            let cells: Vec<InstId> = roots
-                .iter()
-                .filter_map(|r| match r {
-                    Root::Alloca(a) => Some(*a),
-                    _ => None,
-                })
-                .collect();
+            let cells = allocas(roots);
             let slot = Slot::of(pf.range);
             for a in cells {
                 // A pool keeps its pointers whatever their slots.
@@ -490,13 +478,7 @@ impl Cx<'_> {
                 } else {
                     slot
                 };
-                let old = self.cells.contents.get(&(a, slot)).copied();
-                let new = self.join(old.unwrap_or(PtrFact::BOTTOM), vf, m)?;
-                if Some(new) != old {
-                    if old.is_none() {
-                        self.cells.charge(CONTENT_BYTES, m)?;
-                    }
-                    self.cells.contents.insert((a, slot), new);
+                if self.hold(a, slot, vf, m)? {
                     grew.push(a);
                 }
             }
@@ -527,7 +509,24 @@ impl Cx<'_> {
                 out.push(l);
             }
         }
+        if self.cells.leaked != leaked && !self.cells.spills.is_empty() {
+            out.extend_from_slice(&self.cells.made);
+        }
         Ok(out)
+    }
+
+    /// A thread pointer made of an integer no cell forwards, in a function that spills one
+    /// (module doc, **Spilled pointers**); `None` in any other.
+    pub(super) fn spilled(&mut self, m: &mut Meter) -> Result<Option<PtrFact>, Error> {
+        if self.cells.spills.is_empty() {
+            return Ok(None);
+        }
+        let null = self.sets.single(Root::Null, m)?;
+        let null = PtrFact::at(null, 0);
+        Ok(Some(match self.cells.leaked {
+            Some(l) => self.join(PtrFact::unknown(l.roots), null, m)?,
+            None => null,
+        }))
     }
 
     /// The cells a zero fill of `len` bytes through a pointer with fact `pf` writes, and its bytes
@@ -601,13 +600,7 @@ impl Cx<'_> {
                 let result = result.and_then(|()| {
                     for &b in &ends.dst {
                         for &(slot, x) in &moved {
-                            let old = self.cells.contents.get(&(b, slot)).copied();
-                            let new = self.join(old.unwrap_or(PtrFact::BOTTOM), x, m)?;
-                            if Some(new) != old {
-                                if old.is_none() {
-                                    self.cells.charge(CONTENT_BYTES, m)?;
-                                }
-                                self.cells.contents.insert((b, slot), new);
+                            if self.hold(b, slot, x, m)? {
                                 grow(grew, 1, m)?;
                                 grew.push(b);
                                 changed = true;
@@ -651,7 +644,7 @@ impl Cx<'_> {
     /// contents grew are added to `grew`. One work unit per pool, per pool's content and per
     /// escaping pointer.
     fn pool_pass(&mut self, grew: &mut Vec<InstId>, m: &mut Meter) -> Result<(), Error> {
-        if self.cells.facts.pooled.is_empty() {
+        if !self.cells.reads_leaks() {
             return Ok(());
         }
         for i in 0..self.cells.escapes.len() {
@@ -662,6 +655,16 @@ impl Cx<'_> {
             let f = self.get(v, m)?;
             self.leak(f, m)?;
         }
+        for i in 0..self.cells.spills.len() {
+            m.tick(1)?;
+            let Some(&(c, v)) = self.cells.spills.get(i) else {
+                break;
+            };
+            let f = self.get(v, m)?;
+            if f != PtrFact::BOTTOM && !self.cells.facts.bits.contains_key(&c) {
+                self.leak(PtrFact::unknown(f.roots), m)?;
+            }
+        }
         let mut next = self.next_pool(None);
         while let Some(a) = next {
             m.tick(1)?;
@@ -669,12 +672,7 @@ impl Cx<'_> {
             let mut held = PtrFact::BOTTOM;
             for (_, x) in self.cells.contents.range(all) {
                 m.tick(1)?;
-                held = PtrFact {
-                    roots: self.sets.join(held.roots, x.roots, m)?,
-                    range: held.range.join(x.range),
-                    shape: held.shape.join(x.shape),
-                    align: held.align.min(x.align),
-                };
+                held = held.join(*x, &mut self.sets, m)?;
             }
             self.leak(held, m)?;
             next = self.next_pool(Some(a));
@@ -685,13 +683,7 @@ impl Cx<'_> {
         let mut next = self.next_pool(None);
         while let Some(a) = next {
             m.tick(1)?;
-            let old = self.cells.contents.get(&(a, Slot::Any)).copied();
-            let new = self.join(old.unwrap_or(PtrFact::BOTTOM), leaked, m)?;
-            if Some(new) != old {
-                if old.is_none() {
-                    self.cells.charge(CONTENT_BYTES, m)?;
-                }
-                self.cells.contents.insert((a, Slot::Any), new);
+            if self.hold(a, Slot::Any, leaked, m)? {
                 grow(grew, 1, m)?;
                 grew.push(a);
             }
@@ -807,6 +799,100 @@ struct Use {
     zero: BTreeSet<(i64, i64)>,
     /// Reached otherwise than through its disciplined accesses.
     open: bool,
+}
+
+/// What is learnt about alloca `a`, charged when it is its first.
+fn use_of<'u>(
+    uses: &'u mut BTreeMap<InstId, Use>,
+    a: InstId,
+    m: &mut Meter,
+) -> Result<&'u mut Use, Error> {
+    if !uses.contains_key(&a) {
+        m.charge(map_entry_bytes::<InstId, Use>())?;
+    }
+    Ok(uses.entry(a).or_default())
+}
+
+/// List in [`Cells`] the pointer accesses forwarding reads: the stores, loads, copies and zero
+/// fills of pointers, and what moves a pointer as its bits. Only a function that holds an alloca
+/// has a use for them.
+pub(super) fn list_accesses(cx: &mut Cx<'_>, body: &Body, m: &mut Meter) -> Result<(), Error> {
+    // The pointer stores and loads forwarding reads, found once; a store of a pointer's bits stores
+    // that pointer when its cells forward.
+    let bit_stores = bit_stores(cx, body, m)?;
+    grow(&mut cx.cells.stores, bit_stores.len(), m)?;
+    for &(_, _, p, ptr) in &bit_stores {
+        cx.cells.stores.push((p, ptr));
+    }
+    cx.cells.bit_stores = bit_stores;
+    // And a pointer-word load is a load of the pointer its `inttoptr`s are.
+    let word_loads = word_loads(cx, body, m)?;
+    for (addr, casts) in word_loads.values() {
+        for &c in casts {
+            if let Some(me) = cx.ptr_index(Value::Inst(c)) {
+                grow(&mut cx.cells.loads, 1, m)?;
+                cx.cells.loads.push((me as u32, *addr));
+            }
+        }
+    }
+    cx.cells.word_loads = word_loads;
+    // And a copy of pointer bits is a slot copy of their 8 bytes where its cells forward.
+    let bit_copies = bit_copies(cx, body, m)?;
+    grow(&mut cx.cells.copies, bit_copies.len(), m)?;
+    for &(l, s) in &bit_copies {
+        if let (Some(InstKind::Load { ptr: src, .. }), Some(InstKind::Store { ptr: dst, .. })) = (
+            body.insts.get(l).map(|i| &i.kind),
+            body.insts.get(s).map(|i| &i.kind),
+        ) {
+            cx.cells.copies.push((*dst, *src, 8));
+        }
+    }
+    cx.cells.bit_copies = bit_copies;
+    // And the pointers data may carry into a pool.
+    cx.cells.escapes = escapes(cx, body, m)?;
+    for (id, inst) in body.insts.iter() {
+        match &inst.kind {
+            InstKind::Store { val, ptr, .. } if cx.space_of_value(*val).is_some() => {
+                grow(&mut cx.cells.stores, 1, m)?;
+                cx.cells.stores.push((*val, *ptr));
+            }
+            InstKind::Load { ptr, .. } if cx.space_of(inst.ty).is_some() => {
+                if let Some(me) = cx.ptr_index(Value::Inst(id)) {
+                    grow(&mut cx.cells.loads, 1, m)?;
+                    cx.cells.loads.push((me as u32, *ptr));
+                }
+            }
+            InstKind::Cast {
+                op: CastOp::PtrToInt,
+                v,
+            } if cx.space_of_value(*v) == Some(AddrSpace::Thread) => {
+                grow(&mut cx.cells.spills, 1, m)?;
+                cx.cells.spills.push((id, *v));
+            }
+            InstKind::Cast {
+                op: CastOp::IntToPtr,
+                ..
+            } if cx.space_of(inst.ty) == Some(AddrSpace::Thread) => {
+                if let Some(me) = cx.ptr_index(Value::Inst(id)) {
+                    grow(&mut cx.cells.made, 1, m)?;
+                    cx.cells.made.push(me as u32);
+                }
+            }
+            InstKind::Call(call) => {
+                if let Some(copy) = constant_copy(cx, call) {
+                    grow(&mut cx.cells.copies, 1, m)?;
+                    cx.cells.copies.push(copy);
+                }
+                // A zero fill writes null over the cell slots it covers.
+                if let Some(fill) = zero_fill(cx, call) {
+                    grow(&mut cx.cells.zero_fills, 1, m)?;
+                    cx.cells.zero_fills.push(fill);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// The allocas that pointers are stored into or loaded from and that the final facts of this
@@ -1132,12 +1218,9 @@ impl Round {
                     if note_zeros(cx, uses, call, m)? {
                         continue;
                     }
-                    if let Some(copy) = slot_copy(cx, call, pointers, len, m)? {
+                    if let Some(copy) = slot_copy(cx, call, m)? {
                         for c in copy.0.src.iter().chain(&copy.0.dst) {
-                            if !uses.contains_key(c) {
-                                m.charge(map_entry_bytes::<InstId, Use>())?;
-                                uses.insert(*c, Use::default());
-                            }
+                            use_of(uses, *c, m)?;
                         }
                         push_working(&mut self.copies, copy, &mut self.grown, m)?;
                         continue;
@@ -1157,10 +1240,7 @@ impl Round {
             if let Some(ends) = copy_ends.get(&id) {
                 for e in ends {
                     for c in e.src.iter().chain(&e.dst) {
-                        if !uses.contains_key(c) {
-                            m.charge(map_entry_bytes::<InstId, Use>())?;
-                            uses.insert(*c, Use::default());
-                        }
+                        use_of(uses, *c, m)?;
                     }
                     push_working(
                         &mut self.copies,
@@ -1355,7 +1435,7 @@ fn arena_only(cx: &Cx<'_>, a: InstId, m: &mut Meter) -> Result<bool, Error> {
 /// `bitcast`, `phi`, `select`, `freeze`), a compare, or a call of an `air.*` or `llvm.*` intrinsic
 /// (whose pointer operands are memory it reads or writes). One work unit per instruction and per
 /// operand.
-pub(super) fn escapes(cx: &Cx<'_>, body: &Body, m: &mut Meter) -> Result<Vec<Value>, Error> {
+fn escapes(cx: &Cx<'_>, body: &Body, m: &mut Meter) -> Result<Vec<Value>, Error> {
     let mut out = Vec::new();
     for (_, inst) in body.insts.iter() {
         m.tick(1)?;
@@ -1394,10 +1474,46 @@ pub(super) fn escapes(cx: &Cx<'_>, body: &Body, m: &mut Meter) -> Result<Vec<Val
     Ok(out)
 }
 
+/// The candidates of `body` that some use reads other than as `allowed` lets it: `allowed(id, inst,
+/// c)` says whether instruction `id` may read candidate `c`, asked for each operand that is one
+/// until one use may not. One work unit per instruction; the set is on the ledger while the walk
+/// fills it.
+fn observed(
+    body: &Body,
+    candidate: impl Fn(InstId) -> bool,
+    mut allowed: impl FnMut(InstId, &Inst, InstId, &mut Meter) -> Result<bool, Error>,
+    m: &mut Meter,
+) -> Result<BTreeSet<InstId>, Error> {
+    let entry = map_entry_bytes::<InstId, ()>();
+    let mut observed: BTreeSet<InstId> = BTreeSet::new();
+    for (id, inst) in body.insts.iter() {
+        m.tick(1)?;
+        let mut found = Ok(());
+        inst.kind.for_each_value(|v| {
+            let Value::Inst(c) = v else {
+                return;
+            };
+            if found.is_err() || !candidate(c) || observed.contains(&c) {
+                return;
+            }
+            found = allowed(id, inst, c, m).and_then(|may| {
+                if !may {
+                    m.charge(entry)?;
+                    observed.insert(c);
+                }
+                Ok(())
+            });
+        });
+        found?;
+    }
+    m.release(observed.len() * entry);
+    Ok(observed)
+}
+
 /// The stores of pointer bits in `body`: each plain store whose value is a `ptrtoint` of a pointer
 /// to an integer of the pointer's store size, every use of which is the value of a plain store;
 /// `(store, ptrtoint, pointer, address)`.
-pub(super) fn bit_stores(
+fn bit_stores(
     cx: &Cx<'_>,
     body: &Body,
     m: &mut Meter,
@@ -1432,36 +1548,20 @@ pub(super) fn bit_stores(
             return Ok(());
         }
         // A use other than a plain store's value observes the integer.
-        let mut observed: BTreeSet<InstId> = BTreeSet::new();
-        for (id, inst) in body.insts.iter() {
-            m.tick(1)?;
-            if let InstKind::Store {
-                val: Value::Inst(c),
-                ptr,
-                atomic: None,
-                ..
+        let stored = |id: InstId, inst: &Inst, c: InstId, m: &mut Meter| -> Result<bool, Error> {
+            let InstKind::Store {
+                ptr, atomic: None, ..
             } = &inst.kind
-            {
-                if let Some(&p) = casts.get(c) {
-                    grow(&mut out, 1, m)?;
-                    out.push((id, *c, p, *ptr));
-                    continue;
-                }
+            else {
+                return Ok(false);
+            };
+            if let Some(&p) = casts.get(&c) {
+                grow(&mut out, 1, m)?;
+                out.push((id, c, p, *ptr));
             }
-            let mut added = 0usize;
-            inst.kind.for_each_value(|v| {
-                if let Value::Inst(c) = v {
-                    if casts.contains_key(&c) && observed.insert(c) {
-                        added += 1;
-                    }
-                }
-            });
-            if added > 0 {
-                let n = added.saturating_mul(map_entry_bytes::<InstId, ()>());
-                m.charge(n)?;
-                *charged += n;
-            }
-        }
+            Ok(true)
+        };
+        let observed = observed(body, |c| casts.contains_key(&c), stored, m)?;
         out.retain(|(_, c, _, _)| !observed.contains(c));
         Ok(())
     };
@@ -1474,7 +1574,7 @@ pub(super) fn bit_stores(
 /// The pointer-word loads of `body`: each plain integer load whose every use is an `inttoptr` that
 /// round-trips it (`provenance::round_trip`: to a pointer of the load's store size), with its
 /// address and those `inttoptr`s.
-pub(super) fn word_loads(
+fn word_loads(
     cx: &Cx<'_>,
     body: &Body,
     m: &mut Meter,
@@ -1504,29 +1604,10 @@ pub(super) fn word_loads(
         return Ok(out);
     }
     // A load with any other use is an integer.
-    let mut observed: BTreeSet<InstId> = BTreeSet::new();
-    for (id, inst) in body.insts.iter() {
-        m.tick(1)?;
-        if let InstKind::Cast {
-            op: CastOp::IntToPtr,
-            v: Value::Inst(l),
-        } = &inst.kind
-        {
-            if out.get(l).is_some_and(|(_, cs)| cs.contains(&id)) {
-                continue;
-            }
-        }
-        let mut added = 0usize;
-        inst.kind.for_each_value(|v| {
-            if let Value::Inst(l) = v {
-                if out.contains_key(&l) && observed.insert(l) {
-                    added += 1;
-                }
-            }
-        });
-        m.charge(added.saturating_mul(map_entry_bytes::<InstId, ()>()))?;
-    }
-    m.release(observed.len() * map_entry_bytes::<InstId, ()>());
+    let trip = |id: InstId, _: &Inst, l: InstId, _: &mut Meter| -> Result<bool, Error> {
+        Ok(out.get(&l).is_some_and(|(_, cs)| cs.contains(&id)))
+    };
+    let observed = observed(body, |l| out.contains_key(&l), trip, m)?;
     for l in observed {
         if let Some((_, cs)) = out.remove(&l) {
             m.release(
@@ -1540,11 +1621,7 @@ pub(super) fn word_loads(
 
 /// The copies of pointer bits in `body`: `(load, store)` for each store whose value is a plain
 /// integer load of a pointer's store size, every use of which is the value of a plain store.
-pub(super) fn bit_copies(
-    cx: &Cx<'_>,
-    body: &Body,
-    m: &mut Meter,
-) -> Result<Vec<(InstId, InstId)>, Error> {
+fn bit_copies(cx: &Cx<'_>, body: &Body, m: &mut Meter) -> Result<Vec<(InstId, InstId)>, Error> {
     let mut loads: BTreeSet<InstId> = BTreeSet::new();
     for (id, inst) in body.insts.iter() {
         m.tick(1)?;
@@ -1569,34 +1646,24 @@ pub(super) fn bit_copies(
     if loads.is_empty() {
         return Ok(out);
     }
-    let mut observed: BTreeSet<InstId> = BTreeSet::new();
-    for (id, inst) in body.insts.iter() {
-        m.tick(1)?;
-        if let InstKind::Store {
-            val: Value::Inst(l),
-            volatile: false,
-            atomic: None,
-            ..
-        } = &inst.kind
-        {
-            if loads.contains(l) {
-                grow(&mut out, 1, m)?;
-                out.push((*l, id));
-                continue;
+    let stored = |id: InstId, inst: &Inst, l: InstId, m: &mut Meter| -> Result<bool, Error> {
+        let plain = matches!(
+            inst.kind,
+            InstKind::Store {
+                volatile: false,
+                atomic: None,
+                ..
             }
+        );
+        if plain {
+            grow(&mut out, 1, m)?;
+            out.push((l, id));
         }
-        let mut added = 0usize;
-        inst.kind.for_each_value(|v| {
-            if let Value::Inst(l) = v {
-                if loads.contains(&l) && observed.insert(l) {
-                    added += 1;
-                }
-            }
-        });
-        m.charge(added.saturating_mul(map_entry_bytes::<InstId, ()>()))?;
-    }
+        Ok(plain)
+    };
+    let observed = observed(body, |l| loads.contains(&l), stored, m)?;
     out.retain(|(l, _)| !observed.contains(l));
-    m.release((loads.len() + observed.len()) * map_entry_bytes::<InstId, ()>());
+    m.release(loads.len() * map_entry_bytes::<InstId, ()>());
     Ok(out)
 }
 
@@ -1605,22 +1672,15 @@ pub(super) fn bit_copies(
 fn slot_copy(
     cx: &mut Cx<'_>,
     call: &Call,
-    pointers: usize,
-    len: Option<u64>,
     m: &mut Meter,
 ) -> Result<Option<(CopyEnds, i64)>, Error> {
-    let (Some(len), 2, [dst, src, ..]) = (len, pointers, &call.args[..]) else {
+    let Some((dst, src, len)) = constant_copy(cx, call) else {
         return Ok(None);
     };
     let Ok(len) = i64::try_from(len) else {
         return Ok(None);
     };
-    if cx.space_of_value(*dst) != Some(AddrSpace::Thread)
-        || cx.space_of_value(*src) != Some(AddrSpace::Thread)
-    {
-        return Ok(None);
-    }
-    Ok(cx.copy_endpoints(*dst, *src, m)?.map(|ends| (ends, len)))
+    Ok(cx.copy_endpoints(dst, src, m)?.map(|ends| (ends, len)))
 }
 
 /// Settle the slot copies. A copy moves each source pointer slot that lies wholly inside its bytes
@@ -1952,10 +2012,7 @@ fn note_access(
     let lost = pointer && !cx.cells.facts.forwards(&roots);
     for r in roots {
         let Root::Alloca(a) = r else { continue };
-        if !uses.contains_key(&a) {
-            m.charge(map_entry_bytes::<InstId, Use>())?;
-        }
-        let u = uses.entry(a).or_default();
+        let u = use_of(uses, a, m)?;
         if lost {
             u.open = true;
         } else if pointer {
@@ -1997,7 +2054,7 @@ fn note_access(
 
 /// The copy `call` is when it is a `memcpy` or `memmove` of a translation-time constant length
 /// between two thread-space pointers: `(destination, source, length)`.
-pub(super) fn constant_copy(cx: &Cx<'_>, call: &Call) -> Option<(Value, Value, u64)> {
+fn constant_copy(cx: &Cx<'_>, call: &Call) -> Option<(Value, Value, u64)> {
     let (2, Some(len)) = memory_intrinsic(cx, call)? else {
         return None;
     };
@@ -2010,7 +2067,7 @@ pub(super) fn constant_copy(cx: &Cx<'_>, call: &Call) -> Option<(Value, Value, u
 
 /// The zero fill `call` is when it is a `memset` of zero bytes of a translation-time constant,
 /// non-zero length into thread memory: `(address, length)` (module doc).
-pub(super) fn zero_fill(cx: &Cx<'_>, call: &Call) -> Option<(Value, u64)> {
+fn zero_fill(cx: &Cx<'_>, call: &Call) -> Option<(Value, u64)> {
     let (1, Some(len)) = memory_intrinsic(cx, call)? else {
         return None;
     };
@@ -2037,10 +2094,7 @@ fn note_zeros(
         return Ok(false);
     };
     for a in cells {
-        if !uses.contains_key(&a) {
-            m.charge(map_entry_bytes::<InstId, Use>())?;
-        }
-        let u = uses.entry(a).or_default();
+        let u = use_of(uses, a, m)?;
         if !u.zero.contains(&(lo, hi)) {
             m.charge(tree_bytes(1, std::mem::size_of::<(i64, i64)>()))?;
             u.zero.insert((lo, hi));
@@ -2058,7 +2112,7 @@ fn memory_intrinsic(cx: &Cx<'_>, call: &Call) -> Option<(usize, Option<u64>)> {
             ..
         } => 1,
         Callee::Llvm {
-            op: LlvmIntrinsic::Memcpy { .. } | LlvmIntrinsic::Memmove { .. },
+            op: LlvmIntrinsic::Memcpy { .. },
             ..
         } => 2,
         _ => return None,
@@ -2090,10 +2144,7 @@ fn note_data(
     }
     for r in roots {
         let Root::Alloca(a) = r else { continue };
-        if !uses.contains_key(&a) {
-            m.charge(map_entry_bytes::<InstId, Use>())?;
-        }
-        let u = uses.entry(a).or_default();
+        let u = use_of(uses, a, m)?;
         match Extent::of(f.range, len.map(super::Reach::at)) {
             Extent::Empty => {}
             Extent::Span { lo, hi } => {
@@ -2118,10 +2169,7 @@ fn open_roots(
     let f = cx.get(v, m)?;
     for r in cx.sets.get(f.roots).to_vec() {
         if let Root::Alloca(a) = r {
-            if !uses.contains_key(&a) {
-                m.charge(map_entry_bytes::<InstId, Use>())?;
-            }
-            uses.entry(a).or_default().open = true;
+            use_of(uses, a, m)?.open = true;
         }
     }
     Ok(())
@@ -2173,9 +2221,8 @@ mod tests {
 
     /// Settling slot copies is metered by what it reads. A cell's data accesses are read once, so
     /// 1024 more of them in the copied cell cost at least 1024 units and at most a few per access
-    /// whether 64 or 1024 copies read the cell. Previously the copies' checks re-read every slot
-    /// and data access of both cells per copy and round, unticked: 1024 more data accesses cost no
-    /// work unit at all.
+    /// whether 64 or 1024 copies read the cell. Checks that read every slot and data access of both
+    /// cells again per copy and round, unticked, would charge 1024 more data accesses nothing.
     #[test]
     fn settling_slot_copies_reads_each_cell_s_data_once_and_charges_it() {
         for copies in [64, 1024] {

@@ -26,6 +26,7 @@
 
 use super::attrs::ParamAttrs;
 use super::constant::{Const, ConstExpr, Constant};
+use super::gep::{self, Step};
 use super::id::{BlockId, ConstId, FuncId, GlobalId, Idx, InstId, Sym, TypeId};
 use super::inst::{BinOp, Callee, CastOp, FastMath, IntFlags, Ordering, Value};
 use super::inst::{Inst, InstKind};
@@ -33,7 +34,7 @@ use super::metadata::{Md, NamedMd};
 use super::module::{Body, Function, Global, Linkage, ModuleParts, Section};
 use super::symbols::Symbols;
 use super::types::{AddrSpace, Type, TypeTable};
-use super::{ConstTable, DataLayout};
+use super::{Arena, ConstTable, DataLayout, TypeLayouts};
 use crate::budget::Meter;
 use crate::error::Error;
 use crate::error::{DiagName, InputError, InputErrorKind, Location, VerifyError};
@@ -72,6 +73,37 @@ impl Module {
         Ok((Module { parts }, kept.map(|g| (g.cfg, g.dom))))
     }
 
+    /// A copy without the metadata, which no rule of the verifier needs and nothing but the ABI's
+    /// decoder and a writer reads.
+    pub(crate) fn code(&self) -> Module {
+        let ModuleParts {
+            symbols,
+            types,
+            consts,
+            globals,
+            funcs,
+            metadata: _,
+            named_md: _,
+            triple,
+            source_filename,
+            data_layout,
+        } = &self.parts;
+        Module {
+            parts: ModuleParts {
+                symbols: symbols.clone(),
+                types: types.clone(),
+                consts: consts.clone(),
+                globals: globals.clone(),
+                funcs: funcs.clone(),
+                metadata: Arena::new(),
+                named_md: Vec::new(),
+                triple: *triple,
+                source_filename: *source_filename,
+                data_layout: data_layout.clone(),
+            },
+        }
+    }
+
     /// Take the module apart for a rewriting pass.
     pub fn into_parts(self) -> ModuleParts {
         self.parts
@@ -95,6 +127,29 @@ impl Module {
     /// The constant interner.
     pub fn consts(&self) -> &ConstTable {
         &self.parts.consts
+    }
+
+    /// The value of integer constant `v`, zero-extended from its width; a null of an integer type is
+    /// 0. `None` for anything else.
+    pub fn int(&self, v: Value) -> Option<u64> {
+        self.parts.consts.int(&self.parts.types, v)
+    }
+
+    /// [`Module::int`], sign-extended from the constant's width.
+    pub fn signed_int(&self, v: Value) -> Option<i64> {
+        self.parts.consts.signed_int(&self.parts.types, v)
+    }
+
+    /// What each index of `getelementptr src_ty, _, indices..` steps over, in order: `None`, and
+    /// the last, where the type path names nothing ([`gep`]).
+    pub fn gep_steps<'a>(
+        &'a self,
+        layouts: &'a TypeLayouts,
+        src_ty: TypeId,
+        indices: &'a [Value],
+    ) -> impl Iterator<Item = Option<Step>> + 'a {
+        let tables = (&self.parts.types, &self.parts.consts);
+        gep::steps(tables, layouts, src_ty, indices)
     }
 
     /// The target data layout.
@@ -177,7 +232,8 @@ impl BodyGraphs {
 
 /// Typing context for one function body: where an error is reported and how operands type.
 struct FnCtx<'a> {
-    name: DiagName,
+    /// The function's symbol.
+    name: &'a [u8],
     params: &'a [TypeId],
     ret: TypeId,
     body: &'a Body,
@@ -187,10 +243,15 @@ struct FnCtx<'a> {
     inst: Option<InstId>,
 }
 
+/// A symbol as an error names it.
+fn diag(name: &[u8]) -> DiagName {
+    DiagName::new(String::from_utf8_lossy(name))
+}
+
 impl FnCtx<'_> {
     fn at(&self) -> Location {
         Location::function(
-            self.name.clone(),
+            diag(self.name),
             self.block.map(|b| b.raw()),
             self.inst.map(|i| i.raw()),
         )
@@ -220,12 +281,6 @@ impl<'a> Verifier<'a> {
 
     fn is_i1(&self, id: TypeId) -> bool {
         matches!(self.ty(id), Some(Type::Int(1)))
-    }
-
-    fn diag(&self, sym: Sym) -> DiagName {
-        DiagName::new(String::from_utf8_lossy(
-            self.p.symbols.get(sym).unwrap_or(b"?"),
-        ))
     }
 
     fn space(&self, raw: u32) -> Option<AddrSpace> {
@@ -354,17 +409,17 @@ impl<'a> Verifier<'a> {
             Const::Float(bits) => ty.float_bits().is_some_and(|w| fits(*bits, w)),
             Const::Null | Const::Undef | Const::Poison => ty.is_sized(),
             Const::Aggregate(elems) => {
-                let tys: Option<Vec<TypeId>> = elems.iter().map(|&e| child_ty(e)).collect();
-                let Some(tys) = tys else {
-                    return false;
-                };
+                let each = |of: TypeId| elems.iter().all(|&e| child_ty(e) == Some(of));
                 match ty {
-                    Type::Struct { fields, .. } => **fields == *tys,
+                    Type::Struct { fields, .. } => {
+                        let mut pairs = fields.iter().zip(elems);
+                        fields.len() == elems.len() && pairs.all(|(&f, &e)| child_ty(e) == Some(f))
+                    }
                     Type::Array { elem, len } => {
-                        u64::try_from(tys.len()) == Ok(*len) && tys.iter().all(|t| t == elem)
+                        u64::try_from(elems.len()) == Ok(*len) && each(*elem)
                     }
                     Type::Vector { elem, len } => {
-                        u32::try_from(tys.len()) == Ok(*len) && tys.iter().all(|t| t == elem)
+                        u32::try_from(elems.len()) == Ok(*len) && each(*elem)
                     }
                     _ => false,
                 }
@@ -380,6 +435,7 @@ impl<'a> Verifier<'a> {
                         .space(self.p.data_layout.program_space)
                         .is_some_and(|space| *ty == Type::Ptr { space })
             }
+            Const::Unmodeled(..) => true,
             // LLVM types an inline assembly expression `ptr` in address space 0.
             Const::InlineAsm(_) => self
                 .space(0)
@@ -406,14 +462,11 @@ impl<'a> Verifier<'a> {
                 let Some(base_ty) = child_ty(base) else {
                     return false;
                 };
-                let idx: Option<Vec<(TypeId, Option<u64>)>> = indices
-                    .iter()
-                    .map(|&i| {
-                        let k = self.p.consts.get(i)?;
-                        Some((k.ty, const_int(&k.value)))
-                    })
-                    .collect();
-                idx.is_some_and(|idx| self.gep_ok(*src_ty, base_ty, &idx, c.ty))
+                let index = |&i: &ConstId| {
+                    let k = self.p.consts.get(i)?;
+                    Some((k.ty, const_int(&k.value)))
+                };
+                self.gep_ok(*src_ty, base_ty, indices.iter().map(index), c.ty)
             }
         }
     }
@@ -424,8 +477,8 @@ impl<'a> Verifier<'a> {
         keep: bool,
         meter: &mut Meter,
     ) -> Result<Option<BodyGraphs>, Error> {
-        let name = self.diag(f.name);
-        let fn_err = |k| verify_error(k, Location::function(name.clone(), None, None));
+        let name = self.p.symbols.get(f.name).unwrap_or(b"?");
+        let fn_err = |k| verify_error(k, Location::function(diag(name), None, None));
         let Some((ret, params, _)) = fn_sig(self.types(), f.ty) else {
             return Err(fn_err(VerifyError::MalformedFunction));
         };
@@ -446,12 +499,12 @@ impl<'a> Verifier<'a> {
         {
             return Err(fn_err(VerifyError::MalformedFunction));
         }
-        let Some(body) = &f.body else {
+        let Some(body) = f.body.as_deref() else {
             return Ok(None);
         };
         // Everything charged here is returned once the body is checked, pass or fail.
         let mut block_of = Vec::new();
-        meter.reserve(&mut block_of, body.insts.len())?;
+        meter.reserve_exact(&mut block_of, body.insts.len())?;
         let block_of_bytes = body
             .insts
             .len()
@@ -788,13 +841,13 @@ impl<'a> Verifier<'a> {
             }
             InstKind::ExtractValue { agg, indices } => {
                 let agg = vt(*agg)?;
-                let leaf = self.aggregate_leaf(agg, indices);
+                let leaf = self.p.types.aggregate_leaf(agg, indices);
                 operand(leaf.is_some())?;
                 result(leaf == Some(res))
             }
             InstKind::InsertValue { agg, val, indices } => {
                 let (agg, val) = (vt(*agg)?, vt(*val)?);
-                operand(self.aggregate_leaf(agg, indices) == Some(val))?;
+                operand(self.p.types.aggregate_leaf(agg, indices) == Some(val))?;
                 result(res == agg)
             }
             InstKind::Alloca { ty, count, .. } => {
@@ -832,20 +885,17 @@ impl<'a> Verifier<'a> {
                 ..
             } => {
                 let base = vt(*base)?;
-                let idx: Result<Vec<(TypeId, Option<u64>)>, Error> = indices
-                    .iter()
-                    .map(|&i| {
-                        let ty = vt(i)?;
-                        let value = match i {
-                            Value::Const(c) => {
-                                self.p.consts.get(c).and_then(|k| const_int(&k.value))
-                            }
-                            Value::Arg(_) | Value::Inst(_) => None,
-                        };
-                        Ok((ty, value))
-                    })
-                    .collect();
-                operand(self.gep_ok(*src_ty, base, &idx?, res))
+                for &i in indices {
+                    vt(i)?;
+                }
+                let index = |&i: &Value| {
+                    let value = match i {
+                        Value::Const(c) => self.p.consts.get(c).and_then(|k| const_int(&k.value)),
+                        Value::Arg(_) | Value::Inst(_) => None,
+                    };
+                    Some((vt(i).ok()?, value))
+                };
+                operand(self.gep_ok(*src_ty, base, indices.iter().map(index), res))
             }
             InstKind::AtomicRmw {
                 op,
@@ -933,19 +983,12 @@ impl<'a> Verifier<'a> {
                 };
                 let params = match call.callee {
                     Callee::Llvm {
-                        op:
-                            LlvmIntrinsic::Memset { .. }
-                            | LlvmIntrinsic::Memcpy { .. }
-                            | LlvmIntrinsic::Memmove { .. },
+                        op: LlvmIntrinsic::Memset { .. } | LlvmIntrinsic::Memcpy { .. },
                         ..
                     }
                     | Callee::Unbound {
                         template:
-                            Template::Llvm(
-                                LlvmIntrinsic::Memset { .. }
-                                | LlvmIntrinsic::Memcpy { .. }
-                                | LlvmIntrinsic::Memmove { .. },
-                            ),
+                            Template::Llvm(LlvmIntrinsic::Memset { .. } | LlvmIntrinsic::Memcpy { .. }),
                         ..
                     } if !vararg && call.args.len() + 1 == params.len() && legacy(params) => {
                         upgraded = params
@@ -991,8 +1034,6 @@ impl<'a> Verifier<'a> {
                 if incoming.iter().any(|&(_, b)| !cx.body.blocks.contains(b)) {
                     return Err(cx.err(VerifyError::BadBlockRef));
                 }
-                let mut blocks: Vec<BlockId> = incoming.iter().map(|&(_, b)| b).collect();
-                blocks.sort_unstable();
                 let mut entries: Vec<(BlockId, Value)> =
                     incoming.iter().map(|&(v, b)| (b, v)).collect();
                 entries.sort_unstable();
@@ -1002,7 +1043,7 @@ impl<'a> Verifier<'a> {
                 });
                 // `Cfg` lists predecessors by ascending source block, once per parallel edge.
                 let preds = cx.block.map(|b| cfg.predecessors(b));
-                if !preds.is_some_and(|p| p.eq(blocks.iter().copied())) || !consistent {
+                if !preds.is_some_and(|p| p.eq(entries.iter().map(|&(b, _)| b))) || !consistent {
                     return Err(cx.err(VerifyError::PhiPredecessors));
                 }
                 Ok(())
@@ -1122,12 +1163,13 @@ impl<'a> Verifier<'a> {
     }
 
     /// A scalar `getelementptr`: the base is a pointer, every index an integer, struct indices
-    /// constant `i32`s in range, and the result a pointer in the base's space.
+    /// constant `i32`s in range, and the result a pointer in the base's space. Each index is its
+    /// type and its constant value; none of them may be missing.
     fn gep_ok(
         &self,
         src_ty: TypeId,
         base: TypeId,
-        indices: &[(TypeId, Option<u64>)],
+        mut indices: impl Iterator<Item = Option<(TypeId, Option<u64>)>>,
         res: TypeId,
     ) -> bool {
         let types = self.types();
@@ -1137,14 +1179,16 @@ impl<'a> Verifier<'a> {
         if !types.is_sized(src_ty) || self.ty(res) != Some(&Type::Ptr { space: *space }) {
             return false;
         }
-        let Some((first, rest)) = indices.split_first() else {
-            return true;
-        };
-        if !self.is_int_scalar(first.0) {
-            return false;
+        match indices.next() {
+            None => return true,
+            Some(Some((first, _))) if self.is_int_scalar(first) => {}
+            Some(_) => return false,
         }
         let mut cur = src_ty;
-        for &(ity, value) in rest {
+        for index in indices {
+            let Some((ity, value)) = index else {
+                return false;
+            };
             cur = match self.ty(cur) {
                 Some(Type::Struct { fields, .. }) => {
                     let field = match (self.ty(ity), value) {
@@ -1165,22 +1209,6 @@ impl<'a> Verifier<'a> {
             };
         }
         true
-    }
-
-    /// The member type `indices` select inside aggregate `agg`.
-    fn aggregate_leaf(&self, agg: TypeId, indices: &[u32]) -> Option<TypeId> {
-        if indices.is_empty() {
-            return None;
-        }
-        let mut cur = agg;
-        for &i in indices {
-            cur = match self.ty(cur)? {
-                Type::Struct { fields, .. } => *fields.get(i as usize)?,
-                Type::Array { elem, len } if u64::from(i) < *len => *elem,
-                _ => return None,
-            };
-        }
-        Some(cur)
     }
 }
 

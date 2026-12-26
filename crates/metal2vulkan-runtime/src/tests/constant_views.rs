@@ -17,6 +17,9 @@
 //! - a second dispatch that moves only the table's bind offset, from 0 to 1024 bytes, writes a
 //!   descriptor set of its own (`Metrics::buffer_sets_written` rises by two over the two
 //!   dispatches) and writes the folds at its offset, with no variant made;
+//! - moved in one encoder between offsets a uniform view starts at and offsets it does not, in the
+//!   device's own form and on the device described with a raised storage range (below), each
+//!   dispatch reads the table at its own offset;
 //! - bound at half the device's uniform base alignment (`DeviceProfile::uniform_base_alignment`),
 //!   a multiple of 16 that no uniform descriptor starts at, the dispatch runs the storage variant,
 //!   made there, and writes the folds at that offset. A device whose uniform base alignment is 16
@@ -26,7 +29,12 @@
 //!   folds at that offset: the dispatch checks a uniform view's address against its argument's
 //!   alignment (`Interface::uniform_masks`), as it checks a pushed one's.
 //!
-//! A further test compiles that kernel to read its constant-space arguments through uniform
+//! `cv_narrow`, whose two constant-space arguments hold fields of 16 and 8 bits, reads them in the
+//! device's own form and on the device described with that raised range, each argument a buffer of
+//! its own bytes and a `setBytes` copy, and writes the words the host computes with no variant
+//! made; its table ends 2 bytes into a word, which the kernel reads whole.
+//!
+//! A further test compiles `cv_fields` to read its constant-space arguments through uniform
 //! buffers (`LoweringInputs::uniform_constant_buffers`): its state's make is refused, naming the
 //! table's index (`KernelInputKind::UniformConstantBuffer`).
 //!
@@ -37,8 +45,7 @@
 //! without `/dev/udmabuf`, is skipped, visibly.
 //!
 //! A device that binds no constant-space argument as a uniform buffer, or whose
-//! `maxUniformBufferRange` is past 256 MiB, is skipped, visibly. `llvm-as` assembles the function;
-//! without it the test skips visibly.
+//! `maxUniformBufferRange` is past 256 MiB, is skipped, visibly.
 //!
 //! A consumer's upload chunk, a Managed buffer of 64 KiB made as a consumer makes its slab (its
 //! device copy, where the device keeps one, holding the consumer's bytes from the make), in the
@@ -53,12 +60,40 @@
 //! owes a command buffer committed after the bytes it accesses are noted (`MTLBuffer.h`,
 //! `didModifyRange:`), and no variant is made at a dispatch.
 //!
-//! With no device, on the limits of a device of Vulkan's least `maxUniformBufferRange`, 16384
-//! bytes, a `set_bytes` copy over a copy changes a dispatch's facts (`Bases::copy_changes_facts`)
-//! where a uniform view holds one of the two copies and not the other; on a device whose range is
-//! 64 KiB or more, a uniform view holds every copy, so such a copy changes nothing.
+//! A table the GPU writes and a kernel then reads through a uniform view, dispatch after dispatch,
+//! on the device described with that raised range: `cv_fields` folds the table, a second dispatch
+//! of it writes the table's first 4 KiB from another table, and a third folds the table again, in
+//! turn eight times, in one serial encoder and with an encoder a dispatch. Each fold reads the
+//! words the dispatch before it wrote, as Metal's serial encoders order them, with no variant made
+//! at a dispatch. It does not show that the barrier between them names the uniform read: with a
+//! barrier that did not, the validation layer reported nothing and lavapipe read the new words.
+//!
+//! With no device, the barrier between two dispatches makes the writes before it visible to uniform
+//! reads, which Vulkan's shader read access leaves out. And on the limits of a device of Vulkan's
+//! least `maxUniformBufferRange`, 16384 bytes, a `set_bytes` copy over a copy changes a dispatch's
+//! facts (`Bases::copy_changes_facts`) where a uniform view holds one of the two copies and not the
+//! other; on a device whose range is 64 KiB or more, a uniform view holds every copy, so such a
+//! copy changes nothing.
 
 use crate::encoder::Bases;
+use crate::record::{memory_barrier, Reach};
+use ash::vk;
+
+/// The barrier between dispatches reaches a uniform view's reads, `VK_ACCESS_2_UNIFORM_READ_BIT`,
+/// as well as the storage and sampled reads `VK_ACCESS_2_SHADER_READ_BIT` names (Vulkan 1.4,
+/// section 7.1.3), whether or not the dispatch after it is indirect.
+#[test]
+fn the_barrier_between_dispatches_reaches_uniform_reads() {
+    let reads = vk::AccessFlags2::SHADER_READ | vk::AccessFlags2::UNIFORM_READ;
+    for indirect in [false, true] {
+        let barrier = memory_barrier(Reach::Dispatches { indirect });
+        assert!(
+            barrier.dst_access_mask.contains(reads),
+            "indirect {indirect}: access {:#x}",
+            barrier.dst_access_mask.as_raw()
+        );
+    }
+}
 
 /// The limits of a device of Vulkan's least `maxUniformBufferRange`.
 const LEAST: Bases = Bases {
@@ -103,18 +138,19 @@ fn a_copy_past_the_uniform_range_changes_the_dispatch_facts() {
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
     use crate::tests::command::on_device::{
-        each_device, each_device_in_both_forms, each_device_in_both_forms_with, finished,
+        dispatched, dispatched_on, each_device, each_device_in_both_forms,
+        each_device_in_both_forms_with, each_device_with, ran,
     };
     use crate::tests::draw::on_device::library;
-    use crate::tests::labels::Label;
     use crate::tests::no_constexpr_samplers;
+    use crate::tests::skips::skipped;
     use crate::{
         Buffer, ComputePipelineDescriptor, ComputePipelineState, Device, DeviceOptions,
         DispatchType, Error, FunctionDescriptor, Gap, KernelInputKind, Library, MemoryClass,
         StageSource,
     };
     use metal2vulkan::Budget;
-    use metal2vulkan_devtools::{fixtures_dir, llvm_assemble_text, AssembleError};
+    use metal2vulkan_devtools::{fixtures_dir, llvm_assemble_text};
 
     /// The bytes of the table `cv_fields` reads: 1,024 `uint4`s, Vulkan's least
     /// `maxUniformBufferRange`.
@@ -126,8 +162,8 @@ mod on_device {
     /// The entries `cv_fields` folds, in its order.
     const FIELDS: [u32; 8] = [0, 1, 2, 3, 67, 256, 511, 1023];
 
-    /// The fixture's library, or None where `llvm-as` is missing.
-    fn fixture() -> Option<Library> {
+    /// The fixture's library.
+    fn fixture() -> Library {
         library(&fixtures_dir().join("constant_views/constant_views.ll"))
     }
 
@@ -140,9 +176,13 @@ mod on_device {
     /// whose words are [`entry`]'s.
     fn fold(index: u32, offset: u64) -> u32 {
         let first = (offset / 4) as u32;
+        fold_words(index, |word| entry(first + word))
+    }
+
+    /// Thread `index`'s fold, as `cv_fields` makes it, of the table whose word `i` is `word(i)`.
+    fn fold_words(index: u32, word: impl Fn(u32) -> u32) -> u32 {
         FIELDS.iter().fold(index, |folded, &k| {
-            let at = first + 4 * k;
-            let [x, y, z, w] = [0, 1, 2, 3].map(|c| entry(at + c));
+            let [x, y, z, w] = [0, 1, 2, 3].map(|c| word(4 * k + c));
             (folded ^ x ^ y).wrapping_add(z ^ w)
         })
     }
@@ -173,7 +213,17 @@ mod on_device {
 
     /// The state of `cv_fields` the runtime lowers.
     fn lowered(name: &str, device: &Device, library: &Library) -> ComputePipelineState {
-        let function = library.function("cv_fields").expect("the kernel");
+        state_of(name, device, library, "cv_fields")
+    }
+
+    /// The state of `kernel` the runtime lowers.
+    fn state_of(
+        name: &str,
+        device: &Device,
+        library: &Library,
+        kernel: &str,
+    ) -> ComputePipelineState {
+        let function = library.function(kernel).expect("the kernel");
         let descriptor = ComputePipelineDescriptor::new(StageSource::Function(
             FunctionDescriptor::new(function),
         ));
@@ -191,24 +241,17 @@ mod on_device {
         (table, offsets): (&Buffer, &[u64]),
     ) -> Vec<u32> {
         let destination = shared(name, device, u64::from(THREADS) * 4);
-        let queue = device.new_command_queue(1).expect("a queue");
-        let command_buffer = queue.command_buffer().expect("a command buffer");
-        let mut encoder =
-            (command_buffer.compute_command_encoder(DispatchType::Serial)).expect("an encoder");
-        encoder.set_compute_pipeline_state(state).expect("a state");
-        (encoder.set_buffer(Some(table), offsets[0], 0)).expect("the table");
-        (encoder.set_buffer(Some(&destination), 0, 1)).expect("the destination");
-        for (i, &offset) in offsets.iter().enumerate() {
-            if i > 0 {
-                (encoder.set_buffer_offset(offset, 0)).expect("the table's offset");
+        dispatched(name, device, state, |encoder| {
+            encoder.set_buffer(Some(table), offsets[0], 0)?;
+            encoder.set_buffer(Some(&destination), 0, 1)?;
+            for (i, &offset) in offsets.iter().enumerate() {
+                if i > 0 {
+                    encoder.set_buffer_offset(offset, 0)?;
+                }
+                encoder.dispatch_threads([THREADS, 1, 1], [64, 1, 1])?;
             }
-            (encoder.dispatch_threads([THREADS, 1, 1], [64, 1, 1]))
-                .unwrap_or_else(|error| panic!("{name}: {error}"));
-        }
-        encoder.end_encoding();
-        command_buffer.commit().expect("a commit");
-        finished(name, &command_buffer);
-        assert_eq!(command_buffer.error(), None, "{name}");
+            Ok(())
+        });
         let contents = (destination.contents())
             .expect("a Shared buffer")
             .cast::<u32>();
@@ -223,7 +266,7 @@ mod on_device {
     fn binds(name: &str, device: &Device) -> bool {
         let binds = device.translator().profile().binds_constant_buffers();
         if !binds {
-            println!("SKIPPED: {name}: binds no constant buffer as a uniform buffer");
+            skipped(name, "binds no constant buffer as a uniform buffer");
         }
         binds
     }
@@ -233,17 +276,18 @@ mod on_device {
     /// the kernel the consumer compiled reads it too; both write the host's folds.
     #[test]
     fn every_device_reads_a_constant_table_bound_past_its_uniform_range() {
-        let Some(fixture) = fixture() else {
-            return;
-        };
-        each_device(Label::ConstantViews, |name, _, device| {
+        let fixture = fixture();
+        each_device(|name, _, device| {
             let translator = device.translator();
             let profile = translator.profile();
             let range = u64::from(profile.limits().max_uniform_buffer_range);
             if !profile.binds_constant_buffers() || range > MOST {
-                println!(
-                    "SKIPPED: {name}: binds constant buffers: {}, maxUniformBufferRange {range}",
-                    profile.binds_constant_buffers()
+                skipped(
+                    name,
+                    format_args!(
+                        "binds constant buffers: {}, maxUniformBufferRange {range}",
+                        profile.binds_constant_buffers()
+                    ),
                 );
                 return;
             }
@@ -295,11 +339,9 @@ mod on_device {
     /// uniform descriptor starts at the new bind address, and reads the table there.
     #[test]
     fn every_device_writes_a_set_where_only_a_constant_table_s_offset_moves() {
-        let Some(fixture) = fixture() else {
-            return;
-        };
+        let fixture = fixture();
         let offsets = [0, 1024];
-        each_device(Label::ConstantViewsMoved, |name, _, device| {
+        each_device(|name, _, device| {
             if !binds(name, &device) {
                 return;
             }
@@ -326,6 +368,168 @@ mod on_device {
         });
     }
 
+    /// The folds of a table whose bind offset alone moves, dispatch after dispatch of one encoder,
+    /// between offsets its argument's alignment and a uniform view take and offsets they do not:
+    /// each of the dispatches reads the table at its own offset, whichever variant the one before
+    /// it ran.
+    fn moved_back(name: &str, device: &Device, library: &Library) {
+        let base = device
+            .translator()
+            .profile()
+            .uniform_base_alignment()
+            .max(64);
+        let offsets = [0, 1024, 4, 0, base / 2, 2048, 1028, base, 0];
+        let table = table(name, device, 2048 + TABLE);
+        let state = lowered(name, device, library);
+        for last in 0..offsets.len() {
+            let read = folds(name, device, &state, (&table, &offsets[..=last]));
+            assert!(
+                read == want(offsets[last]),
+                "{name}: the folds at the last of {:?}",
+                &offsets[..=last]
+            );
+        }
+        println!(
+            "{name}: uniform views {}: a constant table read at each of {offsets:?} it moved to",
+            device.core().constant_views
+        );
+    }
+
+    /// [`moved_back`] in the device's own form.
+    #[test]
+    fn every_device_reads_a_constant_table_at_each_offset_it_moves_to() {
+        let fixture = fixture();
+        each_device(|name, _, device| {
+            moved_back(name, &device, &fixture);
+        });
+    }
+
+    /// [`moved_back`] on the device described as [`storage_range_raised`] says, which binds the
+    /// table as a uniform buffer where its other answers allow.
+    #[test]
+    fn every_device_reads_a_table_at_each_offset_it_moves_to_through_uniform_views() {
+        let fixture = fixture();
+        each_device_with(storage_range_raised, |name, _, device| {
+            moved_back(name, &device, &fixture);
+        });
+    }
+
+    /// `cv_narrow`'s struct: a `half` 3.5, the `ushort` 0x8003, a word, the `uchar` 0xc8, the
+    /// `char` -100, the `short` -30000, a `bool` that is true, 3 bytes of padding, two `half`s of
+    /// 2.0 and 0.5, 4 bytes of padding, and three `half`s of 1.5, -4.0 and 2.25.
+    fn narrow_fields() -> [u8; 32] {
+        let mut bytes = [0; 32];
+        bytes[0..2].copy_from_slice(&0x4300_u16.to_le_bytes());
+        bytes[2..4].copy_from_slice(&0x8003_u16.to_le_bytes());
+        bytes[4..8].copy_from_slice(&0x9e37_79b9_u32.to_le_bytes());
+        bytes[8] = 0xc8;
+        bytes[9..10].copy_from_slice(&(-100_i8).to_le_bytes());
+        bytes[10..12].copy_from_slice(&(-30_000_i16).to_le_bytes());
+        bytes[12] = 1;
+        bytes[16..20].copy_from_slice(&0x3800_4000_u32.to_le_bytes());
+        bytes[24..28].copy_from_slice(&0xc400_3e00_u32.to_le_bytes());
+        bytes[28..30].copy_from_slice(&0x4080_u16.to_le_bytes());
+        bytes
+    }
+
+    /// `cv_narrow`'s table: 5 `ushort`s, 10 bytes, so its last word is half inside it.
+    const NARROW_TABLE: [u16; 5] = [0x1111, 0xfedc, 0x3333, 0x4444, 0xa5c3];
+
+    /// Thread `index`'s word, as `cv_narrow` makes it of [`narrow_fields`] and [`NARROW_TABLE`].
+    fn narrow_word(index: u32) -> u32 {
+        let folded = index.wrapping_mul(0x8003).wrapping_add(0x9e37_79b9);
+        let folded = (folded ^ 0xc8).wrapping_add(-100_i32 as u32);
+        let folded = (folded ^ -30_000_i32 as u32).wrapping_add(u32::from(NARROW_TABLE[1]));
+        let folded = (folded ^ u32::from(NARROW_TABLE[4])).wrapping_add(28);
+        let folded = (folded ^ 0x3800_4000).wrapping_add(0xc400_3e00);
+        !folded.wrapping_add(18)
+    }
+
+    /// `cv_narrow`, whose two constant-space arguments hold fields of 16 and 8 bits, over each
+    /// bound as a buffer of its own bytes and as a `setBytes` copy: each thread's word is the
+    /// host's, and no variant is made at a dispatch. The table's last entry is the first half of a
+    /// word that runs 2 bytes past the table's end, which a uniform view, read in words, holds
+    /// whole.
+    fn narrow_case(name: &str, device: &Device, library: &Library) {
+        let state = state_of(name, device, library, "cv_narrow");
+        let table: Vec<u8> = (NARROW_TABLE.iter())
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let held = |bytes: &[u8]| {
+            let buffer = shared(name, device, bytes.len() as u64);
+            let contents = buffer.contents().expect("a Shared buffer").cast::<u8>();
+            for (i, &byte) in bytes.iter().enumerate() {
+                // SAFETY: the byte lies in the buffer, which no GPU work uses yet.
+                unsafe { contents.as_ptr().add(i).write_volatile(byte) };
+            }
+            buffer
+        };
+        let buffers = [held(&narrow_fields()), held(&table)];
+        let at_encode = || device.counters().metrics().translations_at_encode;
+        let before = at_encode();
+        for copied in [false, true] {
+            let destination = shared(name, device, u64::from(THREADS) * 4);
+            let queue = device.new_command_queue(1).expect("a queue");
+            let command_buffer = queue.command_buffer().expect("a command buffer");
+            let mut encoder =
+                (command_buffer.compute_command_encoder(DispatchType::Serial)).expect("an encoder");
+            encoder.set_compute_pipeline_state(&state).expect("a state");
+            for (index, (buffer, bytes)) in
+                (0..).zip(buffers.iter().zip([&narrow_fields()[..], &table]))
+            {
+                match copied {
+                    true => encoder.set_bytes(bytes, index),
+                    false => encoder.set_buffer(Some(buffer), 0, index),
+                }
+                .unwrap_or_else(|error| panic!("{name}: argument {index}: {error}"));
+            }
+            (encoder.set_buffer(Some(&destination), 0, 2)).expect("the destination");
+            (encoder.dispatch_threads([THREADS, 1, 1], [64, 1, 1]))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            encoder.end_encoding();
+            ran(name, &command_buffer);
+            let contents = (destination.contents())
+                .expect("a Shared buffer")
+                .cast::<u32>();
+            for index in 0..THREADS {
+                // SAFETY: the buffer is alive and holds `THREADS` words, and its work completed.
+                let word = unsafe { contents.as_ptr().add(index as usize).read_volatile() };
+                assert_eq!(
+                    word,
+                    narrow_word(index),
+                    "{name}: thread {index}'s word, the arguments copied: {copied}"
+                );
+            }
+        }
+        assert_eq!(at_encode(), before, "{name}: a variant made at a dispatch");
+        println!(
+            "{name}: uniform views {}: narrow fields of constant arguments read",
+            device.core().constant_views
+        );
+    }
+
+    /// [`narrow_case`] in the device's own form.
+    #[test]
+    fn every_device_reads_narrow_fields_of_constant_arguments() {
+        let fixture = fixture();
+        each_device(|name, _, device| {
+            narrow_case(name, &device, &fixture);
+        });
+    }
+
+    /// [`narrow_case`] on the device described as [`storage_range_raised`] says, which binds both
+    /// arguments as uniform buffers where its other answers allow.
+    #[test]
+    fn every_device_reads_narrow_fields_through_uniform_views() {
+        let fixture = fixture();
+        each_device_with(storage_range_raised, |name, _, device| {
+            if !binds(name, &device) {
+                return;
+            }
+            narrow_case(name, &device, &fixture);
+        });
+    }
+
     /// A table bound 4 bytes past its buffer's start, below its `uint4` argument's alignment of
     /// 16, which plain Metal runs: the dispatch checks the uniform view's address against that
     /// alignment, though no field pushes the slot's bind offset (`Interface::uniform_masks`), so
@@ -335,10 +539,8 @@ mod on_device {
     /// the binding (`Refusal::BufferOffsetAlignment`).
     #[test]
     fn every_device_reads_a_constant_table_bound_below_its_alignment_at_its_address() {
-        let Some(fixture) = fixture() else {
-            return;
-        };
-        each_device(Label::ConstantViewsWordBound, |name, _, device| {
+        let fixture = fixture();
+        each_device(|name, _, device| {
             if !binds(name, &device) {
                 return;
             }
@@ -362,16 +564,14 @@ mod on_device {
     /// starts: the dispatch runs the storage variant, made there, and reads the table at it.
     #[test]
     fn every_device_reads_a_constant_table_off_its_uniform_alignment_through_a_storage_view() {
-        let Some(fixture) = fixture() else {
-            return;
-        };
-        each_device(Label::ConstantViewsOffAlignment, |name, _, device| {
+        let fixture = fixture();
+        each_device(|name, _, device| {
             if !binds(name, &device) {
                 return;
             }
             let base = device.translator().profile().uniform_base_alignment();
             if base <= 16 {
-                println!("SKIPPED: {name}: a uniform base alignment of {base}");
+                skipped(name, format_args!("a uniform base alignment of {base}"));
                 return;
             }
             let offset = base / 2;
@@ -395,10 +595,8 @@ mod on_device {
     /// naming the table's index.
     #[test]
     fn every_device_refuses_a_compiled_kernel_reading_constants_through_uniform_buffers() {
-        let Some(fixture) = fixture() else {
-            return;
-        };
-        each_device(Label::ConstantViewsRefused, |name, _, device| {
+        let fixture = fixture();
+        each_device(|name, _, device| {
             if !binds(name, &device) {
                 return;
             }
@@ -436,12 +634,10 @@ mod on_device {
     #[test]
     fn every_device_reads_constants_in_memory_off_64_bytes_through_a_storage_view() {
         use crate::tests::import::on_device::dma_buf;
-        let Some(fixture) = fixture() else {
-            return;
-        };
+        let fixture = fixture();
         // A zero table leaves each thread's fold its index.
         let want: Vec<u32> = (0..THREADS).collect();
-        each_device(Label::ConstantViewsUnpadded, |name, _, device| {
+        each_device(|name, _, device| {
             if !binds(name, &device) {
                 return;
             }
@@ -451,10 +647,10 @@ mod on_device {
             // decides.
             for (len, made) in [(4096 + 40, 1), (4096, 0)] {
                 let Some((fd, _memfd)) = dma_buf(8192) else {
-                    println!("SKIPPED: {name}: no /dev/udmabuf here");
+                    skipped(name, "no /dev/udmabuf here");
                     return;
                 };
-                let block = match device.import_dma_buf(fd, len, None) {
+                let block = match device.import_dma_buf((fd, len), len, None) {
                     Ok((block, _)) => block,
                     // No import of a dma-buf of host pages here, of any length.
                     Err(Error::Limit(
@@ -462,7 +658,10 @@ mod on_device {
                         | crate::Limit::ImportType { .. }
                         | crate::Limit::ImportCoherence { .. }),
                     )) => {
-                        println!("SKIPPED: {name}: imports no dma-buf of host pages: {error}");
+                        skipped(
+                            name,
+                            format_args!("imports no dma-buf of host pages: {error}"),
+                        );
                         return;
                     }
                     // A length below the buffer's memory requirements: no import of it, so no
@@ -591,19 +790,12 @@ entry:
         let queue = device.new_command_queue(1).expect("a queue");
         let out = shared(name, device, 16 * PARTS.len() as u64);
         let dispatch = |head: (&Buffer, u64), params: (&Buffer, u64), at: u64| {
-            let command_buffer = queue.command_buffer().expect("a command buffer");
-            let mut encoder =
-                (command_buffer.compute_command_encoder(DispatchType::Serial)).expect("an encoder");
-            encoder.set_compute_pipeline_state(state).expect("a state");
-            (encoder.set_buffer(Some(head.0), head.1, 0)).expect("head");
-            (encoder.set_buffer(Some(params.0), params.1, 1)).expect("params");
-            (encoder.set_buffer(Some(&out), at, 2)).expect("out");
-            (encoder.dispatch_threads([1, 1, 1], [1, 1, 1]))
-                .unwrap_or_else(|error| panic!("{name}: {error}"));
-            encoder.end_encoding();
-            command_buffer.commit().expect("a commit");
-            finished(name, &command_buffer);
-            assert_eq!(command_buffer.error(), None, "{name}");
+            dispatched_on(name, &queue, state, |encoder| {
+                encoder.set_buffer(Some(head.0), head.1, 0)?;
+                encoder.set_buffer(Some(params.0), params.1, 1)?;
+                encoder.set_buffer(Some(&out), at, 2)?;
+                encoder.dispatch_threads([1, 1, 1], [1, 1, 1])
+            });
         };
         // A commit before the puts that names another buffer: it takes the make's copy of the
         // chunk's first bytes, zeros.
@@ -682,26 +874,17 @@ entry:
         );
     }
 
-    /// The assembled [`CHUNK_WORDS`], or None where `llvm-as` is missing.
-    fn chunk_library() -> Option<Library> {
-        match llvm_assemble_text(CHUNK_WORDS) {
-            Ok(bitcode) => Some(Library::from_air(&bitcode).expect("the library")),
-            Err(AssembleError::Missing(why)) => {
-                println!("SKIPPED: {why}");
-                None
-            }
-            Err(error) => panic!("chunk_words: {error:?}"),
-        }
+    /// The assembled [`CHUNK_WORDS`].
+    fn chunk_library() -> Library {
+        Library::from_air(&llvm_assemble_text(CHUNK_WORDS)).expect("the library")
     }
 
     /// A consumer's upload chunk in the device's own form, with one copy and with two: each part
     /// a command buffer of its own reads the puts noted before its commit.
     #[test]
     fn every_device_reads_a_managed_chunk_s_noted_puts_through_constant_arguments() {
-        let Some(library) = chunk_library() else {
-            return;
-        };
-        each_device_in_both_forms(Label::ConstantViewsManagedChunk, |name, _, device| {
+        let library = chunk_library();
+        each_device_in_both_forms(|name, _, device| {
             chunk_case(name, &device, &library);
         });
     }
@@ -729,15 +912,96 @@ entry:
     /// lavapipe's 128 MiB, binds them so, as a discrete GPU's runtime does.
     #[test]
     fn every_device_reads_a_managed_chunk_s_noted_puts_through_uniform_views() {
-        let Some(library) = chunk_library() else {
-            return;
-        };
-        let test = Label::ConstantViewsManagedChunkUniform;
-        each_device_in_both_forms_with(test, storage_range_raised, |name, _, device| {
+        let library = chunk_library();
+        each_device_in_both_forms_with(storage_range_raised, |name, _, device| {
             if !binds(name, &device) {
                 return;
             }
             chunk_case(name, &device, &library);
+        });
+    }
+
+    /// A table a dispatch writes between two dispatches that read it through a uniform view, over
+    /// and over: each read sees the write before it, in one serial encoder, and with an encoder a
+    /// dispatch, where the writing encoder's end owes the barrier the next one's dispatch pays.
+    #[test]
+    fn every_device_reads_what_a_dispatch_wrote_through_a_uniform_view() {
+        const ROUNDS: u64 = 8;
+        const FOLDS: u64 = THREADS as u64 * 4;
+        let fixture = fixture();
+        each_device_with(storage_range_raised, |name, _, device| {
+            if !binds(name, &device) {
+                return;
+            }
+            let state = lowered(name, &device, &fixture);
+            // The bind offset of the source table a round's write folds.
+            let from = |round: u64| 1024 * round;
+            let source = table(name, &device, from(ROUNDS) + TABLE);
+            for encoder_a_dispatch in [false, true] {
+                let written = table(name, &device, TABLE);
+                let out = shared(name, &device, (ROUNDS + 1) * FOLDS);
+                // Each dispatch's table and destination, with their offsets.
+                let mut dispatches = vec![((&written, 0), (&out, 0))];
+                for round in 1..=ROUNDS {
+                    dispatches.push(((&source, from(round)), (&written, 0)));
+                    dispatches.push(((&written, 0), (&out, round * FOLDS)));
+                }
+                let before = device.counters().metrics();
+                let queue = device.new_command_queue(1).expect("a queue");
+                let command_buffer = queue.command_buffer().expect("a command buffer");
+                let runs = match encoder_a_dispatch {
+                    true => 1,
+                    false => dispatches.len(),
+                };
+                for run in dispatches.chunks(runs) {
+                    let mut encoder = (command_buffer
+                        .compute_command_encoder(DispatchType::Serial))
+                    .expect("an encoder");
+                    encoder.set_compute_pipeline_state(&state).expect("a state");
+                    for &((table, at), (destination, to)) in run {
+                        (encoder.set_buffer(Some(table), at, 0)).expect("the table");
+                        (encoder.set_buffer(Some(destination), to, 1)).expect("the destination");
+                        (encoder.dispatch_threads([THREADS, 1, 1], [64, 1, 1]))
+                            .unwrap_or_else(|error| panic!("{name}: {error}"));
+                    }
+                    encoder.end_encoding();
+                }
+                ran(name, &command_buffer);
+                let after = device.counters().metrics();
+                let contents = out.contents().expect("a Shared buffer").cast::<u32>();
+                let wrong: Vec<u64> = (0..=ROUNDS)
+                    .filter(|&round| {
+                        // The round's table: its first words the folds its write made.
+                        let word = |i: u32| match round > 0 && i < THREADS {
+                            true => fold(i, from(round)),
+                            false => entry(i),
+                        };
+                        (0..THREADS).any(|index| {
+                            let at = (round * u64::from(THREADS)) as usize + index as usize;
+                            // SAFETY: the word lies in the buffer, whose work completed.
+                            let read = unsafe { contents.as_ptr().add(at).read_volatile() };
+                            read != fold_words(index, word)
+                        })
+                    })
+                    .collect();
+                println!(
+                    "{name}: a table written between reads: an encoder a dispatch \
+                     {encoder_a_dispatch}: uniform views {}, {} hazard barriers, {} at an \
+                     encoder's end, rounds wrong {wrong:?}",
+                    device.core().constant_views,
+                    after.dispatch_hazard_barriers - before.dispatch_hazard_barriers,
+                    after.dispatch_encoder_end_barriers - before.dispatch_encoder_end_barriers,
+                );
+                assert_eq!(
+                    after.translations_at_encode, before.translations_at_encode,
+                    "{name}: a variant made at a dispatch"
+                );
+                assert!(
+                    wrong.is_empty(),
+                    "{name}: an encoder a dispatch {encoder_a_dispatch}: rounds {wrong:?} read \
+                     other words"
+                );
+            }
         });
     }
 }

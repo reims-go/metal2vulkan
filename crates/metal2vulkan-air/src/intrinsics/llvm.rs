@@ -7,7 +7,7 @@
 //! only the space is checked, pointees being decode-only.
 
 use super::sig::{ImmKind, Immediates, Operand, Signature};
-use super::ty::{Elem, NumTy};
+use super::ty::{self, Elem, NumTy};
 use crate::error::IntrinsicError;
 use crate::ir::{AddrSpace, Sym, Type, TypeId, TypeTable};
 
@@ -68,33 +68,14 @@ pub enum LlvmIntOp {
     SSubSat,
 }
 
-/// The memory an AGX emask access names: `global` (device) or `local` (threadgroup).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum AgxSpace {
-    /// `global`: device memory.
-    Global,
-    /// `local`: threadgroup memory.
-    Local,
-}
-
-impl AgxSpace {
-    /// The pointer operand's address space.
-    pub const fn space(self) -> AddrSpace {
-        match self {
-            AgxSpace::Global => AddrSpace::Device,
-            AgxSpace::Local => AddrSpace::Threadgroup,
-        }
-    }
-}
-
 /// An Apple GPU (`llvm.agx<N>.*`) operation.
 ///
-/// The modeled operations are those whose contract was measured on device (the old engine's
-/// `agx_emask` and `matrix` lowerings): the `agx3` lane-masked accesses and their mask builder
-/// (lane `i` of an emask access is active exactly when bit `i` of the first `i16` mask is set; the
-/// second `i16` is a constant of the shape; the third, the element stride, has no effect), the
-/// `agx2` cluster number, the `agx2` distributed-register matrix multiply-adds, and the `agx2`
-/// bit interleave (measured on an M3 Max over every pair of operands).
+/// The modeled operations are those whose contract was measured on Apple GPUs: the `agx3`
+/// lane-masked accesses and their mask builder (lane `i` of an emask access is active exactly when
+/// bit `i` of the first `i16` mask is set; the second `i16` is a constant of the shape; the third,
+/// the element stride, has no effect), the `agx2` cluster number, the `agx2` distributed-register
+/// matrix multiply-adds, and the `agx2` bit interleave (measured on an M3 Max over every pair of
+/// operands).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum AgxOp {
     /// `llvm.agx2.cluster.num`: `i32 ()`, the physical GPU cluster the threadgroup runs on.
@@ -117,7 +98,7 @@ pub enum AgxOp {
     /// `llvm.agx3.load.with.emask.<space>.<T>`: `T (ptr, i16 mask, i16 shape, i16 stride)`.
     LoadEmask {
         /// The memory the name spells: `global` (device) or `local` (threadgroup).
-        space: AgxSpace,
+        space: AddrSpace,
         /// The loaded type: a 2- or 4-lane vector of `i8`, `i16`, or `i32`.
         ty: NumTy,
     },
@@ -125,7 +106,7 @@ pub enum AgxOp {
     /// stride)`.
     StoreEmask {
         /// The memory the name spells: `global` (device) or `local` (threadgroup).
-        space: AgxSpace,
+        space: AddrSpace,
         /// The stored type: a 2- or 4-lane vector of `i8`, `i16`, or `i32`.
         ty: NumTy,
     },
@@ -174,11 +155,8 @@ impl AgxOp {
             (false, rest.strip_prefix("store.with.emask.")?)
         };
         let (space, ty) = rest.split_once('.')?;
-        let space = match space {
-            "global" => AgxSpace::Global,
-            "local" => AgxSpace::Local,
-            _ => return None,
-        };
+        let space =
+            ty::space(space).filter(|s| matches!(s, AddrSpace::Device | AddrSpace::Threadgroup))?;
         let ty = NumTy::parse(ty)?;
         let ok = matches!(ty.elem, Elem::I8 | Elem::I16 | Elem::I32) && matches!(ty.lanes, 2 | 4);
         ok.then_some(if load {
@@ -199,19 +177,12 @@ impl AgxOp {
                 Signature::new(v2, &[v2, v2, v2])
             }
             AgxOp::EdgeCheck => Signature::new(i16s, &[i32s, i32s, i32s]),
-            AgxOp::LoadEmask { space, ty } => Signature::new(
-                Operand::Num(ty),
-                &[Operand::Ptr(space.space()), i16s, i16s, i16s],
-            ),
+            AgxOp::LoadEmask { space, ty } => {
+                Signature::new(Operand::Num(ty), &[Operand::Ptr(space), i16s, i16s, i16s])
+            }
             AgxOp::StoreEmask { space, ty } => Signature::new(
                 Operand::Void,
-                &[
-                    Operand::Ptr(space.space()),
-                    Operand::Num(ty),
-                    i16s,
-                    i16s,
-                    i16s,
-                ],
+                &[Operand::Ptr(space), Operand::Num(ty), i16s, i16s, i16s],
             ),
             AgxOp::Unmodeled(_) => return None,
         })
@@ -275,7 +246,7 @@ pub enum LlvmIntrinsic {
         /// The `isvolatile` immediate.
         volatile: bool,
     },
-    /// `llvm.memcpy(dst, src, len, i1 volatile)`.
+    /// `llvm.memcpy(dst, src, len, i1 volatile)`, and `llvm.memmove`, whose ranges may overlap.
     Memcpy {
         /// The destination pointer's address space.
         dst: AddrSpace,
@@ -285,25 +256,16 @@ pub enum LlvmIntrinsic {
         len: Elem,
         /// The `isvolatile` immediate.
         volatile: bool,
-    },
-    /// `llvm.memmove(dst, src, len, i1 volatile)`.
-    Memmove {
-        /// The destination pointer's address space.
-        dst: AddrSpace,
-        /// The source pointer's address space.
-        src: AddrSpace,
-        /// The length operand's type: `I32` or `I64`.
-        len: Elem,
-        /// The `isvolatile` immediate.
-        volatile: bool,
+        /// Whether it is `llvm.memmove`.
+        overlaps: bool,
     },
     /// An Apple GPU operation, `llvm.agx<N>.*`.
     Agx(AgxOp),
 }
 
 /// The markers decode drops: semantic no-ops when their facts are not exploited (dropping a
-/// lifetime marker only extends a lifetime), the debug markers, which execute nothing, and the
-/// AGX yield, whose only effect is a delay.
+/// lifetime marker only extends a lifetime), the debug markers, which execute nothing, the AGX
+/// yield, whose only effect is a delay, and the prefetch, whose only effect is on a cache.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Dropped {
     /// `llvm.lifetime.start`: the start of an object's lifetime.
@@ -335,6 +297,10 @@ pub enum Dropped {
     /// 0.7 ms at `n = 65535` (10 to 12 ns per unit of a large `n`). A delay is no answer a program
     /// can read, so decode drops the call.
     AgxYield,
+    /// `llvm.prefetch`: `void (ptr, i32 rw, i32 locality, i32 cache)`, a hint that the memory at the
+    /// pointer is about to be read or written, which changes no behaviour of the program (LangRef).
+    /// OpenCL C's `prefetch(p, n)` is it.
+    Prefetch,
 }
 
 /// What a base name decodes to, before its overloads are read.
@@ -346,8 +312,7 @@ pub(super) enum Base {
     Cttz,
     Ctlz,
     Memset,
-    Memcpy,
-    Memmove,
+    Memcpy { overlaps: bool },
     Drop(Dropped),
 }
 
@@ -382,8 +347,8 @@ pub(super) const BASES: &[(&str, Base)] = &[
     ("cttz", Base::Cttz),
     ("ctlz", Base::Ctlz),
     ("memset", Base::Memset),
-    ("memcpy", Base::Memcpy),
-    ("memmove", Base::Memmove),
+    ("memcpy", Base::Memcpy { overlaps: false }),
+    ("memmove", Base::Memcpy { overlaps: true }),
     ("lifetime.start", Base::Drop(Dropped::LifetimeStart)),
     ("lifetime.end", Base::Drop(Dropped::LifetimeEnd)),
     ("assume", Base::Drop(Dropped::Assume)),
@@ -393,6 +358,7 @@ pub(super) const BASES: &[(&str, Base)] = &[
     ),
     ("dbg.value", Base::Drop(Dropped::DbgValue)),
     ("dbg.declare", Base::Drop(Dropped::DbgDeclare)),
+    ("prefetch", Base::Drop(Dropped::Prefetch)),
 ];
 
 /// The marker family an `llvm.*` symbol name belongs to when decode drops its calls, judged from
@@ -400,20 +366,27 @@ pub(super) const BASES: &[(&str, Base)] = &[
 /// textual disassembly use this to discount the calls decode removes.
 pub fn dropped_family(symbol: &str) -> Option<Dropped> {
     let rest = symbol.strip_prefix("llvm.")?;
-    if rest == AGX_YIELD {
-        return Some(Dropped::AgxYield);
+    match longest_base(rest)?.0 {
+        Base::Drop(dropped) => Some(dropped),
+        _ => None,
     }
-    BASES
-        .iter()
-        .filter_map(|&(name, base)| {
-            let r = rest.strip_prefix(name)?;
-            (r.is_empty() || r.starts_with('.')).then_some((name.len(), base))
-        })
-        .max_by_key(|&(len, _)| len)
-        .and_then(|(_, base)| match base {
-            Base::Drop(dropped) => Some(dropped),
-            _ => None,
-        })
+}
+
+/// The longest base that is the whole of `rest`, a name past `llvm.`, or followed by a `.`, with
+/// what follows it.
+fn longest_base(rest: &str) -> Option<(Base, Option<&str>)> {
+    if rest == AGX_YIELD {
+        return Some((Base::Drop(Dropped::AgxYield), None));
+    }
+    let matching = BASES.iter().filter_map(|&(name, base)| {
+        let r = rest.strip_prefix(name)?;
+        match r.strip_prefix('.') {
+            Some(suffix) => Some((name.len(), base, Some(suffix))),
+            None => r.is_empty().then_some((name.len(), base, None)),
+        }
+    });
+    let (_, base, suffix) = matching.max_by_key(|&(len, ..)| len)?;
+    Some((base, suffix))
 }
 
 impl LlvmFloatOp {
@@ -467,8 +440,8 @@ pub(super) fn parse(
     types: &TypeTable,
     fn_ty: TypeId,
 ) -> Result<Parsed, Fail> {
-    let (base, suffix) = if rest == AGX_YIELD {
-        (Base::Drop(Dropped::AgxYield), None)
+    let (base, suffix) = if let Some(found) = longest_base(rest) {
+        found
     } else if let Some(after) = rest.strip_prefix("agx") {
         let n = after.bytes().take_while(u8::is_ascii_digit).count();
         if let (Some(gen), Some(op)) = (
@@ -482,19 +455,7 @@ pub(super) fn parse(
         }
         return Err(Fail::Unknown);
     } else {
-        // The longest base that is the whole name or followed by a `.`.
-        BASES
-            .iter()
-            .filter_map(|&(name, base)| {
-                let r = rest.strip_prefix(name)?;
-                match r.strip_prefix('.') {
-                    Some(s) => Some((name.len(), base, Some(s))),
-                    None => r.is_empty().then_some((name.len(), base, None)),
-                }
-            })
-            .max_by_key(|&(len, _, _)| len)
-            .map(|(_, base, suffix)| (base, suffix))
-            .ok_or(Fail::Unknown)?
+        return Err(Fail::Unknown);
     };
     let Some(Type::Function {
         ret,
@@ -515,12 +476,7 @@ pub(super) fn parse(
     let count = |n: usize| check(suffix.map_or(0, |s| s.split('.').count()) == n);
     let spells = |i: usize, ty: NumTy| check(token(i).and_then(NumTy::parse) == Some(ty));
     let spells_ptr = |i: usize, want: AddrSpace| {
-        let t = token(i)
-            .and_then(|t| t.strip_prefix('p'))
-            .unwrap_or_default();
-        let n = t.bytes().take_while(u8::is_ascii_digit).count();
-        let got = t.get(..n).and_then(|d| d.parse::<u32>().ok());
-        check(got == Some(want.raw()))
+        check(token(i).and_then(ty::pointer).map(|(space, _)| space) == Some(want))
     };
     let op = match base {
         Base::Float(op) => {
@@ -585,27 +541,19 @@ pub(super) fn parse(
                 volatile: false,
             }
         }
-        Base::Memcpy | Base::Memmove => {
+        Base::Memcpy { overlaps } => {
             let (dst, src) = (space(param(0)?)?, space(param(1)?)?);
             let len = len_elem(types, param(2)?)?;
             count(3)?;
             spells_ptr(0, dst)?;
             spells_ptr(1, src)?;
             spells(2, NumTy::scalar(len))?;
-            if matches!(base, Base::Memcpy) {
-                LlvmIntrinsic::Memcpy {
-                    dst,
-                    src,
-                    len,
-                    volatile: false,
-                }
-            } else {
-                LlvmIntrinsic::Memmove {
-                    dst,
-                    src,
-                    len,
-                    volatile: false,
-                }
+            LlvmIntrinsic::Memcpy {
+                dst,
+                src,
+                len,
+                volatile: false,
+                overlaps,
             }
         }
         Base::Drop(d) => {
@@ -644,6 +592,15 @@ pub(super) fn parse(
                             && params
                                 .iter()
                                 .all(|&p| matches!(types.get(p), Some(Type::Metadata))),
+                    )?;
+                }
+                Dropped::Prefetch => {
+                    count(1)?;
+                    spells_ptr(0, space(param(0)?)?)?;
+                    check(
+                        params.len() == 4
+                            && (params.iter().skip(1))
+                                .all(|&p| NumTy::of(types, p) == Some(NumTy::scalar(Elem::I32))),
                     )?;
                 }
                 // `void (i16)`: the operand sets only the delay.
@@ -704,8 +661,7 @@ impl LlvmIntrinsic {
                 Signature::new(Operand::Num(ty), &[Operand::Num(ty), flag])
             }
             LlvmIntrinsic::Memset { dst, len, .. } => mem(dst, None, len),
-            LlvmIntrinsic::Memcpy { dst, src, len, .. }
-            | LlvmIntrinsic::Memmove { dst, src, len, .. } => mem(dst, Some(src), len),
+            LlvmIntrinsic::Memcpy { dst, src, len, .. } => mem(dst, Some(src), len),
             LlvmIntrinsic::Agx(op) => return op.signature(),
         })
     }
@@ -716,9 +672,7 @@ impl LlvmIntrinsic {
         let sig = self.signature()?;
         let (ret, params) = (sig.ret, sig.params());
         match self {
-            LlvmIntrinsic::Memset { .. }
-            | LlvmIntrinsic::Memcpy { .. }
-            | LlvmIntrinsic::Memmove { .. } => {
+            LlvmIntrinsic::Memset { .. } | LlvmIntrinsic::Memcpy { .. } => {
                 let (head, flag) = params.split_at(params.len().checked_sub(1)?);
                 let mut legacy = head.to_vec();
                 legacy.push(Operand::Imm(ImmKind::I32));
@@ -749,17 +703,18 @@ impl LlvmIntrinsic {
                 len,
                 volatile: imm.flag(3)?,
             },
-            LlvmIntrinsic::Memcpy { dst, src, len, .. } => LlvmIntrinsic::Memcpy {
+            LlvmIntrinsic::Memcpy {
+                dst,
+                src,
+                len,
+                overlaps,
+                ..
+            } => LlvmIntrinsic::Memcpy {
                 dst,
                 src,
                 len,
                 volatile: imm.flag(3)?,
-            },
-            LlvmIntrinsic::Memmove { dst, src, len, .. } => LlvmIntrinsic::Memmove {
-                dst,
-                src,
-                len,
-                volatile: imm.flag(3)?,
+                overlaps,
             },
             other => other,
         })

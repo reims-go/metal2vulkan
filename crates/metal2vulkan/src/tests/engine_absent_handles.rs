@@ -2,8 +2,8 @@
 //! elements and merges.
 //!
 //! A removed texture or sampler is not declared in the specialized function (MSL 5.8.1.2), and
-//! Metal gives a read through one no value. Read only as a texture call's own operand, the call
-//! is made an absent read while specializing (`canon::interface::absent_reads`). Read any other
+//! Metal gives a read through one no value. Read only as a texture call's own operand, the
+//! call reads zero once specialized (`canon::interface::absent_reads`). Read any other
 //! way, the argument stays in the body (`Entry::absent_handles`) and lowering follows its handle
 //! as it follows a present one's: every handle it holds is the absent handle
 //! (`memory::handles::Candidate::Absent`), and each texture operation the handle reaches is an
@@ -28,7 +28,7 @@
 //! With `has_t` true each compiles too. Previously every one was refused
 //! `FunctionConstantArgument` while specializing.
 //!
-//! `llvm-as` assembles the module; without it the tests skip visibly. No GPU is used.
+//! No GPU is used.
 
 use std::sync::Arc;
 
@@ -38,12 +38,9 @@ use crate::error::Error;
 use crate::library::{FunctionArtifact, FunctionConstantValue, FunctionConstantValues};
 use crate::metal::DataType;
 use crate::pipeline::compile::{compile_bitcode, EntryRef};
-use crate::pipeline::link::{link, LinkInputs};
 use crate::pipeline::lower_inputs::LoweringInputs;
-use crate::pipeline::relocate::relocate;
-use crate::pipeline::sym::SlotClass;
-use crate::pipeline::testing::{llvm_assemble, meter, AssembleError, Scratch};
-use crate::spirv::testing::{check_words_valid, committed_profiles};
+use crate::pipeline::testing::{check_alone, llvm_assemble_text, meter, texture_slots};
+use crate::spirv::testing::committed_profiles;
 
 /// The kernels (module docs). Argument 0 is the removed texture `t` (a table `ts` in
 /// `ah_table_element`, the removed sampler `s` in `ah_sampler_stack`), gated by `has_t`;
@@ -264,21 +261,9 @@ const KERNELS: [&str; 7] = [
     "ah_sampler_stack",
 ];
 
-/// [`MODULE`] assembled, or `None` (skipped visibly) without `llvm-as`.
-fn module() -> Option<Vec<u8>> {
-    let scratch = Scratch::new("m2v-absent-handles");
-    let dir = scratch.path();
-    let ll = dir.join("absent_handles.ll");
-    std::fs::write(&ll, MODULE).expect("write");
-    let r = llvm_assemble(&ll);
-    match r {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected the module: {why}"),
-    }
+/// [`MODULE`] assembled.
+fn module() -> Vec<u8> {
+    llvm_assemble_text(MODULE)
 }
 
 /// `entry` compiled on `p` with `has_t` set to `on`.
@@ -303,31 +288,12 @@ fn compile(
     )
 }
 
-/// Link `a` alone, relocate it, and run L3.
-fn validate(a: &FunctionArtifact, p: &DeviceProfile) {
-    let t = link(&[a], &LinkInputs::standalone(), p)
-        .unwrap_or_else(|e| panic!("link: {e}"))
-        .table;
-    let words = relocate(a, &t).expect("relocate");
-    check_words_valid(&words, &a.requirements, p).unwrap_or_else(|e| panic!("L3: {e}"));
-}
-
-/// The texture slots `a` binds.
-fn texture_slots(a: &FunctionArtifact) -> Vec<u32> {
-    a.interface
-        .slots
-        .keys()
-        .filter(|s| s.class == SlotClass::Texture)
-        .map(|s| s.index)
-        .collect()
-}
-
 /// With `has_t` false, each shape compiles on every committed profile into an absent read that
 /// takes zero and marks nothing (no fact, no status push field or binding), binds only the
 /// present texture a merge may still choose (no slot for the removed one), and validates.
 #[test]
 fn a_removed_handle_reached_through_any_shape_is_an_absent_read() {
-    let Some(bc) = module() else { return };
+    let bc = module();
     for (stem, p) in committed_profiles().expect("profiles") {
         for entry in KERNELS {
             let a =
@@ -339,7 +305,7 @@ fn a_removed_handle_reached_through_any_shape_is_an_absent_read() {
                 _ => &[],
             };
             assert_eq!(texture_slots(&a), present, "{stem} {entry}");
-            validate(&a, &p);
+            check_alone(&a, &p);
         }
     }
 }
@@ -347,11 +313,11 @@ fn a_removed_handle_reached_through_any_shape_is_an_absent_read() {
 /// With `has_t` true the same kernels read their textures and samplers.
 #[test]
 fn a_present_handle_through_the_same_shapes_is_read() {
-    let Some(bc) = module() else { return };
+    let bc = module();
     for (stem, p) in committed_profiles().expect("profiles") {
         for entry in KERNELS {
             match compile(&bc, entry, true, &p) {
-                Ok(a) => validate(&a, &p),
+                Ok(a) => check_alone(&a, &p),
                 Err(Error::NeedsInput(_)) => {}
                 Err(e) => panic!("{stem} {entry}: {e}"),
             }

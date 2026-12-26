@@ -62,20 +62,25 @@
 //!
 //! **Memory.** The scratch takes `4 · W · 32` bytes per simdgroup beside the kernel's own
 //! threadgroup memory, the arena the module declares ([`arena_bytes`]: whole words and at least
-//! `MIN_ARENA_BYTES`). [`check`] refuses a kernel whose static arena and one simdgroup's scratch
-//! exceed `maxComputeSharedMemorySize` (`ThreadgroupMemorySize`), and the function depends on
-//! `RuntimeFact::SimdgroupEmulation{bytes_per_simdgroup, arena}`: the planner checks every
-//! dispatch region's total (the arena with the `[[threadgroup(n)]]` lengths, and the scratch of
-//! its simdgroups); the pipeline's `max_total_threads_per_threadgroup` is at most the threads
-//! whose scratch fits beside the static arena, and its `static_threadgroup_memory_length` is the
-//! kernel's own, as Metal reports it, so a dispatch whose threadgroup memory lengths fit beside
-//! that length but not beside the scratch of its simdgroups is refused (the device's gap).
+//! `MIN_ARENA_BYTES`). Where the static arena leaves no room for even one simdgroup's scratch
+//! and holds the exchange of the most threads the device runs, the exchange borrows the arena's
+//! own words and no scratch is declared ([`can_borrow_arena`]): invocation `lin` saves words
+//! `lin + i · N` of the arena, exchanges through them and restores them, each step between
+//! workgroup barriers ([`with_borrowed_arena`]). `N` there is the workgroup's threads, also in a
+//! partial threadgroup's walk, so no two invocations share a word. It is the form of a kernel no
+//! other form runs, at four barriers more an exchange. A kernel with a scratch depends on
+//! `RuntimeFact::SimdgroupEmulation{bytes_per_simdgroup, arena}`: the consumer checks every
+//! dispatch region's total (the arena with the `[[threadgroup(n)]]` lengths, and the scratch of its
+//! simdgroups); the pipeline's `max_total_threads_per_threadgroup` is at most the threads whose
+//! scratch fits beside the static arena, and its `static_threadgroup_memory_length` is the kernel's
+//! own, as Metal reports it, so a dispatch whose threadgroup memory lengths fit beside that length
+//! but not beside the scratch of its simdgroups is refused (the device's gap).
 //!
 //! **Reconvergence**. The emulated operations exchange through workgroup memory between workgroup
 //! barriers in workgroup-uniform control flow (predicated where the source diverges), so no result
 //! depends on how subgroups reconverge: an entry whose only tangled instructions are emulated ones
 //! declares no reconvergence mode, not even in a re-entered loop (`super::reentry`), and records
-//! `Reconvergence::Guaranteed`.
+//! no `PrecisionNote::DeviceReconvergence`.
 
 use crate::air::intrinsics::{GroupOp, MemFlags};
 use crate::air::ir::{BinOp as AirBin, ValueId};
@@ -97,18 +102,17 @@ use crate::spirv::builder::{FunctionBuilder, ModuleBuilder};
 use crate::spirv::error::{BResult, BuildError, Dangling};
 use crate::spirv::ids::{ConstId, DemoteTy, GlobalId, TypeId, Value as SValue};
 use crate::spirv::ir::{
-    BinOp, ConstBits, Constant, Contraction, ConvOp, GlslOp, GroupArith, MemAccess, MemoryOrder,
-    Scope, Semantics, SpecOp, StorageClass, Type,
+    BinOp, ConstBits, Contraction, ConvOp, GlslOp, GroupArith, MemAccess, MemoryOrder, Scope,
+    Semantics, SpecOp, StorageClass, Type,
 };
 
 use super::agx::AgxStrategy;
 use super::divergent;
 use super::group::{
-    bin_k, fill_source, k, minus_zero_unless, nth, post, pre, quad_tree, sixteen_bit_half,
-    Exchange, Lane, SIMD_WIDTH,
+    bin_k, fill_source, minus_zero_unless, move_source, nth, post, pre, quad_tree,
+    sixteen_bit_half, Exchange, Lane, SIMD_WIDTH,
 };
 use super::matrix::MatrixStrategy;
-use super::uniform::Uniformity;
 use super::{GroupPlan, ReconvergenceMode, SimdStrategy};
 
 fn dangling() -> BuildError {
@@ -147,16 +151,21 @@ fn group_words(g: &GroupPlan) -> u32 {
 }
 
 /// The words the matrix and AGX multiply-adds publish: two `a` and two `b` cells, `f32` each.
-const TILE_WORDS: u32 = 4;
+pub(super) const TILE_WORDS: u32 = 4;
 
 /// The words one lane publishes for strategy `s`, when `s` exchanges values between lanes.
 fn exchange_words(s: &Strategy) -> Option<u32> {
     match s {
-        Strategy::Simd(SimdStrategy::Group(g)) => Some(group_words(g)),
-        Strategy::Simd(
-            SimdStrategy::Matrix(MatrixStrategy::Mac(_))
-            | SimdStrategy::Agx(AgxStrategy::MatMad(_)),
-        ) => Some(TILE_WORDS),
+        Strategy::Simd(s) => simd_words(s),
+        _ => None,
+    }
+}
+
+pub(super) fn simd_words(s: &SimdStrategy) -> Option<u32> {
+    match s {
+        SimdStrategy::Group(g) => Some(group_words(g)),
+        SimdStrategy::Matrix(MatrixStrategy::Mac(_))
+        | SimdStrategy::Agx(AgxStrategy::MatMad(_)) => Some(TILE_WORDS),
         _ => None,
     }
 }
@@ -166,19 +175,12 @@ fn exchange_words(s: &Strategy) -> Option<u32> {
 /// source, the first active lane) and a multiply-add's cell reads ([`Emu::read`]). A barrier
 /// publishes nothing.
 fn predicated_words(s: &Strategy) -> Option<u32> {
-    match s {
-        Strategy::Simd(SimdStrategy::Group(g)) => Some(group_words(g) + 1),
-        Strategy::Simd(
-            SimdStrategy::Matrix(MatrixStrategy::Mac(_))
-            | SimdStrategy::Agx(AgxStrategy::MatMad(_)),
-        ) => Some(TILE_WORDS + 1),
-        _ => exchange_words(s),
-    }
+    exchange_words(s).map(|words| words + 1)
 }
 
 /// Whether strategy `s` exchanges values or synchronizes between the lanes of a simdgroup, so
 /// that the emulated tier emits workgroup barriers for it.
-fn emulated_site(s: &Strategy) -> bool {
+pub(super) fn emulated_site(s: &Strategy) -> bool {
     match s {
         Strategy::Barrier(BarrierStrategy::Barrier(b)) => b.scope == Scope::Subgroup,
         _ => exchange_words(s).is_some(),
@@ -209,15 +211,13 @@ pub fn arena_bytes(arena: Option<u32>, regions: u64) -> u64 {
 /// (`divergent::plan`, which adds the values its guards separate to the block-crossing values
 /// `cross`; a matrix or AGX multiply-add in a divergent block publishes its live flag, and reads a
 /// lane that is not active through the calling lane). The static arena with one simdgroup's
-/// scratch must fit `maxComputeSharedMemorySize` (else `ThreadgroupMemorySize`). A function that
-/// exchanges values sets the plan's exchange width and depends on
+/// scratch must fit `maxComputeSharedMemorySize` unless the arena can also hold the exchange.
+/// A function with separate scratch depends on
 /// `RuntimeFact::SimdgroupEmulation`. An entry whose only tangled instructions are emulated sites
 /// keeps no reconvergence mode. A kernel of
 /// partial threadgroups with any of the tier's synchronizations is planned predicated too, its
 /// walk starting from Metal's threads (`Predication::partial_groups`), whose count is the `N` of
-/// its exchanges ([`Emu`]). `given` is the
-/// body's uniformity when the caller already holds it (`simd::partly_live`, which keeps its ledger
-/// bytes); otherwise it is computed and released here.
+/// its exchanges ([`Emu`]).
 ///
 /// A refusal changes nothing of `cx` or `cross`, so a kernel the emulated tier refuses can take
 /// another tier (`simd::widest_pin`'s).
@@ -225,7 +225,6 @@ pub fn check(
     cx: &mut SelectCx<'_>,
     strategy: &[Option<Strategy>],
     cross: &mut Vec<(ValueId, DemoteTy)>,
-    given: Option<&Uniformity>,
     m: &mut Meter,
 ) -> Result<(), Error> {
     // Metal moves no 64-bit value between lanes, and AIR has no `double` group operation, so no
@@ -237,14 +236,6 @@ pub fn check(
     if wide {
         return Err(Unsupported::not_implemented(Feature::Lowering(LowerFamily::Simd)).into());
     }
-    let computed;
-    let u = match given {
-        Some(u) => u,
-        None => {
-            computed = divergent::workgroup_uniformity(cx, m)?;
-            &computed
-        }
-    };
     // A kernel's partial threadgroups (`LoweringInputs::partial_threadgroups`) walk their
     // invocations past Metal's threads to each synchronization, as on the subgroup tiers
     // (`divergent::barriers`): they take part in the exchanges, never live.
@@ -252,14 +243,13 @@ pub fn check(
         && cx.families.mesh.partial_groups
         && strategy.iter().flatten().any(divergent::is_sync);
     // The guards' demotions join `cross` only once nothing refuses.
-    let planned = match (divergent_site(cx, strategy, u), partial) {
-        (None, false) => Ok(None),
-        _ => divergent::plan(cx, strategy, u, divergent::SyncSet::Emulated, m).map(Some),
+    let set = divergent::SyncSet::Emulated;
+    let u = cx.uniformity(m)?;
+    let planned = match partial || divergent::separated(cx, strategy, u, set) {
+        false => None,
+        true => Some(divergent::plan(cx, strategy, u, set, m)?),
     };
-    if given.is_none() {
-        m.release(u.ledger_bytes());
-    }
-    let (predication, demoted) = match planned? {
+    let (predication, demoted) = match planned {
         Some((mut p, extra)) => {
             p.partial_groups = partial;
             (Some(p), Some(extra))
@@ -281,12 +271,7 @@ pub fn check(
     for (b, block) in cx.body.blocks.iter() {
         let divergent = predication.as_ref().is_some_and(|p| !p.is_uniform(b));
         for id in block.inst_ids() {
-            let s = cx
-                .values
-                .inst(id)
-                .and_then(|v| strategy.get(v.index()))
-                .and_then(Option::as_ref);
-            let w = match s {
+            let w = match super::strategy_at(cx, strategy, id) {
                 Some(s) if divergent => predicated_words(s),
                 Some(s) => exchange_words(s),
                 None => None,
@@ -304,12 +289,18 @@ pub fn check(
         // The arena the module declares (`access::local::use_arena` checked its static part) and
         // its typed threadgroup objects.
         let arena = crate::lower::access::local::static_workgroup_bytes(cx);
-        let required = arena_bytes(arena, 0).saturating_add(per_simdgroup);
-        crate::lower::mesh::workgroup_limit(cx).check(required)?;
-        Some(RuntimeFact::SimdgroupEmulation {
-            bytes_per_simdgroup: u32::try_from(per_simdgroup).unwrap_or(u32::MAX),
-            arena,
-        })
+        let used = arena_bytes(arena, 0);
+        let limit = crate::lower::mesh::workgroup_limit(cx);
+        if can_borrow_arena(cx, per_simdgroup, limit.available.saturating_sub(used)) {
+            cx.families.simd.borrow_arena = true;
+            None
+        } else {
+            limit.check(used.saturating_add(per_simdgroup))?;
+            Some(RuntimeFact::SimdgroupEmulation {
+                bytes_per_simdgroup: u32::try_from(per_simdgroup).unwrap_or(u32::MAX),
+                arena,
+            })
+        }
     };
     if let Some(extra) = demoted {
         divergent::demote(cross, extra);
@@ -318,6 +309,7 @@ pub fn check(
         cx.families.simd.mode = ReconvergenceMode::None;
         cx.families.simd.implementation_defined = false;
         cx.families.simd.reentry = None;
+        cx.families.simd.apart.clear();
     }
     cx.families.simd.exchange_words = words;
     cx.families.simd.predication = predication;
@@ -327,30 +319,25 @@ pub fn check(
     Ok(())
 }
 
-/// The first synchronization of the tier (`divergent::is_sync`: an emulated site, or a
-/// threadgroup barrier) outside workgroup-uniform control flow, as `(block, instruction)`.
-fn divergent_site(
-    cx: &SelectCx<'_>,
-    strategy: &[Option<Strategy>],
-    u: &Uniformity,
-) -> Option<(u32, u32)> {
-    for (b, block) in cx.body.blocks.iter() {
-        if u.is_uniform(b) {
-            continue;
-        }
-        for id in block.inst_ids() {
-            let site = cx
-                .values
-                .inst(id)
-                .and_then(|v| strategy.get(v.index()))
-                .and_then(Option::as_ref)
-                .is_some_and(|s| divergent::is_sync(s) && !crate::lower::texture::shared_slice(s));
-            if site {
-                return Some((b.raw(), id.raw()));
-            }
-        }
-    }
-    None
+/// Whether the exchanges of a kernel, `per_simdgroup` bytes for each simdgroup, borrow its static
+/// threadgroup arena: one simdgroup's scratch does not fit in the `free` bytes beside it, and the
+/// arena holds the words of the most threads the device runs in a workgroup, so every slot of every
+/// local size lies inside it. Only the arena's own words serve: a typed threadgroup object is no
+/// `u32` array, a `[[threadgroup(n)]]` region's length is the encoder's, and an imageblock is not
+/// the kernel's array.
+fn can_borrow_arena(cx: &SelectCx<'_>, per_simdgroup: u64, free: u64) -> bool {
+    let threads = cx
+        .profile
+        .fields()
+        .limits
+        .max_compute_work_group_invocations;
+    let bytes = u64::from(threads.div_ceil(SIMD_WIDTH)) * per_simdgroup;
+    cx.stage == Stage::Kernel
+        && !crate::lower::access::tile::is_tile(cx)
+        && per_simdgroup > free
+        && cx.families.access.local.tg.as_ref().is_some_and(|tg| {
+            tg.regions.is_empty() && tg.imageblock.is_none() && tg.static_size >= bytes
+        })
 }
 
 /// The emulated tier's module-scope objects: the threadgroup's thread count, the scratch, and the
@@ -359,7 +346,7 @@ fn divergent_site(
 pub struct Declared {
     /// `sx·sy·sz`, an `OpSpecConstantOp`.
     pub threads: ConstId,
-    /// The scratch array, when the function exchanges values.
+    /// The scratch array, when the function exchanges values and borrows no arena.
     pub scratch: Option<GlobalId>,
     /// `1 < sx·sy·sz`, an `OpSpecConstantOp`, where the function exchanges values: each exchange
     /// and vote barrier runs only where it holds, a branch the specialization decides, so a
@@ -368,34 +355,20 @@ pub struct Declared {
     pub several: Option<ConstId>,
 }
 
-fn u32_ty(mb: &mut ModuleBuilder) -> BResult<TypeId> {
-    mb.ty(Type::Int {
-        width: 32,
-        signed: false,
-    })
-}
-
-fn konst(mb: &mut ModuleBuilder, v: u32) -> BResult<ConstId> {
-    let ty = u32_ty(mb)?;
-    mb.constant(Constant::Scalar {
-        ty,
-        bits: ConstBits(u64::from(v)),
-    })
-}
-
 /// Declare the thread count and, for a function that exchanges `words` per lane, the scratch
 /// in `Workgroup` memory: one slot per lane of `(N + 31) & ~31`, a `u32` or, for more than one
 /// word, a `u32[words]`, so a word's pointer is one access chain at the lane and the constant
 /// word with no slot arithmetic, and the condition `1 < N` its barriers run under. The
 /// local-size constants are the dispatch family's for the `stage` (`SpecKey::dispatch_keys`,
-/// default 1).
-pub fn declare(mb: &mut ModuleBuilder, stage: Stage, words: u32) -> BResult<Declared> {
-    let u32_ = u32_ty(mb)?;
-    let [sx, sy, sz] = SpecKey::dispatch_keys(stage)
-        .local
-        .map(|k| mb.spec(k, u32_, ConstBits(1)));
-    let xy = mb.spec_op(SpecOp::IMul, u32_, &[sx?, sy?])?;
-    let threads = mb.spec_op(SpecOp::IMul, u32_, &[xy, sz?])?;
+/// default 1). A function whose exchanges borrow the arena (`borrow`) declares no scratch.
+pub fn declare(
+    mb: &mut ModuleBuilder,
+    stage: Stage,
+    words: u32,
+    borrow: bool,
+) -> BResult<Declared> {
+    let u32_ = mb.uint_ty(32)?;
+    let threads = threads(mb, u32_, stage)?;
     if words == 0 {
         return Ok(Declared {
             threads,
@@ -403,17 +376,21 @@ pub fn declare(mb: &mut ModuleBuilder, stage: Stage, words: u32) -> BResult<Decl
             several: None,
         });
     }
-    let one = konst(mb, 1)?;
+    let one = mb.u32_const(1)?;
     let bool_ = mb.ty(Type::Bool)?;
     let several = Some(mb.spec_op(SpecOp::ULessThan, bool_, &[one, threads])?);
-    let up = konst(mb, SIMD_WIDTH - 1)?;
-    let mask = konst(mb, !(SIMD_WIDTH - 1))?;
-    let padded = mb.spec_op(SpecOp::IAdd, u32_, &[threads, up])?;
-    let padded = mb.spec_op(SpecOp::BitwiseAnd, u32_, &[padded, mask])?;
+    if borrow {
+        return Ok(Declared {
+            threads,
+            scratch: None,
+            several,
+        });
+    }
+    let padded = padded(mb, u32_, threads)?;
     let slot = if words == 1 {
         u32_
     } else {
-        let w = konst(mb, words)?;
+        let w = mb.u32_const(words)?;
         mb.ty(Type::Array {
             elem: u32_,
             len: w,
@@ -433,6 +410,23 @@ pub fn declare(mb: &mut ModuleBuilder, stage: Stage, words: u32) -> BResult<Decl
     })
 }
 
+/// The threads of the threadgroup of a `stage` entry, `sx·sy·sz`.
+fn threads(mb: &mut ModuleBuilder, u32_: TypeId, stage: Stage) -> BResult<ConstId> {
+    let [sx, sy, sz] = SpecKey::dispatch_keys(stage)
+        .local
+        .map(|k| mb.spec(k, u32_, ConstBits(1)));
+    let xy = mb.spec_op(SpecOp::IMul, u32_, &[sx?, sy?])?;
+    mb.spec_op(SpecOp::IMul, u32_, &[xy, sz?])
+}
+
+/// `threads` rounded up to whole simdgroups.
+fn padded(mb: &mut ModuleBuilder, u32_: TypeId, threads: ConstId) -> BResult<ConstId> {
+    let up = mb.u32_const(SIMD_WIDTH - 1)?;
+    let mask = mb.u32_const(!(SIMD_WIDTH - 1))?;
+    let padded = mb.spec_op(SpecOp::IAdd, u32_, &[threads, up])?;
+    mb.spec_op(SpecOp::BitwiseAnd, u32_, &[padded, mask])
+}
+
 /// The emulated tier's exchange state in the open block.
 #[derive(Clone, Copy, Debug)]
 pub struct Emu {
@@ -440,7 +434,11 @@ pub struct Emu {
     /// in it (`EmitCx::entry_threads`), so the lanes past them are outside it as the lanes past
     /// `N` are.
     n: SValue,
+    /// The scratch, or the arena the exchanges borrow.
     scratch: Option<GlobalId>,
+    /// The workgroup's threads, where the exchanges borrow the arena: the words from one of a
+    /// lane's words to its next.
+    pitch: Option<ConstId>,
     /// Words per lane.
     stride: u32,
     coherence: Coherence,
@@ -460,6 +458,16 @@ pub struct Published {
     active: Option<usize>,
 }
 
+/// The semantics of a barrier that orders threadgroup memory.
+fn threadgroup_semantics(cx: &EmitCx<'_>) -> Semantics {
+    let flags = MemFlags {
+        threadgroup: true,
+        ..MemFlags::default()
+    };
+    let model = barrier::memory_model(cx.plan);
+    barrier::semantics(flags, MemoryOrder::AcquireRelease, model)
+}
+
 /// The exchange state of the plan's emulated tier.
 pub(super) fn emu(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> BResult<Emu> {
     let Some(d) = cx.decl.families.simd.emu else {
@@ -473,52 +481,118 @@ pub(super) fn emu(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> BResult<
         Some(c) => Some(fb.module().const_value(c)?),
         None => None,
     };
-    let flags = MemFlags {
-        threadgroup: true,
-        ..MemFlags::default()
-    };
     Ok(Emu {
         n,
         several,
-        scratch: d.scratch,
+        scratch: if cx.plan.families.simd.borrow_arena {
+            cx.decl
+                .families
+                .access
+                .local
+                .tg
+                .as_ref()
+                .and_then(|tg| tg.decl.global)
+        } else {
+            d.scratch
+        },
+        pitch: cx.plan.families.simd.borrow_arena.then_some(d.threads),
         stride: cx.plan.families.simd.exchange_words,
         coherence: memory_model::coherence(cx.plan),
-        sem: barrier::semantics(
-            flags,
-            MemoryOrder::AcquireRelease,
-            barrier::memory_model(cx.plan),
-        ),
+        sem: threadgroup_semantics(cx),
         active: cx.active,
     })
+}
+
+/// `exchange` through the calling lane's borrowed words of the arena, saved before it and restored
+/// after it. Every invocation of the workgroup executes this, the ones that are not live too. The
+/// barrier before the save orders it after the program's stores of the words by other threads, the
+/// next keeps the exchange from writing a word before its lane saved it, the third keeps the
+/// restore after every lane's reads, and the last makes the restored words visible to the program's
+/// next accesses by any thread.
+pub(super) fn with_borrowed_arena<T>(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    exchange: impl FnOnce(&mut EmitCx<'_>, &mut FunctionBuilder<'_>) -> BResult<T>,
+) -> BResult<T> {
+    let e = emu(cx, fb)?;
+    let lane = cx.decl.families.simd.lane.ok_or_else(dangling)?;
+    let lane = fb.module().global_value(lane)?;
+    let lane = fb.load(lane, MemAccess::default())?;
+    let load = e.coherence.access(fb, MemAccess::default(), false)?;
+    let store = e.coherence.access(fb, MemAccess::default(), true)?;
+    let mut saved = Vec::with_capacity(e.stride as usize);
+    e.barrier(fb)?;
+    for i in 0..e.stride {
+        let p = e.word_ptr(fb, lane, i)?;
+        saved.push((p, fb.load(p, load)?));
+    }
+    e.barrier(fb)?;
+    let value = exchange(cx, fb)?;
+    e.barrier(fb)?;
+    for (p, word) in saved {
+        fb.store(p, word, store)?;
+    }
+    e.barrier(fb)?;
+    Ok(value)
 }
 
 /// Whether `live` holds for some invocation of the workgroup: every invocation clears the vote
 /// word, a workgroup barrier, each sets it where `live` holds, a barrier, each reads it, and a
 /// barrier keeps the next exchange or vote from writing it before every invocation has read. The
-/// word is the scratch's first in the emulated tier, and the kernel's own vote word elsewhere
-/// (`simd::Declared::vote`); it is only reached by atomics, which the barriers order. The result is
-/// workgroup uniform; the caller is in workgroup-uniform control flow.
+/// word is the scratch's first in the emulated tier, and elsewhere one of the walk's own
+/// (`simd::Declared::vote`) or its arena's first ([`vote_in_arena`]); it is only reached by atomics,
+/// which the barriers order. The result is workgroup uniform; the caller is in workgroup-uniform
+/// control flow.
 pub fn vote(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, live: SValue) -> BResult<SValue> {
     if let Some(word) = cx.decl.families.simd.vote {
-        let flags = MemFlags {
-            threadgroup: true,
-            ..MemFlags::default()
-        };
-        let sem = barrier::semantics(
-            flags,
-            MemoryOrder::AcquireRelease,
-            barrier::memory_model(cx.plan),
-        );
-        let zero = k(fb, 0)?;
-        let one = k(fb, 1)?;
+        let sem = threadgroup_semantics(cx);
+        let zero = fb.u32_value(0)?;
+        let one = fb.u32_value(1)?;
         let p = fb.module().global_value(word)?;
         return vote_at(fb, p, (sem, None), live, (zero, one));
     }
-    let e = emu(cx, fb)?;
-    let zero = k(fb, 0)?;
-    let one = k(fb, 1)?;
-    let p = e.word_ptr(fb, zero, 0)?;
-    vote_at(fb, p, (e.sem, e.several), live, (zero, one))
+    let walk = cx.plan.families.simd.predication.as_ref();
+    if walk.is_some_and(|p| p.vote == divergent::Vote::Arena) {
+        return vote_in_arena(cx, fb, live);
+    }
+    let vote = |cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>| {
+        let e = emu(cx, fb)?;
+        let zero = fb.u32_value(0)?;
+        let one = fb.u32_value(1)?;
+        let p = e.word_ptr(fb, zero, 0)?;
+        vote_at(fb, p, (e.sem, e.several), live, (zero, one))
+    };
+    if cx.plan.families.simd.borrow_arena {
+        with_borrowed_arena(cx, fb, vote)
+    } else {
+        vote(cx, fb)
+    }
+}
+
+/// [`vote`] in the first word of the function's threadgroup arena (`divergent::Vote::Arena`), which
+/// every invocation holds meanwhile. A barrier orders the save after the program's stores of the
+/// word, and another keeps the vote from clearing it before every invocation has saved it; the
+/// vote ends with one, after which each invocation stores the word it saved, the same in all of
+/// them and so by an atomic; and the last makes it visible to the program's next access.
+fn vote_in_arena(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    live: SValue,
+) -> BResult<SValue> {
+    let arena = cx.decl.families.access.local.tg.as_ref();
+    let arena = arena.and_then(|tg| tg.decl.global).ok_or_else(dangling)?;
+    let sem = threadgroup_semantics(cx);
+    let zero = fb.u32_value(0)?;
+    let one = fb.u32_value(1)?;
+    let base = fb.module().global_value(arena)?;
+    let p = fb.access_chain(base, &[zero])?;
+    guarded_barrier(fb, sem, None)?;
+    let held = fb.atomic_load(p, Scope::Workgroup, Semantics::RELAXED)?;
+    guarded_barrier(fb, sem, None)?;
+    let any = vote_at(fb, p, (sem, None), live, (zero, one))?;
+    fb.atomic_store(p, Scope::Workgroup, Semantics::RELAXED, held)?;
+    guarded_barrier(fb, sem, None)?;
+    Ok(any)
 }
 
 /// [`vote`] in the word at `p`, with workgroup barriers of semantics `sem`, each under `several`
@@ -570,23 +644,16 @@ fn guarded_barrier(
 /// entry: `4 · words · ((N + 31) & ~31)`, an `OpSpecConstantOp` of the local-size constants, which
 /// the threadgroup arena's room leaves beside it (`memory::arena::TgShape::scratch`).
 pub fn scratch_bytes(mb: &mut ModuleBuilder, stage: Stage, words: u32) -> BResult<ConstId> {
-    let u32_ = u32_ty(mb)?;
-    let [sx, sy, sz] = SpecKey::dispatch_keys(stage)
-        .local
-        .map(|k| mb.spec(k, u32_, ConstBits(1)));
-    let xy = mb.spec_op(SpecOp::IMul, u32_, &[sx?, sy?])?;
-    let threads = mb.spec_op(SpecOp::IMul, u32_, &[xy, sz?])?;
-    let up = konst(mb, SIMD_WIDTH - 1)?;
-    let mask = konst(mb, !(SIMD_WIDTH - 1))?;
-    let padded = mb.spec_op(SpecOp::IAdd, u32_, &[threads, up])?;
-    let padded = mb.spec_op(SpecOp::BitwiseAnd, u32_, &[padded, mask])?;
-    let per_lane = konst(mb, words.saturating_mul(4))?;
+    let u32_ = mb.uint_ty(32)?;
+    let threads = threads(mb, u32_, stage)?;
+    let padded = padded(mb, u32_, threads)?;
+    let per_lane = mb.u32_const(words.saturating_mul(4))?;
     mb.spec_op(SpecOp::IMul, u32_, &[padded, per_lane])
 }
 
 /// Declare the workgroup word a predicated kernel outside the emulated tier votes in.
 pub fn declare_vote(mb: &mut ModuleBuilder) -> BResult<GlobalId> {
-    let u32_ = u32_ty(mb)?;
+    let u32_ = mb.uint_ty(32)?;
     mb.plain_global(StorageClass::Workgroup, u32_, None)
 }
 
@@ -597,7 +664,8 @@ impl Emu {
         guarded_barrier(fb, self.sem, self.several)
     }
 
-    /// A pointer to word `i` of lane `lane`'s slot: the slot's element `i` ([`declare`]).
+    /// A pointer to word `i` of lane `lane`'s slot: the slot's element `i` ([`declare`]), or the
+    /// arena's word `lane + i · N` where the exchanges borrow it.
     fn word_ptr(&self, fb: &mut FunctionBuilder<'_>, lane: SValue, i: u32) -> BResult<SValue> {
         let Some(g) = self.scratch else {
             return Err(dangling());
@@ -606,17 +674,22 @@ impl Emu {
             return Err(dangling());
         }
         let base = fb.module().global_value(g)?;
-        if self.stride == 1 {
+        if let Some(pitch) = self.pitch {
+            let pitch = fb.module().const_value(pitch)?;
+            let offset = bin_k(fb, BinOp::IMul, pitch, i)?;
+            let word = fb.binary(BinOp::IAdd, lane, offset)?;
+            fb.access_chain(base, &[word])
+        } else if self.stride == 1 {
             fb.access_chain(base, &[lane])
         } else {
-            let i = k(fb, i)?;
+            let i = fb.u32_value(i)?;
             fb.access_chain(base, &[lane, i])
         }
     }
 
     /// Store the words of `vals` in order at the calling lane's slot from word 0 (no active
-    /// flag, no barrier).
-    fn put(&self, fb: &mut FunctionBuilder<'_>, lin: SValue, vals: &[SValue]) -> BResult<()> {
+    /// flag, no barrier); how many they are.
+    fn put(&self, fb: &mut FunctionBuilder<'_>, lin: SValue, vals: &[SValue]) -> BResult<u32> {
         let access = self.coherence.access(fb, MemAccess::default(), true)?;
         let mut at = 0u32;
         for v in vals {
@@ -626,7 +699,7 @@ impl Emu {
                 at += 1;
             }
         }
-        Ok(())
+        Ok(at)
     }
 
     /// The simdgroup's word of each of `conds`: bit `j` of word `c` is set where Metal lane `j`
@@ -645,16 +718,8 @@ impl Emu {
         conds: &[SValue],
     ) -> BResult<Vec<SValue>> {
         let lin = ln.l;
-        let access = self.coherence.access(fb, MemAccess::default(), true)?;
-        let mut at = 0u32;
-        for v in vals {
-            for w in to_words(fb, *v)? {
-                let p = self.word_ptr(fb, lin, at)?;
-                fb.store(p, w, access)?;
-                at += 1;
-            }
-        }
-        let zero = k(fb, 0)?;
+        let at = self.put(fb, lin, vals)?;
+        let zero = fb.u32_value(0)?;
         let relaxed = Semantics::RELAXED;
         for c in 0..conds.len() as u32 {
             let p = self.word_ptr(fb, lin, at + c)?;
@@ -662,7 +727,7 @@ impl Emu {
         }
         self.barrier(fb)?;
         let m = ln.metal(fb)?;
-        let one = k(fb, 1)?;
+        let one = fb.u32_value(1)?;
         let bit = fb.binary(BinOp::ShiftLeftLogical, one, m)?;
         let mut ptrs = Vec::with_capacity(conds.len());
         for (c, cond) in conds.iter().enumerate() {
@@ -683,6 +748,30 @@ impl Emu {
             words.push(fb.atomic_load(p, Scope::Workgroup, relaxed)?);
         }
         Ok(words)
+    }
+
+    /// `x` of the simdgroup's first lane (of the lanes from `base`) where `active` holds, or the
+    /// calling lane's own where none does, which is then not live.
+    fn first_active(
+        &self,
+        fb: &mut FunctionBuilder<'_>,
+        ln: &Lane,
+        base: SValue,
+        x: SValue,
+        active: SValue,
+    ) -> BResult<SValue> {
+        let ty = fb.value_ty(x)?;
+        let words = self.gather_bits(fb, ln, base, &[x], &[active])?;
+        let act = nth(&words, 0)?;
+        let first = fb.glsl(GlslOp::FindILsb, &[act])?;
+        let first = bin_k(fb, BinOp::BitwiseAnd, first, SIMD_WIDTH - 1)?;
+        let at = fb.binary(BinOp::BitwiseOr, base, first)?;
+        let zero = fb.u32_value(0)?;
+        let some = fb.binary(BinOp::INotEqual, act, zero)?;
+        let src = fb.select(some, at, ln.l)?;
+        let x = self.get(fb, src, ty)?;
+        self.barrier(fb)?;
+        Ok(x)
     }
 
     /// The value of type `ty` lane `lane` stored from word 0 of its slot.
@@ -816,18 +905,11 @@ impl Emu {
 
 fn bool_k(fb: &mut FunctionBuilder<'_>, v: bool) -> BResult<SValue> {
     let ty = fb.module().ty(Type::Bool)?;
-    let c = fb.module().constant(Constant::Scalar {
-        ty,
-        bits: ConstBits(u64::from(v)),
-    })?;
-    fb.module().const_value(c)
+    fb.scalar_value(ty, u64::from(v))
 }
 
 fn u32_value_ty(fb: &mut FunctionBuilder<'_>) -> BResult<TypeId> {
-    fb.module().ty(Type::Int {
-        width: 32,
-        signed: false,
-    })
+    fb.uint_ty(32)
 }
 
 /// The `u32` words of scalar or vector `v` (each component in order, a `bool` as 0 or 1).
@@ -857,7 +939,7 @@ fn scalar_words(fb: &mut FunctionBuilder<'_>, v: SValue, ty: TypeId) -> BResult<
             }
         }
         Type::Bool => {
-            let (one, zero) = (k(fb, 1)?, k(fb, 0)?);
+            let (one, zero) = (fb.u32_value(1)?, fb.u32_value(0)?);
             Ok(vec![fb.select(v, one, zero)?])
         }
         _ => Err(dangling()),
@@ -895,7 +977,7 @@ fn scalar_from_word(fb: &mut FunctionBuilder<'_>, ty: TypeId, x: SValue) -> BRes
             fb.convert(ConvOp::Bitcast, x, ty)
         }
         Type::Bool => {
-            let zero = k(fb, 0)?;
+            let zero = fb.u32_value(0)?;
             fb.binary(BinOp::INotEqual, x, zero)
         }
         _ => Err(dangling()),
@@ -948,7 +1030,7 @@ fn quad_scan(
     let mut some = None;
     for j in 0..4 {
         let src = bin_k(fb, BinOp::IAdd, qbase, j)?;
-        let at = k(fb, j)?;
+        let at = fb.u32_value(j)?;
         let below = if inclusive {
             fb.binary(BinOp::ULessThanEqual, at, q)?
         } else {
@@ -1148,18 +1230,10 @@ fn tree_fold(
     let x = pre(fb, g, v)?;
     let ty = fb.value_ty(x)?;
     let ordered = matches!(g.arith, Some(GroupArith::FMin | GroupArith::FMax));
-    let zero = k(fb, 0)?;
+    let zero = fb.u32_value(0)?;
     let mut acc = match e.active {
         Some(a) if ordered => {
-            let words = e.gather_bits(fb, ln, base, &[x], &[a])?;
-            let act = nth(&words, 0)?;
-            let first = fb.glsl(GlslOp::FindILsb, &[act])?;
-            let first = bin_k(fb, BinOp::BitwiseAnd, first, SIMD_WIDTH - 1)?;
-            let at = fb.binary(BinOp::BitwiseOr, base, first)?;
-            let some = fb.binary(BinOp::INotEqual, act, zero)?;
-            let src = fb.select(some, at, lin)?;
-            let y = e.get(fb, src, ty)?;
-            e.barrier(fb)?;
+            let y = e.first_active(fb, ln, base, x, a)?;
             fb.select(a, x, y)?
         }
         Some(a) => {
@@ -1242,9 +1316,9 @@ fn tree_scan(
      -> BResult<(SValue, SValue)> {
         e.put(fb, lin, &[acc])?;
         e.barrier(fb)?;
-        let need = k(fb, d + skip)?;
+        let need = fb.u32_value(d + skip)?;
         let ok = fb.binary(BinOp::UGreaterThanEqual, m, need)?;
-        let dv = k(fb, d)?;
+        let dv = fb.u32_value(d)?;
         let from = fb.binary(BinOp::ISub, lin, dv)?;
         let src = fb.select(ok, from, lin)?;
         let y = e.get(fb, src, ty)?;
@@ -1265,12 +1339,12 @@ fn tree_scan(
     }
     if exclusive {
         acc = if shifted {
-            let zero = k(fb, 0)?;
+            let zero = fb.u32_value(0)?;
             let some = match e.active {
                 Some(a) => {
                     let words = e.gather_bits(fb, ln, base, &[], &[a])?;
                     e.barrier(fb)?;
-                    let one = k(fb, 1)?;
+                    let one = fb.u32_value(1)?;
                     let bit = fb.binary(BinOp::ShiftLeftLogical, one, m)?;
                     let lower = fb.binary(BinOp::ISub, bit, one)?;
                     let act = fb.binary(BinOp::BitwiseAnd, nth(&words, 0)?, lower)?;
@@ -1291,23 +1365,22 @@ fn tree_scan(
     post(fb, g, acc)
 }
 
-/// In a divergent block, the word of the active lanes of the `span` (at most 32) lanes from `first`
-/// (bit `j` is lane `first + j`), from the active flags `ex` published.
+/// In a divergent block, the word of the active lanes of the quad from lane `first` (bit `j` is lane
+/// `first + j`), from the active flags `ex` published.
 fn active_bits(
     fb: &mut FunctionBuilder<'_>,
     ln: &Lane,
     e: &Emu,
     ex: &Exchange,
     first: SValue,
-    span: u32,
 ) -> BResult<SValue> {
     let p = published(ex)?;
-    let zero = k(fb, 0)?;
+    let zero = fb.u32_value(0)?;
     let mut a = zero;
-    for j in 0..span {
+    for j in 0..4 {
         let src = bin_k(fb, BinOp::IAdd, first, j)?;
         let on = e.on(fb, ln.l, p, src)?;
-        let bit = k(fb, 1 << j)?;
+        let bit = fb.u32_value(1 << j)?;
         let bit = fb.select(on, bit, zero)?;
         a = fb.binary(BinOp::BitwiseOr, a, bit)?;
     }
@@ -1318,22 +1391,33 @@ fn active_bits(
 /// count: `(1 << min(N - first, span)) - 1`.
 fn present(fb: &mut FunctionBuilder<'_>, e: &Emu, first: SValue, span: u32) -> BResult<SValue> {
     let left = fb.binary(BinOp::ISub, e.n, first)?;
-    let span_v = k(fb, span)?;
+    let span_v = fb.u32_value(span)?;
     let full = fb.binary(BinOp::UGreaterThanEqual, left, span_v)?;
-    let zero = k(fb, 0)?;
+    let zero = fb.u32_value(0)?;
     let shift = fb.select(full, zero, left)?;
-    let one = k(fb, 1)?;
+    let one = fb.u32_value(1)?;
     let partial = fb.binary(BinOp::ShiftLeftLogical, one, shift)?;
     let partial = fb.binary(BinOp::ISub, partial, one)?;
-    let all = k(
-        fb,
-        if span >= 32 {
-            u32::MAX
-        } else {
-            (1 << span) - 1
-        },
-    )?;
+    let all = fb.u32_value(if span >= 32 {
+        u32::MAX
+    } else {
+        (1 << span) - 1
+    })?;
     fb.select(full, all, partial)
+}
+
+/// The value of the linear thread a move of `g` reads for the calling lane (`move_source`), whose
+/// group of `width` lanes starts at `base` and which is lane `lane` of it.
+fn moved_from(
+    fb: &mut FunctionBuilder<'_>,
+    ln: &Lane,
+    (base, lane, width): (SValue, SValue, u32),
+    g: &GroupPlan,
+    a: &[SValue],
+) -> BResult<SValue> {
+    let at = |fb: &mut FunctionBuilder<'_>, i| fb.binary(BinOp::BitwiseOr, base, i);
+    let src = move_source(fb, (ln.l, width), |_| Ok(lane), at, g, a)?;
+    one(fb, ln, nth(a, 0)?, src)
 }
 
 /// A simdgroup operation in the emulated tier (see the module documentation).
@@ -1346,72 +1430,24 @@ pub(super) fn simd_op(
 ) -> BResult<SValue> {
     use GroupOp as G;
     let v = || nth(a, 0);
-    let last = SIMD_WIDTH - 1;
     let lin = ln.l;
     let m = ln.metal(fb)?;
-    let zero = k(fb, 0)?;
+    let zero = fb.u32_value(0)?;
     let base = ln.absolute(fb, zero)?;
     match g.op {
-        G::Broadcast | G::Shuffle => {
-            let i = bin_k(fb, BinOp::BitwiseAnd, nth(a, 1)?, last)?;
-            let src = fb.binary(BinOp::BitwiseOr, base, i)?;
-            one(fb, ln, v()?, src)
-        }
-        G::ShuffleXor => {
-            let mask = bin_k(fb, BinOp::BitwiseAnd, nth(a, 1)?, last)?;
-            let src = fb.binary(BinOp::BitwiseXor, lin, mask)?;
-            one(fb, ln, v()?, src)
-        }
-        // The source is at or below the calling lane, which exists: never past the thread
-        // count.
-        G::ShuffleUp => {
-            let d = nth(a, 1)?;
-            let ok = fb.binary(BinOp::ULessThanEqual, d, m)?;
-            let from = fb.binary(BinOp::ISub, lin, d)?;
-            let src = fb.select(ok, from, lin)?;
-            one(fb, ln, v()?, src)
-        }
-        G::ShuffleDown => {
-            let d = nth(a, 1)?;
-            let t = fb.binary(BinOp::IAdd, m, d)?;
-            let w = k(fb, SIMD_WIDTH)?;
-            let ok = fb.binary(BinOp::ULessThan, t, w)?;
-            let from = fb.binary(BinOp::IAdd, lin, d)?;
-            let src = fb.select(ok, from, lin)?;
-            one(fb, ln, v()?, src)
-        }
-        G::ShuffleRotateDown => {
-            let t = fb.binary(BinOp::IAdd, m, nth(a, 1)?)?;
-            let t = bin_k(fb, BinOp::BitwiseAnd, t, last)?;
-            let src = fb.binary(BinOp::BitwiseOr, base, t)?;
-            one(fb, ln, v()?, src)
-        }
-        G::ShuffleRotateUp => {
-            let t = fb.binary(BinOp::ISub, m, nth(a, 1)?)?;
-            let t = bin_k(fb, BinOp::BitwiseAnd, t, last)?;
-            let src = fb.binary(BinOp::BitwiseOr, base, t)?;
-            one(fb, ln, v()?, src)
-        }
+        G::Broadcast
+        | G::Shuffle
+        | G::ShuffleXor
+        | G::ShuffleUp
+        | G::ShuffleDown
+        | G::ShuffleRotateUp
+        | G::ShuffleRotateDown => moved_from(fb, ln, (base, m, SIMD_WIDTH), g, a),
         G::ShuffleAndFillUp | G::ShuffleAndFillDown => shift_and_fill(fb, ln, g, a),
         // In a divergent block the first active lane (none: the calling lane, which is not
         // live); else every lane of the simdgroup below the thread count is active and lane 0 is
         // the first.
         G::BroadcastFirst => match e.active {
-            Some(a) => {
-                let x = v()?;
-                let ty = fb.value_ty(x)?;
-                let words = e.gather_bits(fb, ln, base, &[x], &[a])?;
-                let act = nth(&words, 0)?;
-                // No active lane: the calling lane, which is then not live, reads its own.
-                let first = fb.glsl(GlslOp::FindILsb, &[act])?;
-                let first = bin_k(fb, BinOp::BitwiseAnd, first, last)?;
-                let at = fb.binary(BinOp::BitwiseOr, base, first)?;
-                let some = fb.binary(BinOp::INotEqual, act, zero)?;
-                let src = fb.select(some, at, lin)?;
-                let x = e.get(fb, src, ty)?;
-                e.barrier(fb)?;
-                Ok(x)
-            }
+            Some(a) => e.first_active(fb, ln, base, v()?, a),
             None => one(fb, ln, v()?, base),
         },
         G::IsFirst => match e.active {
@@ -1475,54 +1511,15 @@ pub(super) fn quad_op(
     let lin = ln.l;
     let q = bin_k(fb, BinOp::BitwiseAnd, lin, 3)?;
     let qbase = bin_k(fb, BinOp::BitwiseAnd, lin, !3)?;
-    // The lane operand: the selected constant, or the operand's low two bits.
-    let operand = |fb: &mut FunctionBuilder<'_>| -> BResult<SValue> {
-        match g.konst {
-            Some(i) => k(fb, i),
-            None => bin_k(fb, BinOp::BitwiseAnd, nth(a, 1)?, 3),
-        }
-    };
     match g.op {
         G::ShuffleXor if g.konst == Some(0) => v(),
-        G::Broadcast | G::Shuffle => {
-            let i = operand(fb)?;
-            let src = fb.binary(BinOp::BitwiseOr, qbase, i)?;
-            one(fb, ln, v()?, src)
-        }
-        G::ShuffleXor => {
-            let mask = operand(fb)?;
-            let src = fb.binary(BinOp::BitwiseXor, lin, mask)?;
-            one(fb, ln, v()?, src)
-        }
-        // At or below the calling lane: never past the thread count.
-        G::ShuffleUp => {
-            let d = nth(a, 1)?;
-            let ok = fb.binary(BinOp::ULessThanEqual, d, q)?;
-            let from = fb.binary(BinOp::ISub, lin, d)?;
-            let src = fb.select(ok, from, lin)?;
-            one(fb, ln, v()?, src)
-        }
-        G::ShuffleDown => {
-            let d = nth(a, 1)?;
-            let t = fb.binary(BinOp::IAdd, q, d)?;
-            let four = k(fb, 4)?;
-            let ok = fb.binary(BinOp::ULessThan, t, four)?;
-            let from = fb.binary(BinOp::IAdd, lin, d)?;
-            let src = fb.select(ok, from, lin)?;
-            one(fb, ln, v()?, src)
-        }
-        G::ShuffleRotateDown => {
-            let t = fb.binary(BinOp::IAdd, q, nth(a, 1)?)?;
-            let t = bin_k(fb, BinOp::BitwiseAnd, t, 3)?;
-            let src = fb.binary(BinOp::BitwiseOr, qbase, t)?;
-            one(fb, ln, v()?, src)
-        }
-        G::ShuffleRotateUp => {
-            let t = fb.binary(BinOp::ISub, q, nth(a, 1)?)?;
-            let t = bin_k(fb, BinOp::BitwiseAnd, t, 3)?;
-            let src = fb.binary(BinOp::BitwiseOr, qbase, t)?;
-            one(fb, ln, v()?, src)
-        }
+        G::Broadcast
+        | G::Shuffle
+        | G::ShuffleXor
+        | G::ShuffleUp
+        | G::ShuffleDown
+        | G::ShuffleRotateUp
+        | G::ShuffleRotateDown => moved_from(fb, ln, (qbase, q, 4), g, a),
         G::ShuffleAndFillUp | G::ShuffleAndFillDown => shift_and_fill(fb, ln, g, a),
         // In a divergent block the quad's first active lane by the published flags (none: the
         // calling lane, which is then not live, reads its own); else the quad's first lane, which
@@ -1530,10 +1527,10 @@ pub(super) fn quad_op(
         G::BroadcastFirst => match e.active {
             Some(_) => {
                 let ex = ln.exchange(fb, &[v()?])?;
-                let act = active_bits(fb, ln, e, &ex, qbase, 4)?;
+                let act = active_bits(fb, ln, e, &ex, qbase)?;
                 let first = fb.glsl(GlslOp::FindILsb, &[act])?;
                 let at = fb.binary(BinOp::IAdd, qbase, first)?;
-                let zero = k(fb, 0)?;
+                let zero = fb.u32_value(0)?;
                 let some = fb.binary(BinOp::INotEqual, act, zero)?;
                 let src = fb.select(some, at, lin)?;
                 let x = ln.read(fb, &ex, 0, src)?;
@@ -1566,14 +1563,14 @@ pub(super) fn quad_op(
                 };
                 fb.binary(BinOp::IEqual, w, act)
             } else {
-                let zero = k(fb, 0)?;
+                let zero = fb.u32_value(0)?;
                 fb.binary(BinOp::INotEqual, w, zero)
             }
         }
         // In a divergent block the quad's active lanes are published.
         G::IsFirst | G::ActiveThreadsMask if e.active.is_some() => {
             let ex = ln.exchange(fb, &[])?;
-            let act = active_bits(fb, ln, e, &ex, qbase, 4)?;
+            let act = active_bits(fb, ln, e, &ex, qbase)?;
             ln.close(fb, ex)?;
             if g.op == G::ActiveThreadsMask {
                 return Ok(act);
@@ -1586,7 +1583,7 @@ pub(super) fn quad_op(
         // The quad's four bits of the simdgroup's ballot word (inactive and absent lanes give
         // 0): bit `j` is quad lane `j`.
         G::Ballot => {
-            let zero = k(fb, 0)?;
+            let zero = fb.u32_value(0)?;
             let base = ln.absolute(fb, zero)?;
             let (w, _) = word(fb, ln, e, base, v()?, false)?;
             let at = bin_k(fb, BinOp::BitwiseAnd, lin, 28)?;

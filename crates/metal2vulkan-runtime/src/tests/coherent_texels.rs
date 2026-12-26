@@ -19,14 +19,14 @@
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
-    use crate::tests::command::on_device::{each_device, finished};
-    use crate::tests::labels::Label;
+    use crate::tests::command::on_device::{each_device, ran};
+    use crate::tests::draw::on_device::put;
     use crate::{
-        ComputePipelineDescriptor, DispatchType, FunctionDescriptor, HostBytes, IndexClass,
-        Library, MemoryClass, PixelFormat, Region, StageSource, StorageMode, TextureDescriptor,
-        TextureType, TextureUsage,
+        ComputePipelineDescriptor, DispatchType, FunctionDescriptor, IndexClass, Library,
+        MemoryClass, PixelFormat, StageSource, StorageMode, TextureDescriptor, TextureType,
+        TextureUsage,
     };
-    use metal2vulkan_devtools::{llvm_assemble, AssembleError};
+    use metal2vulkan_devtools::{llvm_assemble, llvm_assemble_text};
 
     /// The grid, in threadgroups of 8 by 8: a thread's neighbour, `x ^ 1`, is in its threadgroup.
     const WIDTH: u32 = 64;
@@ -78,22 +78,9 @@ declare void @air.store.device_coherent.i32.p1i32(i32, ptr addrspace(1))
 !7 = !{!"Metal", i32 4, i32 0, i32 0}
 "#;
 
-    /// [`KERNEL`]'s library, or None where `llvm-as` is missing.
-    fn library() -> Option<Library> {
-        let dir = std::env::temp_dir().join(format!("m2v-coherent-texels-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("a scratch directory");
-        let path = dir.join("coherent_texels.ll");
-        std::fs::write(&path, KERNEL).expect("the kernel's text");
-        let assembled = llvm_assemble(&path);
-        let _ = std::fs::remove_dir_all(&dir);
-        match assembled {
-            Ok(bitcode) => Some(Library::from_air(&bitcode).expect("the library")),
-            Err(AssembleError::Missing(why)) => {
-                eprintln!("SKIPPED: coherent texels: {why}");
-                None
-            }
-            Err(error) => panic!("coherent texels: {error:?}"),
-        }
+    /// [`KERNEL`]'s library.
+    fn library() -> Library {
+        Library::from_air(&llvm_assemble_text(KERNEL)).expect("the library")
     }
 
     /// Texel `(x, y)`'s value before the kernel.
@@ -103,10 +90,8 @@ declare void @air.store.device_coherent.i32.p1i32(i32, ptr addrspace(1))
 
     #[test]
     fn each_device_orders_a_storage_images_texels_across_a_barrier_beside_a_coherent_store() {
-        let Some(library) = library() else {
-            return;
-        };
-        each_device(Label::CoherentTexels, |name, _, device| {
+        let library = library();
+        each_device(|name, _, device| {
             let function = library
                 .function("coherent_texel_handoff")
                 .expect("the function");
@@ -127,13 +112,8 @@ declare void @air.store.device_coherent.i32.p1i32(i32, ptr addrspace(1))
             let texels: Vec<u8> = (0..HEIGHT)
                 .flat_map(|y| (0..WIDTH).flat_map(move |x| before(x, y).to_ne_bytes()))
                 .collect();
-            let whole = Region {
-                origin: [0; 3],
-                size: [WIDTH, HEIGHT, 1],
-            };
             let row = u64::from(WIDTH) * 4;
-            (texture.replace_region(whole, 0, 0, HostBytes::from(&texels[..]), row, 0))
-                .unwrap_or_else(|error| panic!("{name}: the texels: {error}"));
+            put(&texture, 0, 0, &texels);
             let len = row * u64::from(HEIGHT);
             let block = (device.take_block(MemoryClass::Shared, len))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
@@ -150,9 +130,7 @@ declare void @air.store.device_coherent.i32.p1i32(i32, ptr addrspace(1))
             done(encoder.set_buffer(Some(&out), 0, 0));
             done(encoder.dispatch_threads([WIDTH, HEIGHT, 1], [8, 8, 1]));
             encoder.end_encoding();
-            command_buffer.commit().expect("a commit");
-            finished(name, &command_buffer);
-            assert_eq!(command_buffer.error(), None, "{name}");
+            ran(name, &command_buffer);
             let contents = out.contents().expect("a Shared buffer");
             // SAFETY: the buffer holds `len` bytes, which no command writes any more.
             let bytes = unsafe { std::slice::from_raw_parts(contents.as_ptr(), len as usize) };
@@ -193,92 +171,74 @@ declare void @air.store.device_coherent.i32.p1i32(i32, ptr addrspace(1))
     #[test]
     fn each_device_hands_a_device_coherent_texture_between_threadgroups() {
         let path = metal2vulkan_devtools::engine_dir().join("coherent_texture_handoff.ll");
-        let library = match llvm_assemble(&path) {
-            Ok(bitcode) => Library::from_air(&bitcode).expect("the library"),
-            Err(AssembleError::Missing(why)) => {
-                eprintln!("SKIPPED: coherent texels: {why}");
-                return;
-            }
-            Err(error) => panic!("{}: {error:?}", path.display()),
-        };
-        each_device(
-            Label::CoherentTexelsBetweenThreadgroups,
-            |name, _, device| {
-                let function =
-                    (library.function("coherent_texture_handoff_seen")).expect("the function");
-                let source = StageSource::Function(FunctionDescriptor::new(function));
-                let state = (device.new_compute_pipeline_state(
-                    &ComputePipelineDescriptor::new(source),
-                    crate::tests::no_constexpr_samplers,
-                ))
-                .unwrap_or_else(|error| panic!("{name}: the pipeline: {error}"));
-                let first = IndexClass::Texture.range().start;
-                (device.grant_indices(IndexClass::Texture, first, 1)).expect("a grant");
-                let mut d =
-                    TextureDescriptor::new(TextureType::Type2D, PixelFormat::R32Uint, WRITERS, 1);
-                d.usage = TextureUsage::SHADER_READ | TextureUsage::SHADER_WRITE;
-                d.storage_mode = StorageMode::Shared;
-                let texture = (device.new_texture(&d, Some(first)))
-                    .unwrap_or_else(|error| panic!("{name}: the texture: {error}"));
-                let zeros = vec![0u8; WRITERS as usize * 4];
-                let whole = Region {
-                    origin: [0; 3],
-                    size: [WRITERS, 1, 1],
-                };
-                let row = u64::from(WRITERS) * 4;
-                (texture.replace_region(whole, 0, 0, HostBytes::from(&zeros[..]), row, 0))
-                    .unwrap_or_else(|error| panic!("{name}: the texels: {error}"));
-                let len = 256 + u64::from(WRITERS) * 8;
-                let block = (device.take_block(MemoryClass::Shared, len))
-                    .unwrap_or_else(|error| panic!("{name}: {error}"));
-                let flag = (device.new_buffer(block.id, 0, 256, Some(0))).expect("a buffer");
-                let out = (device.new_buffer(block.id, 256, len - 256, Some(0))).expect("a buffer");
-                let queue = device.new_command_queue(1).expect("a queue");
-                let command_buffer = queue.command_buffer().expect("a command buffer");
-                let mut encoder = (command_buffer.compute_command_encoder(DispatchType::Serial))
-                    .expect("an encoder");
-                let done = |result: Result<(), crate::Error>| {
-                    result.unwrap_or_else(|error| panic!("{name}: {error}"))
-                };
-                done(encoder.set_compute_pipeline_state(&state));
-                done(encoder.set_texture(Some(&texture), 0));
-                done(encoder.set_buffer(Some(&flag), 0, 0));
-                done(encoder.set_buffer(Some(&out), 0, 1));
-                done(encoder.dispatch_threadgroups([2, 1, 1], [WRITERS, 1, 1]));
-                encoder.end_encoding();
-                command_buffer.commit().expect("a commit");
-                finished(name, &command_buffer);
-                assert_eq!(command_buffer.error(), None, "{name}");
-                let contents = out.contents().expect("a Shared buffer");
-                // SAFETY: the buffer holds `len - 256` bytes, which no command writes any more.
-                let bytes =
-                    unsafe { std::slice::from_raw_parts(contents.as_ptr(), (len - 256) as usize) };
-                let words: Vec<u32> = (bytes.as_chunks::<4>().0.iter())
-                    .map(|w| u32::from_ne_bytes(*w))
-                    .collect();
-                let (mut saw, mut fresh) = (0, 0);
-                for i in 0..WRITERS {
-                    let (seen, texel) = (words[2 * i as usize], words[2 * i as usize + 1]);
-                    if seen == WRITERS {
-                        saw += 1;
-                        if texel == 1000 + i {
-                            fresh += 1;
-                        }
+        let library = Library::from_air(&llvm_assemble(&path)).expect("the library");
+        each_device(|name, _, device| {
+            let function =
+                (library.function("coherent_texture_handoff_seen")).expect("the function");
+            let source = StageSource::Function(FunctionDescriptor::new(function));
+            let state = (device.new_compute_pipeline_state(
+                &ComputePipelineDescriptor::new(source),
+                crate::tests::no_constexpr_samplers,
+            ))
+            .unwrap_or_else(|error| panic!("{name}: the pipeline: {error}"));
+            let first = IndexClass::Texture.range().start;
+            (device.grant_indices(IndexClass::Texture, first, 1)).expect("a grant");
+            let mut d =
+                TextureDescriptor::new(TextureType::Type2D, PixelFormat::R32Uint, WRITERS, 1);
+            d.usage = TextureUsage::SHADER_READ | TextureUsage::SHADER_WRITE;
+            d.storage_mode = StorageMode::Shared;
+            let texture = (device.new_texture(&d, Some(first)))
+                .unwrap_or_else(|error| panic!("{name}: the texture: {error}"));
+            let zeros = vec![0u8; WRITERS as usize * 4];
+            put(&texture, 0, 0, &zeros);
+            let len = 256 + u64::from(WRITERS) * 8;
+            let block = (device.take_block(MemoryClass::Shared, len))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let flag = (device.new_buffer(block.id, 0, 256, Some(0))).expect("a buffer");
+            let out = (device.new_buffer(block.id, 256, len - 256, Some(0))).expect("a buffer");
+            let queue = device.new_command_queue(1).expect("a queue");
+            let command_buffer = queue.command_buffer().expect("a command buffer");
+            let mut encoder =
+                (command_buffer.compute_command_encoder(DispatchType::Serial)).expect("an encoder");
+            let done = |result: Result<(), crate::Error>| {
+                result.unwrap_or_else(|error| panic!("{name}: {error}"))
+            };
+            done(encoder.set_compute_pipeline_state(&state));
+            done(encoder.set_texture(Some(&texture), 0));
+            done(encoder.set_buffer(Some(&flag), 0, 0));
+            done(encoder.set_buffer(Some(&out), 0, 1));
+            done(encoder.dispatch_threadgroups([2, 1, 1], [WRITERS, 1, 1]));
+            encoder.end_encoding();
+            ran(name, &command_buffer);
+            let contents = out.contents().expect("a Shared buffer");
+            // SAFETY: the buffer holds `len - 256` bytes, which no command writes any more.
+            let bytes =
+                unsafe { std::slice::from_raw_parts(contents.as_ptr(), (len - 256) as usize) };
+            let words: Vec<u32> = (bytes.as_chunks::<4>().0.iter())
+                .map(|w| u32::from_ne_bytes(*w))
+                .collect();
+            let (mut saw, mut fresh) = (0, 0);
+            for i in 0..WRITERS {
+                let (seen, texel) = (words[2 * i as usize], words[2 * i as usize + 1]);
+                if seen == WRITERS {
+                    saw += 1;
+                    if texel == 1000 + i {
+                        fresh += 1;
                     }
                 }
-                let shown = match saw {
-                    0 => "; no read saw the flag, so this run checks nothing across threadgroups",
-                    _ => "",
-                };
-                println!(
+            }
+            let shown = match saw {
+                0 => "; no read saw the flag, so this run checks nothing across threadgroups",
+                _ => "",
+            };
+            println!(
                 "coherent_texels: {name}: handoff: of {WRITERS} reads, {saw} saw every writer's \
                  flag, and of those {fresh} read the written texel{shown}"
             );
-                assert_eq!(
-                    fresh, saw,
-                    "{name}: a read that saw the flag reads the written texel"
-                );
-            },
-        );
+            assert_eq!(
+                fresh, saw,
+                "{name}: a read that saw the flag reads the written texel"
+            );
+        });
     }
 }

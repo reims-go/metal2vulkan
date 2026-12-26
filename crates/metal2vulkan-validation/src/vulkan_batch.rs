@@ -13,7 +13,7 @@
 //! every run is the executor's `--profiles-layer P` run, stored in the `ID@engine@P` slots.
 //!
 //! - **Engine only.** The executors run only the engine (the old engine's candidate is
-//!   deleted, cutover X2a).
+//!   deleted).
 //! - **A CPU device, or one GPU run at a time** ([`BatchDevice`]). CPU runs are concurrent. On a
 //!   GPU the batch runs one executor at a time, which the GPU safety protocol requires: it checks
 //!   the host's hang tripwire before every run and stops at a tripped one, and it stops after a
@@ -34,16 +34,14 @@
 //!   continues where an interrupted one stopped. Delete a line to run it again. A last line without
 //!   its newline (an append cut short) is not a finished run: the readers drop it and
 //!   [`open_lines`] truncates it before the next append. The out directory records the build and
-//!   venue its runs belong to ([`BatchBuild`], [`BUILD`]): a batch refuses to resume one another
-//!   build or venue started, or one whose runs predate that record, so no done-list of an older
+//!   environment its runs belong to ([`BatchBuild`], [`BUILD`]): a batch refuses to resume one another
+//!   build or environment started, or one whose runs predate that record, so no done-list of an older
 //!   build passes for this build's finished runs.
 //! - **Scratch only.** Each job runs in its own store under the temporary directory: links to the
 //!   corpus's cases, reviews, Metal rows, and private sources, and its
 //!   own empty candidate and refusal shards of its backend, so concurrent runs never share a shard
 //!   and the corpus is never written. A row a run recorded is appended verbatim to [`ROWS`], and a refusal it recorded
-//!   (`crate::refusal`) to [`REFUSALS`]. [`install`] writes the evidence of each slot's last run
-//!   into a store through [`CorpusStore::upsert_candidate`] and [`CorpusStore::upsert_refusal`],
-//!   the executor's own writes.
+//!   (`crate::refusal`) to [`REFUSALS`].
 //! - **Report.** [`report`] reads the done-list, rows, and refusals back beside the committed cases
 //!   and Metal rows: [`family`] and [`scope`], the runs by [`Class`], and every run that
 //!   did not match with its detail (for a mismatch or a noted difference, the 32-bit words that
@@ -62,8 +60,9 @@ use crate::observation::{
 use crate::observation_contract::words::{Family, Judgement, Verdict};
 use crate::refusal::RefusalObservation;
 use crate::source::shard_name_for_hash;
-use crate::store::{CorpusStore, CANDIDATE_DIRECTORY, REFUSAL_DIRECTORY};
+use crate::store::{CANDIDATE_DIRECTORY, REFUSAL_DIRECTORY};
 use crate::worker::device::VALIDATION_FINGERPRINT;
+use crate::worker::session;
 use crate::ScratchDir;
 use base64::Engine as _;
 use serde::de::DeserializeOwned;
@@ -121,9 +120,6 @@ pub enum Outcome {
     /// `needs_metal_qualification{...}`: no current Metal row, although the batch selected the
     /// case for one (a tooling disagreement).
     NeedsMetal,
-    /// `venue_mismatch{...}`: the device differs from the venue's committed profile. Nothing was
-    /// recorded, and the batch stops ([`stops_the_batch`]).
-    VenueMismatch,
     /// A device wait timed out ([`HANG_EXIT_CODE`]).
     WaitTimeout,
     /// The run outlived the batch's per-run timeout and was killed.
@@ -132,7 +128,7 @@ pub enum Outcome {
     Failed,
 }
 
-const OUTCOMES: [Outcome; 13] = [
+const OUTCOMES: [Outcome; 12] = [
     Outcome::Match,
     Outcome::Qualified,
     Outcome::ReferenceGap,
@@ -142,7 +138,6 @@ const OUTCOMES: [Outcome; 13] = [
     Outcome::Refused,
     Outcome::DeviceCrash,
     Outcome::NeedsMetal,
-    Outcome::VenueMismatch,
     Outcome::WaitTimeout,
     Outcome::Timeout,
     Outcome::Failed,
@@ -182,7 +177,6 @@ impl Outcome {
             Self::Refused => "refused",
             Self::DeviceCrash => "device_crash",
             Self::NeedsMetal => "needs_metal",
-            Self::VenueMismatch => "venue_mismatch",
             Self::WaitTimeout => "wait_timeout",
             Self::Timeout => "timeout",
             Self::Failed => "failed",
@@ -203,7 +197,6 @@ impl Outcome {
             Self::NotSupported | Self::Refused | Self::ReferenceGap => Class::Refusal,
             Self::DeviceCrash
             | Self::NeedsMetal
-            | Self::VenueMismatch
             | Self::WaitTimeout
             | Self::Timeout
             | Self::Failed => Class::Failure,
@@ -297,7 +290,6 @@ pub fn classify(ended: Ended, row: Option<CandidateStatus>, refused: bool) -> Ou
         (Ended::Code(exit_status::REFUSED), None, false) => Outcome::Refused,
         (Ended::Code(exit_status::DEVICE_CRASH), None, false) => Outcome::DeviceCrash,
         (Ended::Code(exit_status::NEEDS_METAL), None, false) => Outcome::NeedsMetal,
-        (Ended::Code(exit_status::VENUE_MISMATCH), None, false) => Outcome::VenueMismatch,
         (Ended::Code(HANG_EXIT_CODE), None, false) => Outcome::WaitTimeout,
         _ => Outcome::Failed,
     }
@@ -509,16 +501,17 @@ pub fn qualified_cases(
 }
 
 /// The cases of `qualified` (what [`qualified_cases`] selected in `metal_environment_id`) that
-/// `case_ids` requests, in their order; all of them when none is requested. A requested case that
-/// `qualified` lacks (it has no current Metal row there, or no case) is an error naming it, so
-/// neither a batch nor its report silently narrows to fewer cases than were asked for.
+/// `case_ids` requests, in their order; all of them when none is requested. Beside them the
+/// requested cases that `qualified` lacks (they have no current Metal row there, or no case), in
+/// order: a batch runs the others and its report counts them, each names these
+/// ([`needs_metal`]) and ends as a failure, so neither narrows silently to fewer cases than were
+/// asked for.
 pub fn requested_cases(
     mut qualified: Vec<AuthoredCase>,
     case_ids: &[String],
-    metal_environment_id: &str,
-) -> Result<Vec<AuthoredCase>, String> {
+) -> (Vec<AuthoredCase>, Vec<String>) {
     if case_ids.is_empty() {
-        return Ok(qualified);
+        return (qualified, Vec::new());
     }
     let requested = case_ids.iter().map(String::as_str).collect::<BTreeSet<_>>();
     qualified.retain(|case| requested.contains(case.case_id.as_str()));
@@ -526,14 +519,30 @@ pub fn requested_cases(
         .iter()
         .map(|case| case.case_id.as_str())
         .collect::<BTreeSet<_>>();
-    let missing = requested.difference(&found).copied().collect::<Vec<_>>();
-    if !missing.is_empty() {
-        return Err(format!(
-            "no current Metal row in {metal_environment_id} (or no case) for: {}",
-            missing.join(", ")
-        ));
+    let missing = requested.difference(&found);
+    let missing = missing.map(|&case_id| case_id.to_owned()).collect();
+    (qualified, missing)
+}
+
+/// The end of a batch, or of its report, that was asked for the cases `missing`
+/// ([`requested_cases`]): a line `batch-needs-metal case=ID` for each through `line`, then a
+/// failure that counts them; success where it lacks none.
+pub fn needs_metal(
+    missing: &[String],
+    metal_environment_id: &str,
+    line: impl FnMut(String),
+) -> Result<(), String> {
+    let lines = missing
+        .iter()
+        .map(|id| format!("batch-needs-metal case={id}"));
+    lines.for_each(line);
+    match missing.len() {
+        0 => Ok(()),
+        count => Err(format!(
+            "{count} requested cases have no current Metal row in {metal_environment_id} (or no \
+             case), and did not run"
+        )),
     }
-    Ok(qualified)
 }
 
 /// One (case, pass) to run.
@@ -648,13 +657,13 @@ pub struct BatchConfig {
     pub source_index: Option<PathBuf>,
 }
 
-/// The build and venue an out directory's runs belong to ([`BUILD`]): what decides whether a row
+/// The build and environment an out directory's runs belong to ([`BUILD`]): what decides whether a row
 /// or refusal they recorded is current (the executor ABI, the product's source fingerprint and
 /// translation semantics, from which every engine translator fingerprint is derived, the Metal
-/// oracle, and this crate's own sources, which hold the oracle and the executors), and the venue
-/// they ran on (the backend, the Metal and operator environments, the profile the device was
+/// oracle, and this crate's own sources, which hold the oracle and the executors), and where
+/// they ran (the backend, the Metal and operator environments, the profile the device was
 /// restricted to, and the device type). A batch resumes only an out directory of its own build and
-/// venue.
+/// environment.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BatchBuild {
@@ -696,7 +705,7 @@ impl BatchBuild {
         )
     }
 
-    /// This build's record for a venue.
+    /// This build's record for an environment.
     pub fn current(
         backend: BatchBackend,
         metal_environment_id: &str,
@@ -719,7 +728,7 @@ impl BatchBuild {
     }
 
     /// Whether the record's runs are of this build: its executor ABI, product, semantics, oracle,
-    /// and this crate's sources are this build's, whatever its venue. Only then are the rows and
+    /// and this crate's sources are this build's, whatever its environment. Only then are the rows and
     /// refusals they recorded current here, so only then does installing them add evidence.
     pub fn is_this_build(&self) -> bool {
         let current = Self::current(
@@ -750,14 +759,14 @@ impl BatchBuild {
 
     /// Claim `config.out` for this build: write its record into an out directory with no finished
     /// run, or accept one that holds this exact record. An out directory whose record names
-    /// another build or venue, or whose done-list has runs and no record (runs of a batch before
+    /// another build or environment, or whose done-list has runs and no record (runs of a batch before
     /// the record), is refused: its finished runs are not this build's.
     pub fn claim(config: &BatchConfig) -> Result<(), String> {
         let build = Self::of(config);
         match Self::read(&config.out)? {
             Some(recorded) if recorded == build => Ok(()),
             Some(recorded) => Err(format!(
-                "{} holds runs of another build or venue ({}), not this one ({}): use a fresh \
+                "{} holds runs of another build or environment ({}), not this one ({}): use a fresh \
                  --out",
                 config.out.display(),
                 serde_json::to_string(&recorded).unwrap_or_default(),
@@ -782,8 +791,7 @@ impl BatchBuild {
 /// Run `runs` under `config`, `jobs` at a time, appending each finished run to the out
 /// directory and handing it to `finished` (in completion order). The out directory must be this
 /// build's ([`BatchBuild::claim`]). Stops at the first I/O error (after the runs in flight end)
-/// and returns it; after a run whose device is unlike its venue's profile ([`stops_the_batch`]);
-/// on a GPU, also at a tripped tripwire before a run, and after a run that hung the device
+/// and returns it; on a GPU, also at a tripped tripwire before a run, and after a run that hung the device
 /// ([`stops_a_gpu`]). A run that stops the batch is recorded first.
 pub fn run_batch(
     config: &BatchConfig,
@@ -865,14 +873,9 @@ pub fn run_batch(
                             }
                             _ => None,
                         };
-                        let mismatch = stops_the_batch(executed.done.outcome)
-                            .then(|| venue_mismatch(run, &executed.done));
                         outputs.finished.push(executed.done);
                         if let Some(hung) = hung {
                             return Err(hung);
-                        }
-                        if let Some(mismatch) = mismatch {
-                            return Err(mismatch);
                         }
                     }
                     Ok(())
@@ -938,23 +941,6 @@ impl Outputs {
             .and_then(|()| self.done.flush())
             .map_err(|error| format!("append {DONE_LIST}: {error}"))
     }
-}
-
-/// Whether any batch stops after a run that came to `outcome` (once it is recorded): the venue's
-/// device is unlike its profile, which every later run would meet too.
-pub fn stops_the_batch(outcome: Outcome) -> bool {
-    outcome == Outcome::VenueMismatch
-}
-
-/// The batch's error after `done` found the venue's device unlike its profile: the batch stops
-/// until the profile is recaptured.
-fn venue_mismatch(run: &Run, done: &DoneRun) -> String {
-    format!(
-        "case {} ({}) found the device unlike the venue's profile; the batch stopped: {}",
-        run.case_id,
-        run.pass.label(),
-        done.detail
-    )
 }
 
 /// Whether a GPU batch stops after a run that came to `outcome`: its device wait timed out, its
@@ -1173,8 +1159,7 @@ fn execute_run(config: &BatchConfig, store: &Path, run: &Run) -> Result<Executed
         | Outcome::NotSupported
         | Outcome::Refused
         | Outcome::DeviceCrash
-        | Outcome::NeedsMetal
-        | Outcome::VenueMismatch => first_line(&stdout).unwrap_or_default().into(),
+        | Outcome::NeedsMetal => first_line(&stdout).unwrap_or_default().into(),
         Outcome::WaitTimeout => last_error().into(),
         Outcome::Timeout => format!("killed after {} s", config.timeout.as_secs()),
         Outcome::Failed => match (&row, &refusal) {
@@ -1360,82 +1345,12 @@ fn sanitize(detail: &str) -> String {
         .collect()
 }
 
-/// What [`install`] wrote, and the record of the runs it came from.
+/// What [`metal::install`] wrote, and the record of the runs it came from.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Installed {
     pub rows: usize,
-    pub refusals: usize,
     /// The out directory's [`BatchBuild`], if it holds one (a batch before the record has none).
     pub build: Option<BatchBuild>,
-}
-
-/// Write the evidence of each slot's last run in the out directory `out` into `store` (rows, then
-/// refusals, each in (case, slot) order) through the store's own validated writes: for each case,
-/// the last done-list run that recorded evidence decides. A match or a mismatch installs the slot's last
-/// row ([`ROWS`]), a typed refusal its last refusal ([`REFUSALS`]; a refusal before a device
-/// opened recorded none, and installs nothing). Evidence no finished run lists (an append cut
-/// before its done-list line) is not installed. The store keeps a slot's row or its refusal,
-/// never both, so the installed one replaces the other. The out directory's record must be a
-/// Vulkan batch's (one without a record is). The record is returned: only rows of this build ([`BatchBuild::is_this_build`]) are current once
-/// installed, which the caller checks before it commits them.
-pub fn install(out: &Path, store: &CorpusStore) -> Result<Installed, String> {
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum Evidence {
-        Row,
-        Refusal,
-    }
-    let build = BatchBuild::read(out)?;
-    let recorded = build
-        .as_ref()
-        .map_or(BatchBackend::Vulkan, |build| build.backend);
-    if recorded != BatchBackend::Vulkan {
-        return Err(format!(
-            "{} holds runs of the {} backend, not vulkan",
-            out.display(),
-            recorded.directory()
-        ));
-    }
-    let output = BatchOutput::read(out)?;
-    let mut last = HashMap::<(String, Pass), Evidence>::new();
-    for run in output.done {
-        let evidence = match run.outcome {
-            Outcome::Match | Outcome::Mismatch | Outcome::NotedDifference => Evidence::Row,
-            Outcome::NotSupported => Evidence::Refusal,
-            _ => continue,
-        };
-        last.insert((run.case_id, run.pass), evidence);
-    }
-    let mut rows = BTreeMap::new();
-    for row in output.rows {
-        rows.insert((row.case_id.clone(), row.environment_id.clone()), row);
-    }
-    let mut refusals = BTreeMap::new();
-    for refusal in output.refusals {
-        refusals.insert(
-            (refusal.case_id.clone(), refusal.environment_id.clone()),
-            refusal,
-        );
-    }
-    let decides = |(case_id, _): &(String, String), evidence: Evidence| {
-        last.get(&(case_id.clone(), Pass::Engine)) == Some(&evidence)
-    };
-    let mut installed = Installed {
-        build,
-        ..Installed::default()
-    };
-    for (key, row) in rows {
-        if decides(&key, Evidence::Row) {
-            store.upsert_candidate(row)?;
-            installed.rows += 1;
-        }
-    }
-    for (key, refusal) in refusals {
-        if decides(&key, Evidence::Refusal) {
-            store.upsert_refusal(refusal)?;
-            installed.refusals += 1;
-        }
-    }
-    Ok(installed)
 }
 
 /// Whether a case's AIR is a public fixture (`public`) or private AIR (`private`).
@@ -1495,8 +1410,9 @@ pub fn family(case: &AuthoredCase) -> String {
 /// `selected` cases (what [`qualified_cases`] selects in `metal_environment_id`, narrowed by
 /// [`requested_cases`]: a run of any other case is not counted), for the operator's
 /// `environment_id` (restricted to the profile `restricted_to`, if any: its rows and refusals are
-/// in that profile's slots), and, with `base`, an earlier batch's output of the same venue
-/// (`--base-out`), against which its noted differences are set. Lines:
+/// in that profile's slots), and, with `base`, an earlier batch's output of the same environment
+/// (`--base-out`), against which its noted differences are set. A requested case that was not
+/// selected is not in it ([`needs_metal`] names it). Lines:
 ///
 /// - `batch-report selected=N ran=N pending=N match=N mismatch=N noted_difference=N refusal=N
 ///   failure=N`, then the count of each refusal and failure [`Outcome`] (`not_supported=N ...
@@ -1734,7 +1650,7 @@ pub fn report(
 }
 
 /// The noted differences of `runs` (the engine pass's last run of each selected case, `rows` their
-/// rows by case and slot) set against `base`, an earlier batch's output of the same venue, in the
+/// rows by case and slot) set against `base`, an earlier batch's output of the same environment, in the
 /// slot `slot`: a `batch-noted-change` line ([`report`]) for each case noted in either output whose
 /// outcome or output differs between the two, and how many of those are noted now. A noted
 /// difference is never a match, and nothing bounds its words, so a change to a noted row's output
@@ -1944,141 +1860,6 @@ fn word_difference(metal_b64: &str, candidate_b64: &str) -> String {
             differing.len()
         ),
         None => format!("words=0/{total}"),
-    }
-}
-
-/// Process sessions: a run's executor starts its own, and every process left in it when the run
-/// ends is killed, the executor's compile and device workers included (each runs in a process
-/// group of its own inside the session, which a group kill would miss).
-mod session {
-    use std::process::{Child, Command};
-    use std::time::{Duration, Instant};
-
-    /// How long the processes left in a session may take to go after SIGKILL.
-    const DRAIN: Duration = Duration::from_secs(5);
-
-    #[cfg(unix)]
-    pub fn spawn(command: &mut Command) -> std::io::Result<Child> {
-        use std::os::unix::process::CommandExt as _;
-        // SAFETY: setsid is async-signal-safe and touches no memory of the parent.
-        unsafe {
-            command.pre_exec(|| {
-                if libc::setsid() < 0 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
-        }
-        command.spawn()
-    }
-
-    #[cfg(not(unix))]
-    pub fn spawn(_command: &mut Command) -> std::io::Result<Child> {
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "sessions need a Unix host",
-        ))
-    }
-
-    /// SIGKILL every process left in `child`'s session (`child` itself if it still runs), reap
-    /// `child`, and wait up to [`DRAIN`] for the rest to go. An error names what survived.
-    #[cfg(unix)]
-    pub fn end(child: &mut Child) -> Result<(), String> {
-        let session = child.id() as libc::pid_t;
-        let kill = |members: &[libc::pid_t]| {
-            for &pid in members {
-                // SAFETY: plain syscall on a pid read from this session.
-                unsafe {
-                    libc::kill(pid, libc::SIGKILL);
-                }
-            }
-        };
-        kill(&members(session)?);
-        let _ = child.kill();
-        let _ = child.wait();
-        let started = Instant::now();
-        loop {
-            let left = members(session)?;
-            if left.is_empty() {
-                return Ok(());
-            }
-            if started.elapsed() >= DRAIN {
-                return Err(format!("session {session} left processes {left:?}"));
-            }
-            kill(&left);
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    }
-
-    #[cfg(not(unix))]
-    pub fn end(child: &mut Child) -> Result<(), String> {
-        let _ = child.kill();
-        let _ = child.wait();
-        Ok(())
-    }
-
-    /// The live processes of `session`, never this process.
-    #[cfg(unix)]
-    fn members(session: libc::pid_t) -> Result<Vec<libc::pid_t>, String> {
-        let own = std::process::id() as libc::pid_t;
-        Ok(all_pids()?
-            .into_iter()
-            .filter(|&pid| pid > 0 && pid != own)
-            // SAFETY: plain syscall; an exited pid or one not visible returns -1.
-            .filter(|&pid| unsafe { libc::getsid(pid) } == session)
-            .filter(|&pid| !is_zombie(pid))
-            .collect())
-    }
-
-    #[cfg(target_os = "linux")]
-    fn all_pids() -> Result<Vec<libc::pid_t>, String> {
-        let entries =
-            std::fs::read_dir("/proc").map_err(|error| format!("enumerate processes: {error}"))?;
-        Ok(entries
-            .filter_map(Result::ok)
-            .filter_map(|entry| entry.file_name().to_str()?.parse::<libc::pid_t>().ok())
-            .collect())
-    }
-
-    /// A zombie waits for its parent (the container's init for an orphan) and holds nothing.
-    #[cfg(target_os = "linux")]
-    fn is_zombie(pid: libc::pid_t) -> bool {
-        std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
-            stat.rsplit_once(')')
-                .is_some_and(|(_, rest)| rest.trim_start().starts_with('Z'))
-        })
-    }
-
-    #[cfg(target_os = "macos")]
-    fn all_pids() -> Result<Vec<libc::pid_t>, String> {
-        let mut pids = vec![0 as libc::pid_t; 16384];
-        let capacity = std::mem::size_of_val(pids.as_slice()) as libc::c_int;
-        // SAFETY: the buffer holds `capacity` bytes; PROC_ALL_PIDS (1) ignores the argument.
-        let bytes = unsafe { libc::proc_listpids(1, 0, pids.as_mut_ptr().cast(), capacity) };
-        if bytes <= 0 {
-            return Err(format!(
-                "enumerate processes: {}",
-                std::io::Error::last_os_error()
-            ));
-        }
-        pids.truncate(bytes as usize / std::mem::size_of::<libc::pid_t>());
-        Ok(pids)
-    }
-
-    /// macOS: an orphan is reaped by launchd as soon as it dies.
-    #[cfg(target_os = "macos")]
-    fn is_zombie(_pid: libc::pid_t) -> bool {
-        false
-    }
-
-    #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
-    fn all_pids() -> Result<Vec<libc::pid_t>, String> {
-        Err("enumerating a session needs Linux or macOS".into())
-    }
-
-    #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
-    fn is_zombie(_pid: libc::pid_t) -> bool {
-        false
     }
 }
 

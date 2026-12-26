@@ -49,27 +49,14 @@ fn every_committed_profile_parses() {
     }
 }
 
-/// The Khronos reader names every feature of the vocabulary, as the device query reads every one
-/// (`ash_interop`'s `every_feature_has_a_source`), so a device and its captured profile list the
-/// same features: validation holds a venue's device to its committed profile (`venue_check`),
-/// and `taskShader` and `meshShader`, read from a device but not from its profile, stopped the
-/// RADV venue.
+/// A profile's member names a feature by its own spelling alone.
 #[test]
-fn every_feature_has_a_member_name() {
-    use crate::device::khronos::FEATURE_MEMBERS;
-    use std::collections::BTreeSet;
-    let named: BTreeSet<VkFeature> = FEATURE_MEMBERS.iter().map(|&(_, f)| f).collect();
-    let unnamed: Vec<&VkFeature> = VkFeature::ALL
-        .iter()
-        .filter(|f| !named.contains(f))
-        .collect();
-    assert!(unnamed.is_empty(), "no Khronos member name: {unnamed:?}");
-    let names: BTreeSet<&str> = FEATURE_MEMBERS.iter().map(|&(name, _)| name).collect();
-    assert_eq!(
-        names.len(),
-        FEATURE_MEMBERS.len(),
-        "a member is listed twice"
-    );
+fn a_member_name_is_its_features_with_a_small_first_letter() {
+    let of = VkFeature::of_member;
+    assert_eq!(of("meshShader"), Some(VkFeature::MeshShader));
+    for other in ["MeshShader", "meshshader", "meshShade", "", "\u{e9}clat"] {
+        assert_eq!(of(other), None, "{other}");
+    }
 }
 
 #[test]
@@ -181,37 +168,6 @@ fn divisor_first_instance_support_follows_exposure() {
             "{stem}"
         );
     }
-}
-
-/// `rgba4OpaqueBlackSwizzled` is read where `VK_KHR_maintenance10` is exposed and is an enabled
-/// property when true (lavapipe's); MoltenVK's capture has no maintenance10, so it is false there.
-#[test]
-fn rgba4_opaque_black_swizzled_follows_exposure() {
-    use crate::device::requirements::VkProperty;
-    assert!(profile("lavapipe").rgba4_opaque_black_swizzled);
-    assert!(!profile("moltenvk-m3").rgba4_opaque_black_swizzled);
-    let props = r#""properties": {"VkPhysicalDeviceMaintenance10PropertiesKHR":
-        {"rgba4OpaqueBlackSwizzled": true}}"#;
-    let with = doc(
-        "1.2.0",
-        r#""a""#,
-        &format!(r#""a": {{"extensions": {{"VK_KHR_maintenance10": 1}}, {props}}}"#),
-    );
-    let d = DeviceDescription::from_khronos_json(&with, None).unwrap();
-    assert!(d.rgba4_opaque_black_swizzled);
-    let dev = crate::device::Device::from_queries(profile("lavapipe")).unwrap();
-    assert!(dev
-        .profile()
-        .fields()
-        .enabled
-        .properties
-        .contains(&VkProperty::Rgba4OpaqueBlackSwizzled));
-    let without = doc("1.2.0", r#""a""#, &format!(r#""a": {{{props}}}"#));
-    assert!(
-        !DeviceDescription::from_khronos_json(&without, None)
-            .unwrap()
-            .rgba4_opaque_black_swizzled
-    );
 }
 
 /// A device that exposes only the ARM spelling of rasterization-order attachment access has the
@@ -497,36 +453,30 @@ fn doc(api: &str, caps: &str, blocks: &str) -> String {
 
 #[test]
 fn extension_structures_need_their_extension_or_promotion() {
-    let atomic_float = r#""VkPhysicalDeviceShaderAtomicFloatFeaturesEXT": {"shaderBufferFloat32AtomicAdd": true},
+    let features = r#""VkPhysicalDeviceShaderAtomicFloatFeaturesEXT": {"shaderBufferFloat32Atomics": true},
+        "VkPhysicalDeviceImageRobustnessFeaturesEXT": {"robustImageAccess": true},
         "VkPhysicalDeviceScalarBlockLayoutFeaturesEXT": {"scalarBlockLayout": true}"#;
     let without = doc(
-        "1.1.0",
+        "1.2.0",
         r#""a""#,
-        &format!(r#""a": {{"features": {{{atomic_float}}}}}"#),
+        &format!(r#""a": {{"features": {{{features}}}}}"#),
     );
     let d = DeviceDescription::from_khronos_json(&without, None).unwrap();
-    assert!(!d.has(VkFeature::ShaderBufferFloat32AtomicAdd));
-    assert!(!d.has(VkFeature::ScalarBlockLayout));
+    assert!(!d.has(VkFeature::ShaderBufferFloat32Atomics));
+    assert!(!d.has(VkFeature::RobustImageAccess));
+    // Promoted to 1.2: the extension structure counts without the extension.
+    assert!(d.has(VkFeature::ScalarBlockLayout));
     let with = doc(
-        "1.1.0",
+        "1.2.0",
         r#""a""#,
         &format!(
-            r#""a": {{"extensions": {{"VK_EXT_shader_atomic_float": 1, "VK_EXT_scalar_block_layout": 1}},
-                       "features": {{{atomic_float}}}}}"#
+            r#""a": {{"extensions": {{"VK_EXT_shader_atomic_float": 1, "VK_EXT_image_robustness": 1}},
+                       "features": {{{features}}}}}"#
         ),
     );
     let d = DeviceDescription::from_khronos_json(&with, None).unwrap();
-    assert!(d.has(VkFeature::ShaderBufferFloat32AtomicAdd));
-    assert!(d.has(VkFeature::ScalarBlockLayout));
-    // Promoted to 1.2: the extension structure counts on a 1.2 device without the extension.
-    let promoted = doc(
-        "1.2.0",
-        r#""a""#,
-        &format!(r#""a": {{"features": {{{atomic_float}}}}}"#),
-    );
-    let d = DeviceDescription::from_khronos_json(&promoted, None).unwrap();
-    assert!(d.has(VkFeature::ScalarBlockLayout));
-    assert!(!d.has(VkFeature::ShaderBufferFloat32AtomicAdd));
+    assert!(d.has(VkFeature::ShaderBufferFloat32Atomics));
+    assert!(d.has(VkFeature::RobustImageAccess));
     // A 1.3 structure on a 1.2 device is not exposed.
     let early = doc(
         "1.2.0",
@@ -537,32 +487,66 @@ fn extension_structures_need_their_extension_or_promotion() {
     assert!(!d.has(VkFeature::ComputeFullSubgroups));
 }
 
+/// A structure of an extension the reader does not take supplies no feature, though its member has
+/// the name of one that does.
 #[test]
-fn subgroup_rotate_reads_its_extension_structure_and_the_1_4_block() {
-    let rotate = r#""VkPhysicalDeviceShaderSubgroupRotateFeaturesKHR":
-        {"shaderSubgroupRotate": true, "shaderSubgroupRotateClustered": true}"#;
-    let without = doc(
-        "1.3.0",
-        r#""a""#,
-        &format!(r#""a": {{"features": {{{rotate}}}}}"#),
+fn another_extensions_member_of_the_same_name_does_not_count() {
+    let read = |features: &str| {
+        let block = format!(
+            r#""a": {{"extensions": {{"VK_EXT_mesh_shader": 1}}, "features": {{{features}}}}}"#
+        );
+        DeviceDescription::from_khronos_json(&doc("1.2.0", r#""a""#, &block), None).unwrap()
+    };
+    let d = read(
+        r#""VkPhysicalDeviceBufferDeviceAddressFeaturesEXT": {"bufferDeviceAddress": true},
+           "VkPhysicalDeviceMeshShaderFeaturesNV": {"meshShader": true}"#,
     );
-    let d = DeviceDescription::from_khronos_json(&without, None).unwrap();
-    assert!(!d.has(VkFeature::ShaderSubgroupRotate));
-    let with = doc(
-        "1.3.0",
-        r#""a""#,
-        &format!(
-            r#""a": {{"extensions": {{"VK_KHR_shader_subgroup_rotate": 1}},
-                       "features": {{{rotate}}}}}"#
-        ),
+    assert!(!d.has(VkFeature::BufferDeviceAddress));
+    assert!(!d.has(VkFeature::MeshShader));
+    let d = read(
+        r#""VkPhysicalDeviceBufferDeviceAddressFeaturesKHR": {"bufferDeviceAddress": true},
+           "VkPhysicalDeviceMeshShaderFeaturesEXT": {"meshShader": true}"#,
     );
-    let d = DeviceDescription::from_khronos_json(&with, None).unwrap();
-    assert!(d.has(VkFeature::ShaderSubgroupRotate));
-    assert!(d.has(VkFeature::ShaderSubgroupRotateClustered));
-    // Core in 1.4: the committed 1.4 profiles enable it through `VkPhysicalDeviceVulkan14Features`.
-    let d = profile("moltenvk-m3");
-    assert!(d.has(VkFeature::ShaderSubgroupRotate));
-    assert!(d.has(VkFeature::ShaderSubgroupRotateClustered));
+    assert!(d.has(VkFeature::BufferDeviceAddress));
+    assert!(d.has(VkFeature::MeshShader));
+}
+
+/// What the reader makes of the features of each committed profile, by their number and the FNV-1a
+/// hash of their names in the vocabulary's order. Golden: a change is deliberate.
+#[test]
+fn the_committed_profiles_state_these_features() {
+    const READ: &[(&str, usize, u64)] = &[
+        ("amd-780m-hawkpoint-radv", 110, 0x554d_cddb_2f32_2489),
+        ("amd-780m-radv", 110, 0x554d_cddb_2f32_2489),
+        ("amd-rdna2-apu-radv", 110, 0x554d_cddb_2f32_2489),
+        ("gate-lavapipe", 106, 0x99ae_bcd1_0725_4f94),
+        ("gate-lavapipe-x86_64", 106, 0x99ae_bcd1_0725_4f94),
+        ("intel-arl-anv", 107, 0xf1c3_e926_9f17_f0ff),
+        ("intel-irisxe-anv", 98, 0xf54a_4e60_b013_a056),
+        ("intel-irisxe-rplp-anv", 98, 0xf54a_4e60_b013_a056),
+        ("intel-uhd770-rpls-anv", 98, 0xf54a_4e60_b013_a056),
+        ("lavapipe", 106, 0x99ae_bcd1_0725_4f94),
+        ("moltenvk-m3", 96, 0x15f8_36f2_5944_d3fd),
+        ("nvidia-pascal-linux", 100, 0x8069_f953_4ed9_2027),
+        ("nvidia-rtx50-linux", 108, 0xb889_4795_cac5_b40a),
+        ("nvidia-rtx5080-laptop", 108, 0xb889_4795_cac5_b40a),
+        ("runtime-floor", 63, 0x9c83_a141_18ab_d3e6),
+    ];
+    let read: Vec<(String, usize, u64)> = crate::metal::format::tests::committed_descriptions()
+        .into_iter()
+        .map(|(stem, desc)| {
+            let names = VkFeature::ALL.iter().filter(|f| desc.has(**f));
+            let hash = (names.clone())
+                .flat_map(|f| format!("{f:?};").into_bytes())
+                .fold(0xcbf2_9ce4_8422_2325, |hash: u64, byte| {
+                    (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+                });
+            (stem, names.count(), hash)
+        })
+        .collect();
+    let rows = |rows: &[(&str, usize, u64)]| format!("{rows:#x?}");
+    let read: Vec<_> = read.iter().map(|(s, n, h)| (s.as_str(), *n, *h)).collect();
+    assert_eq!(rows(&read), rows(READ));
 }
 
 /// `maintenance8` is read from its extension structure only when `VK_KHR_maintenance8` is listed
@@ -703,7 +687,6 @@ fn blocks_merge_to_the_more_capable_value() {
     // Omitted core limits are the version's required values; other omitted maxima are zero.
     assert_eq!(d.limits.min_uniform_buffer_offset_alignment, 256);
     assert_eq!(d.limits.max_uniform_buffer_range, 16384);
-    assert_eq!(d.limits.max_push_descriptors, 0);
     assert_eq!(d.allocation.max_buffer_size, 0);
 }
 

@@ -3,11 +3,10 @@
 //! `rfb_span` store a position and no clip distance) and `engine/fan_clip_distances`
 //! (`fan_clip_triangle` stores six clip distances of its own):
 //!
-//! - On every profile, under the input, each states `RuntimeFact::DepthRangeFold`, places
-//!   `PushField::DepthRangeFold` (8 bytes), records `PrecisionNote::DeviceArithmetic`, declares
-//!   two clip distances after its own (`ClipDistance` of 2, and of 8 for six of its own), and
-//!   passes L3 (`spirv-val` and requirements within the profile). Without it the same functions
-//!   state none of it and declare only their own.
+//! - On every profile, under the input, each places `PushField::DepthRangeFold` (8 bytes), records
+//!   `PrecisionNote::DeviceArithmetic`, declares two clip distances after its own (`ClipDistance`
+//!   of 2, and of 8 for six of its own), and passes L3 (`spirv-val` and requirements within the
+//!   profile). Without it the same functions state none of it and declare only their own.
 //! - A device whose `maxClipDistances` or `maxCombinedClipAndCullDistances` is below the
 //!   function's own clip distances plus two refuses the variant (`Unsupported` naming
 //!   `Feature::ClipDistance` and the limit), and compiles the function without it.
@@ -17,10 +16,7 @@
 //!   the identity domains push.
 //!
 //! What the fold stores is the Apple M3 Max's (the conformance crate's
-//! `probes/viewport_depth_past_unit.m`); the runtime's device test draws it. `llvm-as` assembles
-//! the fixtures; a missing tool skips visibly. No GPU is used.
-
-use std::path::Path;
+//! `probes/viewport_depth_past_unit.m`); the runtime's device test draws it. No GPU is used.
 
 use crate::budget::Budget;
 use crate::cache::VariantKey;
@@ -32,36 +28,13 @@ use crate::library::Library;
 use crate::metal;
 use crate::pipeline::artifact::PrecisionNote;
 use crate::pipeline::descriptor::{FunctionDescriptor, RenderPipelineDescriptor, StageSource};
-use crate::pipeline::facts::RuntimeFact;
 use crate::pipeline::link::{link, LinkInputs};
 use crate::pipeline::lower_inputs::LoweringInputs;
 use crate::pipeline::relocate::relocate;
 use crate::pipeline::stage_io::StageBuiltin;
 use crate::pipeline::sym::PushField;
-use crate::pipeline::testing::{compile_with, engine_dir, llvm_assemble, AssembleError};
+use crate::pipeline::testing::{compile_with, description, engine_fixture};
 use crate::spirv::testing::check_words_valid;
-
-/// The bitcode of the owned fixture `stem` (`engine/<stem>.ll`), or `None` (printed) where
-/// `llvm-as` is missing.
-fn fixture(stem: &str) -> Option<Vec<u8>> {
-    match llvm_assemble(&engine_dir().join(format!("{stem}.ll"))) {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected {stem}.ll: {why}"),
-    }
-}
-
-/// The committed profile `stem`'s description.
-fn description(stem: &str) -> DeviceDescription {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../metal2vulkan-validation/profiles")
-        .join(format!("{stem}.json"));
-    let text = std::fs::read_to_string(path).expect("profile");
-    DeviceDescription::from_khronos_json(&text, None).expect("description")
-}
 
 fn profile_of(desc: DeviceDescription) -> DeviceProfile {
     Device::from_queries(desc)
@@ -116,10 +89,10 @@ fn unlocated(e: Error) -> Error {
 /// the function's own, and none of it without; L3 both ways.
 #[test]
 fn a_folded_vertex_function_stores_two_clip_distances_after_its_own_on_every_profile() {
-    let (Some(viewports), Some(fan)) = (fixture("rfb_viewports"), fixture("fan_clip_distances"))
-    else {
-        return;
-    };
+    let (viewports, fan) = (
+        engine_fixture("rfb_viewports"),
+        engine_fixture("fan_clip_distances"),
+    );
     for stem in [
         "amd-780m-radv",
         "lavapipe",
@@ -140,16 +113,8 @@ fn a_folded_vertex_function_stores_two_clip_distances_after_its_own_on_every_pro
                 .unwrap_or_else(|e| panic!("{what}: {e}"));
             validate(&plain, &p);
             validate(&folded, &p);
-            assert!(
-                !plain.facts.contains(&RuntimeFact::DepthRangeFold),
-                "{what}"
-            );
             assert_eq!(placed(&plain, PushField::DepthRangeFold), None, "{what}");
             assert_eq!(clip_distances(&plain), own, "{what}");
-            assert!(
-                folded.facts.contains(&RuntimeFact::DepthRangeFold),
-                "{what}"
-            );
             assert_eq!(
                 placed(&folded, PushField::DepthRangeFold),
                 Some(8),
@@ -174,14 +139,12 @@ fn a_folded_vertex_function_stores_two_clip_distances_after_its_own_on_every_pro
 /// function's own plus two, naming the limit, and compiles it without the fold.
 #[test]
 fn a_fold_past_the_clip_distance_limits_is_refused() {
-    let Some(fan) = fixture("fan_clip_distances") else {
-        return;
-    };
+    let fan = engine_fixture("fan_clip_distances");
     for past in [
         VkLimit::MaxClipDistances,
         VkLimit::MaxCombinedClipAndCullDistances,
     ] {
-        let mut desc = description("lavapipe");
+        let mut desc = description("lavapipe").expect("description");
         match past {
             VkLimit::MaxClipDistances => desc.limits.max_clip_distances = 7,
             _ => desc.limits.max_combined_clip_and_cull_distances = 7,
@@ -211,16 +174,14 @@ fn a_fold_past_the_clip_distance_limits_is_refused() {
 /// vertex function into a depth attachment is made, and states the fold.
 #[test]
 fn a_folded_render_pipeline_is_made_under_the_identity_domains() {
-    let Some(viewports) = fixture("rfb_viewports") else {
-        return;
-    };
+    let viewports = engine_fixture("rfb_viewports");
     let vertex = (Library::from_air(&viewports).expect("library"))
         .function("rfb_full")
         .expect("vertex");
     let mut key = VariantKey::new();
     key.depth_range_fold = true;
     for stem in ["moltenvk-m3", "lavapipe"] {
-        let dev = Device::from_queries(description(stem)).expect("device");
+        let dev = Device::from_queries(description(stem).expect("description")).expect("device");
         let mut d = RenderPipelineDescriptor::new(StageSource::Function(FunctionDescriptor::new(
             vertex.clone(),
         )));
@@ -228,7 +189,9 @@ fn a_folded_render_pipeline_is_made_under_the_identity_domains() {
         let p = (dev.compile_render_variant(&d, &key, &Budget::standard()))
             .unwrap_or_else(|e| panic!("{stem}: {e}"));
         assert!(
-            (p.dependencies.iter()).any(|d| d.fact == RuntimeFact::DepthRangeFold),
+            (p.interface.push.iter())
+                .flat_map(|stage| &stage.fields)
+                .any(|f| f.field == PushField::DepthRangeFold),
             "{stem}"
         );
     }

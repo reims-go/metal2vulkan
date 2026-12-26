@@ -71,14 +71,42 @@ pub struct Uses {
     pub top_level: u64,
     /// Its level count is queried (`get_num_mip_levels` of a storage texture).
     pub levels: bool,
+    /// Its first level's width or height is read: by a query, or to scale pixel coordinates
+    /// ([`super::push_sizes`]).
+    pub size: bool,
     /// A cube's texels are fetched by face (an emulated linear cube sample): the slot is declared
-    /// as the binder's 2D-array view of its faces.
+    /// as the consumer's 2D-array view of its faces.
     pub faces: bool,
     /// An integer texel's write reads the widths of the bound texture's channels
     /// (`IntRange::SlotWord`): the slot's storage choice declares no format.
     pub int_channels: bool,
     /// Read through a sampler (Metal 4.1 `read(sampler s, ...)`, `super::Through`).
     pub through: bool,
+    /// Written an imageblock slice (`super::slice`), a loop of writes to its image.
+    pub slice: bool,
+}
+
+impl Uses {
+    /// These uses and `o`'s.
+    fn or(self, o: Uses) -> Uses {
+        Uses {
+            read: self.read || o.read,
+            write: self.write || o.write,
+            query: self.query || o.query,
+            sample: self.sample || o.sample,
+            compare: self.compare || o.compare,
+            atomic: self.atomic || o.atomic,
+            level_views: self.level_views || o.level_views,
+            dynamic_level: self.dynamic_level || o.dynamic_level,
+            top_level: self.top_level.max(o.top_level),
+            levels: self.levels || o.levels,
+            size: self.size || o.size,
+            faces: self.faces || o.faces,
+            int_channels: self.int_channels || o.int_channels,
+            through: self.through || o.through,
+            slice: self.slice || o.slice,
+        }
+    }
 }
 
 /// The `OpTypeImage` a slot is declared as, and the conversion a storage image's class needs.
@@ -91,7 +119,7 @@ pub struct ImageDecl {
     pub usage: ImageUsage,
     pub format: crate::spv::ImageFormat,
     pub texel: TexelClass,
-    /// A cube texture declared as the 2D array the binder views it as (layer = face + 6 · cube).
+    /// A cube texture declared as the 2D array the consumer views it as (layer = face + 6 · cube).
     pub cube_as_array: bool,
     /// The storage image's class; `Identity` for sampled images.
     pub class: StorageImageClass,
@@ -121,16 +149,13 @@ impl ImageDecl {
     /// Intern the image type.
     pub fn declare(&self, mb: &mut ModuleBuilder) -> BResult<TypeId> {
         let sampled_type = match self.texel {
-            TexelClass::Float => mb.ty(SType::Float { width: 32 })?,
+            TexelClass::Float => mb.f32_ty()?,
             TexelClass::Sint => mb.ty(SType::Int {
                 width: 32,
                 signed: true,
             })?,
             // A `ulong` slot is an `RG32` unsigned image.
-            TexelClass::Uint | TexelClass::Uint64 => mb.ty(SType::Int {
-                width: 32,
-                signed: false,
-            })?,
+            TexelClass::Uint | TexelClass::Uint64 => mb.uint_ty(32)?,
         };
         mb.ty(SType::Image(ImageType {
             sampled_type,
@@ -155,6 +180,10 @@ pub struct SlotPlan {
     /// The texel class its reads and writes spell; `None` when only queries use it.
     pub texel: Option<TexelClass>,
     pub uses: Uses,
+    /// What the function does with the slot's texture through the heap groups whose merges take it
+    /// beside an argument buffer's (`access::handle::plan_sides`), set by [`finish`]: the groups'
+    /// classes reach it, not the slot's declaration.
+    pub merged: Uses,
     /// A read whose out-of-bounds texel the shader selects observes its alpha, which the slot's
     /// resource ID's word gives (`TextureWord::OUT_OF_BOUNDS_ALPHA_ONE`): a read the shader checks,
     /// or a level-view read under any check, past the bound level count.
@@ -163,11 +192,6 @@ pub struct SlotPlan {
     /// the slot's class indexes, through any slot or group of any of its classes (`array_of`),
     /// so accesses to that array must be volatile. Set by [`finish`].
     pub volatile: bool,
-    /// An access of the slot places a texel offset by Metal's rule on an axis that may repeat or
-    /// mirror (`sampler::position::offset_dropped`), which reads a view's parent's base-level size:
-    /// state of the bound texture beyond its resource ID, which the identity domains refuse
-    /// ([`identity_lowered`](Self::identity_lowered)).
-    pub offset_base: bool,
     /// The declaration, set by [`finish`] for a slot that is read, written, or queried, or
     /// whose faces are fetched.
     pub decl: Option<ImageDecl>,
@@ -178,8 +202,35 @@ pub struct SlotPlan {
     /// its word names a format held as its planes, its `float` 2D sampled reads and samples read
     /// Metal's texels from both planes (`super::planes`).
     pub two_plane: bool,
+    /// The slot is bound to a texture of `BGR10_XR_sRGB` or `BGRA10_XR_sRGB` (`LoweringInputs::xr_srgb_slots`): its
+    /// `float` sampled reads, samples and gathers take its colours through the sRGB transfer
+    /// (`super::extended_unorm`).
+    pub xr_srgb: bool,
+    /// The slot may be bound to a texture of an extended-range format held as UNORM codes, whose
+    /// fields its `float` sampled reads, samples and gathers map to Metal's values
+    /// (`super::extended_unorm`): every slot but where `LoweringInputs::no_extended_slots` holds,
+    /// and there those [`two_plane`](Self::two_plane) and [`xr_srgb`](Self::xr_srgb) hold for.
+    pub coded: bool,
     /// The slot is rows-capable (`TextureSlot::rows`), set by [`finish`] ([`rows_capable`]).
     pub rows: bool,
+}
+
+/// Record an operation of shape `shape` with texel class `texel` in what a slot or heap group holds
+/// of both: every operation must agree, since either has one declaration.
+fn agree(
+    (held, class): (&mut Option<ImageShape>, &mut Option<TexelClass>),
+    (shape, texel): (ImageShape, Option<TexelClass>),
+) -> Result<(), Error> {
+    match *held {
+        Some(s) if s != shape => return Err(refuse()),
+        _ => *held = Some(shape),
+    }
+    match (*class, texel) {
+        (Some(a), Some(b)) if a != b => return Err(refuse()),
+        (None, Some(b)) => *class = Some(b),
+        _ => {}
+    }
+    Ok(())
 }
 
 impl SlotPlan {
@@ -191,12 +242,14 @@ impl SlotPlan {
             shape: None,
             texel: None,
             uses: Uses::default(),
+            merged: Uses::default(),
             oob_alpha: false,
             volatile: false,
-            offset_base: false,
             decl: None,
             chroma: false,
             two_plane: false,
+            xr_srgb: false,
+            coded: true,
             rows: false,
         }
     }
@@ -206,25 +259,15 @@ impl SlotPlan {
         matches!(self.access, AbiAccess::Write | AbiAccess::ReadWrite)
     }
 
-    /// Record an operation of shape `shape` with texel class `texel`: every operation on a slot
-    /// must agree, since the slot has one declaration.
+    /// Record an operation of shape `shape` with texel class `texel` ([`agree`]).
     pub fn observe(&mut self, shape: ImageShape, texel: Option<TexelClass>) -> Result<(), Error> {
-        match self.shape {
-            Some(s) if s != shape => return Err(refuse()),
-            _ => self.shape = Some(shape),
-        }
-        match (self.texel, texel) {
-            (Some(a), Some(b)) if a != b => return Err(refuse()),
-            (None, Some(b)) => self.texel = Some(b),
-            _ => {}
-        }
-        Ok(())
+        agree((&mut self.shape, &mut self.texel), (shape, texel))
     }
 
     /// The slot's interface entry, once an operation used it.
     pub fn interface(&self) -> Option<TextureSlot> {
         let shape = self.shape?;
-        let u = &self.uses;
+        let u = self.uses.or(self.merged);
         if !(u.read || u.write || u.query || u.sample || u.atomic) {
             return None;
         }
@@ -244,7 +287,7 @@ impl SlotPlan {
         Some(TextureSlot {
             texture_type,
             sampled_type,
-            depth_compare: self.uses.compare,
+            depth_compare: u.compare,
             access: TextureAccess::new(u.sample, u.read || u.atomic, u.write || u.atomic),
             storage: self.storage(),
             declared_format: (self.decl.as_ref()).is_some_and(|d| {
@@ -267,13 +310,19 @@ pub struct HeapPlan {
     /// `Float`).
     pub texel: Option<TexelClass>,
     pub uses: Uses,
-    /// The heap class and its declaration, set by [`finish`] for a group that is read, written,
+    /// The declaration of its heap class, set by [`finish`] for a group that is read, written,
     /// queried, sampled, or updated by a texture atomic.
-    pub class: Option<ImageHandleClass>,
     pub decl: Option<ImageDecl>,
     /// The `R32ui` / `R32i` class and declaration a texture atomic on the group goes through, set
     /// by [`finish`]: [`HeapPlan::class`] itself where that is the group's `R32` class.
     pub atomic: Option<(ImageHandleClass, ImageDecl)>,
+    /// Under `LoweringInputs::padded_handles`, the unsigned class and declaration a padded plane's
+    /// texels are reached through, set by [`finish`]: the same binding's.
+    pub padded: Option<(ImageHandleClass, ImageDecl)>,
+    /// Under `LoweringInputs::alias_handles`, the unsigned class and declaration through which a
+    /// write stores the words of a texture held through a view of another format
+    /// (`super::alias`), set by [`finish`]: the same binding's.
+    pub aliased: Option<(ImageHandleClass, ImageDecl)>,
     /// A `read_write` storage group whose level count is queried: the sampled class of its shape
     /// and its declaration, set by [`finish`]. A query of a storage image needs a sampled one, so
     /// the count is the level count of the sampled view the set-1 sampled array holds at the same
@@ -293,26 +342,23 @@ impl HeapPlan {
             shape: None,
             texel: None,
             uses: Uses::default(),
-            class: None,
             decl: None,
             atomic: None,
+            padded: None,
+            aliased: None,
             levels: None,
             volatile: false,
         }
     }
 
-    /// Record an operation of shape `shape` with texel class `texel` ([`SlotPlan::observe`]).
+    /// The heap class of its declaration.
+    pub fn class(&self) -> Option<ImageHandleClass> {
+        self.decl.as_ref().and_then(identity_class)
+    }
+
+    /// Record an operation of shape `shape` with texel class `texel` ([`agree`]).
     pub fn observe(&mut self, shape: ImageShape, texel: Option<TexelClass>) -> Result<(), Error> {
-        match self.shape {
-            Some(s) if s != shape => return Err(refuse()),
-            _ => self.shape = Some(shape),
-        }
-        match (self.texel, texel) {
-            (Some(a), Some(b)) if a != b => return Err(refuse()),
-            (None, Some(b)) => self.texel = Some(b),
-            _ => {}
-        }
-        Ok(())
+        agree((&mut self.shape, &mut self.texel), (shape, texel))
     }
 }
 
@@ -353,13 +399,13 @@ fn declare_heap_as(
     r32: bool,
 ) -> Result<(ImageHandleClass, ImageDecl), Error> {
     let storage = h.access == ImageAccess::Storage;
-    let (dim, sym) = match shape.dim {
-        ImageDim::D1 => (Dim::D1, SymDim::D1),
-        ImageDim::D2 => (Dim::D2, SymDim::D2),
-        ImageDim::D3 => (Dim::D3, SymDim::D3),
+    let dim = match shape.dim {
+        ImageDim::D1 => Dim::D1,
+        ImageDim::D2 => Dim::D2,
+        ImageDim::D3 => Dim::D3,
         // A texture buffer group is a texel-buffer class: a uniform texel buffer array where its
         // members are read only, a formatless storage texel buffer array where they are written.
-        ImageDim::Buffer => (Dim::Buffer, SymDim::Buffer),
+        ImageDim::Buffer => Dim::Buffer,
         // A cube group that is only sampled and queried is the sampled cube class, its members
         // held through their cube views: a size, array-size, or level-count query is the cube
         // view's own, as a slot cube's is (an arrayed cube's size counts cubes). A cube read or
@@ -372,7 +418,7 @@ fn declare_heap_as(
                 )
                 .into());
             }
-            (Dim::Cube, SymDim::Cube)
+            Dim::Cube
         }
         ImageDim::Cube => {
             return Err(Unsupported::argument_buffer(ArgumentBufferCause::HeapCube).into())
@@ -380,12 +426,12 @@ fn declare_heap_as(
     };
     let buffer = shape.dim == ImageDim::Buffer;
     // A depth texture read without comparison is a member of the float class of its shape: the
-    // binder holds a depth texture there through its depth-aspect view (`bind::heap::fit`), whose
-    // texel's first component is the depth, and the class is declared without `Depth`, an operand
-    // Vulkan ignores. A group compared anywhere is the depth-comparison class of its shape, as a
-    // compared slot is (the depth-comparison classes, 2D and cube): the binder holds only depth
-    // formats there, through the same view, and the class is declared `Depth`. Metal has no
-    // writable depth texture.
+    // consumer holds a depth texture there through its depth-aspect view, whose texel's first
+    // component is the depth, and the class is declared without `Depth`, an operand Vulkan ignores.
+    // A group compared anywhere is the depth-comparison class of its shape, as a compared slot is
+    // (the depth-comparison classes, 2D and cube): the consumer holds only depth formats there,
+    // through the same view, and the class is declared `Depth`. Metal has no writable depth
+    // texture.
     let compare = shape.depth && h.uses.compare;
     if shape.depth && storage {
         return Err(refuse());
@@ -434,13 +480,12 @@ fn declare_heap_as(
                 VkFeature::DescriptorBindingStorageImageUpdateAfterBind,
             );
         }
-        // A heap's storage classes are declared without a format, and the binder views its members
-        // for every access the device's features grant (`bind::heap`). The features name storage
-        // texel buffers too. A read needs `shaderStorageImageReadWithoutFormat`, or the formats'
-        // own bits (`DeviceProfile::storage_reads_by_format_bits`): the binder then holds a member
-        // whose view's format lacks the read bit for its writes alone, flagged, and a read through
-        // its handle reads the null element, where no read-write tier format's view lacks it
-        // (below).
+        // A heap's storage classes are declared without a format. The features name storage texel
+        // buffers too. A read needs `shaderStorageImageReadWithoutFormat`, or the formats' own bits
+        // (`DeviceProfile::storage_reads_by_format_bits`), by which a read of a member whose view's
+        // format lacks the read bit is outside Vulkan's valid usage
+        // (`VUID-vkCmdDispatch-OpTypeImage-07028`): it compiles where no read-write tier format's
+        // view lacks it (below).
         need(
             !h.uses.read
                 || images.storage_read_without_format
@@ -498,19 +543,26 @@ fn declare_heap_as(
             .into());
         }
     }
-    let class = ImageHandleClass {
-        dim: sym,
+    let decl = ImageDecl {
+        dim,
         arrayed: shape.array,
         multisampled: shape.ms,
-        sampled_type: texel.sampled_type(),
-        depth_compare: compare,
-        access: h.access,
-        format: match (storage, atomic) {
-            (false, _) => StorageFormatClass::NotStorage,
-            (true, None) => StorageFormatClass::Unknown,
-            (true, Some((_, vk_format))) => StorageFormatClass::Format(vk_format),
+        depth: compare,
+        usage: if storage {
+            ImageUsage::Storage
+        } else {
+            ImageUsage::Sampled
         },
+        format: atomic.map_or(crate::spv::ImageFormat::Unknown, |(f, _)| f),
+        texel,
+        cube_as_array: false,
+        class: StorageImageClass::Identity,
+        level_views: None,
+        extended: None,
+        x_channel: false,
     };
+    let class = identity_class(&decl)
+        .ok_or_else(|| cx.invariant("a heap group of a class no set-1 array holds"))?;
     // Where the formats' own bits grant the read, the class's neutral, which a null handle and
     // a flagged member read, must have its format's read bit too, and so must the view of every
     // read-write tier format the class holds, whose read Metal defines. The `R32` class reads
@@ -542,24 +594,6 @@ fn declare_heap_as(
     if texel == TexelClass::Uint64 {
         return Err(refuse());
     }
-    let decl = ImageDecl {
-        dim,
-        arrayed: shape.array,
-        multisampled: shape.ms,
-        depth: compare,
-        usage: if storage {
-            ImageUsage::Storage
-        } else {
-            ImageUsage::Sampled
-        },
-        format: atomic.map_or(crate::spv::ImageFormat::Unknown, |(f, _)| f),
-        texel,
-        cube_as_array: false,
-        class: StorageImageClass::Identity,
-        level_views: None,
-        extended: None,
-        x_channel: false,
-    };
     Ok((class, decl))
 }
 
@@ -569,7 +603,9 @@ fn declare_heap_as(
 pub fn heap_layout_features(plan: &crate::lower::select::Plan) -> Vec<VkFeature> {
     let mut out = Vec::new();
     for h in plan.families.texture.heap.values() {
-        let Some(class) = h.class else { continue };
+        let Some(class) = h.class() else {
+            continue;
+        };
         out.push(VkFeature::DescriptorBindingPartiallyBound);
         out.push(match (class.access, class.dim == SymDim::Buffer) {
             (ImageAccess::Storage, false) => {
@@ -827,7 +863,7 @@ fn storage_format(
 /// so at all, as the slot does (`DeviceProfile::accesses_without_format`: the features, or Vulkan
 /// 1.3 or `VK_KHR_format_feature_flags2`, which enable the SPIR-V capabilities). Vulkan asks the
 /// format's bits of each view the access reaches (`VUID-vkCmdDispatch-OpTypeImage-07029`,
-/// `-07030`), and the binder answers per texture buffer at the draw or dispatch that binds it
+/// `-07030`), and the consumer answers per texture buffer at the draw or dispatch that binds it
 /// (the slot's interface states it formatless, `TextureSlot::declared_format`): one held as its own
 /// view whose format's buffer features lack the access's bit is refused there, and one held as
 /// words (`metal::format::texel_buffer_form`) is reached through the words' `R32ui` array, never
@@ -847,7 +883,7 @@ fn texel_buffer_without_format(cx: &SelectCx<'_>, s: &SlotPlan) -> bool {
 /// writes without a format where the slot writes, and the class's neutral format, which an unbound
 /// slot reads, and the view of every read-write tier format the slot can hold, whose reads Metal
 /// defines, have the format's read bit (`bind::heap::tier_read_gaps`). A storage cube is the
-/// binder's 2D-array view. A texture buffer's slot is [`texel_buffer_without_format`]'s, which
+/// consumer's 2D-array view. A texture buffer's slot is [`texel_buffer_without_format`]'s, which
 /// takes every profile this would.
 fn reads_by_format_bits(cx: &SelectCx<'_>, s: &SlotPlan, texel: TexelClass) -> bool {
     let profile = cx.profile;
@@ -885,7 +921,7 @@ fn reads_by_format_bits(cx: &SelectCx<'_>, s: &SlotPlan, texel: TexelClass) -> b
 /// texture to a `ulong` texture parameter (its API validation rejects every other format as
 /// incompatible with `MTLDataTypeULong`), viewed as `RG32_UINT`, which the profile must support for
 /// the slot's storage usage. The slot is declared `Rg32ui` where the profile has
-/// `shaderStorageImageExtendedFormats`, or where the slot's choice names that view (the binder's,
+/// `shaderStorageImageExtendedFormats`, or where the slot's choice names that view (the consumer's,
 /// for a device that cannot access it without a format); otherwise without a format where the
 /// profile reads and writes so (`Unknown`); otherwise it is `Unsupported{Format}` naming either
 /// route. A choice of any other view is `NotRepresentable(Format)`.
@@ -965,8 +1001,8 @@ fn ulong_format(
 /// `R32Sint` texture of the texel's numeric type, and a Vulkan image atomic needs the declared
 /// `R32ui` / `R32i` format (VUID-StandaloneSpirv-OpImageTexelPointer-04658) with the format's
 /// storage-atomic feature (a texel buffer's storage-texel-buffer-atomic one). The slot's choice,
-/// when there is one, must be that format; without one, Metal's rule gives it (the binder's view of
-/// an `R32` texture, and the `R32` neutral of an unbound storage slot of that numeric type, have
+/// when there is one, must be that format; without one, Metal's rule gives it (the consumer's view
+/// of an `R32` texture, and the `R32` neutral of an unbound storage slot of that numeric type, have
 /// it). A `ulong` texture's atomics are refused before (`atomic::select`).
 fn atomic_format(
     cx: &SelectCx<'_>,
@@ -1090,7 +1126,7 @@ fn declare_slot(
     let float = image_class(s) == TexelClass::Float;
     // A slot that reads and writes an `RGB9E5Float` texture through its `R32_UINT` alias holds
     // each texel's word there (`StorageImageClass::SharedExponentBits`): a `float` slot's reads
-    // and writes, as the binder chooses it (`metal::format::storage_choice`); no atomic.
+    // and writes, as the consumer chooses it (`metal::format::storage_choice`); no atomic.
     let words = storage
         && cx
             .inputs
@@ -1116,7 +1152,7 @@ fn declare_slot(
     }
     let cube = shape.dim == ImageDim::Cube;
     // A cube that is read or written, or whose faces are fetched, and every storage cube, is the
-    // binder's 2D-array view, or a storage cube's element. A sampled cube's read samples its cube
+    // consumer's 2D-array view, or a storage cube's element. A sampled cube's read samples its cube
     // element ([`samples_cube_element`]).
     let read_by_face = s.uses.read && !samples_cube_element(storage, shape);
     let cube_as_array = cube && (storage || read_by_face || s.uses.write || s.uses.faces);
@@ -1131,7 +1167,7 @@ fn declare_slot(
         ImageDim::Cube => Dim::Cube,
         ImageDim::Buffer => Dim::Buffer,
     };
-    // Before the format: a refusal of the views holds whatever format the binder would supply.
+    // Before the format: a refusal of the views holds whatever format the consumer would supply.
     let views = if storage {
         level_views(cx, s, shape, push)?
     } else {
@@ -1160,8 +1196,8 @@ fn declare_slot(
             .storage_images
             .get(&s.slot)
             .is_some_and(|c| c.x_channel);
-    // A storage cube's element is already the 2D-array view of its faces ([`identity_class`]): no
-    // binder chooses its view.
+    // A storage cube's element is already the 2D-array view of its faces ([`identity_class`]): the
+    // consumer chooses no view for it.
     if cube_as_array && !storage {
         facts.push(RuntimeFact::ImageViewShape { slot: s.slot });
     }
@@ -1202,9 +1238,44 @@ pub(crate) fn depth_comparison(cx: &mut SelectCx<'_>) {
     cx.precision.insert(PrecisionNote::RestrictedDepthRange);
 }
 
+/// Give each slot whose texture a heap group's merges take beside an argument buffer's
+/// (`HeapGroups::slots`) what the group's operations do with it: its shape, numeric type and uses.
+/// `StaticAndHeap` where the slot holds its texture through its storage alias ([`aliased`]): the
+/// group reaches the texture by its resource ID, whose element holds none of the alias's views. A
+/// padded plane's element holds the plane, whose codes the group's operations take themselves in a
+/// function lowered for them (`super::padded_shape`).
+fn merged_uses(cx: &mut SelectCx<'_>) -> Result<(), Error> {
+    let inputs = cx.inputs;
+    let t = &mut cx.families.texture;
+    let Some(groups) = &t.heap_groups else {
+        return Ok(());
+    };
+    for (group, h) in &t.heap {
+        let Some(shape) = h.shape else {
+            continue;
+        };
+        for index in groups.slots(*group) {
+            let s = (t.slots.get_mut(&index))
+                .ok_or_else(|| crate::error::invariant("a merged texture slot is not planned"))?;
+            let padded = (inputs.extended_range.get(&s.slot))
+                .is_some_and(|form| form.linear_padded_plane())
+                && super::padded_shape(inputs, shape);
+            if aliased(inputs, s) && !padded {
+                return Err(
+                    Unsupported::argument_buffer(ArgumentBufferCause::StaticAndHeap).into(),
+                );
+            }
+            s.observe(shape, h.texel)?;
+            s.merged = s.merged.or(h.uses);
+        }
+    }
+    Ok(())
+}
+
 /// Complete the texture family's plan: declare every slot the function reads, writes, or
 /// queries, or whose faces it fetches, and contribute its descriptors and runtime facts.
 pub fn finish(cx: &mut SelectCx<'_>) -> Result<(), Error> {
+    merged_uses(cx)?;
     let mut facts = Vec::new();
     let mut push = Vec::new();
     let mut decls = Vec::new();
@@ -1250,7 +1321,56 @@ pub fn finish(cx: &mut SelectCx<'_>) -> Result<(), Error> {
             }
             false => None,
         };
-        heap.push((*group, declared, atomic, levels));
+        let padded = if super::padded_shape(cx.inputs, shape) && h.texel == Some(TexelClass::Float)
+        {
+            let mut raw = h.clone();
+            raw.texel = Some(TexelClass::Uint);
+            // Metal lists neither plane among its `read_write` formats, so a storage read of one
+            // is no program's, and what the device lacks for it refuses nothing here.
+            raw.uses.read &= h.access == ImageAccess::Sampled;
+            let (class, mut decl) = declare_heap_as(cx, &raw, shape, false)?;
+            // A read of `R16_UINT` gives 0 for green, and a write to it drops green's code.
+            decl.extended = Some(crate::metal::format::ExtendedRange::Rg10X12);
+            Some((class, decl))
+        } else {
+            None
+        };
+        let aliased = match super::alias::declares(cx.inputs, h, shape) {
+            true => {
+                let mut raw = h.clone();
+                raw.texel = Some(TexelClass::Uint);
+                // No format stored so is one of Metal's `read_write` formats.
+                raw.uses.read = false;
+                Some(declare_heap_as(cx, &raw, shape, false)?)
+            }
+            false => None,
+        };
+        heap.push((*group, declared, atomic, levels, (padded, aliased)));
+    }
+    if heap
+        .iter()
+        .any(|(_, _, _, _, (_, aliased))| aliased.is_some())
+    {
+        let forms = crate::metal::format::stored_forms(cx.profile);
+        // The encodings are the device's arithmetic, as a slot's are.
+        cx.precision.insert(PrecisionNote::DevicePackConversion);
+        for (form, _) in &forms {
+            if let crate::metal::format::StoredForm::Codes(codes) = form {
+                cx.families.arith.converts(*codes);
+            }
+        }
+        cx.families.texture.aliases = forms;
+        cx.families.access.heap_aliased = true;
+    }
+    if heap
+        .iter()
+        .any(|(_, _, _, _, (padded, _))| padded.is_some())
+    {
+        // Both planes' conversion is the two-channel form's, with its precision note.
+        cx.families
+            .arith
+            .converts(crate::metal::format::ExtendedRange::Rg10X12);
+        cx.families.access.heap_padded = true;
     }
     if let Some(needs) = input {
         return Err(needs);
@@ -1259,12 +1379,17 @@ pub fn finish(cx: &mut SelectCx<'_>) -> Result<(), Error> {
     // store through any other at the same element, whichever of the array's classes each goes
     // through (a group's atomic its `R32` class, its reads and writes the formatless one).
     let mut array_uses: std::collections::BTreeMap<ImageHandleClass, Uses> = Default::default();
-    for (group, (class, _), _, _) in &heap {
+    // A padded plane's accesses, and a write of an alias's words, go through the unsigned class's
+    // array too.
+    for (group, (class, _), _, _, (padded, aliased)) in &heap {
         if let Some(h) = cx.families.texture.heap.get(group) {
-            let u = array_uses.entry(array_of(*class)).or_default();
-            u.read |= h.uses.read;
-            u.write |= h.uses.write;
-            u.atomic |= h.uses.atomic;
+            let words = padded.iter().chain(aliased).map(|(c, _)| *c);
+            for class in std::iter::once(*class).chain(words) {
+                let u = array_uses.entry(array_of(class)).or_default();
+                u.read |= h.uses.read;
+                u.write |= h.uses.write;
+                u.atomic |= h.uses.atomic;
+            }
         }
     }
     // A slot's texture is an element of its class's array too, so a load through a slot may meet
@@ -1285,13 +1410,15 @@ pub fn finish(cx: &mut SelectCx<'_>) -> Result<(), Error> {
         .map(|(array, _)| *array)
         .collect();
     let in_volatile_array = |class: ImageHandleClass| volatile_arrays.contains(&array_of(class));
-    for (group, (class, decl), atomic, levels) in heap {
+    for (group, (class, decl), atomic, levels, (padded, aliased)) in heap {
         if let Some(h) = cx.families.texture.heap.get_mut(&group) {
-            h.class = Some(class);
             h.decl = Some(decl);
             h.atomic = atomic;
+            h.padded = padded;
+            h.aliased = aliased;
             h.levels = levels;
-            h.volatile = in_volatile_array(class);
+            h.volatile = in_volatile_array(class)
+                || (padded.iter().chain(&aliased)).any(|(c, _)| in_volatile_array(*c));
         }
     }
     for (index, d) in decls {
@@ -1350,8 +1477,8 @@ pub fn finish(cx: &mut SelectCx<'_>) -> Result<(), Error> {
 
 /// Whether slot `s` (at `index`), its uses and declaration whole, is rows-capable
 /// (`TextureSlot::rows`): a plain 2D slot that is read, written or queried, never sampled,
-/// gathered, compared, updated by an atomic, read through a sampler, offset by a sampler's rule,
-/// or accessed at a level other than the constant 0 through level views, whose texels keep their
+/// gathered, compared, updated by an atomic, read through a sampler, merged with an argument
+/// buffer's texture, or accessed at a level other than the constant 0 through level views, whose texels keep their
 /// own form (its declaration's class `Identity`, with no extended range, RGBX channel, level
 /// views, 4:2:2 decode, two planes or in-place read), of a `float`, `int` or `uint` texel class
 /// where it has one; and a storage slot the device reads and writes without a format as it does
@@ -1370,7 +1497,7 @@ fn rows_capable(cx: &SelectCx<'_>, index: u32, s: &SlotPlan) -> bool {
         || u.dynamic_level
         || u.faces
         || u.through
-        || s.offset_base;
+        || u.slice;
     let own_form = s.decl.is_some_and(|d| {
         d.class == StorageImageClass::Identity
             && d.extended.is_none()
@@ -1379,23 +1506,21 @@ fn rows_capable(cx: &SelectCx<'_>, index: u32, s: &SlotPlan) -> bool {
     }) && !s.chroma
         && !s.two_plane
         && !cx.families.texture.in_place.contains_key(&index);
+    // A merge with an argument buffer's texture reaches the slot's image.
+    let merged = s.merged != Uses::default();
     let texel = !matches!(s.texel, Some(TexelClass::Uint64));
-    let arrays = super::rows::arrays_held(cx.profile, (s.storage(), false), (u.read, u.write));
-    plain && accessed && !image_only && own_form && texel && arrays
+    let arrays = super::rows::arrays_held(cx.profile, s.storage(), (u.read, u.write));
+    plain && accessed && !image_only && !merged && own_form && texel && arrays
 }
 
 impl SlotPlan {
     /// Whether the identity domains lower the slot: its declaration has an identity array class
     /// ([`identity_class`]), or it has none (a slot that is only tested for presence), and it reads
     /// no state of the bound texture but its resource ID's (its presence, its format's missing
-    /// alpha and its border texels). A conversion by the bound format and an offset base each read
-    /// a constant or a binding the slot does not have there yet.
+    /// alpha and its border texels). A conversion by the bound format reads a constant or a binding
+    /// the slot does not have there yet.
     pub(crate) fn identity_lowered(&self) -> bool {
-        !self.offset_base
-            && self
-                .decl
-                .as_ref()
-                .is_none_or(|d| identity_class(d).is_some())
+        (self.decl.as_ref()).is_none_or(|d| identity_class(d).is_some())
     }
 
     /// The sampler use whose set-1 array's element 0 the slot's reads sample through, where the

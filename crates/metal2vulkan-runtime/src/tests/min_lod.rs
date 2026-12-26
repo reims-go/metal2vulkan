@@ -1,4 +1,4 @@
-//! A fragment function that samples with a `min_lod_clamp` (`floor`'s `MIN_LOD_CLAMPS`), under a
+//! A fragment function that samples with a `min_lod_clamp` (`floor`'s `REPORTED`), under a
 //! device cfg on every device of the cfg's kind: where device creation enabled
 //! `shaderResourceMinLod`, the translator's profile has it, the state is made and each drawn pixel
 //! reads the levels the clamp selects; elsewhere creation refuses the state, naming `MinLodClamp`.
@@ -8,20 +8,17 @@
 //! side the position's derivatives make the level of detail 0, so the clamp alone moves it: under a
 //! linear mip filter, every pixel reads level 1 and level 2 half and half, where an unclamped
 //! sample reads level 0.
-//!
-//! `llvm-as` assembles the functions; without it the test skips visibly.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
     use crate::tests::command::on_device::each_device;
+    use crate::tests::command::on_device::ran;
     use crate::tests::draw::on_device::{
-        descriptor, examples, floats, library, pass, read, run, target, Buffers, SIDE,
+        descriptor, examples, floats, library, pass, put, read, target, Buffers, SIDE,
     };
-    use crate::tests::labels::Label;
     use crate::{
-        Error, FunctionDescriptor, HostBytes, IndexClass, PixelFormat, PrimitiveType, Region,
-        SamplerDescriptor, SamplerMipFilter, StageSource, StorageMode, TextureDescriptor,
-        TextureType, TextureUsage,
+        Error, FunctionDescriptor, IndexClass, PixelFormat, PrimitiveType, SamplerDescriptor,
+        SamplerMipFilter, StageSource, StorageMode, TextureDescriptor, TextureType, TextureUsage,
     };
     use metal2vulkan::device::VkFeature;
     use metal2vulkan::error::Feature;
@@ -43,16 +40,12 @@ mod on_device {
     /// detail as Metal's does; elsewhere the state is refused naming the clamp.
     #[test]
     fn every_device_clamps_a_sample_s_level_where_it_offers_min_lod() {
-        let (Some(examples), Some(sampling)) =
-            (examples(), library(&engine_dir().join("sampling.ll")))
-        else {
-            return;
-        };
+        let (examples, sampling) = (examples(), library(&engine_dir().join("sampling.ll")));
         let mut d = descriptor(&examples, "colored_fragment", PixelFormat::RGBA8Unorm);
         d.fragment = Some(StageSource::Function(FunctionDescriptor::new(
             sampling.function("sample_min_lod").expect("the function"),
         )));
-        each_device(Label::MinLod, |name, _, device| {
+        each_device(|name, _, device| {
             let core = device.core();
             let on = (core.translator.profile().enabled().features)
                 .contains(&VkFeature::ShaderResourceMinLod);
@@ -88,20 +81,7 @@ mod on_device {
             for (level, colour) in (0..LEVELS).zip(COLOURS) {
                 let side = TEXELS >> level;
                 let bytes = colour.repeat((side * side) as usize);
-                let whole = Region {
-                    origin: [0; 3],
-                    size: [side, side, 1],
-                };
-                let row = u64::from(side) * 4;
-                (texture.replace_region(
-                    whole,
-                    level,
-                    0,
-                    HostBytes::from(&bytes[..]),
-                    row,
-                    row * u64::from(side),
-                ))
-                .unwrap_or_else(|error| panic!("{name}: level {level}: {error}"));
+                put(&texture, level, 0, &bytes);
             }
             let mut sd = SamplerDescriptor::new();
             sd.mip_filter = SamplerMipFilter::Linear;
@@ -130,7 +110,7 @@ mod on_device {
             ok(encoder.set_fragment_sampler_state(Some(&sampler), 0));
             ok(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
             encoder.end_encoding();
-            run(name, &command_buffer);
+            ran(name, &command_buffer);
             // Level 1 and level 2 half and half: green and blue each 127.5, within the device's
             // filtering of two codes.
             let texels = read(&color, 4);

@@ -5,10 +5,12 @@
 //! it offers; and that it is made with one queue, which it gets once and presents and submits on,
 //! however many queues its family offers.
 
+use crate::device::replay_gap;
+use crate::floor::DriverBug;
 use crate::{
     BlockId, BlockInfo, BlockMappings, Buffer, CommandBuffer, CommandBufferError,
     CommandBufferStatus, CommandQueue, ConsumerFeature, Counters, Device, DeviceExtension,
-    DeviceOptions, Event, Gauges, Instance, Metrics, PhysicalDevice, SharedEvent,
+    DeviceOptions, Event, Gauges, Instance, Metrics, PhysicalDevice, ReplayGap, SharedEvent,
 };
 
 #[test]
@@ -33,6 +35,28 @@ fn the_handles_cross_threads() {
     send_sync::<SharedEvent>();
 }
 
+/// Each thread of the runtime's that may enter a driver's compiler has `COMPILE_STACK`: the helper
+/// that makes a render state's other form, the one thread `render.rs` starts, and in `device.rs`
+/// the threads that run the consumer's handlers and listeners, which may make a pipeline state. The
+/// sources are read, as no call answers a running thread's stack on every OS.
+#[test]
+fn the_threads_that_may_compile_have_the_compile_stack() {
+    let render = include_str!("../render.rs");
+    let device = include_str!("../device.rs");
+    let helper = (render.split_once("thread::Builder::new()"))
+        .and_then(|(_, rest)| rest.split_once("spawn_scoped"))
+        .expect("the helper's start");
+    assert!(helper
+        .0
+        .contains(".stack_size(crate::device::COMPILE_STACK)"));
+    assert!(!helper.1.contains("thread::Builder::new()"), "one thread");
+    let handlers = (device.split_once("fn spawn(name"))
+        .and_then(|(_, rest)| rest.split_once("start(builder"))
+        .expect("a runtime thread's start");
+    let stacked = (handlers.0.split_once("if role.completes() {")).expect("the handlers' threads");
+    assert!(stacked.1.contains("stack_size(COMPILE_STACK)"));
+}
+
 /// A buffer's, a texture's and a sampler state's handle is two words, the object and the device,
 /// as an event's and a queue's are: what a command buffer keeps of them is the object alone.
 #[test]
@@ -55,40 +79,32 @@ fn new_counters_read_zero_from_every_clone() {
     assert_eq!(clone.gauges(), Gauges::default());
 }
 
-/// Devices that report Vulkan's buffer device address capture and replay enable it for VM
-/// suspend/resume checkpointing, while devices without it leave the feature off.
+/// Device creation enables `bufferDeviceAddressCaptureReplay` where the device reports it and its
+/// driver is not one of the driver-bug row `DriverBug::CaptureReplay`, and nowhere else; and a
+/// device without it says which of the two it is.
 #[test]
-fn device_enables_capture_replay_when_reported() {
-    let mut device = super::floor::at_the_floor();
-    device
-        .features
-        .vulkan12
-        .buffer_device_address_capture_replay = ash::vk::TRUE;
-    let capabilities = crate::floor::decide(&device).unwrap_or_else(|below| panic!("{below}"));
-    assert_eq!(
-        capabilities
-            .features
-            .vulkan12
-            .buffer_device_address_capture_replay,
-        ash::vk::TRUE,
-        "device creation should enable bufferDeviceAddressCaptureReplay when supported"
-    );
-    assert!(capabilities.buffer_device_address_capture_replay);
-
-    device
-        .features
-        .vulkan12
-        .buffer_device_address_capture_replay = ash::vk::FALSE;
-    let capabilities = crate::floor::decide(&device).unwrap_or_else(|below| panic!("{below}"));
-    assert_eq!(
-        capabilities
-            .features
-            .vulkan12
-            .buffer_device_address_capture_replay,
-        ash::vk::FALSE,
-        "device creation should leave bufferDeviceAddressCaptureReplay off when unsupported"
-    );
-    assert!(!capabilities.buffer_device_address_capture_replay);
+fn capture_replay_takes_the_reported_feature_and_no_driver_of_its_row() {
+    let answer = |reported: bool, bugs: &[DriverBug]| {
+        let mut device = super::floor::at_the_floor();
+        let feature = &mut device.features.vulkan12;
+        feature.buffer_device_address_capture_replay = reported.into();
+        device.driver_bugs = bugs.to_vec();
+        let capabilities = crate::floor::decide(&device).unwrap_or_else(|below| panic!("{below}"));
+        let enabled = (capabilities.features.vulkan12).buffer_device_address_capture_replay;
+        assert_eq!(
+            enabled == ash::vk::TRUE,
+            capabilities.buffer_device_address_capture_replay,
+            "the feature enabled where the capability holds"
+        );
+        capabilities.buffer_device_address_capture_replay
+    };
+    let row = [DriverBug::CaptureReplay];
+    assert!(answer(true, &[]), "reported, by a driver of no row");
+    assert!(answer(true, &[DriverBug::LinearPlanePitch]), "another row");
+    assert!(!answer(true, &row), "reported, by a driver of the row");
+    assert!(!answer(false, &[]), "not reported");
+    assert_eq!(replay_gap(&row), ReplayGap::DriverBug);
+    assert_eq!(replay_gap(&[]), ReplayGap::Feature);
 }
 
 /// Every device of the cfg's kind the loader lists opens (CPU devices under `m2v_cpu_icd`, the
@@ -235,6 +251,20 @@ fn every_device_of_the_cfgs_kind_opens_presents_and_tears_down_to_zero() {
                 vk::PhysicalDeviceType::INTEGRATED_GPU | vk::PhysicalDeviceType::CPU
             )
         );
+        // The driver's answer where the device lists the extension that asks it, and none where
+        // not. Lavapipe, the one CPU device, answers its tile.
+        let granularity = device.render_area_granularity();
+        println!("{name}: render area granularity {granularity:?}");
+        let asked = (device.extensions().iter())
+            .any(|listed| listed.as_c_str() == ash::khr::maintenance5::NAME);
+        assert_eq!(granularity.is_some(), asked, "{name}: {granularity:?}");
+        assert!(
+            granularity.is_none_or(|[width, height]| width > 0 && height > 0),
+            "{name}: {granularity:?}"
+        );
+        if cpu {
+            assert_eq!(granularity, Some([64, 64]), "{name}");
+        }
 
         // The presenting queue runs a submission, from a thread other than the device's maker.
         let presenting = device.clone();
@@ -272,26 +302,6 @@ fn every_device_of_the_cfgs_kind_opens_presents_and_tears_down_to_zero() {
 
         drop(device);
         let gauges = counters.gauges();
-        for (kind, value) in [
-            ("buffers", gauges.buffers),
-            ("textures", gauges.textures),
-            ("samplers", gauges.samplers),
-            ("pipelines", gauges.pipelines),
-            ("libraries", gauges.libraries),
-            ("command_buffers", gauges.command_buffers),
-            ("descriptor_slots", gauges.descriptor_slots),
-            ("blocks", gauges.blocks),
-            ("events", gauges.events),
-            ("device_samplers", gauges.device_samplers),
-            ("lod_clamp_variants", gauges.lod_clamp_variants),
-            ("level_elements", gauges.level_elements),
-            ("kernel_variants", gauges.kernel_variants),
-        ] {
-            println!(
-                "M2V-MATRIX gauge {}/{kind}@drop {value}",
-                crate::tests::labels::Label::DeviceTeardown
-            );
-        }
         assert_eq!(gauges, Gauges::default(), "{name}: gauges after teardown");
         println!(
             "device: {name} opened; presenting on the runtime's queue, the first of {} in its \
@@ -344,33 +354,28 @@ fn sixteen_queues_a_family() -> DeviceOptions {
 #[test]
 fn every_device_is_made_with_one_queue_however_many_its_family_offers() {
     use crate::tests::command::on_device::each_device_with;
-    use crate::tests::labels::Label;
     use crate::tests::layouts::{queues_asked, QueueAsked, Recording};
     let _recording = Recording::start();
-    each_device_with(
-        Label::OneQueueMade,
-        sixteen_queues_a_family,
-        |name, _, device| {
-            let raw = device.raw();
-            // SAFETY: the physical device is the instance's.
-            let families = unsafe {
-                (raw.instance).get_physical_device_queue_family_properties(raw.physical_device)
-            };
-            let own = families[raw.queue_family_index as usize].queue_count;
-            let offered = own.max(16);
-            let asked = queues_asked(raw.device.handle())
-                .unwrap_or_else(|| panic!("{name}: the device was made while recording"));
-            let family = raw.queue_family_index;
-            println!("{name}: queue family {family} offers {own} queues, {offered} under the view");
-            println!("{name}: the device was made with {asked:?}");
-            let one = QueueAsked {
-                family,
-                count: 1,
-                flags: 0,
-            };
-            assert_eq!(asked, [one], "{name}: one queue, of the {offered} offered");
-        },
-    );
+    each_device_with(sixteen_queues_a_family, |name, _, device| {
+        let raw = device.raw();
+        // SAFETY: the physical device is the instance's.
+        let families = unsafe {
+            (raw.instance).get_physical_device_queue_family_properties(raw.physical_device)
+        };
+        let own = families[raw.queue_family_index as usize].queue_count;
+        let offered = own.max(16);
+        let asked = queues_asked(raw.device.handle())
+            .unwrap_or_else(|| panic!("{name}: the device was made while recording"));
+        let family = raw.queue_family_index;
+        println!("{name}: queue family {family} offers {own} queues, {offered} under the view");
+        println!("{name}: the device was made with {asked:?}");
+        let one = QueueAsked {
+            family,
+            count: 1,
+            flags: 0,
+        };
+        assert_eq!(asked, [one], "{name}: one queue, of the {offered} offered");
+    });
 }
 
 /// Every device of the cfg's kind gets its one queue once, and presents and submits on it, opened
@@ -382,56 +387,49 @@ fn every_device_is_made_with_one_queue_however_many_its_family_offers() {
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 #[test]
 fn every_device_gets_one_queue_and_presents_and_submits_on_it() {
-    use crate::tests::command::on_device::{each_device_with, fill, finished, word, Arena};
-    use crate::tests::labels::Label;
+    use crate::tests::command::on_device::{each_device_with, fill, ran, word, Arena};
     use crate::tests::layouts::{queues_gotten, submitted_on, Recording};
     let _recording = Recording::start();
-    each_device_with(
-        Label::OneQueueUsed,
-        sixteen_queues_a_family,
-        |name, _, device| {
-            let raw = device.raw();
-            let handle = raw.device.handle();
-            // Read before the test gets a queue of its own.
-            let gotten = queues_gotten(handle);
-            println!("{name}: the device's making got {gotten:?}");
-            assert_eq!(
-                gotten.len(),
-                1,
-                "{name}: the device's making gets one queue: {gotten:?}"
-            );
-            let queue = gotten[0].queue;
-            assert_eq!(
-                (gotten[0].family, gotten[0].index, gotten[0].flags),
-                (raw.queue_family_index, 0, 0),
-                "{name}: the queue the device gets is its family's first"
-            );
-            let presenting = device.with_present_queue(|presenting| presenting);
-            assert_eq!(
-                presenting, queue,
-                "{name}: the presenting queue is the queue the device got"
-            );
-            let mut arena = Arena::new(&device);
-            let buffer = arena.buffer();
-            let command_queue = device.new_command_queue(1).expect("a queue");
-            let command_buffer = command_queue.command_buffer().expect("a command buffer");
-            fill(&command_buffer, &buffer, 7);
-            command_buffer.commit().expect("a commit");
-            finished(name, &command_buffer);
-            assert_eq!(command_buffer.error(), None, "{name}");
-            assert_eq!(word(&buffer), 7, "{name}: the fill");
-            assert_eq!(
-                submitted_on(handle),
-                [queue],
-                "{name}: every vkQueueSubmit2 call of the device names its one queue"
-            );
-            assert_eq!(
-                queues_gotten(handle),
-                gotten,
-                "{name}: the device gets no queue after its making"
-            );
-        },
-    );
+    each_device_with(sixteen_queues_a_family, |name, _, device| {
+        let raw = device.raw();
+        let handle = raw.device.handle();
+        // Read before the test gets a queue of its own.
+        let gotten = queues_gotten(handle);
+        println!("{name}: the device's making got {gotten:?}");
+        assert_eq!(
+            gotten.len(),
+            1,
+            "{name}: the device's making gets one queue: {gotten:?}"
+        );
+        let queue = gotten[0].queue;
+        assert_eq!(
+            (gotten[0].family, gotten[0].index, gotten[0].flags),
+            (raw.queue_family_index, 0, 0),
+            "{name}: the queue the device gets is its family's first"
+        );
+        let presenting = device.with_present_queue(|presenting| presenting);
+        assert_eq!(
+            presenting, queue,
+            "{name}: the presenting queue is the queue the device got"
+        );
+        let mut arena = Arena::new(&device);
+        let buffer = arena.buffer();
+        let command_queue = device.new_command_queue(1).expect("a queue");
+        let command_buffer = command_queue.command_buffer().expect("a command buffer");
+        fill(&command_buffer, &buffer, 7);
+        ran(name, &command_buffer);
+        assert_eq!(word(&buffer), 7, "{name}: the fill");
+        assert_eq!(
+            submitted_on(handle),
+            [queue],
+            "{name}: every vkQueueSubmit2 call of the device names its one queue"
+        );
+        assert_eq!(
+            queues_gotten(handle),
+            gotten,
+            "{name}: the device gets no queue after its making"
+        );
+    });
 }
 
 /// A device that places the pool's allocations off a multiple of 16 (4 bytes past the address
@@ -443,13 +441,12 @@ fn every_device_gets_one_queue_and_presents_and_submits_on_it() {
 #[test]
 fn every_device_hands_out_no_block_at_an_address_off_16() {
     use crate::tests::command::on_device::each_device_with;
-    use crate::tests::labels::Label;
     use crate::{Error, Limit, MemoryClass};
     let placed_off = || DeviceOptions {
         placed_past: 4,
         ..DeviceOptions::default()
     };
-    each_device_with(Label::PlacedOff16, placed_off, |name, _, device| {
+    each_device_with(placed_off, |name, _, device| {
         for class in [MemoryClass::Private, MemoryClass::Shared] {
             match device.take_block(class, 64 << 10) {
                 Ok(block) => {
@@ -477,17 +474,13 @@ fn every_device_hands_out_no_block_at_an_address_off_16() {
     });
 }
 
-/// A device torn down while its cache directory's removal thread runs waits for it: opened on a
-/// directory with two dead generations, its removal paused 200 ms (the test seam
-/// `cache::REMOVAL_PAUSE`), and dropped at once, the device's every gauge reads zero,
-/// `Gauges::threads` among them, and the dead generations are gone.
+/// A device on a directory that holds dead generations, as a run cut short in their removal leaves
+/// them, removes them while the program does nothing else with it.
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 #[test]
-fn every_device_joins_its_cache_directory_s_removal_at_teardown() {
-    use crate::cache::{Store, Versions, REMOVAL_PAUSE};
-    use std::sync::atomic::Ordering::Relaxed;
-
-    REMOVAL_PAUSE.store(200, Relaxed);
+fn every_device_removes_the_dead_generations_of_its_cache_directory() {
+    use crate::cache::{Store, Versions};
+    use crate::tests::command::on_device::within;
     use crate::tests::devices_of_the_cfgs_kind;
 
     let instance = crate::tests::validation::instance(&[]);
@@ -496,8 +489,7 @@ fn every_device_joins_its_cache_directory_s_removal_at_teardown() {
     for (name, physical) in &devices {
         let dir = std::env::temp_dir().join(format!("m2v-rt-removal-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        // Generations 1 to 4 made through a store of its own, 4 young; then 1 and 2, dead, refilled
-        // as a run cut short in their removal leaves them.
+        // Generations 1 to 4 made through a store of its own, 4 young; then 1 and 2, dead, refilled.
         let store = Store::open(dir.clone(), 1000, Counters::new(), Versions::BUILT);
         for n in 0..16_u32 {
             assert!(store.put(&format!("translations/{n:064x}"), &[1; 100]));
@@ -517,16 +509,16 @@ fn every_device_joins_its_cache_directory_s_removal_at_teardown() {
         };
         let device =
             Device::new(physical, options).unwrap_or_else(|error| panic!("{name}: {error}"));
+        within("the dead generations' removal", || {
+            !dir.join("g1").exists() && !dir.join("g2").exists()
+        });
+        assert!(dir.join("g3").exists() && dir.join("g4").exists(), "{name}");
         let counters = device.counters();
         drop(device);
         assert_eq!(
             counters.gauges(),
             Gauges::default(),
             "{name}: gauges after teardown"
-        );
-        assert!(
-            !dir.join("g1").exists() && !dir.join("g2").exists(),
-            "{name}: the dead generations removed by the teardown's end"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -688,10 +680,10 @@ fn every_device_of_the_cfgs_kind_enables_the_consumers_extensions_it_offers() {
                 .filter(|&name| lists(name)),
         );
         // The attachment reads' extensions, where device creation took them.
-        if device.core().feedback_loop {
+        if device.core().capabilities.feedback_loop {
             expected.extend(floor::ATTACHMENT_READ_EXTENSIONS);
         }
-        if device.core().raster_order {
+        if device.core().capabilities.raster_order {
             expected.extend(floor::RASTER_ORDER_EXTENSIONS);
         }
         // The border swizzle's, where the device reports it from the image.
@@ -702,21 +694,37 @@ fn every_device_of_the_cfgs_kind_enables_the_consumers_extensions_it_offers() {
         if barycentric {
             expected.extend(floor::BARYCENTRIC_EXTENSIONS);
         }
-        // The indirect commands' pair, where device creation took it.
-        if device.core().indirect.is_some() {
+        // The indirect commands' one, where device creation took it.
+        if (device.core().indirect.as_ref()).is_some_and(|indirect| !indirect.reads_records()) {
             expected.extend(floor::INDIRECT_COMMANDS);
         }
         // The mesh stages' one, where the device reports all three of their features.
         if mesh {
             expected.extend(floor::MESH_EXTENSIONS);
         }
+        // The restart index's, where device creation took it.
+        if device.core().capabilities.primitive_restart_index {
+            expected.extend(floor::RESTART_INDEX_EXTENSIONS);
+        }
+        // The list restart's, likewise.
+        if device.core().capabilities.primitive_restart_in_lists {
+            expected.extend(floor::LIST_RESTART_EXTENSIONS);
+        }
+        // The depth clip control's, likewise.
+        if device.core().capabilities.depth_clip_control {
+            expected.extend(floor::DEPTH_CLIP_CONTROL_EXTENSIONS);
+        }
         // Unified image layouts', where the device reports its feature.
         if unified {
             expected.extend(floor::UNIFIED_LAYOUT_EXTENSIONS);
         }
         // The pipeline libraries' pair, where device creation took it.
-        if device.core().pipeline_libraries {
+        if device.core().capabilities.pipeline_libraries {
             expected.extend(floor::PIPELINE_LIBRARY_EXTENSIONS);
+        }
+        // The last provoking vertex's, where device creation took it.
+        if device.core().capabilities.provoking_vertex_last {
+            expected.extend(floor::PROVOKING_VERTEX_EXTENSIONS);
         }
         // The clock calibration's: the first of the floor's calibration extensions the device
         // lists whose time domains, by that extension's own query, hold both of the floor's.
