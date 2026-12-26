@@ -8,10 +8,12 @@
 //! does with it on this oracle. Two more families close two enums the depth axis read short of
 //! their own values, `MTLSamplerBorderColor` at 1 of 3 and `MTLSamplerMinMagFilter` at 2 of 3.
 //!
+//! `lodBias` is asked too: the device this suite records on, an Apple GPU, adds none of it.
+//!
 //! Every row's observable is **a texel Metal filtered**, never a field read back. A sampler state
 //! is not observable; what it makes a sample return is.
 //!
-//! # The six families
+//! # The families
 //!
 //! **`mip`** — the owned fixture `msf_runtime_samplers`' `msf_slot2d_linear_edge` samples a 2D
 //! texture twice a lane: through its own constexpr `filter::linear, address::clamp_to_edge`
@@ -111,12 +113,16 @@
 //! format cannot part them. Three distinct answers of the three colours under **both** modes, and
 //! `ClampToZero` reads exactly what `ClampToBorderColor` reads for every one of the three.
 //!
+//! **`bias`** — the `mip` family's kernel and texture through a linear mip filter, a row a
+//! `lodBias`: half a level, one, two, and one below 0 over a `lodMinClamp` of 1, which a device that
+//! added it would read at level 0. An Apple GPU reads every row as the row of no bias.
+//!
 //! **`cubic`** — one row, a `Cubic` min and mag filter: `MTLSamplerMinMagFilter`'s raw value 2,
 //! which the SDK headers do not declare. The coordinates are a quarter of a texel past each
 //! texel's lower corner, where a nearest filter reads the lane's own texel and a filter of a wider
 //! footprint blends in its neighbours. Metal makes the state on every Mac measured, and what a
-//! sample through it reads is the Mac's. The case's own inputs on three Macs (jobs m3-max-85003
-//! and m3-max-85004), the runtime sampler's red channel at the sixteen lanes:
+//! sample through it reads is the Mac's. The case's own inputs on three Macs (jobs 85003
+//! and 85004), the runtime sampler's red channel at the sixteen lanes:
 //!
 //! | Mac | macOS | Red, lanes 0 to 15 |
 //! |---|---|---|
@@ -158,17 +164,15 @@
 
 use crate::allowance::{Allowance, Justification, Loosening};
 use crate::case::{
-    call, made, Abort, Bindings, Case, Failure, Handle, Input, MetalSource, SamplerSpec, Side,
-    TextureRole, TextureSpec,
+    call, made, Abort, Bindings, Case, Handle, Input, MetalSource, SamplerSpec, Side, TextureRole,
+    TextureSpec,
 };
 use crate::degradation::Degradation;
-use crate::fixture::{Fixture, METAL_TEXT, RUNTIME_TEXT};
+use crate::fixture::Fixture;
 use crate::recording::ShaderRef;
 use crate::replay::notice_allowance;
 use crate::texture::{TextureRequest, Upload};
-use crate::transcript::{
-    ByteLayout, Digest, Element, FloatWidth, Gaps, Node, Observed, Region, Sites, Value,
-};
+use crate::transcript::{ByteLayout, Element, FloatWidth, Gaps, Node, Observed, Sites, Value};
 use metal2vulkan::metal::{
     CompareFunction, PixelFormat, SamplerAddressMode, SamplerBorderColor, SamplerMinMagFilter,
     SamplerMipFilter, SamplerReductionMode, TextureType, TextureUsage,
@@ -372,6 +376,7 @@ fn texture_3d<'a>(uploads: &'a [Upload<'a>]) -> TextureRequest<'a> {
         slices: 1,
         usage: TextureUsage::SHADER_READ,
         private: false,
+        managed: false,
         gpu_optimized: true,
         swizzle: metal2vulkan::metal::TextureSwizzleChannels::DEFAULT,
         over: None,
@@ -539,39 +544,25 @@ fn corners() -> Vec<[f32; 2]> {
 /// `float4`s — the constexpr control and the runtime sampler's answer — so a diff names the lane
 /// and the column.
 fn slot_layout(lanes: u32) -> ByteLayout {
-    ByteLayout {
-        region: Region::Buffer {
-            offset: 0,
-            length: u64::from(lanes * SLOT_LANE),
-        },
-        element: Element::F32,
-        row_offset: 0,
-        row_elements: SLOT_RESULTS * 4,
-        row_pitch: SLOT_LANE,
-        rows: lanes,
-        image_pitch: lanes * SLOT_LANE,
-        images: 1,
-        gaps: Gaps::Ignored,
-    }
+    ByteLayout::rows(
+        lanes,
+        Element::F32,
+        SLOT_RESULTS * 4,
+        SLOT_LANE,
+        Gaps::Ignored,
+    )
 }
 
 /// The layout the compare family's output buffer is read under: one row a lane, whose elements are
 /// the five comparisons' first channels and the zeros the fixture writes beside them.
 fn compare_layout(lanes: u32) -> ByteLayout {
-    ByteLayout {
-        region: Region::Buffer {
-            offset: 0,
-            length: u64::from(lanes * COMPARE_LANE),
-        },
-        element: Element::F32,
-        row_offset: 0,
-        row_elements: COMPARE_RESULTS * 4,
-        row_pitch: COMPARE_LANE,
-        rows: lanes,
-        image_pitch: lanes * COMPARE_LANE,
-        images: 1,
-        gaps: Gaps::Ignored,
-    }
+    ByteLayout::rows(
+        lanes,
+        Element::F32,
+        COMPARE_RESULTS * 4,
+        COMPARE_LANE,
+        Gaps::Ignored,
+    )
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -591,6 +582,8 @@ enum Family {
     /// Six rows: each `MTLSamplerBorderColor` on each of the two address modes that read a
     /// border.
     Border,
+    /// [`BIASES`] rows, one a `lodBias` and the `lodMinClamp` beside it.
+    Bias,
     /// One row: a `Cubic` min and mag filter, `MTLSamplerMinMagFilter`'s undeclared raw value 2.
     Cubic,
 }
@@ -633,6 +626,15 @@ const REDUCTIONS: [(&str, SamplerReductionMode); 3] = [
     ("maximum", SamplerReductionMode::Maximum),
 ];
 
+/// The `lod-bias` rows: a name, the sampler's `lodBias` and its `lodMinClamp`.
+const BIASES: [(&str, f32, f32); 5] = [
+    ("none", 0.0, 0.0),
+    ("half", 0.5, 0.0),
+    ("one", 1.0, 0.0),
+    ("two", 2.0, 0.0),
+    ("minus-one-from-level-one", -1.0, 1.0),
+];
+
 /// One case of the family.
 pub struct SamplerFiltering {
     name: &'static str,
@@ -667,6 +669,10 @@ pub fn all() -> Vec<SamplerFiltering> {
             family: Family::Border,
         },
         SamplerFiltering {
+            name: "sampler-lod-bias",
+            family: Family::Bias,
+        },
+        SamplerFiltering {
             name: "sampler-cubic-filter",
             family: Family::Cubic,
         },
@@ -699,7 +705,7 @@ impl SamplerFiltering {
     /// The fixture and entry point the case runs.
     fn fixture(&self) -> Fixture {
         match self.family {
-            Family::Mip(_) | Family::Reduction | Family::Cubic => Fixture {
+            Family::Mip(_) | Family::Bias | Family::Reduction | Family::Cubic => Fixture {
                 name: SLOTS,
                 entry: SLOT_2D,
             },
@@ -756,6 +762,16 @@ impl SamplerFiltering {
                     })
                 })
                 .collect(),
+            Family::Bias => BIASES
+                .iter()
+                .map(|&(name, bias, clamp)| {
+                    let mut spec = SamplerSpec::new()
+                        .mipped(SamplerMipFilter::Linear)
+                        .clamped_from(clamp);
+                    spec.lod_bias = bias;
+                    (name.to_owned(), spec)
+                })
+                .collect(),
             Family::Cubic => vec![(
                 "cubic".to_owned(),
                 SamplerSpec::filtered(SamplerMinMagFilter::Cubic),
@@ -766,7 +782,7 @@ impl SamplerFiltering {
     /// The lanes the case dispatches, and the bytes its coordinate buffer holds.
     fn lanes(&self) -> (u32, Vec<u8>) {
         match self.family {
-            Family::Mip(_) => (SIDE * SIDE, coords_2d(&centres())),
+            Family::Mip(_) | Family::Bias => (SIDE * SIDE, coords_2d(&centres())),
             Family::Cubic => (SIDE * SIDE, coords_2d(&quarters())),
             Family::RAddress | Family::Border => (rs().len() as u32, coords_3d()),
             Family::Compare(_) => (compare_lanes().len() as u32, coords_compare()),
@@ -796,7 +812,7 @@ impl SamplerFiltering {
     /// The texels the case's texture holds, as the input fingerprint names them.
     fn texture_inputs(&self) -> Vec<Input> {
         match self.family {
-            Family::Mip(_) | Family::Reduction => chain_bytes()
+            Family::Mip(_) | Family::Bias | Family::Reduction => chain_bytes()
                 .iter()
                 .enumerate()
                 .map(|(level, bytes)| Input::bytes(format!("texture:level-{level}"), bytes))
@@ -815,7 +831,7 @@ impl SamplerFiltering {
     /// The texture the case makes, on `side`.
     fn texture(&self, side: &mut dyn Side, sites: &mut Sites) -> Result<Handle, Abort> {
         match self.family {
-            Family::Mip(_) | Family::Reduction | Family::Cubic => {
+            Family::Mip(_) | Family::Bias | Family::Reduction | Family::Cubic => {
                 let chain = chain_bytes();
                 let uploads = chain_uploads(&chain);
                 made(sites, "texture", side.texture(&mipped_2d(&uploads)))
@@ -867,15 +883,7 @@ impl Case for SamplerFiltering {
 
     fn shaders(&self) -> Result<Vec<ShaderRef>, String> {
         let fixture = self.fixture();
-        let mut shaders = Vec::new();
-        for extension in [RUNTIME_TEXT, METAL_TEXT] {
-            shaders.push(ShaderRef {
-                fixture: format!("{}{extension}", fixture.name),
-                entry: fixture.entry.to_owned(),
-                source_sha256: crate::sha256_hex(fixture.text(extension)?.as_bytes()),
-            });
-        }
-        Ok(shaders)
+        fixture.shaders(&[fixture.entry])
     }
 
     fn allowances(&self) -> Vec<Allowance> {
@@ -912,16 +920,10 @@ impl Case for SamplerFiltering {
         // [0, 1] (`restricted-depth-range`). Every texel of the family lies in [0, 1], so it moves
         // no sample: measured on the M3 Max, the notices site is the whole of the difference of
         // each of the eight rows. Its texture's upload carries the note of an upload into a 32-bit
-        // float depth (`restricted-depth-upload`), which moves none of those texels either. And
-        // its kernel `rrp_mc_compare` writes `out[5 * i + k]` for five `k`, stores the translator
-        // does not find disjoint between two threads of one SIMD-group, so its pipeline carries
-        // `simdgroup-access-order` on every device (`crate::replay::simdgroup_access_order_notice`;
-        // measured through the rt side on lavapipe for each of the eight rows). Each thread writes
-        // slots of its own, so the note moves no value.
+        // float depth (`restricted-depth-upload`), which moves none of those texels either.
         if matches!(self.family, Family::Compare(_)) {
             named.push(notice_allowance(Degradation::RestrictedDepthRange.code()));
             named.push(notice_allowance(Degradation::RestrictedDepthUpload.code()));
-            named.push(crate::replay::simdgroup_access_order_notice());
         }
         named
     }
@@ -929,19 +931,12 @@ impl Case for SamplerFiltering {
     fn inputs(&self) -> Result<Vec<Input>, String> {
         let fixture = self.fixture();
         let (_, coords) = self.lanes();
-        let mut inputs = vec![
-            Input {
-                name: "air".to_owned(),
-                digest: Digest::sha256(fixture.text(RUNTIME_TEXT)?.as_bytes()),
-            },
-            Input {
-                name: "air-typed".to_owned(),
-                digest: Digest::sha256(fixture.text(METAL_TEXT)?.as_bytes()),
-            },
+        let mut inputs = fixture.inputs()?;
+        inputs.extend([
             Input::bytes("entry", fixture.entry.as_bytes()),
             Input::bytes("buffer:coords", &coords),
             Input::bytes("buffer:out", &vec![FILL; self.output_bytes()]),
-        ];
+        ]);
         inputs.extend(self.texture_inputs());
         for (name, spec) in self.rows() {
             inputs.push(Input::bytes(format!("sampler:{name}"), &spec.words()));
@@ -951,11 +946,7 @@ impl Case for SamplerFiltering {
 
     fn run(&self, side: &mut dyn Side, sites: &mut Sites) -> Result<(), Abort> {
         let fixture = self.fixture();
-        let loaded = fixture.loaded().map_err(|why| Abort {
-            at: "library".to_owned(),
-            failure: Failure::named("FixtureNotRead", why),
-        })?;
-        let library = made(sites, "library", side.library(&loaded.source()))?;
+        let library = fixture.library(side, sites, "library")?;
         let pipeline = made(
             sites,
             "pipeline",
@@ -1091,10 +1082,7 @@ mod tests {
     /// rather than only in a pass.
     #[test]
     fn the_recorded_clamps_moved_the_level() {
-        let Some(rows) = mip_rows() else {
-            println!("sampler-mip-*: no recording in the tree yet, so nothing to cross-check");
-            return;
-        };
+        let rows = mip_rows().expect("Metal's recording");
         let mut moved: BTreeMap<&str, Vec<String>> = BTreeMap::new();
         for ((case, row), outcomes) in &rows {
             for bytes in outcomes {
@@ -1121,10 +1109,7 @@ mod tests {
     /// vacuous axis.
     #[test]
     fn the_three_mip_filters_are_not_one_answer() {
-        let Some(rows) = mip_rows() else {
-            println!("sampler-mip-*: no recording in the tree yet");
-            return;
-        };
+        let rows = mip_rows().expect("Metal's recording");
         let mut apart = Vec::new();
         for (row, _) in all()
             .iter()
@@ -1162,10 +1147,7 @@ mod tests {
             .expect("the r-address case");
         let mut answers: BTreeMap<String, Vec<u8>> = BTreeMap::new();
         for (row, _) in case.rows() {
-            let Some(outcomes) = recorded(case.name(), &row) else {
-                println!("{}: no recording in the tree yet", case.name());
-                return;
-            };
+            let outcomes = recorded(case.name(), &row).expect("Metal's recording");
             answers.insert(row, outcomes[0].clone());
         }
         let distinct: BTreeSet<&Vec<u8>> = answers.values().collect();
@@ -1196,10 +1178,7 @@ mod tests {
     fn the_eight_comparisons_are_not_one_answer() {
         let mut answers: BTreeMap<&str, Vec<u8>> = BTreeMap::new();
         for (name, _) in COMPARE_FUNCTIONS {
-            let Some(outcomes) = recorded(name, "compare") else {
-                println!("{name}: no recording in the tree yet");
-                return;
-            };
+            let outcomes = recorded(name, "compare").expect("Metal's recording");
             answers.insert(name, outcomes[0].clone());
         }
         let distinct: BTreeSet<&Vec<u8>> = answers.values().collect();
@@ -1232,10 +1211,7 @@ mod tests {
             .expect("the border case");
         let mut answers: BTreeMap<String, Vec<u8>> = BTreeMap::new();
         for (row, _) in case.rows() {
-            let Some(outcomes) = recorded(case.name(), &row) else {
-                println!("{}: no recording in the tree yet", case.name());
-                return;
-            };
+            let outcomes = recorded(case.name(), &row).expect("Metal's recording");
             answers.insert(row, outcomes[0].clone());
         }
         assert_eq!(answers.len(), BORDERS.len() * BORDER_MODES.len());
@@ -1273,9 +1249,7 @@ mod tests {
     /// out: the allowances admit the nearest answer wherever the recording differs from it.
     #[test]
     fn the_cubic_allowances_are_the_lanes_nearest_moves() {
-        let Some(outcomes) = recorded("sampler-cubic-filter", "cubic") else {
-            return;
-        };
+        let outcomes = recorded("sampler-cubic-filter", "cubic").expect("Metal's recording");
         let allowed: Vec<usize> = cubic_as_nearest().iter().map(|&(lane, _)| lane).collect();
         for bytes in outcomes {
             for lane in 0..(SIDE * SIDE) as usize {
@@ -1296,10 +1270,7 @@ mod tests {
             .expect("the reduction case");
         let mut answers: BTreeMap<String, Vec<u8>> = BTreeMap::new();
         for (row, _) in case.rows() {
-            let Some(outcomes) = recorded(case.name(), &row) else {
-                println!("{}: no recording in the tree yet", case.name());
-                return;
-            };
+            let outcomes = recorded(case.name(), &row).expect("Metal's recording");
             answers.insert(row, outcomes[0].clone());
         }
         let average = answers
@@ -1358,7 +1329,7 @@ mod tests {
             );
             let per_lane = match case.family {
                 Family::Compare(_) | Family::RAddress | Family::Border => 16,
-                Family::Mip(_) | Family::Reduction | Family::Cubic => 8,
+                Family::Mip(_) | Family::Bias | Family::Reduction | Family::Cubic => 8,
             };
             assert_eq!(
                 coords.len(),

@@ -9,9 +9,7 @@
 //! it); a draw whose pipeline state, or a buffer or texture bound to either stage, is a skipped
 //! object (`draws`); and a render command the runtime answers with a typed gap, a draw it does
 //! not build among them, or a visibility result mode it refuses as Metal's validation does
-//! (`render_commands`, by the gap, or `Refused(KIND)` by the refusal's kind, with the first frame and call of each),
-//! `setTessellationFactorScale:` at a scale other than Metal's 1 among them
-//! (`TessellationFactorScale`, `factor_scale`).
+//! (`render_commands`, by the gap, or `Refused(KIND)` by the refusal's kind, with the first frame and call of each).
 //!
 //! Visibility results play as the runtime's: the pass's `visibilityResultBuffer` and
 //! `visibilityResultType`, and each `setVisibilityResultMode:offset:`, whose counts the runtime
@@ -220,18 +218,10 @@ fn stencil_resolve_filter(
     })
 }
 
-/// `setTessellationFactorScale:`'s scale, as the skipped render command's kind: none at Metal's
-/// default of 1, which plays as nothing; `TessellationFactorScale` for any other scale.
-///
-/// Metal reads the scale only in a patch draw through a post-tessellation pipeline state whose
-/// `tessellationFactorScaleEnabled` is set, and the runtime refuses every such state at its making
-/// (`RenderPipelineKind::Tessellation`; its render encoder has no scale setter), so no state the
-/// play draws through reads it. That holds only while the runtime refuses those states: once it
-/// builds the scale, its encoder takes the setter and the player passes the scale on.
-pub(super) fn factor_scale(call: &Call) -> Result<Option<String>, PlayError> {
+/// `setTessellationFactorScale:`'s scale, stored as a `float` or a `double`.
+pub(super) fn factor_scale(call: &Call) -> Result<f32, PlayError> {
     match arg(call, 0)?.as_f64() {
-        Some(1.0) => Ok(None),
-        Some(_) => Ok(Some("TessellationFactorScale".into())),
+        Some(scale) => Ok(scale as f32),
         None => Err(refuse(call, "argument 0 is no float")),
     }
 }
@@ -348,7 +338,7 @@ impl NewRuntime {
             let device = self.device.clone();
             self.states.give(what, move |numbering, step| {
                 let state = device.new_render_pipeline_state(&descriptor, |s| numbering.ids(s))?;
-                step.modules(Some(state.content_digest()));
+                step.modules(Some(&state))?;
                 state.finish_pipeline()
             });
             return unaddressed(Object::Skipped);
@@ -360,7 +350,7 @@ impl NewRuntime {
             let state = self.numbered(|device, ids| {
                 device.new_render_pipeline_state(&descriptor, |samplers| ids(samplers))
             })?;
-            step.modules(Some(state.content_digest()));
+            step.modules(Some(&state))?;
             state.finish_pipeline()?;
             Ok(state)
         });
@@ -544,6 +534,7 @@ impl NewRuntime {
                 .map(|key| f.uint(key).map(|value| (key, value)));
                 let width = f.count("renderTargetWidth")?;
                 let height = f.count("renderTargetHeight")?;
+                let open_gl = f.bool("openGlModeEnabled")?;
                 let pass = self.pass(call.receiver);
                 if let Some(recorded) = recorded_visibility {
                     pass.visibility = recorded;
@@ -568,6 +559,9 @@ impl NewRuntime {
                 }
                 if let Some(height) = height {
                     pass.descriptor.render_target_height = height;
+                }
+                if let Some(open_gl) = open_gl {
+                    pass.descriptor.open_gl_mode_enabled = open_gl;
                 }
             }
             "m2v.setColorAttachment" => {
@@ -1158,8 +1152,8 @@ impl NewRuntime {
                 let mode = metal(call, uint(call, 0)?)?;
                 self.render(id).encoder.set_depth_clip_mode(mode)
             }
-            // Apple's private line width: kept by the encoder, whose draw of lines at another
-            // width than 1 is the runtime's gap, skipped and counted.
+            // Apple's private line width: kept by the encoder, whose lines draw at it, or 1 pixel
+            // wide on a device without `wideLines`.
             "setLineWidth:" => {
                 let width = match arg(call, 0)?.as_f64() {
                     Some(value) => value as f32,
@@ -1168,10 +1162,52 @@ impl NewRuntime {
                 self.render(id).encoder.set_line_width(width);
                 Ok(())
             }
+            // Apple's private provoking vertex, which OpenGL on Metal sets: refused by the runtime
+            // for the last one on a device without it.
+            "setProvokingVertexMode:" => {
+                let mode = match uint(call, 0)? {
+                    0 => rt::ProvokingVertexMode::FirstVertex,
+                    1 => rt::ProvokingVertexMode::LastVertex,
+                    _ => return Err(refuse(call, "a provoking vertex mode past 1")),
+                };
+                self.render(id).encoder.set_provoking_vertex_mode(mode)
+            }
+            // Apple's private restart index. A `NO` is a draw that restarts nowhere. An argument
+            // past the selector's own, a bool, is the recorder's word for lists that restart as
+            // strips do, as in a pass in OpenGL mode. The call without an index is the all ones, but a
+            // `NO` where lists restart, which restarts nothing.
+            "setPrimitiveRestartEnabled:index:" => {
+                let lists = match call.args.get(2).map(Value::as_bool) {
+                    None => false,
+                    Some(Some(lists)) => lists,
+                    Some(None) => return Err(refuse(call, "argument 2 is no bool")),
+                };
+                let restart = match arg(call, 0)?.as_bool() {
+                    // Metal reads the index's low 32 bits.
+                    Some(true) if lists => {
+                        rt::PrimitiveRestart::IndexInLists(uint(call, 1)? as u32)
+                    }
+                    Some(true) => rt::PrimitiveRestart::Index(uint(call, 1)? as u32),
+                    Some(false) => rt::PrimitiveRestart::Never,
+                    None => return Err(refuse(call, "argument 0 is no bool")),
+                };
+                self.render(id).encoder.set_primitive_restart(restart)
+            }
+            "setPrimitiveRestartEnabled:" => {
+                let restart = match call.args.get(1).map(Value::as_bool) {
+                    None | Some(Some(false)) => rt::PrimitiveRestart::AllOnes,
+                    Some(Some(true)) => match arg(call, 0)?.as_bool() {
+                        Some(true) => rt::PrimitiveRestart::AllOnesInLists,
+                        Some(false) => rt::PrimitiveRestart::Never,
+                        None => return Err(refuse(call, "argument 0 is no bool")),
+                    },
+                    Some(None) => return Err(refuse(call, "argument 1 is no bool")),
+                };
+                self.render(id).encoder.set_primitive_restart(restart)
+            }
             "setTessellationFactorScale:" => {
-                if let Some(kind) = factor_scale(call)? {
-                    self.render_command_skipped(kind);
-                }
+                let scale = factor_scale(call)?;
+                self.render(id).encoder.set_tessellation_factor_scale(scale);
                 Ok(())
             }
             // A render encoder's residency declarations, through the runtime's, with `stages:` or

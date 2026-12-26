@@ -1,12 +1,13 @@
 //! A recording of the runtime's own on the submit thread whose Vulkan call answers out of memory,
 //! under a device cfg on every device of the cfg's kind, through the tests' stand-ins for that
-//! answer (`Core::fail_record_begins`, `Core::fail_record_ends`): the block-maker thread frees its
-//! idle allocations and the submit thread records once more, from a new begin.
+//! answer (`Stands::fail_record_begins`, `Stands::fail_record_ends`): the submit thread frees the
+//! pool's idle allocations and records once more, from a new begin.
 //!
 //! - Each site that records again, its begin or its end failing once: the work completes, the
 //!   device lives, one retry is counted (`Metrics::record_retries`), and every other count is the
 //!   one a run with no failure counts, so the recording thrown away counts nothing. The sites: an
-//!   exported block's making, its hand-over to the other API, and a command buffer's acquire of
+//!   exported block's making, its hand-over to the other API, an exported surface's, whose images
+//!   move out of the undefined layout ahead of it, and a command buffer's acquire of
 //!   such a block and release of it back (where the device exports a handle);
 //!   the upload begun for the copy-in of a texture over a Shared buffer in an image of its own (its
 //!   begin: nothing is recorded in it before the copies); the move of a heap texture from
@@ -16,19 +17,30 @@
 //! - Two recordings are not made again, so one failed call loses the device, naming the call (the
 //!   runtime's known gaps): an upload's end, whose commands earlier calls recorded; and the move a
 //!   segment's check found owed as the submit thread staged it, its begin or its end, recorded
-//!   under the work lock, which the block-maker thread's free of idle memory takes.
+//!   under the work lock, which the free of idle memory takes.
+//! - After such a loss, which the driver knows nothing of and whose submission's signal never comes,
+//!   the device's waits end once the runtime ended its work: `Device::wait_idle` with the loss,
+//!   `Device::quiesce` true, and a wait for that submission on another thread with the loss, where
+//!   the pass that lost the device was the submit thread's last too.
 
-use crate::tests::command::on_device::{each_device, fill, finished, Arena};
-use crate::tests::labels::Label;
+use crate::tests::allocation_retries::{beside_a_late_maker, holds, idle};
+use crate::tests::command::on_device::{
+    each_device, fill, finished, private_heap, stocked, Arena, PATIENCE,
+};
+use crate::tests::draw::on_device::put;
+use crate::tests::skips::skipped;
+use crate::tests::surface::on_device::exports;
 use crate::texture::TextureObject;
 use crate::{
-    Block, Buffer, BufferLayout, CommandBuffer, CommandBufferError, CommandQueue, Device,
-    ExportHandle, HeapRange, HostBytes, IndexClass, MemoryClass, Metrics, PixelFormat, Region,
-    StorageMode, Texture, TextureDescriptor, TexturePlace, TextureType, TextureUsage,
+    Block, Buffer, BufferLayout, CommandBuffer, CommandBufferError, CommandQueue, Device, Error,
+    ExportHandle, IndexClass, MemoryClass, Metrics, PixelFormat, PlaneSpec, StorageMode,
+    SurfaceForm, SurfaceSpec, Texture, TextureDescriptor, TexturePlace, TextureType, TextureUsage,
 };
 use ash::vk;
 use std::sync::atomic::AtomicU32;
 use std::sync::atomic::Ordering::Relaxed;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 
 /// The first texture index a test grants, one more for each run.
 const FIRST: u32 = 4800;
@@ -64,8 +76,8 @@ impl Call {
     fn left(self, device: &Device) -> &AtomicU32 {
         let core = device.core();
         match self {
-            Call::Begin => &core.fail_record_begins,
-            Call::End => &core.fail_record_ends,
+            Call::Begin => &core.stands.fail_record_begins,
+            Call::End => &core.stands.fail_record_ends,
         }
     }
 }
@@ -161,14 +173,10 @@ fn owe_nothing(name: &str, device: &Device) {
 }
 
 /// The first handle the device exports. None where it exports none, said visibly.
-fn exported(name: &str, device: &Device) -> Option<ExportHandle> {
-    let core = device.core();
-    let offered = |handle: ExportHandle| {
-        core.exports.offers(handle) && (!handle.foreign() || core.exports.foreign)
-    };
-    let handle = ExportHandle::ALL.into_iter().find(|&h| offered(h));
+pub(crate) fn exported(name: &str, device: &Device) -> Option<ExportHandle> {
+    let handle = (ExportHandle::ALL.into_iter()).find(|&handle| exports(device, handle));
     if handle.is_none() {
-        println!("SKIPPED: {name}: exports no handle, so makes no hand-over");
+        skipped(name, "exports no handle");
     }
     handle
 }
@@ -187,6 +195,39 @@ fn making(name: &str, device: &Device, _: u32, armed: Option<(Call, u32)>) -> Op
     arm(device, armed);
     let completed = block.wait_until_ready().is_ok();
     println!("failed record: {name}: an export of {handle:?}");
+    Some(Ran::since(device, &before, armed, completed))
+}
+
+/// An exported surface's making, of one plane made in place: as [`making`], after its image's move
+/// out of the undefined layout.
+fn making_surface(name: &str, device: &Device, _: u32, armed: Option<(Call, u32)>) -> Option<Ran> {
+    let handle = exported(name, device)?;
+    let queue = queue(device);
+    let mut arena = Arena::new(device);
+    flush(name, &queue, &mut arena);
+    let mut descriptor =
+        TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA8Unorm, SIDE, SIDE);
+    descriptor.usage = TextureUsage::SHADER_READ;
+    let planes = [PlaneSpec {
+        descriptor,
+        index: None,
+        rows_below: 0,
+    }];
+    let spec = SurfaceSpec::new(handle, &planes);
+    let (surface, export) = (device.new_exported_surface(&spec))
+        .unwrap_or_else(|error| panic!("{name}: {handle:?}: {error}"));
+    if export.form != SurfaceForm::InPlace {
+        skipped(
+            name,
+            format_args!("a surface of {handle:?} is no image on its own memory"),
+        );
+        return None;
+    }
+    owe_nothing(name, device);
+    let before = device.counters().metrics();
+    arm(device, armed);
+    let completed = surface.wait_until_ready().is_ok();
+    println!("failed record: {name}: a surface of {handle:?}");
     Some(Ran::since(device, &before, armed, completed))
 }
 
@@ -287,14 +328,7 @@ struct Placed {
 }
 
 fn placed(name: &str, device: &Device, arena: &mut Arena) -> Placed {
-    let len = MemoryClass::Private.block_len();
-    let block = (device.take_block(MemoryClass::Private, len))
-        .unwrap_or_else(|error| panic!("{name}: {error}"));
-    let heap = HeapRange {
-        block: block.id,
-        offset: 0,
-        len,
-    };
+    let (block, heap) = private_heap(name, device);
     let mut d = TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA8Unorm, SIDE, SIDE);
     d.storage_mode = StorageMode::Private;
     let fit =
@@ -344,11 +378,11 @@ fn withdrawn(name: &str, device: &Device, _: u32, armed: Option<(Call, u32)>) ->
     assert_eq!(failed.alias_checks_for_test(), [0], "{name}: no check");
     owe_nothing(name, device);
     let before = device.counters().metrics();
-    device.core().fail_submits.store(2, Relaxed);
+    device.core().stands.fail_submits.store(2, Relaxed);
     arm(device, armed);
     let error = run(name, &failed);
     assert_eq!(
-        device.core().fail_submits.load(Relaxed),
+        device.core().stands.fail_submits.load(Relaxed),
         0,
         "{name}: both submit calls failed"
     );
@@ -410,8 +444,8 @@ fn staged(name: &str, device: &Device, _: u32, armed: Option<(Call, u32)>) -> Op
 /// Each of `calls` failing once at `scenario`'s site, each in a run of its own: the run completes,
 /// the device lives, one retry is counted, and every other count is the one a run with no failure
 /// counted.
-fn once(test: Label, scenario: Scenario, calls: &[Call]) {
-    each_device(test, |name, _, device| {
+fn once(scenario: Scenario, calls: &[Call]) {
+    each_device(|name, _, device| {
         let Some(clean) = scenario(name, &device, 0, None) else {
             return;
         };
@@ -428,7 +462,7 @@ fn once(test: Label, scenario: Scenario, calls: &[Call]) {
                 "{name}: {call:?}: the counts of {COUNTED:?} with no failure"
             );
             println!(
-                "failed record: {test}: {name}: {call:?} failed once and was recorded again: \
+                "failed record: {name}: {call:?} failed once and was recorded again: \
                  record_retries +{}, {COUNTED:?} +{:?} as with no failure",
                 ran.retries, ran.counts
             );
@@ -440,8 +474,8 @@ fn once(test: Label, scenario: Scenario, calls: &[Call]) {
 /// Where the site records again, its retry takes the second failure, and is not retried: one
 /// retry at most. Where it does not, the first failure is the loss, and the second is left or
 /// taken by a later recording of the same submission (a release after a failed acquire).
-fn twice(test: Label, scenario: Scenario, call: Call) {
-    each_device(test, |name, _, device| {
+fn twice(scenario: Scenario, call: Call) {
+    each_device(|name, _, device| {
         let Some(ran) = scenario(name, &device, 0, Some((call, 2))) else {
             return;
         };
@@ -464,7 +498,7 @@ fn twice(test: Label, scenario: Scenario, call: Call) {
             "{name}: {call:?}: the loss"
         );
         println!(
-            "failed record: {test}: {name}: {call:?} failed twice: lost at {} {:?}, \
+            "failed record: {name}: {call:?} failed twice: lost at {} {:?}, \
              record_retries +{}",
             loss.call, loss.result, ran.retries
         );
@@ -473,8 +507,8 @@ fn twice(test: Label, scenario: Scenario, call: Call) {
 
 /// `call` failing once at `scenario`'s site, which does not record again: the device is lost,
 /// its loss naming the call, with no retry counted.
-fn lost(test: Label, scenario: Scenario, call: Call) {
-    each_device(test, |name, _, device| {
+fn lost(scenario: Scenario, call: Call) {
+    each_device(|name, _, device| {
         let Some(ran) = scenario(name, &device, 0, Some((call, 1))) else {
             return;
         };
@@ -493,7 +527,7 @@ fn lost(test: Label, scenario: Scenario, call: Call) {
             "{name}: {call:?}: the loss"
         );
         println!(
-            "failed record: {test}: {name}: {call:?} failed once: lost at {} {:?}, \
+            "failed record: {name}: {call:?} failed once: lost at {} {:?}, \
              record_retries +{}",
             loss.call, loss.result, ran.retries
         );
@@ -502,86 +536,106 @@ fn lost(test: Label, scenario: Scenario, call: Call) {
 
 #[test]
 fn a_making_whose_recording_failed_once_records_again() {
-    once(Label::FailedRecordMaking, making, &[Call::Begin, Call::End]);
+    once(making, &[Call::Begin, Call::End]);
+}
+
+#[test]
+fn a_surface_s_making_whose_recording_failed_once_records_again() {
+    once(making_surface, &[Call::Begin, Call::End]);
 }
 
 #[test]
 fn hand_overs_whose_recording_failed_once_record_again() {
-    once(
-        Label::FailedRecordWritten,
-        written,
-        &[Call::Begin, Call::End],
-    );
+    once(written, &[Call::Begin, Call::End]);
 }
 
 #[test]
 fn a_side_upload_whose_begin_failed_once_begins_again() {
-    once(Label::FailedRecordSide, side, &[Call::Begin]);
+    once(side, &[Call::Begin]);
+}
+
+/// A side upload whose begin fails once while the block-maker thread is late past any wait for it
+/// ([`beside_a_late_maker`]), an allocation of the pool idle: the submit thread has freed it by the
+/// time the recording made again completed.
+#[test]
+fn a_recording_made_again_frees_idle_memory_while_the_block_maker_is_late() {
+    each_device(|name, _, device| {
+        let _stocked = stocked(device.core());
+        let class = MemoryClass::Shared;
+        let allocation = idle(name, &device, class, 2 * class.block_len());
+        let (ran, kept) = beside_a_late_maker(name, &device, || {
+            let ran = side(name, &device, 0, Some((Call::Begin, 1)));
+            (ran, holds(&device, class, allocation))
+        });
+        let ran = ran.unwrap_or_else(|| panic!("{name}: the side upload"));
+        assert_eq!(
+            (ran.completed, ran.retries, ran.left),
+            (true, 1, 0),
+            "{name}: (completed, retries, begins still to fail)"
+        );
+        assert!(
+            !kept,
+            "{name}: the idle allocation kept through the retry, the block-maker thread late"
+        );
+        println!("failed record: {name}: idle memory freed with the block-maker thread late");
+    });
 }
 
 #[test]
 fn withdrawn_moves_whose_recording_failed_once_record_again() {
-    once(
-        Label::FailedRecordWithdrawn,
-        withdrawn,
-        &[Call::Begin, Call::End],
-    );
+    once(withdrawn, &[Call::Begin, Call::End]);
 }
 
 #[test]
 fn staged_moves_whose_begin_failed_once_lose_the_device() {
-    lost(Label::FailedRecordStagedBegin, staged, Call::Begin);
+    lost(staged, Call::Begin);
 }
 
 #[test]
 fn staged_moves_whose_end_failed_once_lose_the_device() {
-    lost(Label::FailedRecordStagedEnd, staged, Call::End);
+    lost(staged, Call::End);
 }
 
 #[test]
 fn a_making_whose_begin_failed_twice_loses_the_device() {
-    twice(Label::FailedRecordMakingBeginTwice, making, Call::Begin);
+    twice(making, Call::Begin);
 }
 
 #[test]
 fn a_making_whose_end_failed_twice_loses_the_device() {
-    twice(Label::FailedRecordMakingEndTwice, making, Call::End);
+    twice(making, Call::End);
 }
 
 #[test]
 fn a_hand_over_whose_begin_failed_twice_loses_the_device() {
-    twice(Label::FailedRecordWrittenBeginTwice, written, Call::Begin);
+    twice(written, Call::Begin);
 }
 
 #[test]
 fn a_hand_over_whose_end_failed_twice_loses_the_device() {
-    twice(Label::FailedRecordWrittenEndTwice, written, Call::End);
+    twice(written, Call::End);
 }
 
 #[test]
 fn a_side_upload_whose_begin_failed_twice_loses_the_device() {
-    twice(Label::FailedRecordSideBeginTwice, side, Call::Begin);
+    twice(side, Call::Begin);
 }
 
 #[test]
 fn withdrawn_moves_whose_begin_failed_twice_lose_the_device() {
-    twice(
-        Label::FailedRecordWithdrawnBeginTwice,
-        withdrawn,
-        Call::Begin,
-    );
+    twice(withdrawn, Call::Begin);
 }
 
 #[test]
 fn withdrawn_moves_whose_end_failed_twice_lose_the_device() {
-    twice(Label::FailedRecordWithdrawnEndTwice, withdrawn, Call::End);
+    twice(withdrawn, Call::End);
 }
 
 /// An upload of a host write into a texture, whose end fails once: it is not recorded again, so
 /// the device is lost, its loss naming `vkEndCommandBuffer`, with no retry counted.
 #[test]
 fn an_upload_whose_end_failed_once_loses_the_device() {
-    each_device(Label::FailedRecordUploadEnd, |name, _, device| {
+    each_device(|name, _, device| {
         let queue = queue(&device);
         let mut arena = Arena::new(&device);
         let target = arena.buffer();
@@ -589,13 +643,8 @@ fn an_upload_whose_end_failed_once_loses_the_device() {
         let d = TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA8Unorm, 4, 4);
         let texture =
             (device.new_texture(&d, Some(FIRST))).unwrap_or_else(|error| panic!("{name}: {error}"));
-        let whole = Region {
-            origin: [0; 3],
-            size: [4, 4, 1],
-        };
         let written = [0x5a_u8; 64];
-        (texture.replace_region(whole, 0, 0, HostBytes::from(&written[..]), 16, 0))
-            .unwrap_or_else(|error| panic!("{name}: a host write: {error}"));
+        put(&texture, 0, 0, &written);
         assert!(device.core().work.pending().0 > 0, "{name}: an upload owed");
         let command_buffer = queue.command_buffer().expect("a command buffer");
         fill(&command_buffer, &target, 7);
@@ -624,5 +673,97 @@ fn an_upload_whose_end_failed_once_loses_the_device() {
             loss.call
         );
         drop((command_buffer, texture, target, arena, queue));
+    });
+}
+
+/// The time given to a wait that a loss is to end, and the most it may take: far under it, and far
+/// over what the end of the runtime's work takes.
+const GIVEN: Duration = Duration::from_secs(20);
+const AT_ONCE: Duration = Duration::from_secs(5);
+
+/// A new texture, whose making's move is an upload not yet submitted, its end made to fail.
+fn an_upload_whose_end_fails(name: &str, device: &Device) -> Texture {
+    (device.grant_indices(IndexClass::Texture, FIRST, 1)).expect("a grant");
+    let d = TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA8Unorm, 4, 4);
+    let texture =
+        (device.new_texture(&d, Some(FIRST))).unwrap_or_else(|error| panic!("{name}: {error}"));
+    arm(device, Some((Call::End, 1)));
+    texture
+}
+
+fn assert_ended(name: &str, device: &Device, began: Instant) {
+    let took = began.elapsed();
+    let loss = device.loss().unwrap_or_else(|| panic!("{name}: no loss"));
+    assert_eq!(loss.call, Call::End.name(), "{name}: the loss");
+    assert!(took < AT_ONCE, "{name}: the wait took {took:?}");
+    println!("failed record: {name}: a loss the driver knows nothing of ended the wait");
+}
+
+#[test]
+fn an_idle_wait_ends_at_a_loss_the_driver_knows_nothing_of() {
+    each_device(|name, _, device| {
+        let texture = an_upload_whose_end_fails(name, &device);
+        let began = Instant::now();
+        let answer = device.wait_idle(GIVEN);
+        assert!(
+            matches!(
+                answer,
+                Err(Error::Vulkan {
+                    call: "vkEndCommandBuffer",
+                    result: vk::Result::ERROR_OUT_OF_DEVICE_MEMORY,
+                })
+            ),
+            "{name}: {answer:?}"
+        );
+        assert_ended(name, &device, began);
+        drop((texture, device));
+    });
+}
+
+#[test]
+fn a_quiesce_ends_at_a_loss_the_driver_knows_nothing_of() {
+    each_device(|name, _, device| {
+        let texture = an_upload_whose_end_fails(name, &device);
+        device.core().work.flush();
+        let began = Instant::now();
+        assert!(device.quiesce(GIVEN), "{name}: the GPU is idle");
+        assert_ended(name, &device, began);
+        drop((texture, device));
+    });
+}
+
+/// The submit thread is paused as the upload is flushed, and the stop lets it go: its last pass
+/// loses the device.
+#[test]
+fn a_wait_ends_at_a_loss_the_submit_threads_last_pass_met() {
+    each_device(|name, _, device| {
+        let core = device.core();
+        core.work.pause();
+        let texture = an_upload_whose_end_fails(name, &device);
+        let value = core.work.flush();
+        let began = Instant::now();
+        assert!(device.quiesce(GIVEN), "{name}: the GPU is idle");
+        assert_ended(name, &device, began);
+        let (send, receive) = mpsc::channel();
+        let waiter = {
+            let device = device.clone();
+            std::thread::spawn(move || {
+                let core = device.core();
+                let _ = send.send(core.done.wait(core, value));
+            })
+        };
+        let answer = (receive.recv_timeout(PATIENCE)).expect("the wait ends");
+        waiter.join().expect("the waiter");
+        assert!(
+            matches!(
+                answer,
+                Err(Error::Vulkan {
+                    result: vk::Result::ERROR_DEVICE_LOST,
+                    ..
+                })
+            ),
+            "{name}: {answer:?}"
+        );
+        drop((texture, device));
     });
 }

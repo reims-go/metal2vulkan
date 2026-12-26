@@ -7,7 +7,7 @@
 //! observation or an object launch draws with the checker's generated stages in its partners'
 //! places (`companion::MeshStages`: a mesh case's observer fragment and payload object, an object
 //! case's launch observer and its observer fragment), as the oracle does. Its output is a resource of its own
-//! function ([`graphics::stage_output`]) or, where the draw rasterizes, a region of a render
+//! function ([`FunctionOutput::of`]) or, where the draw rasterizes, a region of a render
 //! target; its color targets are the case's, or the oracle's one-pixel sink where it does not
 //! ([`graphics::color_targets`]).
 //!
@@ -15,14 +15,14 @@
 //! ([`mesh_request`]): the oracle's descriptor ([`MeshTemplate`]) of its functions, each from the
 //! case's library or its companion's (`Device::compile_mesh_pipeline`).
 
-use super::graphics::{self, ColorTarget, RenderFunction, RenderOutput, StageResources};
-use super::{function_constants, require_case_families, resources};
+use super::graphics::{self, RenderFunction, RenderOutput, StageResources};
+use super::{function_constants, require_case_families, FunctionOutput};
 use crate::acceptance::{MeshFunction, PipelineRequest, RequestFunction};
 use crate::case::{AuthoredCase, MeshGrid, OutputSelection, Stage};
 use crate::check::admission::{ExecutorError, NotSupported};
 use crate::companion::Companion;
 use crate::engine::RowSource;
-use crate::literal::LiteralResources;
+use crate::literal::{LiteralRenderTarget, LiteralResources};
 use metal2vulkan::error::{DescriptorError, Error, MetalAnswer};
 use metal2vulkan::library::FunctionConstantValues;
 use metal2vulkan::pipeline::Stage as ShaderStage;
@@ -46,12 +46,14 @@ pub struct MeshCase {
     /// The stages whose functions are the companion's.
     pub generated: BTreeSet<ShaderStage>,
     /// Color attachments by Metal index.
-    pub color_targets: BTreeMap<u32, ColorTarget>,
+    pub color_targets: BTreeMap<u32, LiteralRenderTarget>,
     /// The pipeline's `rasterizationEnabled`.
     pub rasterization: bool,
     pub grid: MeshGrid,
     pub threads_per_object_threadgroup: [u32; 3],
     pub threads_per_mesh_threadgroup: [u32; 3],
+    /// The bytes of each threadgroup memory argument of its object function, by index.
+    pub object_threadgroup_lengths: BTreeMap<u32, u32>,
     pub output: RenderOutput,
 }
 
@@ -152,8 +154,8 @@ pub fn mesh_case(
     };
     let fragment = supplied(Stage::Fragment, ShaderStage::Fragment)?;
     let output =
-        match graphics::stage_output(&case.output, stage).map_err(|error| gap(&error))? {
-            Some(output) => output,
+        match FunctionOutput::of(&case.output).map_err(|error| gap(&error))? {
+            Some(output) => RenderOutput::Function(stage, output),
             None => match case.output {
                 OutputSelection::RenderTarget {
                     index,
@@ -183,6 +185,9 @@ pub fn mesh_case(
         grid: draw.grid,
         threads_per_object_threadgroup: draw.threads_per_object_threadgroup,
         threads_per_mesh_threadgroup: draw.threads_per_mesh_threadgroup,
+        object_threadgroup_lengths: (case.threadgroup_memory.iter())
+            .map(|memory| (memory.binding, memory.length))
+            .collect(),
         output,
     })
 }
@@ -204,7 +209,7 @@ impl MeshTemplate {
                 .color_targets
                 .iter()
                 .map(|(&index, target)| {
-                    let format = resources::pixel_format(target.format);
+                    let format = target.format.metal();
                     (index, ColorAttachmentDescriptor::new(format))
                 })
                 .collect(),

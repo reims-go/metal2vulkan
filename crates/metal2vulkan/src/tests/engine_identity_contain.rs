@@ -17,18 +17,13 @@
 //!   zero; before the bind offsets, inside both buffers, it moves the buffers' words there, and
 //!   before the buffers' starts it reads zero and stores nothing; the zero range stays zeros. No
 //!   access traps.
-//!
-//! `llvm-as` assembles the kernel; without it the tests skip visibly.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::engine_word_phases::{identity_profiles, slot_word};
 use crate::lower::dispatch::region_bytes;
-use crate::pipeline::interface::PushLoc;
-use crate::pipeline::sym::{PushField, SlotClass, SlotRef, Stage};
-use crate::pipeline::testing::{
-    compile_kept, link_and_validate, llvm_assemble, llvm_assemble_text, AssembleError,
-};
+use crate::pipeline::sym::PushField;
+use crate::pipeline::testing::{buffer_ref, compile_kept, link_and_validate, llvm_assemble_text};
 use crate::spirv::interp::{run, Buffer, Config, Resources};
 
 /// Threads of the dispatch, one threadgroup.
@@ -74,30 +69,9 @@ entry:\n\
         .to_owned()
 }
 
-/// The kernel assembled in a scratch directory of its own, removed once `llvm-as` is done.
-fn assemble() -> Option<Vec<u8>> {
-    let dir = std::env::temp_dir().join(format!("m2v-contain-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("scratch");
-    let ll = dir.join("k.ll");
-    std::fs::write(&ll, contain_kernel()).expect("write");
-    let r = llvm_assemble(&ll);
-    let _ = std::fs::remove_dir_all(&dir);
-    match r {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(e) => panic!("contain: {e:?}"),
-    }
-}
-
-fn slot(index: u32) -> SlotRef {
-    SlotRef {
-        stage: Stage::Kernel,
-        class: SlotClass::Buffer,
-        index,
-    }
+/// The kernel assembled.
+fn assemble() -> Vec<u8> {
+    llvm_assemble_text(&contain_kernel())
 }
 
 /// The instructions of serialized module `words`: each opcode with its words.
@@ -116,16 +90,16 @@ pub(super) fn insts(words: &[u32]) -> impl Iterator<Item = (u32, &[u32])> {
 /// `OpSelect` makes and through one it does not, and the stores and atomics in the true arm of
 /// an `OpBranchConditional` and elsewhere.
 pub(super) fn accesses(words: &[u32]) -> ([usize; 2], [usize; 2]) {
-    const TYPE_POINTER: u32 = 32;
+    const TYPE_POINTER: u32 = crate::spv::Op::TypePointer as u32;
     const PHYSICAL_STORAGE_BUFFER: u32 = 5349;
-    const CONVERT_U_TO_PTR: u32 = 120;
-    const ACCESS_CHAIN: u32 = 65;
-    const SELECT: u32 = 169;
-    const LOAD: u32 = 61;
-    const STORE: u32 = 62;
-    const ATOMIC_IADD: u32 = 234;
-    const LABEL: u32 = 248;
-    const BRANCH_CONDITIONAL: u32 = 250;
+    const CONVERT_U_TO_PTR: u32 = crate::spv::Op::ConvertUToPtr as u32;
+    const ACCESS_CHAIN: u32 = crate::spv::Op::AccessChain as u32;
+    const SELECT: u32 = crate::spv::Op::Select as u32;
+    const LOAD: u32 = crate::spv::Op::Load as u32;
+    const STORE: u32 = crate::spv::Op::Store as u32;
+    const ATOMIC_IADD: u32 = crate::spv::Op::AtomicIAdd as u32;
+    const LABEL: u32 = crate::spv::Op::Label as u32;
+    const BRANCH_CONDITIONAL: u32 = crate::spv::Op::BranchConditional as u32;
     let insts = || insts(words);
     let pointers: BTreeSet<u32> = insts()
         .filter(|(op, i)| *op == TYPE_POINTER && i.get(2) == Some(&PHYSICAL_STORAGE_BUFFER))
@@ -178,9 +152,7 @@ pub(super) fn accesses(words: &[u32]) -> ([usize; 2], [usize; 2]) {
 /// takes none of it.
 #[test]
 fn every_run_time_offset_access_of_a_slot_carries_the_check() {
-    let Some(bc) = assemble() else {
-        return;
-    };
+    let bc = assemble();
     let profiles = identity_profiles();
     assert!(!profiles.is_empty());
     for (stem, p) in &profiles {
@@ -190,12 +162,12 @@ fn every_run_time_offset_access_of_a_slot_carries_the_check() {
         let fields: BTreeSet<PushField> = plan.push.fields.iter().map(|f| f.field).collect();
         for s in [0, 1] {
             assert!(
-                fields.contains(&PushField::SlotBounds(slot(s))),
+                fields.contains(&PushField::SlotBounds(buffer_ref(s))),
                 "{stem}: slot {s} reads no length"
             );
         }
         assert!(
-            !fields.contains(&PushField::SlotBounds(slot(2))),
+            !fields.contains(&PushField::SlotBounds(buffer_ref(2))),
             "{stem}: the constant-offset slot reads a length"
         );
         assert!(
@@ -212,11 +184,11 @@ fn every_run_time_offset_access_of_a_slot_carries_the_check() {
 /// `OpISub` of a length less its `GLSL.std.450 UMin` with a constant), and the `OpULessThan`
 /// compares under them. A limit made in another block counts as none.
 fn first_block_limits(words: &[u32]) -> (usize, usize) {
-    const EXT_INST: u32 = 12;
-    const FUNCTION: u32 = 54;
-    const ISUB: u32 = 130;
-    const ULESS_THAN: u32 = 176;
-    const LABEL: u32 = 248;
+    const EXT_INST: u32 = crate::spv::Op::ExtInst as u32;
+    const FUNCTION: u32 = crate::spv::Op::Function as u32;
+    const ISUB: u32 = crate::spv::Op::ISub as u32;
+    const ULESS_THAN: u32 = crate::spv::Op::ULessThan as u32;
+    const LABEL: u32 = crate::spv::Op::Label as u32;
     const UMIN: u32 = 38;
     let mut labels = 0;
     let (mut mins, mut limits, mut compares) = (BTreeSet::new(), BTreeSet::new(), 0);
@@ -243,9 +215,7 @@ fn first_block_limits(words: &[u32]) -> (usize, usize) {
 /// domains.
 #[test]
 fn a_checked_slots_limit_is_made_once_per_size_in_the_first_block() {
-    let Some(bc) = assemble() else {
-        return;
-    };
+    let bc = assemble();
     for (stem, p) in &identity_profiles() {
         let (a, _, _) = compile_kept(&bc, "contain", p).unwrap_or_else(|e| panic!("{stem}: {e}"));
         assert_eq!(first_block_limits(&a.module.words), (2, 3), "{stem}");
@@ -288,14 +258,49 @@ done:\n\
         .to_owned()
 }
 
+/// A stored pointer is written and never read, so a function that only stores one at a run-time
+/// offset is pushed that slot's bounds and no zero range: on every committed profile under the
+/// identity domains, `&src[t]` stored at `dst + 8t`.
+#[test]
+fn a_function_that_only_stores_a_pointer_is_pushed_no_zero_range() {
+    let text = carries_kernel();
+    let (head, rest) = text.split_once("entry:\n").expect("the body's start");
+    let (_, tail) = rest.split_once("ret void\n").expect("the body's end");
+    let body = "entry:\n\
+  %z = zext i32 %t to i64\n\
+  %p = getelementptr inbounds i32, ptr addrspace(1) %src, i64 %z\n\
+  %q = getelementptr inbounds i64, ptr addrspace(1) %dst, i64 %z\n\
+  store ptr addrspace(1) %p, ptr addrspace(1) %q, align 8\n\
+  ret void\n";
+    let bc = llvm_assemble_text(&format!("{head}{body}{tail}"));
+    let profiles = identity_profiles();
+    assert!(!profiles.is_empty());
+    for (stem, p) in &profiles {
+        let (a, plan, _) =
+            compile_kept(&bc, "carries", p).unwrap_or_else(|e| panic!("{stem}: {e}"));
+        link_and_validate(&a, p).unwrap_or_else(|e| panic!("{stem}: L3: {e}"));
+        let fields: BTreeSet<PushField> = plan.push.fields.iter().map(|f| f.field).collect();
+        let pushed = [
+            PushField::SlotGuestBase(buffer_ref(0)),
+            PushField::SlotBounds(buffer_ref(1)),
+            PushField::ZeroAddress,
+        ];
+        assert_eq!(
+            pushed.map(|field| fields.contains(&field)),
+            [true, true, false],
+            "{stem}: the stored slot's address, its destination's bounds, a zero range: {fields:?}"
+        );
+    }
+}
+
 /// The carries of serialized module `words` (`psb::add_slot_offset`'s `OpIAddCarry`) made outside
 /// a function's first block, and each low word the module's carries add to, with whether a
 /// function's first block makes it.
 fn carries(words: &[u32]) -> (usize, Vec<(u32, bool)>) {
-    const FUNCTION: u32 = 54;
-    const COMPOSITE_EXTRACT: u32 = 81;
-    const IADD_CARRY: u32 = 149;
-    const LABEL: u32 = 248;
+    const FUNCTION: u32 = crate::spv::Op::Function as u32;
+    const COMPOSITE_EXTRACT: u32 = crate::spv::Op::CompositeExtract as u32;
+    const IADD_CARRY: u32 = crate::spv::Op::IAddCarry as u32;
+    const LABEL: u32 = crate::spv::Op::Label as u32;
     let mut labels = 0;
     let (mut first, mut lows, mut elsewhere) = (BTreeSet::new(), BTreeSet::new(), 0);
     for (op, i) in insts(words) {
@@ -324,14 +329,7 @@ fn carries(words: &[u32]) -> (usize, Vec<(u32, bool)>) {
 /// to one of the two slots' low words, each made once, in its function's first block.
 #[test]
 fn an_access_adds_its_carry_to_a_slot_base_made_once_in_the_first_block() {
-    let bc = match llvm_assemble_text(&carries_kernel()) {
-        Ok(bc) => bc,
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            return;
-        }
-        Err(e) => panic!("carries: {e:?}"),
-    };
+    let bc = llvm_assemble_text(&carries_kernel());
     let profiles = identity_profiles();
     assert!(!profiles.is_empty());
     for (stem, p) in &profiles {
@@ -357,38 +355,7 @@ fn an_access_adds_its_carry_to_a_slot_base_made_once_in_the_first_block() {
 /// before the bind offset, then the buffer's length), `data` bound at `data_at` and `out` at
 /// `out_at`: `out`'s words and the zero range after it.
 fn dispatch(k: u32, bounds: [(u32, u32); 2], (data_at, out_at): (u64, u64)) -> (Vec<u32>, Vec<u8>) {
-    let Some(bc) = assemble() else {
-        return (Vec::new(), Vec::new());
-    };
-    let (stem, p) = identity_profiles()
-        .into_iter()
-        .find(|(stem, _)| stem == "lavapipe")
-        .expect("lavapipe");
-    let (_, plan, module) = compile_kept(&bc, "contain", &p).unwrap_or_else(|e| panic!("{e}"));
-    let mut push = vec![0u8; plan.push.push_range.map_or(0, |(_, end)| end as usize)];
-    for f in &plan.push.fields {
-        let PushLoc::Push { offset } = f.loc else {
-            panic!("{stem}: {f:?} spilled");
-        };
-        let o = offset as usize;
-        match f.field {
-            PushField::SlotGuestBase(s) => {
-                let at = [data_at, out_at, K][s.index as usize];
-                push[o..o + 8].copy_from_slice(&slot_word(at).to_le_bytes());
-            }
-            PushField::SlotBounds(s) => {
-                let (before, length) = bounds[s.index as usize];
-                push[o..o + 4].copy_from_slice(&before.to_le_bytes());
-                push[o + 4..o + 8].copy_from_slice(&length.to_le_bytes());
-            }
-            PushField::ZeroAddress => push[o..o + 8].copy_from_slice(&ZERO.to_le_bytes()),
-            PushField::DispatchRegion => {
-                let region = region_bytes([0; 3], [THREADS, 1, 1], [THREADS, 1, 1]).expect("packs");
-                push[o..o + 32].copy_from_slice(&region);
-            }
-            _ => panic!("{stem}: unexpected push field {f:?}"),
-        }
-    }
+    let data_slot = data_at;
     // `data`'s words; at `DATA + 32` (the cases before the bind offset) the 32 bytes below the
     // slot's address are `data` too.
     let data: Vec<u8> = (0..DATA_WORDS as u32)
@@ -406,22 +373,137 @@ fn dispatch(k: u32, bounds: [(u32, u32); 2], (data_at, out_at): (u64, u64)) -> (
         address: Some(address),
         bytes,
     };
-    let res = Resources {
-        buffers: vec![
+    let got = dispatch_over(
+        bounds,
+        (data_slot, out_at),
+        vec![
             buffer(data_at, data),
             buffer(OUT, out),
             buffer(K, k.to_le_bytes().to_vec()),
             buffer(ZERO, vec![0; 16]),
         ],
+    );
+    let words = got[1]
+        .chunks(4)
+        .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
+        .collect();
+    (words, got[3].clone())
+}
+
+/// One dispatch of the kernel as [`dispatch`]'s, over `buffers`, `k`'s among them: the bytes of
+/// each after it.
+fn dispatch_over(
+    bounds: [(u32, u32); 2],
+    (data_at, out_at): (u64, u64),
+    buffers: Vec<Buffer>,
+) -> Vec<Vec<u8>> {
+    let bc = assemble();
+    let (stem, p) = identity_profiles()
+        .into_iter()
+        .find(|(stem, _)| stem == "lavapipe")
+        .expect("lavapipe");
+    let (_, plan, module) = compile_kept(&bc, "contain", &p).unwrap_or_else(|e| panic!("{e}"));
+    let push = super::identity_harness::push_block(&plan, |field| match field {
+        PushField::ZeroAddress => Some(ZERO.to_le_bytes().to_vec()),
+        PushField::SlotGuestBase(s) => {
+            let at = [data_at, out_at, K][s.index as usize];
+            Some(slot_word(at).to_le_bytes().to_vec())
+        }
+        PushField::SlotBounds(s) => {
+            let (before, length) = bounds[s.index as usize];
+            Some([before.to_le_bytes(), length.to_le_bytes()].concat())
+        }
+        PushField::DispatchRegion => Some(
+            region_bytes([0; 3], [THREADS, 1, 1], [THREADS, 1, 1])
+                .expect("packs")
+                .to_vec(),
+        ),
+        _ => None,
+    });
+    let res = Resources {
+        buffers,
         push,
         spec: BTreeMap::from(crate::pipeline::threadgroup_constants([THREADS, 1, 1])),
     };
     let got = run(&module, &Config::default(), res).unwrap_or_else(|e| panic!("{stem}: {e}"));
-    let words = got.buffers[1]
-        .chunks(4)
-        .map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]]))
-        .collect();
-    (words, got.buffers[3].clone())
+    got.buffers
+}
+
+/// The first and the last 32 bytes of a buffer of 2 GiB, the longest the runtime makes, each a
+/// buffer of the interpreter's: nothing between them is mapped, so an access that lands there, or
+/// anywhere outside the buffer, traps.
+const LONGEST: u64 = 1 << 31;
+
+/// On the CPU interpreter, at the edges of the 32-bit sum a check compares: with `data` and `out`
+/// each a buffer of 2 GiB bound `before` bytes in, a load or store at `m` bytes from the bind offset
+/// lands at byte `before + m` where the buffer holds it, and elsewhere reads zero and stores
+/// nothing, for every `m` at which `before + m` meets or passes 0, 2^31 or 2^32: the sum wraps to a
+/// small number for a negative `m` that reaches back into the buffer, and for no other.
+#[test]
+fn an_offset_at_an_edge_of_the_32_bit_sum_lands_in_the_buffer_or_nowhere() {
+    let edge = LONGEST - 32;
+    let word = |at: u64| 0x4000_0000 | (at as u32 >> 2);
+    for before in [0, 16, edge, LONGEST] {
+        let offsets = [
+            0,
+            before.wrapping_neg(),
+            before.wrapping_neg().wrapping_sub(16),
+            (LONGEST - before).wrapping_sub(16),
+            LONGEST - before,
+            0x7FFF_FFF0,
+            0x8000_0000,
+        ];
+        for m in offsets.map(|m| m as u32) {
+            let tiles = [0, edge];
+            let mut bytes: Vec<[u32; 8]> = (tiles.iter())
+                .map(|tile| std::array::from_fn(|w| word(tile + 4 * w as u64)))
+                .collect();
+            bytes.resize(4, [SENTINEL; 8]);
+            let mut want = bytes.clone();
+            let place = |at: i64| {
+                let at = u64::try_from(at).ok().filter(|at| *at < LONGEST)?;
+                let tile = tiles.iter().position(|t| (*t..t + 32).contains(&at));
+                Some((tile.expect("a mapped byte"), (at % 32 / 4) as usize))
+            };
+            for t in 0..THREADS {
+                let at = before as i64 + i64::from((m.wrapping_add(4 * t)).cast_signed());
+                if let Some((tile, w)) = place(at) {
+                    want[2 + tile][w] = bytes[tile][w];
+                }
+            }
+            for t in 0..THREADS {
+                if let Some((tile, w)) = place(before as i64 + 4 * i64::from(t)) {
+                    want[2 + tile][w] = want[2 + tile][w].wrapping_add(1);
+                }
+            }
+            let mut buffers: Vec<Buffer> = ([DATA, OUT].into_iter())
+                .flat_map(|at| tiles.map(|tile| at + tile))
+                .zip(&bytes)
+                .map(|(address, words)| Buffer {
+                    slot: None,
+                    address: Some(address),
+                    bytes: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+                })
+                .collect();
+            for (address, bytes) in [(K, (m / 4).to_le_bytes().to_vec()), (ZERO, vec![0; 16])] {
+                buffers.push(Buffer {
+                    slot: None,
+                    address: Some(address),
+                    bytes,
+                });
+            }
+            let bounds = (before as u32, LONGEST as u32);
+            let got = dispatch_over([bounds; 2], (DATA + before, OUT + before), buffers);
+            let got: Vec<[u32; 8]> = (got.iter().take(4))
+                .map(|b| {
+                    std::array::from_fn(|w| {
+                        u32::from_le_bytes(b[4 * w..4 * w + 4].try_into().expect("a word"))
+                    })
+                })
+                .collect();
+            assert_eq!(got, want, "bound {before:#x} bytes in, at {m:#x}");
+        }
+    }
 }
 
 /// What `out` holds after a dispatch at `k` whose `data` reads as `read(word)` and whose stores

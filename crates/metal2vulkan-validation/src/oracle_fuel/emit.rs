@@ -2,15 +2,16 @@
 //! each planned function (see the module documentation of `oracle_fuel`).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use metal2vulkan_air::bitcode::{EnumAttrTable, EnumAttrs, SiteEnums};
 use metal2vulkan_air::budget::Meter;
 use metal2vulkan_air::intrinsics::{bind, classify, Bound, DeclClass};
 use metal2vulkan_air::ir::{
-    AddrSpace, Align, Arena, ArgIdx, BinOp, BlockId, Body, Call, CallConv, Callee, Const, ConstId,
-    ConstTable, Constant, FastMath, FnAttrs, FuncId, Function, Idx, InstId, InstKind, IntFlags,
-    IntPredicate, Linkage, Md, MdId, Module, ModuleParts, NamedMd, Param, ParamAttrs, Symbols,
-    TailKind, Type, TypeId, TypeTable, Value,
+    AddrSpace, Align, Arena, ArgIdx, BinOp, BlockId, Body, CallConv, Callee, Const, ConstId,
+    ConstTable, Constant, FnAttrs, FuncId, Function, Idx, InstId, InstKind, IntPredicate, Linkage,
+    Md, MdId, Module, ModuleParts, NamedMd, Param, ParamAttrs, Symbols, TailKind, Type, TypeId,
+    TypeTable, Value,
 };
 
 use super::edit::Editor;
@@ -533,7 +534,7 @@ pub(super) fn emit(
             budgets: &budgets,
             grown: &grown,
         }
-        .run(body, t.meter)?;
+        .run(Arc::unwrap_or_clone(body), t.meter)?;
         // The calls that pass the state, under their original ids, then every call's new id.
         for &call in &fp.fueled_calls {
             if let Some(site) = enums.call_mut(f, call) {
@@ -560,7 +561,7 @@ pub(super) fn emit(
             attrs,
             ret_attrs,
             params: param_attrs.into(),
-            body: Some(body),
+            body: Some(Arc::new(body)),
             section,
             align,
         });
@@ -942,34 +943,15 @@ impl Rewrite<'_> {
     }
 
     fn load(&self, ptr: Value) -> InstKind {
-        InstKind::Load {
-            ptr,
-            align: self.ids.align,
-            volatile: false,
-            atomic: None,
-            range: None,
-            speculative: false,
-        }
+        InstKind::load(ptr, self.ids.align)
     }
 
     fn store(&self, val: Value, ptr: Value) -> InstKind {
-        InstKind::Store {
-            val,
-            ptr,
-            align: self.ids.align,
-            volatile: false,
-            atomic: None,
-        }
+        InstKind::store(val, ptr, self.ids.align)
     }
 
     fn bin(&self, op: BinOp, a: Value, b: Value) -> InstKind {
-        InstKind::BinOp {
-            op,
-            flags: IntFlags::NONE,
-            fmf: FastMath::NONE,
-            a,
-            b,
-        }
+        InstKind::bin(op, a, b)
     }
 
     fn icmp(&self, pred: IntPredicate, a: Value, b: Value) -> InstKind {
@@ -990,13 +972,6 @@ impl Rewrite<'_> {
     }
 
     fn call(&self, callee: &Callee, args: &[Value]) -> InstKind {
-        InstKind::Call(Box::new(Call {
-            callee: callee.clone(),
-            args: args.into(),
-            fmf: FastMath::NONE,
-            tail: TailKind::None,
-            attrs: None,
-            range: None,
-        }))
+        InstKind::call(callee.clone(), args)
     }
 }

@@ -16,7 +16,8 @@
 //!   Metal's ([`stored`]): exactly, but an `RGB9E5Float` texture the device stores itself, whose
 //!   conversion is the device's, each channel within one step of its 9-bit mantissa;
 //! - a kernel's `access::read_write` slot then reads each texel back (`fpv_srgb_read_write`) as
-//!   the format's texel read decodes the bytes ([`read`]), within `2^-20`; Metal defines
+//!   the format's texel read decodes the bytes ([`read`]), within `2^-20` or one `1/8192` table
+//!   step for signed sRGB. Metal defines
 //!   `read_write` reads for its read-write tier formats alone, and none of these is one, so the
 //!   reference is the format's `access::read`. Where the runtime's own query of the texture at
 //!   that slot rules the read out ([`slot_gap`], `TextureObject::storage_gap` as the compute
@@ -34,41 +35,48 @@
 //!   texture of a device that stores `B8G8R8A8_UNORM` keeps its image, and no texture that shaders
 //!   do not write is made mutable for an alias.
 //!
+//! Where the device's own image format query does not make the image with
+//! `VK_IMAGE_CREATE_EXTENDED_USAGE_BIT` and the storage usage for its alias's view ([`extends`]),
+//! as Intel's Windows driver for the UHD Graphics 630 does not make `BGR10A2Unorm`'s, the texture
+//! has no alias: its image lists none, and each of those writes is `Gap::StorageElement` at the
+//! slot (`StorageElementCase::Absent`), its bytes unchanged. Each device runs once more, with the
+//! stand-in, as one whose query refuses that image (`Stands::extended_storage_refused`).
+//!
 //! And through the owned kernel that writes an argument buffer's `texture2d<float, write>`
 //! (`tests::storage_element`'s `argument_write`), with the stand-in, for each format of [`CASES`]
 //! and `RGBA8Unorm_sRGB`: the kernel's write of a texture no declaration names is dropped, its
 //! bytes unchanged and the validation layer silent; after `use_resource` with a write usage the
-//! dispatch is `Gap::StorageElement` with no slot and `StorageElementCase::SlotAlias`; the same
-//! texture's write at `fpv_srgb_write`'s slot runs.
-//!
-//! `llvm-as` assembles the fixtures; without it the tests skip visibly.
+//! dispatch stores Metal's bytes, or is `Gap::StorageElement` with no slot and
+//! `StorageElementCase::Absent` where the texture has no alias; the same texture's write at
+//! `fpv_srgb_write`'s slot runs, or is refused where it has none.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
     use crate::hazard::Access;
-    use crate::tests::command::on_device::{each_device, each_device_with, finished};
-    use crate::tests::draw::on_device::Buffers;
-    use crate::tests::labels::Label;
+    use crate::tests::command::on_device::{each_device, each_device_with, ran};
+    use crate::tests::draw::on_device::{fixture, put, texels_of, Buffers};
     use crate::tests::srgb_twin::on_device::{
-        dispatch, draw, fixture, half, render_state, state, unhalf, WIDTH,
+        dispatch, draw, half, render_state, state, unhalf, WIDTH,
     };
     use crate::tests::storage_element::on_device::{place_id, ARGUMENT_KERNELS};
     use crate::tests::texture_buffers::on_device::described;
     use crate::texture::{StorageGap, TextureObject};
     use crate::{
-        ComputePipelineState, Device, DispatchType, Error, Gap, HostBytes, IndexClass, Library,
-        PixelFormat, Region, Resource, ResourceUsage, StorageElementCase, StorageMode, Texture,
-        TextureBacking, TextureDescriptor, TextureType, TextureUsage,
+        ComputePipelineState, Device, DispatchType, Error, Gap, IndexClass, Library, PixelFormat,
+        Resource, ResourceUsage, StorageElementCase, StorageMode, Texture, TextureBacking,
+        TextureDescriptor, TextureType, TextureUsage,
     };
-    use metal2vulkan::device::{DeviceDescription, FormatUsage};
+    use metal2vulkan::device::{DeviceDescription, FormatUsage, VkFeature};
+    use metal2vulkan::metal::format::ExtendedRange;
     use metal2vulkan::vk;
-    use metal2vulkan_devtools::{llvm_assemble_text, AssembleError};
+    use metal2vulkan_devtools::llvm_assemble_text;
 
     /// Each format written: its texel's bytes, the format its image holds where the device stores
     /// it directly (`None` for a format always held through another), and its storage alias, the
     /// format of the view a slot writes it through where it does not (`None` where that is the
     /// image's own format, which the texture's image is then made of).
-    const CASES: [(PixelFormat, usize, Option<vk::Format>, Option<vk::Format>); 8] = [
+    type Case = (PixelFormat, usize, Option<vk::Format>, Option<vk::Format>);
+    const CASES: [Case; 10] = [
         (
             PixelFormat::BGRA8Unorm,
             4,
@@ -92,11 +100,29 @@ mod on_device {
         (PixelFormat::RGBX16Float, 8, None, None),
         (PixelFormat::BGR10XR, 4, None, Some(vk::Format::R32_UINT)),
         (
+            PixelFormat::BGR10XRSRGB,
+            4,
+            None,
+            Some(vk::Format::R32_UINT),
+        ),
+        (
             PixelFormat::BGRA10XR,
             8,
             None,
             Some(vk::Format::R16G16B16A16_UINT),
         ),
+        (
+            PixelFormat::BGRA10XRSRGB,
+            8,
+            None,
+            Some(vk::Format::R16G16B16A16_UINT),
+        ),
+    ];
+
+    /// The padded 10-bit formats written beside [`CASES`], each held directly in its own format.
+    const PADDED: [Case; 2] = [
+        (PixelFormat::R10UnormX6, 2, None, None),
+        (PixelFormat::RG10UnormX12, 4, None, None),
     ];
 
     /// As a device that stores none of `B8G8R8A8_UNORM`, `A2R10G10B10_UNORM_PACK32` and
@@ -131,6 +157,74 @@ mod on_device {
     /// Whether the device holds a texture of `own` (a case's second field) through its alias.
     fn through_alias(device: &Device, own: Option<vk::Format>) -> bool {
         own.is_none_or(|own| !stores(device, own))
+    }
+
+    /// Whether the device's own image format query makes the image of `texture`, made for shader
+    /// writes, whose own format the device does not store, for its storage alias's views: `alias`,
+    /// beside the image's own format, mutable, with `VK_IMAGE_CREATE_EXTENDED_USAGE_BIT` and the
+    /// storage usage beside the copies', the sampled one and, where the format's features hold it,
+    /// the colour attachment's, which a pass that resolves into the texture takes. An image of the
+    /// alias's own format asks nothing more. Prints a refused query, and the answer without the
+    /// attachment usage.
+    fn extends(name: &str, device: &Device, texture: &Texture, alias: Option<vk::Format>) -> bool {
+        type U = ash::vk::ImageUsageFlags;
+        type C = ash::vk::ImageCreateFlags;
+        let held = texture.format();
+        let Some(alias) = alias.map(ash::vk::Format::from).filter(|&f| f != held) else {
+            return true;
+        };
+        let ask = |usage| {
+            let query = crate::facts::ImageQuery {
+                format: held,
+                ty: ash::vk::ImageType::TYPE_2D,
+                tiling: ash::vk::ImageTiling::OPTIMAL,
+                usage,
+                flags: C::MUTABLE_FORMAT | C::EXTENDED_USAGE,
+                view_formats: vec![held, alias],
+            };
+            device.core().image_format_properties(&query).is_some()
+        };
+        let plain = U::TRANSFER_SRC | U::TRANSFER_DST | U::SAMPLED | U::STORAGE;
+        let (_, optimal) = device.core().format_features(held);
+        let attachment = match optimal.contains(ash::vk::FormatFeatureFlags2::COLOR_ATTACHMENT) {
+            true => U::COLOR_ATTACHMENT,
+            false => U::empty(),
+        };
+        let taken = ask(plain | attachment);
+        if !taken {
+            println!(
+                "{name}: no {:?} image extended for the storage of its {:?} views; without the \
+                 attachment usage: {}",
+                vk::Format::from_raw(held.as_raw()),
+                vk::Format::from_raw(alias.as_raw()),
+                ask(plain)
+            );
+        }
+        taken
+    }
+
+    /// Whether `result` is the refusal of a write of a texture of `format` with no storage element
+    /// on the device, at slot 0.
+    fn absent_at_slot(result: &Result<(), Error>, format: PixelFormat) -> bool {
+        matches!(
+            result,
+            Err(Error::Unsupported(Gap::StorageElement {
+                slot: Some(0),
+                pixel_format,
+                case: StorageElementCase::Absent,
+                backing: TextureBacking::Texture,
+            })) if *pixel_format == format
+        )
+    }
+
+    /// [`each_device_with`] the description of a device that stores few formats ([`aliased`]),
+    /// whose image format query makes no `BGR10A2Unorm` image for its alias's views.
+    fn each_device_unextended(mut body: impl FnMut(&str, &Device)) {
+        each_device_with(described(aliased), |name, _, device| {
+            (device.core().stands.extended_storage_refused)
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            body(name, &device);
+        });
     }
 
     /// What the compute encoder's dispatch of `state` answers for `texture` at texture slot 0,
@@ -191,7 +285,8 @@ mod on_device {
     }
 
     /// The values written to a texture of `format`, a texel each: two past either end of a
-    /// normalized range, then values whose codes the format holds exactly.
+    /// normalized range, then values whose codes the format holds exactly; of `BGR10_XR_sRGB` the
+    /// last texels' colours are [`near_steps`].
     fn values(format: PixelFormat) -> Vec<[f32; 4]> {
         let mut out = vec![[-1.0, 2.0, 1.5, 1.25], [0.0, -0.5, 1.0, -0.25]];
         for i in 2..WIDTH {
@@ -208,6 +303,18 @@ mod on_device {
                 PixelFormat::RGBX16Float => {
                     [i as f32 / 64.0, -(i as f32) / 16.0, i as f32 * 2.0, 0.5]
                 }
+                PixelFormat::BGR10XRSRGB => {
+                    let form = ExtendedRange::Bgr10 { srgb: true };
+                    let [r, g, b] =
+                        codes(1023).map(|c| form.read_value(c, false).expect("XR code"));
+                    [r, g, b, 1.0]
+                }
+                PixelFormat::BGRA10XRSRGB => {
+                    let form = ExtendedRange::Bgra10 { srgb: true };
+                    let read = |c, alpha| form.read_value(c, alpha).expect("XR code");
+                    let c = codes(1023).map(|c| read(c, false));
+                    [c[0], c[1], c[2], read(384 + (i * 8) % 511, true)]
+                }
                 PixelFormat::BGR10XR | PixelFormat::BGRA10XR => {
                     let value = |c: u32| ((f64::from(c) - 384.0) / 510.0) as f32;
                     let c = codes(1023).map(value);
@@ -220,7 +327,42 @@ mod on_device {
             };
             out.push(texel);
         }
+        if crate::texture::srgb_codes(format) {
+            let steps = near_steps();
+            let mut texels = out.iter_mut().rev();
+            for lanes in steps.chunks(3) {
+                let texel = texels.next().expect("a texel for each three steps");
+                texel[..lanes.len()].copy_from_slice(lanes);
+            }
+        }
         out
+    }
+
+    /// Values, whole `1 / 8192`s from 0 to 2, a `BGR10_XR_sRGB` write of which is the likeliest to
+    /// store the code beside Metal's: those a transfer by the MSL's `1 / 2.4` misses, and those
+    /// whose transfer by the power of Metal's table lies within 1/2000 of a code of a tie, where a
+    /// `Pow` a few `f32` steps off stores the neighbour. The shader takes the five nearest from its
+    /// own rows, so every device stores Metal's code for each.
+    fn near_steps() -> Vec<f32> {
+        let form = ExtendedRange::Bgr10 { srgb: true };
+        let offset = |v: f64, power: f64| match v <= 0.003_130_8 {
+            true => v * 12.92 * 510.0,
+            false => (1.055 * v.powf(power) - 0.055) * 510.0,
+        };
+        let steps: Vec<f32> = (0..=2 * 8192u32)
+            .filter(|&step| {
+                let v = f64::from(step) / 8192.0;
+                let code = offset(v, 1.0 / 2.4).round_ties_even().min(639.0) as u32 + 384;
+                let offset = offset(v, 0.41666);
+                form.write_code(v as f32, false) != Some(code)
+                    || offset < 640.0 && (offset.fract() - 0.5).abs() < 5e-4
+            })
+            .map(|step| step as f32 / 8192.0)
+            .collect();
+        for step in [1945, 6659, 6921, 8694, 11716] {
+            assert!(steps.contains(&(step as f32 / 8192.0)), "step {step}");
+        }
+        steps
     }
 
     /// The bytes Metal stores for `v` written to a texture of `format`.
@@ -249,14 +391,19 @@ mod on_device {
                 }
                 bytes
             }
-            PixelFormat::BGR10XR => {
-                let c = |v| xr(v, false) as u32;
+            PixelFormat::BGR10XR | PixelFormat::BGR10XRSRGB => {
+                let form = ExtendedRange::of_codes(format).expect("XR format");
+                let c = |v| form.write_code(v, false).expect("XR code");
                 (c(b) | c(g) << 10 | c(r) << 20 | 3 << 30)
                     .to_le_bytes()
                     .to_vec()
             }
-            PixelFormat::BGRA10XR => {
-                let c = |v, alpha| xr(v, alpha) << 6;
+            PixelFormat::BGRA10XR | PixelFormat::BGRA10XRSRGB => {
+                let form = ExtendedRange::Bgra10 { srgb: true };
+                let c = |v, alpha| match format == PixelFormat::BGRA10XRSRGB && !alpha {
+                    true => u64::from(form.write_code(v, false).expect("XR code")) << 6,
+                    false => xr(v, alpha) << 6,
+                };
                 let word = c(b, false) | c(g, false) << 16 | c(r, false) << 32 | c(a, true) << 48;
                 word.to_le_bytes().to_vec()
             }
@@ -294,19 +441,23 @@ mod on_device {
                     1.0,
                 ]
             }
-            PixelFormat::BGR10XR => {
-                let w = u64::from(word(0));
-                [
-                    xr((w >> 20) & 0x3ff),
-                    xr((w >> 10) & 0x3ff),
-                    xr(w & 0x3ff),
-                    1.0,
-                ]
+            PixelFormat::BGR10XR | PixelFormat::BGR10XRSRGB => {
+                let form = ExtendedRange::of_codes(format).expect("XR format");
+                let c = |shift: u32| {
+                    form.read_value((word(0) >> shift) & 0x3ff, false)
+                        .expect("XR code")
+                };
+                [c(20), c(10), c(0), 1.0]
             }
-            PixelFormat::BGRA10XR => {
+            PixelFormat::BGRA10XR | PixelFormat::BGRA10XRSRGB => {
+                let form = ExtendedRange::Bgra10 { srgb: true };
                 let w = u64::from(word(0)) | u64::from(word(4)) << 32;
-                let c = |at: u32| xr((w >> (at + 6)) & 0x3ff);
-                [c(32), c(16), c(0), c(48).clamp(0.0, 1.0)]
+                let code = |at: u32| (w >> (at + 6)) & 0x3ff;
+                let c = |at| match format {
+                    PixelFormat::BGRA10XR => xr(code(at)),
+                    _ => form.read_value(code(at) as u32, false).expect("XR code"),
+                };
+                [c(32), c(16), c(0), xr(code(48)).clamp(0.0, 1.0)]
             }
             other => panic!("no case of {other:?}"),
         }
@@ -333,22 +484,20 @@ mod on_device {
     }
 
     /// The texture's bytes, `bytes` a texel.
-    fn bytes_of(name: &str, texture: &Texture, bytes: usize) -> Vec<u8> {
-        let mut out = vec![0; WIDTH as usize * bytes];
-        let region = Region {
-            origin: [0; 3],
-            size: [WIDTH, 1, 1],
-        };
-        let pitch = (WIDTH as usize * bytes) as u64;
-        (texture.get_bytes(&mut out, pitch, pitch, region, 0, 0))
-            .unwrap_or_else(|error| panic!("{name}: {error}"));
-        out
+    fn bytes_of(texture: &Texture, bytes: usize) -> Vec<u8> {
+        texels_of(texture, 0, 0, WIDTH as usize * bytes)
     }
 
     /// Each case written at a kernel's write slot, a fragment function's and a kernel's
     /// `read_write` slot, its bytes compared with Metal's, then read back through the
     /// `read_write` slot, or that read refused where [`slot_gap`] rules it out.
-    fn writes(name: &str, device: &Device, kernels: &Library, draws: &Library) {
+    fn writes(
+        name: &str,
+        device: &Device,
+        kernels: &Library,
+        draws: &Library,
+        cases: impl IntoIterator<Item = Case>,
+    ) {
         let _grant = (device.grant_indices(IndexClass::Texture, 1, 3))
             .unwrap_or_else(|error| panic!("{name}: {error}"));
         let mut buffers = Buffers::new(device);
@@ -362,15 +511,9 @@ mod on_device {
             draws,
             ("fpv_srgb_cover", Some("fpv_srgb_fragment_write")),
         );
-        let (mut through, mut refused) = (Vec::new(), Vec::new());
-        for (format, len, own, _) in CASES.into_iter().chain([
-            (PixelFormat::R10UnormX6, 2, None, None),
-            (PixelFormat::RG10UnormX12, 4, None, None),
-        ]) {
+        let (mut through, mut refused, mut absent) = (Vec::new(), Vec::new(), Vec::new());
+        for (format, len, own, alias) in cases {
             let direct = !through_alias(device, own);
-            if !direct {
-                through.push(format);
-            }
             let texels = values(format);
             let bytes: Vec<u8> = (texels.iter().flatten())
                 .flat_map(|v| v.to_le_bytes())
@@ -382,7 +525,7 @@ mod on_device {
                     .unwrap_or_else(|error| panic!("{name}: {format:?}: {error}"))
             };
             let check = |how: &str, texture: &Texture| {
-                let got = bytes_of(name, texture, len);
+                let got = bytes_of(texture, len);
                 for (i, (got, want)) in got.chunks(len).zip(want.chunks(len)).enumerate() {
                     assert!(
                         matches(format, direct, got, want),
@@ -393,6 +536,40 @@ mod on_device {
                 }
             };
             let written = make(1, TextureUsage::SHADER_WRITE);
+            if !direct && !extends(name, device, &written, alias) {
+                let before = bytes_of(&written, len);
+                let usage = TextureUsage::SHADER_READ | TextureUsage::SHADER_WRITE;
+                let updated = make(3, usage);
+                for (how, result) in [
+                    (
+                        "a kernel",
+                        dispatch(device, &write, &written, &values, &width),
+                    ),
+                    (
+                        "a fragment function",
+                        draw(device, (&fragment, true), &written, &values, &width),
+                    ),
+                    (
+                        "a read_write slot",
+                        dispatch(device, &update, &updated, &values, &width),
+                    ),
+                ] {
+                    assert!(
+                        absent_at_slot(&result, format),
+                        "{name}: {format:?} written by {how} with no storage element: {result:?}"
+                    );
+                }
+                assert_eq!(
+                    bytes_of(&written, len),
+                    before,
+                    "{name}: {format:?}: a refused write landed"
+                );
+                absent.push(format);
+                continue;
+            }
+            if !direct {
+                through.push(format);
+            }
             (dispatch(device, &write, &written, &values, &width))
                 .unwrap_or_else(|error| panic!("{name}: {format:?}: the kernel's write: {error}"));
             check("written by a kernel", &written);
@@ -449,15 +626,35 @@ mod on_device {
             unsafe {
                 std::ptr::copy_nonoverlapping(contents.as_ptr(), reads.as_mut_ptr(), reads.len())
             };
-            let stored = bytes_of(name, &updated, len);
+            let stored = bytes_of(&updated, len);
+            // Without `shaderStorageImageReadWithoutFormat` the device answers the read per
+            // format, and Intel's Windows driver for the UHD Graphics 630 answers it for
+            // `BGRA8Unorm`, whose reads give zero (the runtime README's known gap): no case is of
+            // a format in Metal's read-write tiers, so documented Metal defines no value there.
+            let enabled = &device.translator().profile().enabled().features;
+            let asserted =
+                !direct || enabled.contains(&VkFeature::ShaderStorageImageReadWithoutFormat);
             for (i, (texel, bytes)) in reads.chunks(16).zip(stored.chunks(len)).enumerate() {
                 let got: Vec<f32> = (texel.chunks(4))
                     .map(|b| f32::from_le_bytes(b.try_into().expect("4 bytes")))
                     .collect();
                 let want = read(format, bytes);
                 for c in 0..4 {
+                    // Metal's signed sRGB decode table rounds to steps of 1/8192.
+                    let tolerance = if crate::texture::srgb_codes(format) && c < 3 {
+                        1.0 / 8192.0
+                    } else {
+                        2f32.powi(-20)
+                    };
+                    if !asserted && (got[c] - want[c]).abs() > tolerance {
+                        println!(
+                            "{name}: {format:?}: texel {i} channel {c} read back {got:?} without \
+                             a format, the format's read {want:?}; Metal defines no value"
+                        );
+                        continue;
+                    }
                     assert!(
-                        (got[c] - want[c]).abs() <= 2f32.powi(-20),
+                        (got[c] - want[c]).abs() <= tolerance,
                         "{name}: {format:?}: texel {i} channel {c} read back {got:?}, the \
                          format's read {want:?}"
                     );
@@ -465,45 +662,69 @@ mod on_device {
             }
         }
         println!(
-            "{name}: every format written at a kernel's, a fragment function's and a read_write \
+            "{name}: each tested format written at a kernel's, a fragment function's and a read_write \
              slot as Metal stores it and read back but where the read is refused; through its \
              storage alias: {through:?}; read refused (Gap::StorageElement, ReadWithoutFormat): \
-             {refused:?}"
+             {refused:?}; no storage element, each write refused (Absent): {absent:?}"
         );
     }
 
-    /// The fixtures' libraries, or None where `llvm-as` is missing.
-    fn libraries() -> Option<(Library, Library)> {
-        Some((
-            fixture("fpv_srgb_storage")?,
-            fixture("fpv_srgb_draw_storage")?,
-        ))
+    /// The fixtures' libraries.
+    fn libraries() -> (Library, Library) {
+        (
+            fixture("fpv_srgb_storage"),
+            fixture("fpv_srgb_draw_storage"),
+        )
+    }
+
+    #[test]
+    fn bgr10_xr_srgb_storage_alias_preserves_packed_channels() {
+        let (kernels, draws) = libraries();
+        each_device(|name, _, device| {
+            // The same R32_UINT alias must keep blue in the low bits in either view.
+            let twins = [PixelFormat::BGR10XR, PixelFormat::BGR10XRSRGB]
+                .map(|format| (format, 4, None, Some(vk::Format::R32_UINT)));
+            writes(name, &device, &kernels, &draws, twins)
+        });
     }
 
     #[test]
     fn every_device_writes_each_format_at_a_slot_as_metal_stores_it() {
-        let Some((kernels, draws)) = libraries() else {
-            return;
-        };
-        each_device(Label::StorageAliases, |name, _, device| {
-            writes(name, &device, &kernels, &draws)
+        let (kernels, draws) = libraries();
+        each_device(|name, _, device| {
+            writes(
+                name,
+                &device,
+                &kernels,
+                &draws,
+                CASES.into_iter().chain(PADDED),
+            )
         });
     }
 
     #[test]
     fn every_device_writes_each_format_through_its_storage_alias() {
-        let Some((kernels, draws)) = libraries() else {
-            return;
-        };
-        each_device_with(
-            Label::StorageAliasesDescribed,
-            described(aliased),
-            |name, _, device| writes(name, &device, &kernels, &draws),
-        );
+        let (kernels, draws) = libraries();
+        each_device_with(described(aliased), |name, _, device| {
+            writes(
+                name,
+                &device,
+                &kernels,
+                &draws,
+                CASES.into_iter().chain(PADDED),
+            )
+        });
+    }
+
+    #[test]
+    fn every_device_refuses_a_slots_write_where_no_image_takes_the_alias() {
+        let (kernels, draws) = libraries();
+        each_device_unextended(|name, device| writes(name, device, &kernels, &draws, CASES));
     }
 
     /// Each case's texture made for shader writes and one made for shader reads alone: the image
-    /// of the first lists its alias where the device holds it through its alias, and nothing the
+    /// of the first lists its alias where the device holds it through its alias and makes the
+    /// image for it ([`extends`]), and nothing the
     /// second's does not but that alias.
     fn images(name: &str, device: &Device) {
         let _grant = (device.grant_indices(IndexClass::Texture, 1, 2))
@@ -521,7 +742,9 @@ mod on_device {
                     .map(|f| vk::Format::from_raw(f.as_raw()))
                     .collect::<Vec<_>>()
             });
-            let listed = alias.filter(|_| through_alias(device, own));
+            let listed = alias
+                .filter(|_| through_alias(device, own))
+                .filter(|&alias| extends(name, device, &written, Some(alias)));
             if let Some(alias) = listed {
                 assert!(
                     written_list.contains(&alias),
@@ -552,110 +775,124 @@ mod on_device {
 
     #[test]
     fn every_device_lists_a_storage_alias_only_for_a_texture_shaders_write() {
-        each_device(Label::StorageAliasImages, |name, _, device| {
-            images(name, &device)
-        });
+        each_device(|name, _, device| images(name, &device));
     }
 
     #[test]
     fn every_device_lists_a_storage_alias_where_it_holds_the_format_through_one() {
-        each_device_with(
-            Label::StorageAliasImagesDescribed,
-            described(aliased),
-            |name, _, device| images(name, &device),
-        );
+        each_device_with(described(aliased), |name, _, device| images(name, &device));
+        each_device_unextended(images);
     }
 
     #[test]
-    fn every_device_drops_an_undeclared_write_of_an_aliased_texture_and_refuses_a_declared_one() {
-        let library = match llvm_assemble_text(ARGUMENT_KERNELS) {
-            Ok(bitcode) => Library::from_air(&bitcode).expect("the library"),
-            Err(AssembleError::Missing(why)) => {
-                eprintln!("SKIPPED: {why}");
-                return;
-            }
-            Err(error) => panic!("the argument kernels: {error:?}"),
-        };
-        let Some(kernels) = fixture("fpv_srgb_storage") else {
-            return;
-        };
-        each_device_with(
-            Label::DeclaredStorageAliases,
-            described(aliased),
-            |name, _, device| {
-                let _grant = (device.grant_indices(IndexClass::Texture, 1, 1))
-                    .unwrap_or_else(|error| panic!("{name}: {error}"));
-                let argument_write = state(&device, &library, "argument_write");
-                let write = state(&device, &kernels, "fpv_srgb_write");
-                let mut buffers = Buffers::new(&device);
-                let width = buffers.of(&device, &WIDTH.to_le_bytes());
-                let argument = buffers.of(&device, &[0; 8]);
-                let cases = (CASES.iter().map(|&(format, len, ..)| (format, len)))
-                    .chain([(PixelFormat::RGBA8UnormSRGB, 4)]);
-                for (format, len) in cases {
-                    let usage = TextureUsage::SHADER_READ | TextureUsage::SHADER_WRITE;
-                    let texture = (device.new_texture(&descriptor(format, usage), Some(1)))
-                        .unwrap_or_else(|error| panic!("{name}: {format:?}: {error}"));
-                    let before: Vec<u8> =
-                        (0..WIDTH as usize * len).map(|i| i as u8 ^ 0x5a).collect();
-                    let region = Region {
-                        origin: [0; 3],
-                        size: [WIDTH, 1, 1],
-                    };
-                    let pitch = (WIDTH as usize * len) as u64;
-                    (texture.replace_region(region, 0, 0, HostBytes::from(&before[..]), pitch, 0))
-                        .unwrap_or_else(|error| panic!("{name}: {format:?}: {error}"));
-                    place_id(&argument, &texture);
-                    let encoded = |declared: bool| {
-                        let queue = device.new_command_queue(1).expect("a queue");
-                        let command_buffer = queue.command_buffer().expect("a command buffer");
-                        let mut encoder = (command_buffer
-                            .compute_command_encoder(DispatchType::Serial))
-                        .expect("an encoder");
-                        let answered = (|| {
-                            if declared {
-                                encoder.use_resource(
-                                    Resource::Texture(&texture),
-                                    ResourceUsage::WRITE,
-                                )?;
-                            }
-                            encoder.set_buffer(Some(&argument), 0, 0)?;
-                            encoder.set_compute_pipeline_state(&argument_write)?;
-                            encoder.dispatch_threadgroups([1, 1, 1], [2, 1, 1])
-                        })();
-                        encoder.end_encoding();
-                        command_buffer.commit().expect("a commit");
-                        finished("storage aliases", &command_buffer);
-                        assert_eq!(command_buffer.error(), None);
-                        answered
-                    };
-                    (encoded(false)).unwrap_or_else(|error| {
-                        panic!("{name}: {format:?}: the undeclared write: {error}")
-                    });
-                    assert_eq!(
-                        bytes_of(name, &texture, len),
-                        before,
-                        "{name}: {format:?}: an undeclared write through the resource ID landed"
-                    );
-                    match encoded(true) {
-                        Err(Error::Unsupported(Gap::StorageElement {
-                            slot: None,
-                            pixel_format,
-                            case: StorageElementCase::SlotAlias,
-                            backing: TextureBacking::Texture,
-                        })) if pixel_format == format => {}
-                        other => panic!("{name}: {format:?}: the declared write: {other:?}"),
-                    }
-                    let values = buffers.of(&device, &vec![0; WIDTH as usize * 16]);
-                    (dispatch(&device, &write, &texture, &values, &width)).unwrap_or_else(
-                        |error| panic!("{name}: {format:?}: the slot's write: {error}"),
-                    );
-                }
-                println!(
-                    "{name}: an undeclared write through a resource ID dropped and a declared one \
-                     refused for every aliased format; each written at a slot"
+    fn every_device_drops_an_undeclared_write_of_an_aliased_texture_and_converts_a_declared_one() {
+        // No format here holds one of these channels halfway between two of its codes, where the
+        // code stored would be the device's own choice, as 0.5 in 8 bits is.
+        const WRITTEN: [f32; 4] = [1.0, 0.625, 0.3125, 1.0];
+        let kernels =
+            ARGUMENT_KERNELS.replace("float 0.5, float 0.25,", "float 0.625, float 0.3125,");
+        assert_ne!(kernels, ARGUMENT_KERNELS, "the kernel's value");
+        let library = Library::from_air(&llvm_assemble_text(&kernels)).expect("the library");
+        let kernels = fixture("fpv_srgb_storage");
+        let case = |name: &str, device: &Device| {
+            let _grant = (device.grant_indices(IndexClass::Texture, 1, 1))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let argument_write = state(device, &library, "argument_write");
+            let write = state(device, &kernels, "fpv_srgb_write");
+            let mut buffers = Buffers::new(device);
+            let width = buffers.of(device, &WIDTH.to_le_bytes());
+            let argument = buffers.of(device, &[0; 8]);
+            // The device described stores no `B8G8R8A8_UNORM`, so both take the one twin.
+            let unorm = Some(vk::Format::R8G8B8A8_UNORM);
+            let cases = (CASES
+                .iter()
+                .map(|&(format, len, _, alias)| (format, len, alias)))
+            .chain([
+                (PixelFormat::RGBA8UnormSRGB, 4, unorm),
+                (PixelFormat::BGRA8UnormSRGB, 4, unorm),
+            ]);
+            let mut absent = Vec::new();
+            for (format, len, alias) in cases {
+                let usage = TextureUsage::SHADER_READ | TextureUsage::SHADER_WRITE;
+                let texture = (device.new_texture(&descriptor(format, usage), Some(1)))
+                    .unwrap_or_else(|error| panic!("{name}: {format:?}: {error}"));
+                let before: Vec<u8> = (0..WIDTH as usize * len).map(|i| i as u8 ^ 0x5a).collect();
+                put(&texture, 0, 0, &before);
+                place_id(&argument, &texture);
+                let extended = extends(name, device, &texture, alias);
+                let encoded = |declared: bool| {
+                    let queue = device.new_command_queue(1).expect("a queue");
+                    let command_buffer = queue.command_buffer().expect("a command buffer");
+                    let mut encoder = (command_buffer
+                        .compute_command_encoder(DispatchType::Serial))
+                    .expect("an encoder");
+                    let answered = (|| {
+                        if declared {
+                            encoder
+                                .use_resource(Resource::Texture(&texture), ResourceUsage::WRITE)?;
+                        }
+                        encoder.set_buffer(Some(&argument), 0, 0)?;
+                        encoder.set_compute_pipeline_state(&argument_write)?;
+                        encoder.dispatch_threadgroups([1, 1, 1], [2, 1, 1])
+                    })();
+                    encoder.end_encoding();
+                    ran("storage aliases", &command_buffer);
+                    answered
+                };
+                (encoded(false)).unwrap_or_else(|error| {
+                    panic!("{name}: {format:?}: the undeclared write: {error}")
+                });
+                assert_eq!(
+                    bytes_of(&texture, len),
+                    before,
+                    "{name}: {format:?}: an undeclared write through the resource ID landed"
                 );
-            },
-        );
+                match encoded(true) {
+                    // The kernel's two threads write its one texel's value at `(0, 0)` and `(1, 0)`.
+                    Ok(()) if extended => {
+                        let texel = match format {
+                            PixelFormat::RGBA8UnormSRGB => vec![255, 207, 152, 255],
+                            PixelFormat::BGRA8UnormSRGB => vec![152, 207, 255, 255],
+                            _ => stored(format, WRITTEN),
+                        };
+                        let mut want = before.clone();
+                        want[..2 * len].copy_from_slice(&texel.repeat(2));
+                        assert_eq!(
+                            bytes_of(&texture, len),
+                            want,
+                            "{name}: {format:?}: the declared write"
+                        );
+                    }
+                    Err(Error::Unsupported(Gap::StorageElement {
+                        slot: None,
+                        pixel_format,
+                        case: StorageElementCase::Absent,
+                        backing: TextureBacking::Texture,
+                    })) if pixel_format == format && !extended => {}
+                    other => panic!("{name}: {format:?}: the declared write: {other:?}"),
+                }
+                let values = buffers.of(device, &vec![0; WIDTH as usize * 16]);
+                let slot = dispatch(device, &write, &texture, &values, &width);
+                match extended {
+                    true => slot.unwrap_or_else(|error| {
+                        panic!("{name}: {format:?}: the slot's write: {error}")
+                    }),
+                    false => {
+                        assert!(
+                            absent_at_slot(&slot, format),
+                            "{name}: {format:?}: {slot:?}"
+                        );
+                        absent.push(format);
+                    }
+                }
+            }
+            println!(
+                "{name}: an undeclared write through a resource ID dropped and a declared one \
+                     stored for every aliased format, and each written at a slot, but where it has \
+                     no storage element: {absent:?}"
+            );
+        };
+        each_device_with(described(aliased), |name, _, device| case(name, &device));
+        each_device_unextended(case);
     }
 }

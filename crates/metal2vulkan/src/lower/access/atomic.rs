@@ -4,8 +4,8 @@
 //! **Where.** The memory is the pointer's (memory analysis's representation, not the name): a
 //! static-root buffer pointer reaches buffer slots (a descriptor view or a device-address slot,
 //! several candidates dispatched by a switch-at-use on the root, like a plain access); a wide
-//! (dynamic-root) pointer reaches the allocation its root entry names, at the entry's device
-//! address (one code path for every candidate, as for a wide leaf access); a threadgroup-arena
+//! (dynamic-root) pointer reaches the word at the device address it holds
+//! (one code path for every candidate, as for a wide leaf access); a threadgroup-arena
 //! offset reaches the arena. An `air.atomic.global` names device memory and `air.atomic.local`
 //! threadgroup memory; a pointer of the other kind is refused. Every one of these memories is a
 //! `u32` word array, so a 32-bit atomic is one SPIR-V atomic on the word `offset >> 2` (Metal
@@ -38,7 +38,7 @@
 //! address gives: a `PhysicalStorageBuffer` pointer to the type at the word's address. Such an
 //! atomic moves every slot it reaches to its device address (`AccessPlan::typed_slots`, read by
 //! `finish_slots`), on profiles with device addresses; through a wide pointer it is at a device
-//! address already. Every device-address atomic takes its pointer from one function (`device_ptr`).
+//! address already.
 //! A 64-bit atomic is then one `u64` SPIR-V atomic (`Int64Atomics`). An `f32` atomic is a
 //! compare-and-swap loop on its word's bits in every memory.
 //!
@@ -52,6 +52,9 @@
 //! do, while `OpAtomicFMinEXT` leaves NaN operands to the device), and LLVM's `nand`,
 //! `uinc_wrap`, and `udec_wrap` (on `u32` or `u64` words). The loop is lock-free (a failed exchange
 //! means another invocation's succeeded) but not statically bounded; it opens a builder loop.
+//! In a fragment function a helper invocation skips the loop and answers 0: Vulkan leaves the
+//! values atomics answer a helper undefined ("Helper Invocations"), so its exchange need never
+//! answer the word it read, and Mesa's ANV and RADV leave the answer's register as it was.
 //!
 //! **Scope and order.** The scope is the memory's: `Device` for buffers, `Workgroup` for the
 //! arena (an LLVM `syncscope("singlethread")` atomic takes the same scope, which is only stronger,
@@ -81,15 +84,12 @@
 //! access, Mesa's RADV and ANV never showed a relaxed one a store that arrived after its first
 //! read.
 //!
-//! **Containment** is the plain access's: an in-shader check
-//! guards a view's atomic with `if_(inb)` (its result is 0 out of bounds, where Metal's is
-//! unmeasured); a device-address atomic out of bounds (a static slot's or a wide pointer's, checked
-//! against the root entry's size) operates on the write-only sink and yields 0; an arena atomic
-//! sits in `if_(inb)` against the arena's exact size. A wide pointer's atomic through root 0 (null
-//! or a resident-set miss) is counted under isolation, as a wide leaf access is; under the null
-//! floor (`dynamic::NULL_FLOOR`), one at an address under 64 KiB sits in `if_` and answers 0. A
-//! wide atomic's
-//! address is naturally aligned (`(bind_offset + offset) & ~(n - 1)`), as Metal atomic objects are.
+//! **Containment** is the plain access's: an in-shader check guards a buffer's atomic with
+//! `if_(inb)` (its result is 0 out of bounds, where Metal's is unmeasured), and an arena atomic
+//! sits in `if_(inb)` against the arena's exact size. A wide pointer's atomic is unchecked but for
+//! the null floor (`dynamic::NULL_FLOOR`): one at an address under 64 KiB sits in `if_` and
+//! answers 0. A wide atomic's address is naturally aligned (`at & ~(n - 1)`),
+//! as Metal atomic objects are.
 //!
 //! **Refused.** 64-bit atomics need `shaderBufferInt64Atomics` / `shaderSharedInt64Atomics`
 //! (`Unsupported{Int64Atomics}`); a 64-bit threadgroup atomic needs a `u64` view of the arena,
@@ -99,21 +99,23 @@
 use std::borrow::Cow;
 
 use crate::air::intrinsics::{
-    AirIntrinsic, Atomic as AirAtomic, AtomicOp as AirOp, AtomicSpace, Elem, MemFlags,
-    MemoryOrder as AirOrder, Sign,
+    AirIntrinsic, Atomic as AirAtomic, AtomicOp as AirOp, Elem, MemFlags, MemoryOrder as AirOrder,
+    Sign,
 };
 use crate::air::ir::{
-    Align, AtomicRmwOp, Callee, Inst, InstId, InstKind, Ordering, Type, TypeId, Value, ValueId,
+    AddrSpace, Align, AtomicRmwOp, Callee, Inst, InstId, InstKind, Ordering, Type, TypeId, Value,
+    ValueId,
 };
 use crate::budget::Meter;
 use crate::device::requirements::VkFeature;
 use crate::error::{AccessCause, Capability, Error, Feature, Unsupported};
 use crate::lower::emit::EmitCx;
+use crate::lower::fragment;
 use crate::lower::select::SelectCx;
 use crate::lower::sync::{barrier, memory_model};
 use crate::memory::arena::{Arena, ArenaMem};
-use crate::memory::contain::{self, Check};
-use crate::memory::leaf::{k32, WordOps};
+use crate::memory::contain::Check;
+use crate::memory::leaf::WordOps;
 use crate::memory::provenance::{PrivForm, Repr};
 use crate::memory::views;
 use crate::pipeline::sym::{PushField, Stage};
@@ -122,14 +124,13 @@ use crate::spirv::builder::FunctionBuilder;
 use crate::spirv::error::BResult;
 use crate::spirv::ids::{TypeId as STypeId, Value as SValue};
 use crate::spirv::ir::{
-    AtomicOp, BinOp, ConstBits, Constant, ConvOp, GlslOp, MemAccess, MemoryOrder, Scope, Semantics,
-    Type as SType, UnOp,
+    AtomicOp, BinOp, ConvOp, GlslOp, MemAccess, MemoryOrder, Scope, Semantics, Type as SType, UnOp,
 };
 
-use super::emit::{prepare_atomic, Mem, Prepared, ViewMem};
+use super::emit::{fat_part, prepare_atomic, Mem, Prepared, ViewMem};
+use super::extent;
 use super::local::{self, LocalAccess, LocalPtr};
-use super::{not_lowered, refuse, static_roots, AccessPlan, BufferReach, Target};
-use crate::error::LowerFamily;
+use super::{refuse, static_roots, AccessPlan, BufferReach, Target};
 
 mod narrow;
 pub mod spin;
@@ -183,8 +184,8 @@ pub enum AtomicMem {
         null: bool,
     },
     /// The threadgroup arena.
-    Threadgroup { ptr: LocalPtr, contained: bool },
-    /// A wide (dynamic-root) buffer pointer: the device address its root entry names.
+    Threadgroup { ptr: LocalPtr },
+    /// A wide (dynamic-root) buffer pointer: the device address it holds.
     Wide { ptr: ValueId },
     /// A word of the private arena (`air.atomic.private`): its leaf, read and written by its own
     /// thread alone.
@@ -232,6 +233,11 @@ pub struct AtomicAccess {
     pub total: bool,
 }
 
+/// The most words a loop takes to skip a helper: the helper input's variable, decoration and
+/// interface entry, its load, a predicate's load, the `or`, the `not`, and the selection with its
+/// answer's phi.
+const HELPER_WORDS: u32 = 56;
+
 impl AtomicAccess {
     /// The census name (`access.atomic.<memory>.<kind>[<reach>][.checked]`) in the finished plan
     /// `slots`: `.checked` when an access is checked in the shader as emitted (a buffer target by
@@ -244,11 +250,9 @@ impl AtomicAccess {
                 slots.reach(targets),
                 targets.iter().any(|t| slots.check(t) == Check::InShader),
             ),
-            AtomicMem::Threadgroup { contained, .. } => {
-                ("threadgroup", BufferReach::NONE, *contained)
-            }
+            AtomicMem::Threadgroup { .. } => ("threadgroup", BufferReach::NONE, false),
             AtomicMem::Wide { .. } => ("wide", BufferReach::NONE, true),
-            AtomicMem::Private(a) => ("private", BufferReach::NONE, a.contained),
+            AtomicMem::Private(a) => ("private", BufferReach::NONE, a.checked()),
         };
         let kind = match self.kind {
             _ if self.narrow.is_some() && narrow::loops(self.kind) => "narrow_cas",
@@ -270,9 +274,9 @@ impl AtomicAccess {
     pub fn words(&self) -> u32 {
         let op: u32 = match self.kind {
             // The field's shift and mask, and a loop around the word's exchange.
-            _ if self.narrow.is_some() && self.opens_loop() => 256,
+            _ if self.narrow.is_some() && self.opens_loop() => 256 + HELPER_WORDS,
             _ if self.narrow.is_some() => 48,
-            AtomicKind::Cas(_) => 176,
+            AtomicKind::Cas(_) => 176 + HELPER_WORDS,
             AtomicKind::CompareExchange => 56,
             _ => 24,
         };
@@ -287,7 +291,6 @@ impl AtomicAccess {
                     + 16u32.saturating_mul(targets.len() as u32 + 1)
             }
             AtomicMem::Threadgroup { .. } => op.saturating_add(96),
-            // The root entry's reads, the check, the sink, and the miss counter.
             AtomicMem::Wide { .. } => op.saturating_add(320),
             // The leaf's load and store around the operation.
             AtomicMem::Private(a) => a.leaf.cost().saturating_mul(2).saturating_add(op),
@@ -310,6 +313,12 @@ impl AtomicAccess {
             None => matches!(self.kind, AtomicKind::Cas(_)),
         }
     }
+
+    /// Whether a helper invocation skips the atomic, in a function of `stage`: a fragment
+    /// function's loop, whose exit depends on what the exchange answers.
+    fn skips_helpers(&self, stage: Stage) -> bool {
+        stage == Stage::Fragment && self.opens_loop()
+    }
 }
 
 fn order(o: AirOrder) -> MemoryOrder {
@@ -331,9 +340,8 @@ fn llvm_order(o: Ordering) -> MemoryOrder {
     }
 }
 
-/// The operation of an integer read-modify-write (or any `xchg`).
-fn int_op(op: AirOp, sign: Option<Sign>) -> Option<AtomicOp> {
-    let signed = sign == Some(Sign::Signed);
+/// The operation of an integer read-modify-write (or any `xchg`) of a `signed` or unsigned word.
+pub(crate) fn int_op(op: AirOp, signed: bool) -> Option<AtomicOp> {
     Some(match op {
         AirOp::Add => AtomicOp::IAdd,
         AirOp::Sub => AtomicOp::ISub,
@@ -359,7 +367,10 @@ fn air_kind(a: &AirAtomic) -> Result<AtomicKind, Error> {
         AirOp::Sub if float => AtomicKind::Cas(CasOp::FSub),
         AirOp::Min if float => AtomicKind::Cas(CasOp::FMin),
         AirOp::Max if float => AtomicKind::Cas(CasOp::FMax),
-        op => AtomicKind::Rmw(int_op(op, a.sign).ok_or_else(|| refuse(AccessCause::AtomicForm))?),
+        op => {
+            let signed = a.sign == Some(Sign::Signed);
+            AtomicKind::Rmw(int_op(op, signed).ok_or_else(|| refuse(AccessCause::AtomicForm))?)
+        }
     })
 }
 
@@ -421,21 +432,10 @@ fn natural(align: Option<Align>, e: Elem) -> Result<Elem, Error> {
     }
 }
 
-/// The value id of operand `v`: an instruction result or parameter, or a constant the arith
-/// family materializes.
-fn value_id(cx: &SelectCx<'_>, v: Value) -> Result<ValueId, Error> {
-    if matches!(v, Value::Const(_)) && cx.constant(v).is_none() {
-        return Err(not_lowered(LowerFamily::Arith));
-    }
-    cx.values
-        .id(v)
-        .ok_or_else(|| cx.invariant("an atomic operand out of the value range"))
-}
-
 /// Which memory an atomic names: `air`'s space, or none for an LLVM atomic (its pointer's).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Named {
-    Air(AtomicSpace),
+    Air(AddrSpace),
     Llvm,
 }
 
@@ -608,11 +608,11 @@ pub fn select(
         return Ok(None);
     };
     let (threadgroup, through_root) = match (cx.memory.repr(r.ptr), r.named) {
-        (Some(Repr::TgPtr), Named::Air(AtomicSpace::Local) | Named::Llvm) => (true, false),
-        (Some(Repr::BufPtr { wide, .. }), Named::Air(AtomicSpace::Global) | Named::Llvm) => {
+        (Some(Repr::TgPtr), Named::Air(AddrSpace::Threadgroup) | Named::Llvm) => (true, false),
+        (Some(Repr::BufPtr { wide, .. }), Named::Air(AddrSpace::Device) | Named::Llvm) => {
             (false, wide)
         }
-        (Some(Repr::PrivPtr(PrivForm::Arena)), Named::Air(AtomicSpace::Private)) => {
+        (Some(Repr::PrivPtr(PrivForm::Arena)), Named::Air(AddrSpace::Thread)) => {
             return private(cx, inst, r).map(Some);
         }
         _ => return Err(refuse(AccessCause::AtomicMemory)),
@@ -647,12 +647,12 @@ pub fn select(
         }
     }
     let value = match r.value {
-        Some(v) => Some(value_id(cx, v)?),
+        Some(v) => Some(cx.value_operand(v)?),
         None => None,
     };
     let compare = match r.compare {
         None => None,
-        Some(CompareOperand::Value(v)) => Some(Compare::Value(value_id(cx, v)?)),
+        Some(CompareOperand::Value(v)) => Some(Compare::Value(cx.value_operand(v)?)),
         Some(CompareOperand::Expected(p)) => {
             let ty = cx
                 .value_ty(
@@ -673,7 +673,6 @@ pub fn select(
     let mem = if threadgroup {
         local::use_arena(cx, Arena::Threadgroup)?;
         local::composed(cx, Arena::Threadgroup);
-        super::tile_memory::written(cx)?;
         AtomicMem::Threadgroup {
             ptr: local::access_ptr(
                 cx,
@@ -681,10 +680,9 @@ pub fn select(
                 Arena::Threadgroup,
                 u64::from(r.elem.bits().div_ceil(8)),
             )?,
-            contained: local::contained(cx, Arena::Threadgroup),
         }
     } else if through_root {
-        // A wide pointer reaches every candidate through its root entry's device address, so a
+        // A wide pointer reaches every candidate through its device address, so a
         // typed atomic needs no slot moved; a 64-bit one may reach any slot's memory.
         cx.families.access.wide_atomics64 |= wide;
         memory_model::note_device_scope(cx);
@@ -725,7 +723,7 @@ pub fn select(
     if r.seq_cst {
         barrier::total_order(cx);
     }
-    Ok(Some(AtomicAccess {
+    let access = AtomicAccess {
         mem,
         kind: r.kind,
         value,
@@ -754,7 +752,11 @@ pub fn select(
                 ..f
             },
         }),
-    }))
+    };
+    if access.skips_helpers(cx.stage) {
+        cx.families.fragment.helper_loops = true;
+    }
+    Ok(Some(access))
 }
 
 /// The atomic `r` (instruction `inst`) on a word of the private arena: the leaf of its value type,
@@ -773,7 +775,7 @@ fn private(cx: &mut SelectCx<'_>, inst: &Inst, r: Request) -> Result<AtomicAcces
     let align = Align::from_bytes(4).ok_or_else(|| cx.invariant("a word's alignment"))?;
     let word = local::access(cx, Arena::Private, r.ptr, None, ty, Some(align))?;
     let value = match r.value {
-        Some(v) => Some(value_id(cx, v)?),
+        Some(v) => Some(cx.value_operand(v)?),
         None => None,
     };
     let compare = match r.compare {
@@ -845,7 +847,7 @@ fn on_private(
 ) -> BResult<Option<SValue>> {
     let typed = |fb: &mut FunctionBuilder<'_>, bits: SValue| -> BResult<SValue> {
         if float {
-            let f = f32_ty(fb)?;
+            let f = fb.f32_ty()?;
             fb.convert(ConvOp::Bitcast, bits, f)
         } else {
             Ok(bits)
@@ -892,32 +894,15 @@ struct Op {
     /// Acquire on the atomic's own memory: a compare-and-swap loop's read of the word, which the
     /// loop's exit depends on (a spin read, [`spin`]).
     reload: Semantics,
+    /// Whether the invocation is no helper, of an atomic a helper skips
+    /// ([`AtomicAccess::skips_helpers`]).
+    live: Option<SValue>,
 }
 
 impl Op {
     fn yields(&self) -> bool {
         self.kind != AtomicKind::Store
     }
-}
-
-fn u32_ty(fb: &mut FunctionBuilder<'_>) -> BResult<STypeId> {
-    fb.module().ty(SType::Int {
-        width: 32,
-        signed: false,
-    })
-}
-
-fn f32_ty(fb: &mut FunctionBuilder<'_>) -> BResult<STypeId> {
-    fb.module().ty(SType::Float { width: 32 })
-}
-
-/// The constant `v` of integer type `ty`.
-fn konst(fb: &mut FunctionBuilder<'_>, ty: STypeId, v: u64) -> BResult<SValue> {
-    let c = fb.module().constant(Constant::Scalar {
-        ty,
-        bits: ConstBits(v),
-    })?;
-    fb.module().const_value(c)
 }
 
 /// A missing operand: an internal invariant failure, reported as a dangling value.
@@ -985,7 +970,7 @@ fn cas_new(
     x: SValue,
 ) -> BResult<SValue> {
     if op.is_float() {
-        let f = f32_ty(fb)?;
+        let f = fb.f32_ty()?;
         let a = fb.convert(ConvOp::Bitcast, old, f)?;
         let b = fb.convert(ConvOp::Bitcast, x, f)?;
         let r = match op {
@@ -996,8 +981,8 @@ fn cas_new(
         };
         return fb.convert(ConvOp::Bitcast, r, word);
     }
-    let zero = konst(fb, word, 0)?;
-    let one = konst(fb, word, 1)?;
+    let zero = fb.scalar_value(word, 0)?;
+    let one = fb.scalar_value(word, 1)?;
     match op {
         CasOp::Nand => {
             let a = fb.binary(BinOp::BitwiseAnd, old, x)?;
@@ -1021,10 +1006,7 @@ fn cas_new(
 /// The compare-and-swap loop of `op` on word pointer `p`: the old value. The loop's exit depends
 /// on its read of the word, which acquires (`Op::reload`).
 fn cas_loop(fb: &mut FunctionBuilder<'_>, p: SValue, op: CasOp, o: Op) -> BResult<SValue> {
-    let zero = fb.module().constant(Constant::Scalar {
-        ty: o.word,
-        bits: ConstBits(0),
-    })?;
+    let zero = fb.module().scalar_const(o.word, 0)?;
     // The old value leaves the loop through a variable.
     let var = fb.local_var(o.word, Some(zero))?;
     let out = fb.var_ptr(var)?;
@@ -1056,6 +1038,9 @@ struct At {
 
 /// Apply `o` at `at`: the old value (`None` for a store).
 fn apply(fb: &mut FunctionBuilder<'_>, at: At, o: Op) -> BResult<Option<SValue>> {
+    if let Some(live) = o.live {
+        return guarded(fb, live, at, Op { live: None, ..o });
+    }
     let p = at.p;
     if let Some(bits) = o.narrow {
         let shift = at.shift.ok_or_else(dangling)?;
@@ -1084,7 +1069,8 @@ fn apply(fb: &mut FunctionBuilder<'_>, at: At, o: Op) -> BResult<Option<SValue>>
     }))
 }
 
-/// Apply `o` at `at` only when `inb` holds: 0 (or nothing) out of bounds.
+/// Apply `o` at `at` only when `inb` holds: 0 (or nothing) where it does not, out of bounds or in a
+/// helper.
 fn guarded(fb: &mut FunctionBuilder<'_>, inb: SValue, at: At, o: Op) -> BResult<Option<SValue>> {
     let then: ArmFn<'_, ()> =
         Box::new(move |fb, _| Ok(ArmEnd::FallThrough(apply(fb, at, o)?.into_iter().collect())));
@@ -1093,21 +1079,21 @@ fn guarded(fb: &mut FunctionBuilder<'_>, inb: SValue, at: At, o: Op) -> BResult<
         return Ok(None);
     }
     let otherwise: ArmFn<'_, ()> =
-        Box::new(move |fb, _| Ok(ArmEnd::FallThrough(vec![konst(fb, o.word, 0)?])));
+        Box::new(move |fb, _| Ok(ArmEnd::FallThrough(vec![fb.scalar_value(o.word, 0)?])));
     let merged = fb.if_(&mut (), inb, then, Some(otherwise))?;
     Ok(merged.0.first().copied())
 }
 
 /// The atomic on one prepared buffer target.
 fn on_target(fb: &mut FunctionBuilder<'_>, p: Prepared, o: Op) -> BResult<Option<SValue>> {
-    let two = k32(fb, 2)?;
+    let two = fb.u32_value(2)?;
     let word = fb.binary(BinOp::ShiftRightLogical, p.off, two)?;
     let ptr = match (p.mem, o.typed) {
         (Mem::View(ViewMem(view, ..)), None) => views::word_ptr(fb, view, word)?,
         (Mem::Psb(m), typed) => {
             let pointee = match typed {
                 Some(t) => t,
-                None => u32_ty(fb)?,
+                None => fb.uint_ty(32)?,
             };
             m.word_place(fb, word, pointee)?
         }
@@ -1118,10 +1104,9 @@ fn on_target(fb: &mut FunctionBuilder<'_>, p: Prepared, o: Op) -> BResult<Option
         p: ptr,
         shift: field_shift(fb, o, p.off)?,
     };
-    match (p.inb, p.guard_store) {
-        (Some(inb), true) => guarded(fb, inb, at, o),
-        // A device address out of bounds already points at the sink.
-        (inb, _) => at_address(fb, at, inb, o),
+    match p.inb {
+        Some(inb) => guarded(fb, inb, at, o),
+        None => apply(fb, at, o),
     }
 }
 
@@ -1134,31 +1119,6 @@ fn field_shift(fb: &mut FunctionBuilder<'_>, o: Op, off: SValue) -> BResult<Opti
     }
 }
 
-/// Apply `o` at device pointer `at`, which points at the sink when `inb` fails: 0 out of bounds.
-fn at_address(
-    fb: &mut FunctionBuilder<'_>,
-    at: At,
-    inb: Option<SValue>,
-    o: Op,
-) -> BResult<Option<SValue>> {
-    let r = apply(fb, at, o)?;
-    match (r, inb) {
-        (Some(r), Some(inb)) => {
-            let zero = konst(fb, o.word, 0)?;
-            fb.select(inb, r, zero).map(Some)
-        }
-        (r, _) => Ok(r),
-    }
-}
-
-/// The pointer an atomic operates on at device address `addr` (a `u64`), to a `pointee`: a place
-/// (the member of a one-member block at `addr`, which MoltenVK's SPIRV-Cross can take the address
-/// of, unlike a bare converted pointer). Every atomic this family emits through a device address
-/// takes its pointer here.
-fn device_ptr(fb: &mut FunctionBuilder<'_>, addr: SValue, pointee: STypeId) -> BResult<SValue> {
-    fb.device_place(addr, pointee)
-}
-
 /// Emit atomic `a`, defining value `vid` with its result.
 pub fn emit(
     cx: &mut EmitCx<'_>,
@@ -1167,12 +1127,9 @@ pub fn emit(
     a: &AtomicAccess,
 ) -> BResult<()> {
     let word = if a.wide {
-        fb.module().ty(SType::Int {
-            width: 64,
-            signed: false,
-        })?
+        fb.uint_ty(64)?
     } else {
-        u32_ty(fb)?
+        fb.uint_ty(32)?
     };
     let typed = a.wide.then_some(word);
     let bytes = match (a.wide, a.narrow) {
@@ -1195,30 +1152,18 @@ pub fn emit(
         None => None,
     };
     let comparator = match &a.compare {
+        // A `float`'s comparator is its bits, as Metal decides the exchange: `-0` is not `+0`, and
+        // a NaN is itself.
         Some(Compare::Expected(e)) => match local::emit_access(cx, fb, e, None)? {
-            Some(x) => Some(x),
+            Some(x) => Some(bits(fb, x)?),
             None => return Err(cx.fail("a compare-exchange without its comparator")),
         },
         Some(Compare::Value(v)) => Some(cx.operand(fb, *v)?),
         None => None,
     };
     let model = barrier::memory_model(cx.plan);
-    // A fragment function's threadgroup memory is its tile's in the pass's buffer, a storage
-    // buffer the whole device reaches: its atomics are `Device`-scope, and order it as device
-    // memory.
-    let tile_base = match a.mem {
-        AtomicMem::Threadgroup { .. } => local::words_decl(cx, fb)?.tile_base,
-        _ => None,
-    };
     let (own, scope) = match a.mem {
-        AtomicMem::Threadgroup { .. } if tile_base.is_some() => (
-            MemFlags {
-                device: true,
-                ..MemFlags::default()
-            },
-            Scope::Device,
-        ),
-        AtomicMem::Buffer { .. } => (
+        AtomicMem::Buffer { .. } | AtomicMem::Wide { .. } => (
             MemFlags {
                 device: true,
                 ..MemFlags::default()
@@ -1234,26 +1179,9 @@ pub fn emit(
         ),
         // Thread memory orders nothing another thread observes.
         AtomicMem::Private(_) => (MemFlags::default(), Scope::Invocation),
-        AtomicMem::Wide { .. } => (
-            MemFlags {
-                device: true,
-                ..MemFlags::default()
-            },
-            Scope::Device,
-        ),
     };
     // An AIR 2.9 atomic orders the memories its `mem_flags` name; any other its own. A fragment
-    // function's threadgroup memory is its tile, device memory, whichever memory the atomic itself
-    // accesses; a fragment function without a tile has no threadgroup memory for the flag to order.
-    // A spin read acquires its own.
-    let tile = cx
-        .decl
-        .families
-        .access
-        .local
-        .tg
-        .as_ref()
-        .is_some_and(|t| t.fragment.is_some());
+    // function has no threadgroup memory for the flag to order. A spin read acquires its own.
     let (flags, order) = match a.flags {
         _ if a.spin => (own, MemoryOrder::Acquire),
         Some(f)
@@ -1263,7 +1191,6 @@ pub fn emit(
                 MemFlags {
                     threadgroup: false,
                     threadgroup_imageblock: false,
-                    device: f.device || tile,
                     ..f
                 },
                 a.order,
@@ -1285,6 +1212,13 @@ pub fn emit(
     if let Some(sem) = fence.filter(|_| a.kind == AtomicKind::Load) {
         total_fence(cx, fb, sem)?;
     }
+    let live = match a.skips_helpers(cx.plan.stage) {
+        true => {
+            let helper = fragment::is_helper(cx, fb)?;
+            Some(fb.unary(UnOp::LogicalNot, helper)?)
+        }
+        false => None,
+    };
     let o = Op {
         kind: a.kind,
         scope,
@@ -1296,73 +1230,39 @@ pub fn emit(
         value,
         comparator,
         reload: barrier::semantics(own, MemoryOrder::Acquire, model),
+        live,
     };
     let result = match &a.mem {
         AtomicMem::Private(leaf) => on_private(cx, fb, leaf, o, a.float)?,
-        AtomicMem::Threadgroup { ptr, contained } => {
+        AtomicMem::Threadgroup { ptr } => {
             let decl = local::words_decl(cx, fb)?;
-            let off = match ptr {
-                LocalPtr::Value(v) => cx.operand(fb, *v)?,
-                LocalPtr::Offset(c) => k32(fb, *c)?,
-            };
-            // An unchecked atomic at a constant offset outside the arena lies outside every object
-            // in it, where Metal leaves it undefined, and no access chain may index the arena's
-            // words with a constant past them: it writes nothing and yields zero, as a contained
-            // one out of bounds does (`guarded`).
-            if !*contained && local::outside_arena(fb, off, &decl, u64::from(bytes))? {
-                o.yields().then(|| konst(fb, word, 0)).transpose()?
+            let off = local::ptr_value(cx, fb, *ptr)?;
+            // One at a constant offset outside the arena lies outside every object in it, where
+            // Metal leaves it undefined, and no access chain may index the arena's words with a
+            // constant past them: it writes nothing and yields zero, as a checked one out of
+            // bounds does (`guarded`).
+            if local::outside_arena(fb, off, &decl, u64::from(bytes))? {
+                o.yields().then(|| fb.scalar_value(word, 0)).transpose()?
             } else {
-                // One the IR does not prove in range meets the arena's sink, and yields 0 past
-                // the end (`local::sunk`).
-                let (off, past) = match *contained {
-                    false => match local::sunk(fb, off, &decl, u64::from(bytes))? {
-                        Some((at, inb)) => (at, Some(inb)),
-                        None => (off, None),
-                    },
-                    true => (off, None),
-                };
-                let two = k32(fb, 2)?;
+                // One the IR does not prove in range meets the arena's sink, and yields what lies
+                // there (`local::sunk`).
+                let most = extent::pointer(cx, fb.module(), *ptr)?;
+                let off = local::sunk(cx, fb, (off, most), &decl, u64::from(bytes))?;
+                let two = fb.u32_value(2)?;
                 let w = fb.binary(BinOp::ShiftRightLogical, off, two)?;
                 let at = At {
                     p: ArenaMem(decl, WordOps::default()).ptr(fb, w)?,
                     shift: field_shift(fb, o, off)?,
                 };
-                let inb = match *contained {
-                    true => {
-                        let size = fb.module().const_value(decl.size)?;
-                        Some(contain::in_bounds(fb, off, size, u64::from(bytes))?)
-                    }
-                    false => None,
-                };
-                // A word of a tile's cell the pass does not keep reads as zero and keeps no write
-                // (`access::tile::KeptCells`).
-                let kept = match super::tile::KeptCells::of(cx, fb)? {
-                    Some(cells) => Some(cells.kept(fb, w)?),
-                    None => None,
-                };
-                let guard = match (inb, kept) {
-                    (Some(inb), Some(kept)) => Some(fb.binary(BinOp::LogicalAnd, inb, kept)?),
-                    (inb, kept) => inb.or(kept),
-                };
-                let result = match guard {
-                    Some(guard) => guarded(fb, guard, at, o)?,
-                    None => apply(fb, at, o)?,
-                };
-                match (result, past) {
-                    (Some(r), Some(inb)) => {
-                        let ty = fb.value_ty(r)?;
-                        let zero = fb.module().constant(Constant::Null { ty })?;
-                        let zero = fb.module().const_value(zero)?;
-                        Some(fb.select(inb, r, zero)?)
-                    }
-                    (r, _) => r,
-                }
+                apply(fb, at, o)?
             }
         }
         AtomicMem::Wide { ptr, .. } => {
             let w = super::dynamic::atomic_address(cx, fb, *ptr, bytes)?;
             let at = At {
-                p: device_ptr(fb, w.addr, typed.unwrap_or(word))?,
+                // A place (the member of a one-member block at the address), which MoltenVK's
+                // SPIRV-Cross can take the address of, unlike a bare converted pointer.
+                p: fb.device_place(w.addr, typed.unwrap_or(word))?,
                 shift: match w.byte {
                     Some(b) => field_shift(fb, o, b)?,
                     None => None,
@@ -1371,12 +1271,12 @@ pub fn emit(
             match w.inb {
                 // Under the null floor the atomic runs nothing and answers 0.
                 Some(live) => guarded(fb, live, at, o)?,
-                None => at_address(fb, at, None, o)?,
+                None => apply(fb, at, o)?,
             }
         }
         AtomicMem::Buffer { ptr, targets, .. } => {
             let fat = cx.operand(fb, *ptr)?;
-            let m = fb.composite_extract(fat, &[1])?;
+            let m = fat_part(fb, fat, 1)?;
             let mut prepared = Vec::with_capacity(targets.len());
             for t in targets {
                 let prep = prepare_atomic(cx, fb, t, m, bytes)?;
@@ -1387,10 +1287,10 @@ pub fn emit(
             }
             match prepared.as_slice() {
                 // Only null: Metal leaves the dereference undefined; nothing is touched.
-                [] => o.yields().then(|| konst(fb, word, 0)).transpose()?,
+                [] => o.yields().then(|| fb.scalar_value(word, 0)).transpose()?,
                 [(_, one)] => on_target(fb, *one, o)?,
                 many => {
-                    let root = fb.composite_extract(fat, &[0])?;
+                    let root = fat_part(fb, fat, 0)?;
                     let mut cases: Vec<(Vec<u32>, ArmFn<'_, ()>)> = Vec::with_capacity(many.len());
                     for (r, prep) in many.iter().copied() {
                         let arm: ArmFn<'_, ()> = Box::new(move |fb, _| {
@@ -1402,7 +1302,7 @@ pub fn emit(
                     }
                     let default: ArmFn<'_, ()> = Box::new(move |fb, _| {
                         Ok(ArmEnd::FallThrough(if o.yields() {
-                            vec![konst(fb, word, 0)?]
+                            vec![fb.scalar_value(word, 0)?]
                         } else {
                             Vec::new()
                         }))
@@ -1419,9 +1319,16 @@ pub fn emit(
     let Some(old) = result else {
         return Ok(());
     };
+    // The old value as the instruction's type.
+    let value = if a.float {
+        let f = fb.f32_ty()?;
+        fb.convert(ConvOp::Bitcast, old, f)?
+    } else {
+        old
+    };
     match (&a.compare, comparator) {
         (Some(Compare::Expected(e)), _) => {
-            local::emit_access(cx, fb, e, Some(old))?;
+            local::emit_access(cx, fb, e, Some(value))?;
         }
         (Some(Compare::Value(_)), Some(c)) => {
             // LLVM `cmpxchg` yields `{old, old == comparator}` (the arith family's aggregate).
@@ -1437,12 +1344,6 @@ pub fn emit(
         }
         _ => {}
     }
-    let r = if a.float {
-        let f = f32_ty(fb)?;
-        fb.convert(ConvOp::Bitcast, old, f)?
-    } else {
-        old
-    };
-    cx.define(vid, r);
+    cx.define(vid, value);
     Ok(())
 }

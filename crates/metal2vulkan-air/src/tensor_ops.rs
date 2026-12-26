@@ -29,11 +29,18 @@
 //!   tensor operand's scale type, scale block sizes, and static extents. The last argument of a
 //!   simdgroup-scope `run` is the scope's thread count.
 //!
+//! For a deployment target of 27.3 the header spells every helper and every `run` in a `_v3` form,
+//! with one more last argument (`const thread __matmul2d_ext &`: a version, the three operands'
+//! layouts and flags). None is modeled: each parses as
+//! [`MatMul2dFn::Unmodeled`], and the kernel that calls one is refused.
+//!
 //! The cooperative tensors' layout across threads is the implementation's (the header: "the
 //! layout of data among lanes is implementation defined"): a guest reaches an element only
 //! through these helpers, so a translation chooses its own.
 
 use std::fmt;
+
+use crate::ir::{AddrSpace, Const, ConstTable, Function, Global, Section, Symbols};
 
 /// The section every `matmul2d` ABI declaration carries.
 pub const SECTION: &[u8] = b"air.externally_defined";
@@ -47,7 +54,7 @@ const FAMILY: &[u8] = b"__tensorops_impl_";
 
 /// Whether a declaration named `symbol` in `section` is of the tensor-ops implementation's family:
 /// named under `__tensorops_impl_` in [`SECTION`]. Metal supplies each body-less one when it creates
-/// the pipeline, so a call that survives to one [`MatMul2dFn::of_declaration`] does not model is
+/// the pipeline, so a call that survives to one [`MatMul2dFn::of_function`] does not model is
 /// refused as tensors.
 pub(crate) fn in_family(symbol: &[u8], section: Option<&[u8]>) -> bool {
     section == Some(SECTION) && symbol.starts_with(FAMILY)
@@ -213,17 +220,6 @@ impl DataType {
     }
 }
 
-/// The address space of a tensor operand (`dv`, `tg`, `th` in a `run` symbol).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum TensorSpace {
-    /// `dv`: device memory.
-    Device,
-    /// `tg`: threadgroup memory.
-    Threadgroup,
-    /// `th`: thread memory.
-    Thread,
-}
-
 /// `__tensor_ops_tensor_descriptor_type`: how a tensor operand's descriptor object is formed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum DescriptorType {
@@ -255,8 +251,8 @@ impl DescriptorType {
 pub enum OperandForm {
     /// A tensor in `space`, passed as its descriptor object and descriptor type.
     Tensor {
-        /// The tensor's address space.
-        space: TensorSpace,
+        /// The tensor's address space: device (`dv`), threadgroup (`tg`) or thread (`th`) memory.
+        space: AddrSpace,
         /// Its element type.
         elem: DataType,
     },
@@ -367,12 +363,22 @@ pub enum MatMul2dFn {
 impl MatMul2dFn {
     /// The function a declaration named `symbol` in `section` is, or `None` when it is not a
     /// `matmul2d` ABI declaration (another name, or not in [`SECTION`]).
-    pub fn of_declaration(symbol: &[u8], section: Option<&[u8]>) -> Option<MatMul2dFn> {
+    fn of_declaration(symbol: &[u8], section: Option<&[u8]>) -> Option<MatMul2dFn> {
         if section != Some(SECTION) {
             return None;
         }
         let rest = symbol.strip_prefix(PREFIX)?;
         Some(std::str::from_utf8(rest).map_or(MatMul2dFn::Unmodeled, MatMul2dFn::parse))
+    }
+
+    /// The function `function` declares, by its name and section, or `None` when it is not a
+    /// `matmul2d` ABI declaration.
+    pub fn of_function(symbols: &Symbols, function: &Function) -> Option<MatMul2dFn> {
+        let section = match function.section {
+            Some(Section::Other(section)) => symbols.get(section),
+            _ => None,
+        };
+        MatMul2dFn::of_declaration(symbols.get(function.name)?, section)
     }
 
     /// The function the symbol's name after [`PREFIX`] spells.
@@ -441,9 +447,9 @@ fn parse_run(rest: &str) -> Option<RunForm> {
     for slot in &mut operands {
         let first = tokens.next()?;
         let space = match first {
-            "dv" => Some(TensorSpace::Device),
-            "tg" => Some(TensorSpace::Threadgroup),
-            "th" => Some(TensorSpace::Thread),
+            "dv" => Some(AddrSpace::Device),
+            "tg" => Some(AddrSpace::Threadgroup),
+            "th" => Some(AddrSpace::Thread),
             _ => None,
         };
         *slot = Some(match space {
@@ -520,6 +526,26 @@ pub struct Descriptor {
 pub const DESCRIPTOR_BYTES: usize = 20;
 
 impl Descriptor {
+    /// The descriptor the constant `global`'s initializer holds: `None` where it is no aggregate
+    /// of seven integers that [`Descriptor::from_fields`] decodes.
+    pub fn of_global(consts: &ConstTable, global: &Global) -> Option<Descriptor> {
+        let init = global.init.filter(|_| global.constant)?;
+        let Const::Aggregate(fields) = &consts.get(init)?.value else {
+            return None;
+        };
+        let mut values = [0u64; 7];
+        if fields.len() != values.len() {
+            return None;
+        }
+        for (value, &field) in values.iter_mut().zip(fields.iter()) {
+            let Const::Int(x) = consts.get(field)?.value else {
+                return None;
+            };
+            *value = x;
+        }
+        Descriptor::from_fields(values)
+    }
+
     /// The descriptor of seven field values, each zero-extended from its width (`i32`, `i32`,
     /// `i32`, `i8`, `i8`, `i8`, `i32`): `None` unless `m` and `n` are positive, `k` is positive
     /// or dynamic, each flag is 0 or 1, and the mode is 0 or 1.

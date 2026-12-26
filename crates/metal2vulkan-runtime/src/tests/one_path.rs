@@ -9,10 +9,10 @@
 //! directories, its `tests.rs` and `*_tests.rs` files, the modules it declares under
 //! `#[cfg(test)]`, and its inline `#[cfg(test)]` modules. A line [`ALLOWED`] lists may hold what
 //! the scan finds on it, and no other line may: the device type where unified memory is decided,
-//! the stage cache's key, the driver-bug table's row type and lookup, the translator's
-//! `DeviceDescription` and the two readers that fill it, Vulkan's enums mirrored, the registry of
-//! the translator's environment variables, the command line's device file, and numbers of a table
-//! or a grammar that equal a vendor's ID.
+//! the stage cache's key, a replay's identity, the driver-bug table's row type and lookup, the
+//! translator's `DeviceDescription` and the two readers that fill it, Vulkan's enums mirrored, the
+//! registry of the translator's environment variables, the command line's device file, and numbers
+//! of a table or a grammar that equal a vendor's ID.
 //!
 //! One file, the driver-bug table ([`DRIVER_BUGS`]; AGENTS.md, "Driver-bug rows"), may also hold
 //! what the scan finds, inside its complete rows alone. It is made with its first row. A row that
@@ -86,7 +86,7 @@ const ALLOWED: &[(&str, &str)] = &[
     // Unified memory, decided by Vulkan's device type alone (rule 2).
     (
         "metal2vulkan-runtime/src/device.rs",
-        "properties.properties.device_type,",
+        "properties.device_type,",
     ),
     // The stage cache's key: a stage kept on disk is read back only on the device and driver that
     // made it, as a Vulkan pipeline cache's header keeps its data to them.
@@ -97,6 +97,25 @@ const ALLOWED: &[(&str, &str)] = &[
     (
         "metal2vulkan-runtime/src/stage.rs",
         "[ids.device_uuid, ids.driver_uuid]",
+    ),
+    // A replay's identity: a block's capture is taken again only on the device and driver that made
+    // it, compared with this device's own and with nothing else. The device's making hands the two
+    // UUIDs of its one read of the properties to it.
+    (
+        "metal2vulkan-runtime/src/device.rs",
+        "vulkan11.device_uuid,",
+    ),
+    (
+        "metal2vulkan-runtime/src/device.rs",
+        "vulkan11.driver_uuid,",
+    ),
+    (
+        "metal2vulkan-runtime/src/replay.rs",
+        "bytes.extend([of.vendor_id, of.device_id].map(u32::to_le_bytes).concat());",
+    ),
+    (
+        "metal2vulkan-runtime/src/replay.rs",
+        "bytes.extend(of.driver_version.to_le_bytes());",
     ),
     // The driver-bug table's row type and its lookup, which read the driver's ID and version for
     // the table's rows alone.
@@ -206,10 +225,6 @@ const ALLOWED: &[(&str, &str)] = &[
     (
         "metal2vulkan/src/spv.rs",
         "HitObjectGetShaderBindingTableRecordIndexEXT = 5348,",
-    ),
-    (
-        "metal2vulkan/src/spv.rs",
-        "5348 => Self::HitObjectGetShaderBindingTableRecordIndexEXT,",
     ),
     ("metal2vulkan/src/spv.rs", "PhysicalStorageBuffer64 = 5348,"),
 ];

@@ -1,5 +1,5 @@
 //! Conversions: `air.convert.<kind>.<type>.<kind>.<type>[.<rounding>[.sat]]` and
-//! `air.{pack,unpack}.<format>.<type>`.
+//! `air.{pack,unpack}.<format>.<type>`, and MSL 4.1's `air.{interleave,deinterleave}.<type>`.
 //!
 //! The rounding (`rte`, `rtz`, `rtp`, `rtn`) and `.sat` are the suffixes Apple's OpenCL compiler
 //! spells on every `convert_<type>[_sat][_<mode>]` it emits ([`Convert::rounding`],
@@ -8,7 +8,7 @@
 //! suffix elsewhere.
 
 use super::sig::{Operand, Signature};
-use super::ty::{Elem, NumTy};
+use super::ty::{lanes, Elem, NumTy};
 
 /// How a conversion operand's bits are read: the kind letter before each type token.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -65,18 +65,7 @@ pub enum Fp8 {
 impl Fp8 {
     /// `[v<N>]f8<format>`: the lane count and format.
     fn parse(token: &str) -> Option<(u32, Fp8)> {
-        let (lanes, fmt) = match token.strip_prefix('v') {
-            Some(rest) => {
-                let n = rest.bytes().take_while(u8::is_ascii_digit).count();
-                let (count, fmt) = rest.split_at_checked(n)?;
-                if count.starts_with('0') {
-                    return None;
-                }
-                let lanes: u32 = count.parse().ok()?;
-                (lanes >= 2).then_some((lanes, fmt))?
-            }
-            None => (1, token),
-        };
+        let (lanes, fmt) = lanes(token)?;
         let fmt = match fmt {
             "f8e4m3" => Fp8::E4M3,
             "f8e4m3fn" => Fp8::E4M3Fn,
@@ -101,7 +90,7 @@ pub enum Rounding {
 }
 
 impl Rounding {
-    fn parse(token: &str) -> Option<Rounding> {
+    pub(super) fn parse(token: &str) -> Option<Rounding> {
         Some(match token {
             "rte" => Rounding::Even,
             "rtz" => Rounding::Zero,
@@ -204,10 +193,26 @@ pub enum PackFormat {
     Unorm4x8Srgb,
     /// `snorm4x8`: four 8-bit signed normalized values in a `uint`.
     Snorm4x8,
+    /// `unorm1x8`: one 8-bit unsigned normalized value in a `uchar`.
+    Unorm1x8,
+    /// `snorm1x8`: one 8-bit signed normalized value in a `uchar`.
+    Snorm1x8,
+    /// `unorm2x8`: two 8-bit unsigned normalized values in a `ushort`.
+    Unorm2x8,
+    /// `snorm2x8`: two 8-bit signed normalized values in a `ushort`.
+    Snorm2x8,
+    /// `unorm1x16`: one 16-bit unsigned normalized value in a `ushort`.
+    Unorm1x16,
+    /// `snorm1x16`: one 16-bit signed normalized value in a `ushort`.
+    Snorm1x16,
     /// `unorm2x16`: two 16-bit unsigned normalized values in a `uint`.
     Unorm2x16,
     /// `snorm2x16`: two 16-bit signed normalized values in a `uint`.
     Snorm2x16,
+    /// `unorm4x16`: four 16-bit unsigned normalized values in a `ulong`.
+    Unorm4x16,
+    /// `snorm4x16`: four 16-bit signed normalized values in a `ulong`.
+    Snorm4x16,
     /// `unorm.rgb10a2`: three 10-bit and one 2-bit unsigned normalized values in a `uint`.
     UnormRgb10a2,
     /// `air.{pack,unpack}.snorm.rgb10a2`: MSL 4's `pack_float_to_snorm10a2` and
@@ -226,8 +231,16 @@ pub(super) const FORMATS: &[(&str, PackFormat, u32, Elem)] = &[
     ("unorm4x8", PackFormat::Unorm4x8, 4, Elem::I32),
     ("unorm4x8.srgb", PackFormat::Unorm4x8Srgb, 4, Elem::I32),
     ("snorm4x8", PackFormat::Snorm4x8, 4, Elem::I32),
+    ("unorm1x8", PackFormat::Unorm1x8, 1, Elem::I8),
+    ("snorm1x8", PackFormat::Snorm1x8, 1, Elem::I8),
+    ("unorm2x8", PackFormat::Unorm2x8, 2, Elem::I16),
+    ("snorm2x8", PackFormat::Snorm2x8, 2, Elem::I16),
+    ("unorm1x16", PackFormat::Unorm1x16, 1, Elem::I16),
+    ("snorm1x16", PackFormat::Snorm1x16, 1, Elem::I16),
     ("unorm2x16", PackFormat::Unorm2x16, 2, Elem::I32),
     ("snorm2x16", PackFormat::Snorm2x16, 2, Elem::I32),
+    ("unorm4x16", PackFormat::Unorm4x16, 4, Elem::I64),
+    ("snorm4x16", PackFormat::Snorm4x16, 4, Elem::I64),
     ("unorm.rgb10a2", PackFormat::UnormRgb10a2, 4, Elem::I32),
     ("snorm.rgb10a2", PackFormat::SnormRgb10a2, 4, Elem::I32),
     ("unorm.rg11b10f", PackFormat::UnormRg11b10f, 3, Elem::I32),
@@ -281,6 +294,60 @@ impl Pack {
         match self.dir {
             PackDir::Pack => Signature::new(packed, &[floats]),
             PackDir::Unpack => Signature::new(floats, &[packed]),
+        }
+    }
+}
+
+/// `air.interleave.<word>` or `air.deinterleave.<word>` (MSL 4.1's `interleave` and
+/// `deinterleave`), `<word>` one of `i16`, `i32` and `i64`: the two halves of a pair, half as wide
+/// as the word, at the word's even bits (lane 0) and odd bits (lane 1). Metal's front end answers
+/// the `n`-lane forms with these too, a pair at a time; no vector form has been observed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Interleave {
+    /// Whether this takes the word apart (`air.deinterleave`) instead of making it.
+    pub apart: bool,
+    /// The word.
+    pub word: Elem,
+}
+
+impl Interleave {
+    /// Parse a name after `air.`.
+    pub(super) fn parse(rest: &str) -> Option<Interleave> {
+        let (verb, word) = rest.split_once('.')?;
+        let apart = match verb {
+            "interleave" => false,
+            "deinterleave" => true,
+            _ => return None,
+        };
+        let word = NumTy::parse(word)?;
+        let i = Interleave {
+            apart,
+            word: word.elem,
+        };
+        (!word.is_vector() && i.half().is_some()).then_some(i)
+    }
+
+    /// The element half as wide as the word.
+    fn half(self) -> Option<Elem> {
+        Some(match self.word {
+            Elem::I16 => Elem::I8,
+            Elem::I32 => Elem::I16,
+            Elem::I64 => Elem::I32,
+            _ => return None,
+        })
+    }
+
+    /// `word (pair)` or `pair (word)`.
+    pub fn signature(&self) -> Signature {
+        let word = Operand::Num(NumTy::scalar(self.word));
+        let pair = Operand::Num(NumTy {
+            elem: self.half().unwrap_or(self.word),
+            lanes: 2,
+        });
+        if self.apart {
+            Signature::new(pair, &[word])
+        } else {
+            Signature::new(word, &[pair])
         }
     }
 }

@@ -5,9 +5,10 @@
 //! why: one kernel of our own per structure, in LLVM text below, compiled for moltenvk-m3 unless
 //! named:
 //!
-//! - `k_phi_null`: a member-wise phi whose pointer member only an undefined and a null pointer
+//! - `k_phi_null`: a member-wise phi whose thread pointer member only an undefined and a null pointer
 //!   reach, so no value gives it a form: `Lowering(Access)`, `PointerJoin`, as a pointer phi whose
-//!   sides the lowering cannot hold in one form;
+//!   sides the lowering cannot hold in one form. `k_phi_device_null`, the same of a device pointer,
+//!   whose null has a form, compiles;
 //! - `k_phi_ptr_vector`: a member-wise phi with a vector of pointers as a member:
 //!   `Lowering(Access)`, `PointerInAggregate`;
 //! - `k_chain`: an extraction behind an insertion chain of more than 4096 links, past the bound on
@@ -15,9 +16,6 @@
 //! - `k_phi_deep`, `k_phi_count` and `k_phi_leaves`: a member-wise phi nested more than 8 levels
 //!   deep, of more than 256 members, and of more than 256 scalar leaves: `Lowering(Arith)`,
 //!   `AggregateSize`;
-//! - `k_phi_global`: a member-wise phi one of whose incoming aggregates is a constant holding a
-//!   constant global's address as its pointer member, a constant the member has no form for:
-//!   `Lowering(Arith)`, `PointerAggregateOther`;
 //! - `k_accel_handle`: an extraction of an acceleration structure out of an insertion chain, a
 //!   handle of a class other than a texture's or a sampler's: `Lowering(Access)`, `HandleClass`,
 //!   on amd-780m-radv, which answers the ray-query query (moltenvk-m3 refuses the acceleration
@@ -29,16 +27,14 @@
 //!
 //! Each outcome is printed before any is judged, so one run names every structure.
 //!
-//! `llvm-as` assembles the module; without it the test skips visibly. No GPU is used.
+//! No GPU is used.
 
 use crate::device::profile::DeviceProfile;
 use crate::error::{Error, Feature, Limit, LowerFamily, Needs};
-use crate::pipeline::testing::{compile, llvm_assemble_text, profile, AssembleError};
+use crate::pipeline::testing::{compile, llvm_assemble_text, profile};
 
 const HEADER: &str = r#"target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
 target triple = "air64_v28-apple-macosx26.0.0"
-
-@g = internal addrspace(2) constant [4 x float] [float 1.0, float 2.0, float 3.0, float 4.0], align 4
 
 "#;
 
@@ -87,13 +83,15 @@ const LINKS: usize = 4100;
 fn module() -> String {
     let mut text = HEADER.to_owned();
     let pack = "{ ptr addrspace(1), i32 }";
-    text += &phi_kernel(
-        "k_phi_null",
-        pack,
-        &format!("  %a = insertvalue {pack} poison, i32 0, 1\n"),
-        &format!("  %b = insertvalue {pack} zeroinitializer, i32 1, 1\n"),
-        "1",
-    );
+    for (name, pack) in [("k_phi_null", "{ ptr, i32 }"), ("k_phi_device_null", pack)] {
+        text += &phi_kernel(
+            name,
+            pack,
+            &format!("  %a = insertvalue {pack} poison, i32 0, 1\n"),
+            &format!("  %b = insertvalue {pack} zeroinitializer, i32 1, 1\n"),
+            "1",
+        );
+    }
     let vector = "{ <2 x ptr addrspace(1)>, i32 }";
     text += &phi_kernel(
         "k_phi_ptr_vector",
@@ -162,23 +160,6 @@ fn module() -> String {
         &format!("  %b = insertvalue {plain} zeroinitializer, i32 1, {zeros}\n"),
         &zeros,
     );
-    let constant = "{ ptr addrspace(2), i32 }";
-    text += &format!(
-        "define void @k_phi_global({PARAMS}) {{
-entry:
-  %odd = trunc i32 %gid to i1
-  %a0 = insertvalue {constant} poison, ptr addrspace(2) %raw, 0
-  %a = insertvalue {constant} %a0, i32 0, 1
-  br i1 %odd, label %make, label %join
-make:
-  br label %join
-join:
-  %m = phi {constant} [ %a, %entry ], [ {{ ptr addrspace(2) @g, i32 1 }}, %make ]
-  %n = extractvalue {constant} %m, 1
-{STORE}}}
-
-"
-    );
     text += &format!(
         "define void @k_accel_handle(ptr addrspace(1) %out, ptr addrspace(1) %h0, ptr addrspace(1) %h1, i32 %gid) {{
 entry:
@@ -210,7 +191,7 @@ const METADATA: &str = r#"!air.kernel = !{!0, !1, !2, !3, !4, !5, !6, !7, !22, !
 !3 = !{ptr @k_phi_deep, !8, !11}
 !4 = !{ptr @k_phi_count, !8, !11}
 !5 = !{ptr @k_phi_leaves, !8, !11}
-!6 = !{ptr @k_phi_global, !8, !11}
+!6 = !{ptr @k_phi_device_null, !8, !11}
 !7 = !{ptr @k_accel_handle, !8, !17}
 !22 = !{ptr @k_plain_wide, !8, !11}
 !23 = !{ptr @k_plain_deep, !8, !11}
@@ -263,24 +244,15 @@ fn judge(bitcode: &[u8], cases: Vec<(&str, &str, String)>) -> Vec<String> {
     failed
 }
 
-/// The module assembled, or `None` where `llvm-as` is missing.
-fn assembled() -> Option<Vec<u8>> {
-    match llvm_assemble_text(&module()) {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(e) => panic!("llvm-as rejected the module: {e:?}"),
-    }
+/// The module assembled.
+fn assembled() -> Vec<u8> {
+    llvm_assemble_text(&module())
 }
 
 /// Each kernel's outcome is the refusal its structure names.
 #[test]
 fn each_aggregate_refusal_names_its_structure() {
-    let Some(bitcode) = assembled() else {
-        return;
-    };
+    let bitcode = assembled();
     let m3 = "moltenvk-m3";
     let access = |cause: &str| refusal(LowerFamily::Access, &format!("Access({cause})"));
     let arith = |cause: &str| refusal(LowerFamily::Arith, &format!("Arith({cause})"));
@@ -289,12 +261,12 @@ fn each_aggregate_refusal_names_its_structure() {
         &bitcode,
         vec![
             ("k_phi_null", m3, access("PointerJoin")),
+            ("k_phi_device_null", m3, "compiled".to_owned()),
             ("k_phi_ptr_vector", m3, access("PointerInAggregate")),
             ("k_chain", m3, work),
             ("k_phi_deep", m3, arith("AggregateSize")),
             ("k_phi_count", m3, arith("AggregateSize")),
             ("k_phi_leaves", m3, arith("AggregateSize")),
-            ("k_phi_global", m3, arith("PointerAggregateOther")),
             ("k_accel_handle", "amd-780m-radv", access("HandleClass")),
         ],
     );
@@ -304,9 +276,7 @@ fn each_aggregate_refusal_names_its_structure() {
 /// A phi of an aggregate holding no pointer past the bounds is refused as `AggregateSize`.
 #[test]
 fn a_plain_aggregate_past_the_bounds_names_its_size() {
-    let Some(bitcode) = assembled() else {
-        return;
-    };
+    let bitcode = assembled();
     let size = refusal(LowerFamily::Arith, "Arith(AggregateSize)");
     let failed = judge(
         &bitcode,

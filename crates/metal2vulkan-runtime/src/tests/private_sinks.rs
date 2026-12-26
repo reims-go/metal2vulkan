@@ -25,18 +25,14 @@
 //!   `nan_kept` is the same kernel without the two stores at `k`. Both answer the NaN's bits as
 //!   `in` held them: a device whose contained store or float move changed a NaN's payload would
 //!   show it here.
-//!
-//! `llvm-as` assembles the kernels; without it the tests skip visibly.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
-    use crate::tests::command::on_device::{each_device, finished};
-    use crate::tests::labels::Label;
-    use crate::{
-        Buffer, ComputePipelineDescriptor, ComputePipelineState, Device, DispatchType,
-        FunctionDescriptor, Library, MemoryClass, StageSource,
-    };
-    use metal2vulkan_devtools::{llvm_assemble_text, AssembleError};
+    use crate::tests::command::on_device::{dispatched, each_device};
+    use crate::tests::draw::on_device::first_words;
+    use crate::tests::private_arena::on_device::state;
+    use crate::{Buffer, ComputePipelineState, Device, Library, MemoryClass};
+    use metal2vulkan_devtools::llvm_assemble_text;
 
     /// Threadgroups of a dispatch, and threads of each.
     const GROUPS: u32 = 2;
@@ -161,24 +157,6 @@ source_filename = "private_sinks.metal"
         [s, (a[(at / 4) as usize] >> (8 * (at % 4))) & 0xff]
     }
 
-    /// The state of kernel `entry` of `library` on `device`.
-    fn state(name: &str, device: &Device, library: &Library, entry: &str) -> ComputePipelineState {
-        let function = library.function(entry).expect("the kernel");
-        let descriptor = ComputePipelineDescriptor::new(StageSource::Function(
-            FunctionDescriptor::new(function),
-        ));
-        (device.new_compute_pipeline_state(&descriptor, crate::tests::no_constexpr_samplers))
-            .unwrap_or_else(|error| panic!("{name}: {entry}: {error}"))
-    }
-
-    /// The words of `buffer`, read once its writer completed.
-    fn words(buffer: &Buffer, count: usize) -> Vec<u32> {
-        let contents = buffer.contents().expect("a Shared buffer");
-        // SAFETY: the work that wrote the buffer completed, and its writes reach the host; the
-        // buffer holds at least `count` words.
-        unsafe { std::slice::from_raw_parts(contents.as_ptr().cast::<u32>(), count) }.to_vec()
-    }
-
     /// Write `values` to `buffer`'s first words.
     fn fill(buffer: &Buffer, values: &[u32]) {
         let contents = buffer.contents().expect("a Shared buffer");
@@ -201,37 +179,19 @@ source_filename = "private_sinks.metal"
     ) -> Vec<u32> {
         fill(input, ins);
         fill(out, &vec![0xeeee_eeee; count]);
-        let queue = device.new_command_queue(1).expect("a queue");
-        let command_buffer = queue.command_buffer().expect("a command buffer");
-        let mut encoder =
-            (command_buffer.compute_command_encoder(DispatchType::Serial)).expect("an encoder");
-        encoder.set_compute_pipeline_state(kernel).expect("a state");
-        encoder.set_buffer(Some(out), 0, 0).expect("out");
-        encoder.set_buffer(Some(input), 0, 1).expect("in");
-        (encoder.dispatch_threadgroups([GROUPS, 1, 1], [THREADS, 1, 1]))
-            .unwrap_or_else(|error| panic!("{name}: {error}"));
-        encoder.end_encoding();
-        command_buffer.commit().expect("a commit");
-        finished(name, &command_buffer);
-        assert_eq!(command_buffer.error(), None, "{name}");
-        words(out, count)
+        dispatched(name, device, kernel, |encoder| {
+            encoder.set_buffer(Some(out), 0, 0)?;
+            encoder.set_buffer(Some(input), 0, 1)?;
+            encoder.dispatch_threadgroups([GROUPS, 1, 1], [THREADS, 1, 1])
+        });
+        first_words(out, count)
     }
 
     #[test]
     fn every_device_keeps_a_store_past_a_private_array_off_its_words() {
         let threads = GROUPS * THREADS;
-        for (n, label) in [
-            (4u32, Label::PrivateSinks4),
-            (2100, Label::PrivateSinks2100),
-        ] {
-            let bitcode = match llvm_assemble_text(&module(n)) {
-                Ok(bitcode) => bitcode,
-                Err(AssembleError::Missing(why)) => {
-                    eprintln!("SKIPPED: {why}");
-                    return;
-                }
-                Err(error) => panic!("private_sinks: {error:?}"),
-            };
+        for n in [4u32, 2100] {
+            let bitcode = llvm_assemble_text(&module(n));
             let library = Library::from_air(&bitcode).expect("the library");
             let inside: Vec<u32> = (0..threads).map(|t| (5 * t + 1) % n).collect();
             let past: Vec<u32> = (0..threads)
@@ -241,7 +201,7 @@ source_filename = "private_sinks.metal"
                 .flat_map(|t| reference(n, t, inside[t as usize]))
                 .collect();
             let untouched: Vec<u32> = (0..threads).flat_map(|t| reference(n, t, n)).collect();
-            each_device(label, |name, _, device| {
+            each_device(|name, _, device| {
                 let sinks = state(name, &device, &library, "sinks");
                 let kept = state(name, &device, &library, "kept");
                 let slot = sinks.inner.compiled.whole.interface.private_arena;
@@ -359,14 +319,7 @@ source_filename = "private_sinks_nan.metal"
     #[test]
     fn a_store_past_a_private_array_keeps_the_bits_of_a_nan_at_element_0() {
         let threads = GROUPS * THREADS;
-        let bitcode = match llvm_assemble_text(&nan_module()) {
-            Ok(bitcode) => bitcode,
-            Err(AssembleError::Missing(why)) => {
-                eprintln!("SKIPPED: {why}");
-                return;
-            }
-            Err(error) => panic!("private_sinks nan: {error:?}"),
-        };
+        let bitcode = llvm_assemble_text(&nan_module());
         let library = Library::from_air(&bitcode).expect("the library");
         // A quiet NaN with payload bits, a signalling one, and a negative quiet one.
         let nans = [0x7fc0_1234u32, 0x7f80_1234, 0xffc5_a5a5];
@@ -381,7 +334,7 @@ source_filename = "private_sinks_nan.metal"
                 [x, x, (word >> (8 * (at % 4))) & 0xff]
             })
             .collect();
-        each_device(Label::PrivateSinksNan, |name, _, device| {
+        each_device(|name, _, device| {
             let nan = state(name, &device, &library, "nan");
             let kept = state(name, &device, &library, "nan_kept");
             let block = (device.take_block(MemoryClass::Shared, 1 << 16)).expect("a block");

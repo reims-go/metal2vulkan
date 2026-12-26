@@ -6,20 +6,21 @@
 //! which keeps an `i16`-counted loop over a private array rolled and the array in scratch on
 //! RADV). A plain `add` keeps its mask.
 //!
-//! Where a poison value meets something that must stay defined, it is masked: a `freeze` answers
-//! a value of its type, and a store, a narrow atomic and a bitcast's packing change no byte or
-//! lane but the poison one's. Each kernel loads its operand from the buffer (bytes 8 and 9 hold
-//! `0xFF`), so nothing folds it. `llvm-as` assembles the module; without it the test skips
-//! visibly.
+//! Where a poison value meets something that must stay defined, it is masked: a `freeze` answers a
+//! value of its type, and a store, a narrow atomic and a bitcast's packing change no byte or lane
+//! but the poison one's. Each kernel loads its operand from the buffer (bytes 8 and 9 hold `0xFF`),
+//! so nothing folds it.
+
+use std::collections::BTreeSet;
 
 use crate::air::{self, SpecRequest};
 use crate::lower::emit::emit_module;
 use crate::lower::select::{select, LowerInputs};
 use crate::lower::simd::WidestPin;
-use crate::memory::static_root::analyze_memory;
+use crate::memory::plan::analyze_memory;
 use crate::pipeline::sym::{ResourceKind, ResourceSlot, Stage};
 use crate::pipeline::testing::{
-    compile, link_and_validate, llvm_assemble, meter, profile, AssembleError, Scratch,
+    compile, link_and_validate, llvm_assemble_text, meter, profile, spirv_insts,
 };
 use crate::spirv::interp::{run, Buffer, Config, Resources};
 use crate::spv::Op;
@@ -170,19 +171,9 @@ fn module() -> String {
     s
 }
 
-/// Assemble the module, or `None` (skipped visibly) without `llvm-as`.
-fn assemble() -> Option<Vec<u8>> {
-    let scratch = Scratch::new("m2v-nuw");
-    let ll = scratch.path().join("nuw.ll");
-    std::fs::write(&ll, module()).expect("write");
-    match llvm_assemble(&ll) {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(t)) => {
-            eprintln!("SKIPPED: {t}");
-            None
-        }
-        Err(AssembleError::Rejected(e)) => panic!("llvm-as rejected the module: {e}"),
-    }
+/// Assemble the module.
+fn assemble() -> Vec<u8> {
+    llvm_assemble_text(&module())
 }
 
 /// The masks to `width` bits in module `words`: `OpBitwiseAnd` with the constant `2^width - 1`,
@@ -190,16 +181,13 @@ fn assemble() -> Option<Vec<u8>> {
 fn masks(words: &[u32], width: u32) -> usize {
     let mut consts = std::collections::HashMap::new();
     let mut ins = Vec::new();
-    let mut i = 5;
-    while i < words.len() {
-        let (len, op) = ((words[i] >> 16) as usize, words[i] & 0xFFFF);
-        assert!(len > 0 && i + len <= words.len(), "malformed module");
-        let a = &words[i + 1..i + len];
+    for inst in spirv_insts(words) {
+        let op = inst[0] & 0xFFFF;
+        let a = &inst[1..];
         if op == Op::Constant as u32 && a.len() == 3 {
             consts.insert(a[1], a[2]);
         }
         ins.push((op, a));
-        i += len;
     }
     let ones = (1u32 << width) - 1;
     let is = |id: u32, v: u32| consts.get(&id) == Some(&v);
@@ -228,11 +216,12 @@ fn interpret(bitcode: &[u8], entry: &str, p: &crate::device::DeviceProfile) -> u
         &spec,
         &memory,
         p,
-        (&LowerInputs::new(), WidestPin::Weighed),
+        (&LowerInputs::new(), &BTreeSet::new(), WidestPin::Weighed),
         &mut m,
     )
     .expect("select");
-    let module = emit_module(&spec, &plan, &mut m).expect("emit").module;
+    let mut module = emit_module(&spec, &plan, &mut m).expect("emit").module;
+    module.rederive().expect("the module's records");
     let mut bytes = vec![0u8; 16];
     bytes[8] = 0xFF;
     bytes[9] = 0xFF;
@@ -260,9 +249,7 @@ fn interpret(bitcode: &[u8], entry: &str, p: &crate::device::DeviceProfile) -> u
 /// no mask in the module; a plain `add` keeps its mask. Both sum the private array to 18.
 #[test]
 fn a_nuw_loop_counter_is_not_masked() {
-    let Some(bitcode) = assemble() else {
-        return;
-    };
+    let bitcode = assemble();
     for stem in PROFILES {
         let p = profile(stem).expect("profile");
         for (entry, width, masked) in [
@@ -287,9 +274,7 @@ fn a_nuw_loop_counter_is_not_masked() {
 /// neighbouring `i16` 0x1234.
 #[test]
 fn a_poison_nuw_result_reaches_no_neighbour() {
-    let Some(bitcode) = assemble() else {
-        return;
-    };
+    let bitcode = assemble();
     for stem in PROFILES {
         let p = profile(stem).expect("profile");
         for entry in [

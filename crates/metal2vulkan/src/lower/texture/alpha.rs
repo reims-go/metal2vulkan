@@ -20,12 +20,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::status::copied;
 use crate::air::intrinsics::{AirIntrinsic, TexOp};
-use crate::air::ir::{Body, Callee, InstId, InstKind, Value};
+use crate::air::ir::{Body, Callee, InstId, InstKind, Users, Value};
 use crate::lower::select::SelectCx;
-use crate::lower::users::Users;
-
-use super::const_int;
 
 /// The lane of the texel's alpha.
 const ALPHA: u64 = 3;
@@ -59,21 +57,8 @@ fn four_lane_read(kind: &InstKind) -> Option<Carried> {
     four_lane.then_some(carried)
 }
 
-/// The operands a copy passes through whole: a `phi`'s incoming values, a `select`'s two
-/// values, and a `freeze`'s operand.
-fn copied(kind: &InstKind) -> Option<Vec<Value>> {
-    Some(match kind {
-        InstKind::Phi { incoming, .. } => incoming.iter().map(|(v, _)| *v).collect(),
-        InstKind::Select { t, f, .. } => vec![*t, *f],
-        InstKind::Freeze(v) => vec![*v],
-        _ => return None,
-    })
-}
-
 /// The four-lane texture reads of `body` whose texel's alpha is observed.
-pub(super) fn observed(cx: &SelectCx<'_>, body: &Body) -> BTreeSet<InstId> {
-    // Every instruction that uses each instruction.
-    let users = Users::of(body);
+pub(super) fn observed(cx: &SelectCx<'_>, (body, users): (&Body, &Users)) -> BTreeSet<InstId> {
     // The carriers, from the reads through `extractvalue 0` and copies, each with the carriers
     // it was derived from.
     let reads: Vec<(InstId, Carried)> = body
@@ -103,7 +88,7 @@ pub(super) fn observed(cx: &SelectCx<'_>, body: &Body) -> BTreeSet<InstId> {
                 InstKind::InsertElement { vec, idx, .. }
                     if kind == Carried::Texel && *vec == Value::Inst(c) =>
                 {
-                    match const_int(cx, *idx) {
+                    match cx.entry.module.int(*idx) {
                         Some(k) if k != ALPHA => Some(Carried::Texel),
                         _ => None,
                     }
@@ -133,12 +118,12 @@ pub(super) fn observed(cx: &SelectCx<'_>, body: &Body) -> BTreeSet<InstId> {
                     matches!(indices.as_ref(), [0] | [1])
                 }
                 (InstKind::ExtractElement { vec, idx }, Carried::Texel) => {
-                    *vec == v && const_int(cx, *idx).is_some_and(|k| k < ALPHA)
+                    *vec == v && cx.entry.module.int(*idx).is_some_and(|k| k < ALPHA)
                 }
                 // At a constant lane the insertion is a carrier (checked itself) or drops the
                 // alpha.
                 (InstKind::InsertElement { vec, elt, idx }, Carried::Texel) => {
-                    *vec == v && *elt != v && const_int(cx, *idx).is_some()
+                    *vec == v && *elt != v && cx.entry.module.int(*idx).is_some()
                 }
                 (InstKind::ShuffleVector { a, b, mask }, Carried::Texel) => {
                     // Both operands have the texel's four lanes; `b`'s follow `a`'s.

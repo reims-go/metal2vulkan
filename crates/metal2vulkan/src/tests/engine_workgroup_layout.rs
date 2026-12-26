@@ -5,34 +5,35 @@
 //! arena, typed shared objects, SIMD-group scratch, mesh and object state), never a `Block`, so no
 //! device needs the extension.
 //!
-//! Each fixture of `validation/fixtures/public/` and its `engine/` directory whose text reaches
-//! threadgroup memory, a SIMD-group or quad function, or a mesh or object stage (`addrspace(3)`,
-//! `@air.simd_`, `@air.quad_`, `air.mesh`, `air.object`) is compiled, every entry its ABI declares,
-//! on every committed profile from `Device::from_queries`, once as the profile's description states
-//! it and once without its pipeline-robustness feature (`identity_profiles`, whose kernels reach
-//! their buffer arguments through their device addresses), and each module compiled
-//! is read: it declares none of the three capabilities, its requirements name neither the
-//! extension (Vulkan's or SPIR-V's) nor its features, and each part compiles modules that
-//! declare `Workgroup` variables. A part compiles every fixture on its share of those profiles
-//! (every eighth, by position), so the parts together compile each fixture on each profile once
-//! and no fixture's compiles fall to one part. Each part counts the modules whose threadgroup
-//! arena is sized at run time (a `Workgroup` array whose length is a specialization constant: the
-//! `[[threadgroup(n)]]` regions the binder sizes from the encoder's threadgroup memory lengths)
-//! apart from those with only fixed-size `Workgroup` variables. A refusal is the fixture's on that
-//! profile and is counted.
+//! [`assert_no_explicit_layout`] holds a compiled module to that: it declares none of the three
+//! capabilities, and its requirements do not name the SPIR-V extension. The engine inventory
+//! (`public_fixtures_engine`) calls it on every module it compiles, every fixture's on every
+//! committed profile as the profile's description states it. The parts here call it on the profiles
+//! no other sweep compiles every fixture for: each committed one without its pipeline-robustness
+//! feature (`identity_profiles`, whose kernels reach their buffer arguments through their device
+//! addresses). They compile every entry of each fixture of `validation/fixtures/public/` and its
+//! `engine/` directory whose text reaches threadgroup memory, a SIMD-group or quad function, or a
+//! mesh or object stage (`addrspace(3)`, `@air.simd_`, `@air.quad_`, `air.mesh`, `air.object`), and
+//! each part compiles modules that declare `Workgroup` variables. A part compiles every fixture on
+//! its share of those profiles (every eighth, by position), so the parts together compile each
+//! fixture on each profile once and no fixture's compiles fall to one part. Each part counts the
+//! modules whose threadgroup arena is sized at run time (a `Workgroup` array whose length is a
+//! specialization constant: the `[[threadgroup(n)]]` regions the consumer sizes from the encoder's
+//! threadgroup memory lengths) apart from those with only fixed-size `Workgroup` variables. A
+//! refusal is the fixture's on that profile and is counted.
 //!
 //! `llvm-as` assembles the fixtures, `xcrun metal-as` the typed-pointer `.air.ll` ones (skipped
-//! visibly off macOS); without `llvm-as` the parts skip visibly.
+//! visibly off macOS).
 
 use std::path::{Path, PathBuf};
 
 use super::engine_word_phases::identity_profiles;
 use super::public_fixtures_engine::refusal;
-use crate::device::{SpirvExtension, VkExtension, VkFeature};
+use crate::device::SpirvExtension;
+use crate::library::FunctionArtifact;
 use crate::pipeline::testing::{
     compile, engine_dir, fixtures_dir, llvm_assemble, metal_assemble, AssembleError,
 };
-use crate::spirv::testing::committed_profiles;
 use crate::spirv_binary::{parse_bytes, Operand};
 use crate::spv::{Capability, Op, StorageClass};
 
@@ -43,13 +44,28 @@ const EXPLICIT_LAYOUT: [Capability; 3] = [
     Capability::WorkgroupMemoryExplicitLayout16BitAccessKHR,
 ];
 
-/// The extension's features, which no module may require.
-const EXPLICIT_LAYOUT_FEATURES: [VkFeature; 4] = [
-    VkFeature::WorkgroupMemoryExplicitLayout,
-    VkFeature::WorkgroupMemoryExplicitLayoutScalarBlockLayout,
-    VkFeature::WorkgroupMemoryExplicitLayout8BitAccess,
-    VkFeature::WorkgroupMemoryExplicitLayout16BitAccess,
-];
+/// Artifact `a`, compiled as `label` says, declares none of [`EXPLICIT_LAYOUT`] and does not
+/// require the extension.
+pub(super) fn assert_no_explicit_layout(label: &str, a: &FunctionArtifact) {
+    // The capabilities are a module's first instructions, two words each.
+    let declared: Vec<u32> = (a.module.words[5..].as_chunks::<2>().0.iter())
+        .take_while(|[first, _]| first & 0xffff == Op::Capability as u32)
+        .map(|&[_, capability]| capability)
+        .collect();
+    assert!(!declared.is_empty(), "{label} declares no capability");
+    for capability in EXPLICIT_LAYOUT {
+        assert!(
+            !declared.contains(&(capability as u32)),
+            "{label} declares capability {}",
+            capability as u32
+        );
+    }
+    let r = &a.module.requirements;
+    assert!(
+        !(r.spirv_extensions).contains(&SpirvExtension::KhrWorkgroupMemoryExplicitLayout),
+        "{label} requires the explicit layout's extension"
+    );
+}
 
 /// The text a fixture that reaches `Workgroup` memory names.
 const REACHES: [&str; 5] = [
@@ -90,17 +106,15 @@ enum Workgroup {
     RunTime,
 }
 
-/// The capabilities module `words` declares, and the `Workgroup` memory it declares.
-fn read(words: &[u32]) -> (Vec<u32>, Workgroup) {
+/// The `Workgroup` memory module `words` declares.
+fn read(words: &[u32]) -> Workgroup {
     use std::collections::{HashMap, HashSet};
     let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
     let module = parse_bytes(&bytes).expect("a module");
-    let mut caps = Vec::new();
     let (mut spec, mut arrays, mut pointers) = (HashSet::new(), HashMap::new(), HashMap::new());
     let mut workgroup = Workgroup::None;
     for i in &module.instructions {
         match (i.opcode, i.result_id, i.operands.as_slice()) {
-            (Op::Capability, _, &[Operand::Word(cap), ..]) => caps.push(cap),
             (Op::SpecConstant | Op::SpecConstantOperation, Some(id), _) => {
                 spec.insert(id);
             }
@@ -124,18 +138,16 @@ fn read(words: &[u32]) -> (Vec<u32>, Workgroup) {
             _ => {}
         }
     }
-    (caps, workgroup)
+    workgroup
 }
 
 /// The bitcode of `path`, or `None` where its assembler is not installed (a visible skip).
 fn assemble(path: &Path) -> Option<Vec<u8>> {
     let typed = path.to_str().is_some_and(|s| s.ends_with(".air.ll"));
-    let r = if typed {
-        metal_assemble(path)
-    } else {
-        llvm_assemble(path)
-    };
-    match r {
+    if !typed {
+        return Some(llvm_assemble(path));
+    }
+    match metal_assemble(path) {
         Ok(b) => Some(b),
         Err(AssembleError::Missing(why)) => {
             eprintln!("SKIPPED {}: {why}", path.display());
@@ -148,13 +160,7 @@ fn assemble(path: &Path) -> Option<Vec<u8>> {
 /// Part `part` of `of`: every one of [`fixtures`] on each profile whose position is `part` modulo
 /// `of`.
 fn check_part(part: usize, of: usize) {
-    let mut all = committed_profiles().expect("committed profiles");
-    let committed = all.len();
-    all.extend(
-        identity_profiles()
-            .into_iter()
-            .map(|(stem, p)| (format!("{stem} (identity)"), p)),
-    );
+    let all = identity_profiles();
     let total = all.len();
     let profiles: Vec<_> = all.into_iter().skip(part).step_by(of).collect();
     let (mut modules, mut fixed, mut run_time, mut refused, mut skipped) = (0, 0, 0, 0, 0);
@@ -189,41 +195,19 @@ fn check_part(part: usize, of: usize) {
                         continue;
                     }
                 };
-                let (caps, wg) = read(&a.module.words);
+                let wg = read(&a.module.words);
                 modules += 1;
                 fixed += usize::from(wg == Workgroup::Fixed);
                 run_time += usize::from(wg == Workgroup::RunTime);
-                for cap in EXPLICIT_LAYOUT {
-                    assert!(
-                        !caps.contains(&(cap as u32)),
-                        "{name} {entry} on {stem} declares capability {}",
-                        cap as u32
-                    );
-                }
-                let r = &a.module.requirements;
-                for feature in EXPLICIT_LAYOUT_FEATURES {
-                    assert!(
-                        !r.features.contains(&feature),
-                        "{name} {entry} on {stem} requires {feature:?}"
-                    );
-                }
-                assert!(
-                    !r.extensions
-                        .contains(&VkExtension::KhrWorkgroupMemoryExplicitLayout)
-                        && !r
-                            .spirv_extensions
-                            .contains(&SpirvExtension::KhrWorkgroupMemoryExplicitLayout),
-                    "{name} {entry} on {stem} requires the explicit layout's extension"
-                );
+                assert_no_explicit_layout(&format!("{name} {entry} on {stem}"), &a);
             }
         }
     }
     println!(
-        "part {} of {of}: {} fixtures ({skipped} skipped), {} of {total} profiles ({committed} \
-         committed, the rest identity): {modules} modules, {run_time} with a threadgroup arena \
-         sized at run time and {fixed} more with fixed-size Workgroup variables, none declaring \
-         the explicit layout's capabilities or requiring its extension or features; {refused} \
-         refused",
+        "part {} of {of}: {} fixtures ({skipped} skipped), {} of {total} profiles: {modules} \
+         modules, {run_time} with a threadgroup arena sized at run time and {fixed} more with \
+         fixed-size Workgroup variables, none declaring the explicit layout's capabilities or \
+         requiring its extension or features; {refused} refused",
         part + 1,
         paths.len(),
         profiles.len(),

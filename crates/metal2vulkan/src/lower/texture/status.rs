@@ -36,11 +36,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::air::intrinsics::{AirIntrinsic, TexOp};
-use crate::air::ir::{BinOp, Body, Callee, CastOp, InstId, InstKind, Type, Value};
+use crate::air::ir::{BinOp, Body, Callee, CastOp, InstId, InstKind, Type, Users, Value};
 use crate::lower::select::SelectCx;
-use crate::lower::users::Users;
-
-use super::const_int;
 
 /// How a texel call's status word is observed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,7 +67,7 @@ fn texel_call(kind: &InstKind) -> bool {
 
 /// The operands a copy passes through whole: a `phi`'s incoming values, a `select`'s two
 /// values, and a `freeze`'s operand.
-fn copied(kind: &InstKind) -> Option<Vec<Value>> {
+pub(super) fn copied(kind: &InstKind) -> Option<Vec<Value>> {
     Some(match kind {
         InstKind::Phi { incoming, .. } => incoming.iter().map(|(v, _)| *v).collect(),
         InstKind::Select { t, f, .. } => vec![*t, *f],
@@ -154,7 +151,7 @@ fn transfer(
     wu: Option<u32>,
     d: u64,
 ) -> Option<u64> {
-    let constant = |x: Value| const_int(cx, x);
+    let constant = |x: Value| cx.entry.module.int(x);
     match kind {
         InstKind::Phi { .. } | InstKind::Freeze(_) => Some(d),
         InstKind::Select { t, f, .. } if *t == v || *f == v => Some(d),
@@ -210,9 +207,10 @@ fn transfer(
 }
 
 /// The texel calls of `body` whose status word is observed, by how.
-pub(super) fn observed(cx: &SelectCx<'_>, body: &Body) -> BTreeMap<InstId, StatusUse> {
-    // Every instruction that uses each instruction.
-    let users = Users::of(body);
+pub(super) fn observed(
+    cx: &SelectCx<'_>,
+    (body, users): (&Body, &Users),
+) -> BTreeMap<InstId, StatusUse> {
     // The carriers, each with the calls whose word it holds there: the texel calls (the word at
     // member 1) and every value a carrier's use carries one into.
     let mut carries: BTreeMap<Place, BTreeSet<InstId>> = body

@@ -13,8 +13,6 @@
 //! `engine/resident_draws`' `rd_entry_vertex` and `rd_entry_fragment` place one small triangle at
 //! the position the argument-table entry points to and sample, through the sampler the entry
 //! names, the texture the entry names: the attachment's resource ID.
-//!
-//! `llvm-as` assembles the functions; without it the test skips visibly.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
@@ -22,14 +20,14 @@ mod on_device {
     use crate::pass::TARGET_WALKS;
     use crate::tests::blit::on_device::settled;
     use crate::tests::command::on_device::each_device;
+    use crate::tests::command::on_device::ran;
     use crate::tests::draw::on_device::{
-        descriptor, examples, floats, library, pass, read, readable, run, state, Buffers, SIDE,
+        descriptor, examples, floats, library, pass, put, read, readable, state, Buffers, SIDE,
     };
-    use crate::tests::labels::Label;
     use crate::{
-        ColorAttachmentDescriptor, FunctionDescriptor, HostBytes, IndexClass, PixelFormat,
-        PrimitiveType, Region, RenderCommandEncoder, RenderPipelineDescriptor, Resource,
-        ResourceUsage, SamplerDescriptor, StageSource,
+        ColorAttachmentDescriptor, FunctionDescriptor, IndexClass, PixelFormat, PrimitiveType,
+        RenderCommandEncoder, RenderPipelineDescriptor, Resource, ResourceUsage, SamplerDescriptor,
+        StageSource,
     };
     use ash::vk;
     use metal2vulkan_devtools::engine_dir;
@@ -53,11 +51,7 @@ mod on_device {
     /// other does; it does not check a run-time-indexed element's layout.
     #[test]
     fn every_device_reads_its_attachment_through_an_argument_buffer_in_its_own_pass() {
-        let (Some(examples), Some(engine)) =
-            (examples(), library(&engine_dir().join("resident_draws.ll")))
-        else {
-            return;
-        };
+        let (examples, engine) = (examples(), library(&engine_dir().join("resident_draws.ll")));
         let own = descriptor(&examples, "own_pixel_fragment", PixelFormat::RGBA8Unorm);
         let function = |name| {
             StageSource::Function(FunctionDescriptor::new(
@@ -67,8 +61,8 @@ mod on_device {
         let mut held = RenderPipelineDescriptor::new(function("rd_entry_vertex"));
         held.fragment = Some(function("rd_entry_fragment"));
         held.color_attachments[0] = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA8Unorm));
-        each_device(Label::HeldLoopReads, |name, _, device| {
-            let looped = device.core().feedback_loop;
+        each_device(|name, _, device| {
+            let looped = device.core().capabilities.feedback_loop;
             println!("{name}: feedback loop {looped}");
             let _grants = [
                 (IndexClass::Texture, TEXTURE, 2),
@@ -88,21 +82,8 @@ mod on_device {
             let color = readable(&device, PixelFormat::RGBA8Unorm, 1, TEXTURE);
             let green = readable(&device, PixelFormat::RGBA8Unorm, 1, TEXTURE + 1);
             let texel = [0u8, 255, 0, 255];
-            let row = u64::from(SIDE) * 4;
-            let whole = Region {
-                origin: [0; 3],
-                size: [SIDE, SIDE, 1],
-            };
             let bytes = texel.repeat((SIDE * SIDE) as usize);
-            (green.replace_region(
-                whole,
-                0,
-                0,
-                HostBytes::from(&bytes[..]),
-                row,
-                row * u64::from(SIDE),
-            ))
-            .unwrap_or_else(|error| panic!("{name}: {error}"));
+            put(&green, 0, 0, &bytes);
             let sampler = (device.new_sampler_state(&SamplerDescriptor::new(), SAMPLER))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             let mut buffers = Buffers::new(&device);
@@ -128,7 +109,7 @@ mod on_device {
             // The upload that moves the new target to its home layout, in a submission apart.
             let upload = queue.command_buffer().expect("a command buffer");
             (upload.record_for_test(&[], |_, _| {})).expect("a command buffer's commands");
-            run(name, &upload);
+            ran(name, &upload);
             let cases = [
                 ("control", &held_green, &green, false),
                 ("after a slot's read", &held_color, &color, true),
@@ -184,7 +165,7 @@ mod on_device {
                 .flatten()
                 .collect();
                 assert_eq!(events, want, "{name} {case}: the loop's enables and draws");
-                run(name, &command_buffer);
+                ran(name, &command_buffer);
                 let after = counters.metrics();
                 let loop_reads = after.attachment_loop_reads - before.attachment_loop_reads;
                 let copies = after.attachment_read_copies - before.attachment_read_copies;
@@ -198,7 +179,7 @@ mod on_device {
                 assert_eq!(loop_reads, want, "{name} {case}: the pass's loop reads");
                 // Under unified image layouts only a slot's read through the loop holds the target
                 // out of home.
-                let want = match device.core().unified_layouts {
+                let want = match device.core().capabilities.unified_layouts {
                     true => u64::from(through_slot && looped),
                     false => u64::from(case != "control"),
                 };
@@ -229,11 +210,7 @@ mod on_device {
     #[test]
     fn every_device_walks_no_attachment_at_a_draw_after_no_change() {
         const DRAWS: u64 = 64;
-        let (Some(examples), Some(engine)) =
-            (examples(), library(&engine_dir().join("resident_draws.ll")))
-        else {
-            return;
-        };
+        let (examples, engine) = (examples(), library(&engine_dir().join("resident_draws.ll")));
         let plain = descriptor(&examples, "colored_fragment", PixelFormat::RGBA8Unorm);
         let function = |name| {
             StageSource::Function(FunctionDescriptor::new(
@@ -243,7 +220,7 @@ mod on_device {
         let mut held = RenderPipelineDescriptor::new(function("rd_entry_vertex"));
         held.fragment = Some(function("rd_entry_fragment"));
         held.color_attachments[0] = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA8Unorm));
-        each_device(Label::HeldReadWalks, |name, _, device| {
+        each_device(|name, _, device| {
             let _grants = [
                 (IndexClass::Texture, TEXTURE, 1),
                 (IndexClass::Sampler, SAMPLER, 1),
@@ -272,7 +249,7 @@ mod on_device {
             // The upload that moves the new target to its home layout, in a submission apart.
             let upload = queue.command_buffer().expect("a command buffer");
             (upload.record_for_test(&[], |_, _| {})).expect("a command buffer's commands");
-            run(name, &upload);
+            ran(name, &upload);
             let counters = device.counters();
             settled(&device);
             let before = counters.metrics();
@@ -304,7 +281,7 @@ mod on_device {
             draw(encoder.set_render_pipeline_state(&held));
             let unbound = after_first(&mut encoder);
             encoder.end_encoding();
-            run(name, &command_buffer);
+            ran(name, &command_buffer);
             let after = counters.metrics();
             let unslotted = after.unslotted_attachment_reads - before.unslotted_attachment_reads;
             println!(
@@ -319,7 +296,7 @@ mod on_device {
                 "{name}: the attachments walked by {DRAWS} draws after the first: before the \
                  target's read declaration, after it, and of the argument-buffer pipeline state"
             );
-            let want = match device.core().unified_layouts {
+            let want = match device.core().capabilities.unified_layouts {
                 true => 0,
                 false => DRAWS + 1,
             };

@@ -13,18 +13,12 @@
 //! of each. The module each create hands the driver holds no specialization constant: the
 //! workgroup's size is its entry point's `LocalSize` literals (`Create::specialize`), so no driver
 //! can size a workgroup from a constant's default.
-//!
-//! `llvm-as` assembles the fixtures; without it the tests skip visibly.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
-    use crate::tests::command::on_device::{each_device, finished};
-    use crate::tests::labels::Label;
-    use crate::{
-        ComputePipelineDescriptor, DispatchType, FunctionDescriptor, Library, MemoryClass,
-        StageSource,
-    };
-    use metal2vulkan_devtools::{engine_dir, llvm_assemble, llvm_assemble_text, AssembleError};
+    use crate::tests::command::on_device::{dispatched, dispatched_on, each_device};
+    use crate::{ComputePipelineDescriptor, FunctionDescriptor, Library, MemoryClass, StageSource};
+    use metal2vulkan_devtools::{engine_dir, llvm_assemble, llvm_assemble_text};
 
     /// The threadgroup's depth: past `DEEP_THREADGROUP`, the floor's z.
     const DEPTH: u32 = 96;
@@ -39,59 +33,69 @@ mod on_device {
     #[test]
     fn every_device_runs_a_threadgroup_deeper_than_the_floor() {
         let path = engine_dir().join("simd_ops.ll");
-        let bitcode = match llvm_assemble(&path) {
-            Ok(bitcode) => bitcode,
-            Err(AssembleError::Missing(why)) => {
-                eprintln!("SKIPPED: {why}");
-                return;
-            }
-            Err(error) => panic!("simd_ops: {error:?}"),
-        };
-        let library = Library::from_air(&bitcode).expect("the library");
-        let function = library.function("simd_sum_k").expect("the kernel");
+        let bitcode = llvm_assemble(&path);
+        run_deep(&bitcode, "simd_sum_k", &[DEPTH], 0, want);
+    }
+
+    /// A whole native subgroup and a partial one may take different modules. Read a
+    /// neighbour's live words after the reductions, including from lanes which sat out.
+    #[test]
+    fn every_device_preserves_a_full_arena_across_simd_sums() {
+        let bitcode = llvm_assemble_text(metal2vulkan_devtools::FULL_ARENA);
+        run_deep(&bitcode, "full_arena", &[64, DEPTH, 128], 32 * 1024, |t| {
+            let sum = if t % 2 == 0 { 16 * 16 * 4 } else { 0 };
+            1000 + (t ^ 1) + 17 + sum
+        });
+    }
+
+    fn run_deep(
+        bitcode: &[u8],
+        entry: &str,
+        depths: &[u32],
+        shared_bytes: u32,
+        want: fn(u32) -> u32,
+    ) {
+        let library = Library::from_air(bitcode).expect("the library");
+        let function = library.function(entry).expect("the kernel");
         let descriptor = ComputePipelineDescriptor::new(StageSource::Function(
             FunctionDescriptor::new(function),
         ));
-        let out_len = u64::from(DEPTH * 4);
-        each_device(Label::DeepThreadgroups, |name, _, device| {
+        each_device(|name, _, device| {
+            if device.core().limits.max_shared_memory < shared_bytes {
+                eprintln!("SKIPPED: {name} cannot hold the {shared_bytes}-byte array");
+                return;
+            }
             let state = device
                 .new_compute_pipeline_state(&descriptor, crate::tests::no_constexpr_samplers)
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
-            let block = device
-                .take_block(MemoryClass::Shared, out_len)
-                .expect("a Shared block");
-            let output = device
-                .new_buffer(block.id, 0, out_len, Some(0))
-                .expect("the output");
-            let queue = device.new_command_queue(4).expect("a queue");
-            let command_buffer = queue.command_buffer().expect("a command buffer");
-            let mut encoder = command_buffer
-                .compute_command_encoder(DispatchType::Serial)
-                .expect("an encoder");
-            encoder.set_compute_pipeline_state(&state).expect("a state");
-            encoder.set_buffer(Some(&output), 0, 0).expect("a buffer");
-            encoder
-                .dispatch_threads([1, 1, DEPTH], [1, 1, DEPTH])
-                .unwrap_or_else(|error| panic!("{name}: the dispatch: {error}"));
-            encoder.end_encoding();
-            command_buffer.commit().expect("a commit");
-            finished(name, &command_buffer);
-            assert_eq!(command_buffer.error(), None, "{name}");
-            let contents = output.contents().expect("a Shared buffer");
-            let mut wrong = Vec::new();
-            for t in 0..DEPTH {
-                // SAFETY: the word lies in the buffer, which is alive, and its work completed.
-                let got = unsafe {
-                    (contents.as_ptr().cast::<u32>())
-                        .add(t as usize)
-                        .read_unaligned()
-                };
-                if got != want(t) {
-                    wrong.push((t, got, want(t)));
+            for &depth in depths {
+                let out_len = u64::from(depth * 4);
+                let block = device
+                    .take_block(MemoryClass::Shared, out_len)
+                    .expect("a Shared block");
+                let output = device
+                    .new_buffer(block.id, 0, out_len, Some(0))
+                    .expect("the output");
+                dispatched(name, &device, &state, |encoder| {
+                    encoder.set_buffer(Some(&output), 0, 0)?;
+                    encoder.dispatch_threads([1, 1, depth], [1, 1, depth])
+                });
+                let contents = output.contents().expect("a Shared buffer");
+                let mut wrong = Vec::new();
+                for t in 0..depth {
+                    // SAFETY: the word lies in the buffer, which is alive, and its work completed.
+                    let got = unsafe {
+                        (contents.as_ptr().cast::<u32>())
+                            .add(t as usize)
+                            .read_unaligned()
+                    };
+                    if got != want(t) {
+                        wrong.push((t, got, want(t)));
+                    }
                 }
+                assert!(wrong.is_empty(), "{name}: words differ: {wrong:?}");
+                println!("{name}: one threadgroup of [1, 1, {depth}], {entry}");
             }
-            assert!(wrong.is_empty(), "{name}: words differ: {wrong:?}");
-            println!("{name}: one threadgroup of [1, 1, {DEPTH}], Metal's simdgroup sums");
         });
     }
 
@@ -135,14 +139,7 @@ entry:
     /// row (`[1, 1, 96]`) or as its own workgroup (`[8, 8, 1]`, `[4, 4, 4]`), on every device.
     #[test]
     fn every_device_runs_every_thread_of_each_workgroup_deep_or_not() {
-        let bitcode = match llvm_assemble_text(GRID_WORDS) {
-            Ok(bitcode) => bitcode,
-            Err(AssembleError::Missing(why)) => {
-                eprintln!("SKIPPED: {why}");
-                return;
-            }
-            Err(error) => panic!("grid_words: {error:?}"),
-        };
+        let bitcode = llvm_assemble_text(GRID_WORDS);
         let library = Library::from_air(&bitcode).expect("the library");
         let function = library.function("grid_words").expect("the kernel");
         let descriptor = ComputePipelineDescriptor::new(StageSource::Function(
@@ -154,7 +151,7 @@ entry:
             ([8, 8, 1], [16, 16, 1]),
             ([4, 4, 4], [8, 8, 8]),
         ];
-        each_device(Label::DeepThreadgroupsGridWords, |name, _, device| {
+        each_device(|name, _, device| {
             let state = device
                 .new_compute_pipeline_state(&descriptor, crate::tests::no_constexpr_samplers)
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
@@ -167,19 +164,10 @@ entry:
                 let contents = output.contents().expect("a Shared buffer");
                 // SAFETY: the buffer is alive and nothing else reaches its bytes.
                 unsafe { std::ptr::write_bytes(contents.as_ptr(), 0xff, len as usize) };
-                let command_buffer = queue.command_buffer().expect("a command buffer");
-                let mut encoder = command_buffer
-                    .compute_command_encoder(DispatchType::Serial)
-                    .expect("an encoder");
-                encoder.set_compute_pipeline_state(&state).expect("a state");
-                encoder.set_buffer(Some(&output), 0, 0).expect("a buffer");
-                encoder
-                    .dispatch_threads(grid, threadgroup)
-                    .unwrap_or_else(|error| panic!("{name}: the dispatch: {error}"));
-                encoder.end_encoding();
-                command_buffer.commit().expect("a commit");
-                finished(name, &command_buffer);
-                assert_eq!(command_buffer.error(), None, "{name}");
+                dispatched_on(name, &queue, &state, |encoder| {
+                    encoder.set_buffer(Some(&output), 0, 0)?;
+                    encoder.dispatch_threads(grid, threadgroup)
+                });
                 let wrong: Vec<u32> = (0..words)
                     .filter(|&i| {
                         // SAFETY: the word lies in the buffer, which is alive, and its work
@@ -211,14 +199,7 @@ entry:
     /// the threadgroup's own, or one row of its threads for the deep one.
     #[test]
     fn a_kernel_reaches_the_driver_with_its_workgroup_size_as_literals() {
-        let bitcode = match llvm_assemble_text(GRID_WORDS) {
-            Ok(bitcode) => bitcode,
-            Err(AssembleError::Missing(why)) => {
-                eprintln!("SKIPPED: {why}");
-                return;
-            }
-            Err(error) => panic!("grid_words: {error:?}"),
-        };
+        let bitcode = llvm_assemble_text(GRID_WORDS);
         let library = Library::from_air(&bitcode).expect("the library");
         let function = library.function("grid_words").expect("the kernel");
         let descriptor = ComputePipelineDescriptor::new(StageSource::Function(
@@ -229,17 +210,17 @@ entry:
             ([8, 8, 1], [8, 8, 1]),
             ([4, 4, 4], [4, 4, 4]),
         ];
-        each_device(Label::DeepThreadgroupsLiteralSizes, |name, _, device| {
+        each_device(|name, _, device| {
             let state = device
                 .new_compute_pipeline_state(&descriptor, crate::tests::no_constexpr_samplers)
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             let whole = &state.inner.compiled.whole;
             for (threadgroup, workgroup) in cases {
-                let variant = crate::pipeline::Variant {
-                    size: threadgroup,
-                    lengths: crate::encoder::Lengths::zeros(0),
-                    tiles: false,
-                };
+                let variant = state.inner.compiled.dispatch_key(
+                    crate::encoder::Module::Whole,
+                    threadgroup,
+                    crate::encoder::Lengths::zeros(0),
+                );
                 let words = (whole.driver_words(&variant))
                     .unwrap_or_else(|error| panic!("{name}: {threadgroup:?}: {error}"));
                 let mut at = 5;

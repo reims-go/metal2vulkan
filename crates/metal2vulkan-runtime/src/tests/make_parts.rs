@@ -1,33 +1,25 @@
 //! The timed parts of a texture's and an exported surface's make (`Metrics::image_creates` and
 //! the others'), under a device cfg, on every device of the cfg's kind: a texture made at an index
-//! is one plan, one image create and one bind, each of its image's bytes, one view create for its
-//! sampled view, one placement of its elements with its one wait for the arrays' lock, one wait
-//! for the work lock, and no surface part; a surface of one plane made in place is, beside its
-//! plane's image, bind, view and wait for the work lock, two plans (the surface's of the plane and
-//! the plane texture's), no placement (the plane has no index), one allocation and one export of
-//! its handle (an opaque one) or three (a dma-buf, which makes its plane's image twice), each of
-//! the allocation's bytes. A surface of the copy form is printed.
+//! is one plan, one image create of its image's bytes, one view create for its sampled view and one
+//! placement of its elements; a surface of one plane made in place is its plane's image and view,
+//! two plans (the surface's of the plane and the plane texture's) and no placement (the plane has
+//! no index), a dma-buf's plane's image made twice. A surface of the copy form is printed.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
     use crate::tests::command::on_device::each_device;
-    use crate::tests::labels::Label;
+    use crate::tests::surface::on_device::exports_for;
     use crate::{
         ExportHandle, IndexClass, Metrics, PixelFormat, PlaneSpec, SurfaceForm, SurfaceSpec,
         TextureDescriptor, TextureType, TextureUsage,
     };
 
     /// The calls and bytes each make part added from `before` to `after`, by name.
-    fn added(before: &Metrics, after: &Metrics) -> [(&'static str, u64, u64); 9] {
+    fn added(before: &Metrics, after: &Metrics) -> [(&'static str, u64, u64); 4] {
         let parts = |m: &Metrics| {
             [
                 ("image creates", m.image_creates),
-                ("image binds", m.image_binds),
                 ("image view creates", m.image_view_creates),
-                ("texture place lock waits", m.texture_place_lock_waits),
-                ("home lock waits", m.home_lock_waits),
-                ("surface allocations", m.surface_allocations),
-                ("surface handles", m.surface_handles),
                 ("texture plans", m.texture_plans),
                 ("texture elements", m.texture_elements),
             ]
@@ -41,7 +33,7 @@ mod on_device {
 
     #[test]
     fn every_device_times_a_textures_make_by_part() {
-        each_device(Label::MakePartsTexture, |name, _, device| {
+        each_device(|name, _, device| {
             let _grant = (device.grant_indices(IndexClass::Texture, 1, 1))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             let mut d =
@@ -58,12 +50,7 @@ mod on_device {
                 added,
                 [
                     ("image creates", 1, bytes),
-                    ("image binds", 1, bytes),
                     ("image view creates", 1, 0),
-                    ("texture place lock waits", 1, 0),
-                    ("home lock waits", 1, 0),
-                    ("surface allocations", 0, 0),
-                    ("surface handles", 0, 0),
                     ("texture plans", 1, 0),
                     ("texture elements", 1, 0),
                 ],
@@ -75,10 +62,9 @@ mod on_device {
 
     #[test]
     fn every_device_times_an_exported_surfaces_make_by_part() {
-        each_device(Label::MakePartsSurface, |name, _, device| {
+        each_device(|name, _, device| {
             for handle in ExportHandle::ALL {
-                let exports = &device.core().exports;
-                if !exports.offers(handle) || (handle.foreign() && !exports.foreign) {
+                if !exports_for(name, &device, "a surface as", handle) {
                     continue;
                 }
                 let mut descriptor =
@@ -89,13 +75,7 @@ mod on_device {
                     index: None,
                     rows_below: 0,
                 }];
-                let spec = SurfaceSpec {
-                    handle,
-                    pitch_multiple: 1,
-                    start_multiple: 1,
-                    planes: &planes,
-                    modifiers: &[],
-                };
+                let spec = SurfaceSpec::new(handle, &planes);
                 let counters = device.counters();
                 let before = counters.metrics();
                 let (surface, export) = (device.new_exported_surface(&spec))
@@ -106,30 +86,18 @@ mod on_device {
                     export.form
                 );
                 if export.form != SurfaceForm::InPlace {
-                    assert_eq!((added[5].1, added[6].1), (0, 0), "{name}: {handle:?}");
                     continue;
                 }
-                let (size, dma) = (export.export.size, handle == ExportHandle::DmaBuf);
-                let (images, handles) = if dma { (2, 3) } else { (1, 1) };
+                let images = 1 + u64::from(handle == ExportHandle::DmaBuf);
                 let counts = added.map(|(part, count, _)| (part, count));
                 assert_eq!(
                     counts,
                     [
                         ("image creates", images),
-                        ("image binds", 1),
                         ("image view creates", 1),
-                        ("texture place lock waits", 0),
-                        ("home lock waits", 1),
-                        ("surface allocations", 1),
-                        ("surface handles", handles),
                         ("texture plans", 2),
                         ("texture elements", 0),
                     ],
-                    "{name}: {handle:?}"
-                );
-                assert_eq!(
-                    (added[5].2, added[6].2),
-                    (size, handles * size),
                     "{name}: {handle:?}"
                 );
                 drop((surface, export));

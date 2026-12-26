@@ -105,12 +105,12 @@
 use crate::attribute_coding as coding;
 use crate::attribute_coding::{shape, FILLER, ROWS, SLOT};
 use crate::case::{
-    call, made, probe, Abort, Bindings, Case, Failure, Input, MetalSource, Side, StageInAttribute,
+    call, made, probe, Abort, Bindings, Case, Input, MetalSource, Side, StageInAttribute,
     StageInLayout, StageInRegion, StageInput,
 };
-use crate::fixture::{Fixture, METAL_TEXT, RUNTIME_TEXT};
+use crate::fixture::Fixture;
 use crate::recording::ShaderRef;
-use crate::transcript::{ByteLayout, Digest, Element, Gaps, Node, Observed, Region, Sites, Value};
+use crate::transcript::{ByteLayout, Element, Gaps, Node, Observed, Region, Sites, Value};
 use metal2vulkan::metal::{AttributeFormat, StepFunction};
 
 /// The fixture the entry point lives in.
@@ -515,42 +515,19 @@ impl Case for AttributeFormats {
         MetalSource::Run
     }
 
-    fn allowances(&self) -> Vec<crate::allowance::Allowance> {
-        // One declaration, which loosens no value: `stage_in_fetch_wide` stores at an index of the
-        // grid's width, which the translator does not find disjoint between two threads of one
-        // SIMD-group, so the runtime's pipelines note SIMD-group access pairs on every device
-        // (`crate::replay::simdgroup_access_order_notice`).
-        vec![crate::replay::simdgroup_access_order_notice()]
-    }
-
     fn shaders(&self) -> Result<Vec<ShaderRef>, String> {
-        let mut shaders = Vec::new();
-        for extension in [RUNTIME_TEXT, METAL_TEXT] {
-            shaders.push(ShaderRef {
-                fixture: format!("{FIXTURE}{extension}"),
-                entry: ENTRY.to_owned(),
-                source_sha256: crate::sha256_hex(Self::fixture().text(extension)?.as_bytes()),
-            });
-        }
-        Ok(shaders)
+        Self::fixture().shaders(&[ENTRY])
     }
 
     fn inputs(&self) -> Result<Vec<Input>, String> {
         let fixture = Self::fixture();
-        let mut inputs = vec![
-            Input {
-                name: "air".to_owned(),
-                digest: Digest::sha256(fixture.text(RUNTIME_TEXT)?.as_bytes()),
-            },
-            Input {
-                name: "air-typed".to_owned(),
-                digest: Digest::sha256(fixture.text(METAL_TEXT)?.as_bytes()),
-            },
+        let mut inputs = fixture.inputs()?;
+        inputs.extend([
             // The records are the whole input table, and the output buffer every row starts from,
             // so the words no thread wrote are part of the answer rather than whatever was there.
             Input::bytes("records", &records()),
             Input::bytes("output", &vec![FILLER; OUTPUT_BYTES]),
-        ];
+        ]);
         for row in rows() {
             inputs.push(Input::bytes(
                 format!("row:{}", row.name()),
@@ -561,11 +538,7 @@ impl Case for AttributeFormats {
     }
 
     fn run(&self, side: &mut dyn Side, sites: &mut Sites) -> Result<(), Abort> {
-        let loaded = Self::fixture().loaded().map_err(|why| Abort {
-            at: "library".to_owned(),
-            failure: Failure::named("FixtureNotRead", why),
-        })?;
-        let library = made(sites, "library", side.library(&loaded.source()))?;
+        let library = Self::fixture().library(side, sites, "library")?;
         let source = made(sites, "buffer/records", side.buffer(&records()))?;
 
         for row in rows() {
@@ -707,30 +680,13 @@ impl Case for ClassCrossings {
         MetalSource::Run
     }
 
-    fn allowances(&self) -> Vec<crate::allowance::Allowance> {
-        // One declaration, which loosens no value: `stage_in_fetch_wide` stores at an index of the
-        // grid's width, which the translator does not find disjoint between two threads of one
-        // SIMD-group, so the runtime's pipelines note SIMD-group access pairs on every device
-        // (`crate::replay::simdgroup_access_order_notice`).
-        vec![crate::replay::simdgroup_access_order_notice()]
-    }
-
     fn shaders(&self) -> Result<Vec<ShaderRef>, String> {
         AttributeFormats.shaders()
     }
 
     fn inputs(&self) -> Result<Vec<Input>, String> {
         let fixture = AttributeFormats::fixture();
-        let mut inputs = vec![
-            Input {
-                name: "air".to_owned(),
-                digest: Digest::sha256(fixture.text(RUNTIME_TEXT)?.as_bytes()),
-            },
-            Input {
-                name: "air-typed".to_owned(),
-                digest: Digest::sha256(fixture.text(METAL_TEXT)?.as_bytes()),
-            },
-        ];
+        let mut inputs = fixture.inputs()?;
         for (declared, format) in Self::rows() {
             let held = Self::stage_input(declared, format);
             let mut bytes = Vec::new();
@@ -745,11 +701,7 @@ impl Case for ClassCrossings {
     }
 
     fn run(&self, side: &mut dyn Side, sites: &mut Sites) -> Result<(), Abort> {
-        let loaded = AttributeFormats::fixture().loaded().map_err(|why| Abort {
-            at: "library".to_owned(),
-            failure: Failure::named("FixtureNotRead", why),
-        })?;
-        let library = made(sites, "library", side.library(&loaded.source()))?;
+        let library = AttributeFormats::fixture().library(side, sites, "library")?;
         for (declared, format) in Self::rows() {
             probe(
                 sites,
@@ -1042,9 +994,7 @@ mod tests {
         for declared in Declared::ALL {
             let mut seen: BTreeMap<&str, Vec<Vec<u32>>> = BTreeMap::new();
             for row in rows() {
-                let Some(answer) = recorded(&row) else {
-                    continue;
-                };
+                let answer = recorded(&row).expect("Metal's recording");
                 let words = answer[&declared.index()].clone();
                 let name = row.format(declared).name();
                 match seen.get(name) {
@@ -1064,10 +1014,7 @@ mod tests {
                 }
             }
         }
-        if checked == 0 {
-            println!("no recording of this family in the tree yet");
-            return;
-        }
+        assert!(checked > 0, "no recording of this family in the tree");
         assert!(
             differ.is_empty(),
             "{} reading(s) of {checked} moved on an attribute whose format did not: {}",
@@ -1084,9 +1031,7 @@ mod tests {
     fn every_thread_reported_its_own_index() {
         let mut checked = 0usize;
         for row in rows() {
-            let Some(answer) = recorded(&row) else {
-                continue;
-            };
+            let answer = recorded(&row).expect("Metal's recording");
             // The thread index is the last word of the row, which `index_layout` compares; the
             // `half2` slice ends one word before it, so reading it here means reading the leaf's
             // own bytes rather than re-deriving the layout.
@@ -1102,9 +1047,7 @@ mod tests {
                 row.name()
             );
         }
-        if checked == 0 {
-            println!("no recording of this family in the tree yet");
-        }
+        assert!(checked > 0, "no recording of this family in the tree");
     }
 
     /// No two rows answered the same words on attribute 0, in Metal's own recording.
@@ -1120,10 +1063,7 @@ mod tests {
                 recorded(&row).map(|answer| (row, answer[&Declared::Float4.index()].clone()))
             })
             .collect();
-        if held.is_empty() {
-            println!("no recording of this family in the tree yet");
-            return;
-        }
+        assert!(!held.is_empty(), "no recording of this family in the tree");
         let mut same = Vec::new();
         for (at, (one, left)) in held.iter().enumerate() {
             for (other, right) in &held[at + 1..] {
@@ -1163,9 +1103,10 @@ mod tests {
         for row in rows() {
             let Some(mine) = recorded(&row) else { continue };
             let name = row.format(Declared::Float4).name();
-            let Some(theirs) = vertex_formats::recorded_float4_bits(name) else {
-                continue;
-            };
+            // The vertex path's recording names Metal's other enumeration of the same formats.
+            let theirs = name.replace("MTLAttributeFormat", "MTLVertexFormat");
+            let theirs = vertex_formats::recorded_float4_bits(&theirs)
+                .unwrap_or_else(|| panic!("no vertex recording of {name}"));
             compared += 1;
             for (thread, words) in mine[&Declared::Float4.index()].iter().enumerate() {
                 if words[..] != theirs[thread][..] {
@@ -1176,10 +1117,7 @@ mod tests {
                 }
             }
         }
-        if compared == 0 {
-            println!("no recording of both families in the tree yet");
-            return;
-        }
+        assert!(compared > 0, "no recording of both families in the tree");
         for line in differ.iter().take(20) {
             println!("STAGE-IN-DIFFERS: {line}");
         }

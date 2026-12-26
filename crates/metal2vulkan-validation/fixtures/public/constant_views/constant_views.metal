@@ -14,12 +14,17 @@
 //   and `taps` at a constant offset.
 // - `cv_mixed`: one argument read at a constant index and at an index made from the thread's.
 // - `cv_before`: one argument read at the entry before its address and at its first.
+// - `cv_before_pointer`: a pointer read in the entry before the argument's address, and a word of
+//   its first entry.
 // - `cv_guarded`: a `constant` reference read only behind the bounds branch (`if (index >= count)
 //   return;`), at constant offsets: the load the translator makes in the entry block, speculative.
 // - `cv_select`: one entry of `table` chosen by the thread's index between two constant indices
 //   (Metal's compiler makes the pointer select a select of the two indices).
 // - `cv_copy`: a `constant` struct of 160 `uint4`s copied whole into threadgroup memory by one
 //   thread, a copy longer than the translator unrolls.
+// - `cv_narrow`: fields of 16 and 8 bits, signed and not, one of them the high half of its word, two
+//   `half` vectors and a `bool`, beside a word, of one `constant` struct, and two entries of a
+//   `constant ushort` table, which holds nothing wider.
 #include <metal_stdlib>
 using namespace metal;
 
@@ -70,6 +75,18 @@ kernel void cv_before(constant uint4 *table [[buffer(0)]],
     destination[index] = fold(index ^ before.x, first);
 }
 
+struct Node {
+    device const uint *words;
+    uint count;
+    uint pad;
+};
+
+kernel void cv_before_pointer(constant Node *nodes [[buffer(0)]],
+                              device uint *destination [[buffer(1)]],
+                              uint index [[thread_position_in_grid]]) {
+    destination[index] = nodes[-1].words[index] + nodes[0].count;
+}
+
 struct Scale {
     uint mul;
     uint add;
@@ -108,4 +125,29 @@ kernel void cv_copy(constant Big &big [[buffer(0)]],
     threadgroup_barrier(mem_flags::mem_threadgroup);
     uint4 e = shared.v[index % 160];
     destination[index] = fold(index, e);
+}
+
+struct Narrow {
+    half scale;
+    ushort step;
+    uint word;
+    uchar byte;
+    char low;
+    short offset;
+    bool flip;
+    half2 pair;
+    half3 lanes;
+};
+
+kernel void cv_narrow(constant Narrow &fields [[buffer(0)]],
+                      constant ushort *table [[buffer(1)]],
+                      device uint *destination [[buffer(2)]],
+                      uint index [[thread_position_in_grid]]) {
+    uint folded = index * uint(fields.step) + fields.word;
+    folded = (folded ^ uint(fields.byte)) + uint(int(fields.low));
+    folded = (folded ^ uint(int(fields.offset))) + uint(table[1]);
+    folded = (folded ^ uint(table[4])) + uint(float(fields.scale) * 8.0f);
+    folded = (folded ^ as_type<uint>(fields.pair)) + as_type<uint>(fields.lanes.xy);
+    folded += uint(float(fields.lanes.z) * 8.0f);
+    destination[index] = fields.flip ? ~folded : folded;
 }

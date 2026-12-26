@@ -63,24 +63,13 @@ fn recommendations_are_closed_fixed_points_on_every_committed_profile() {
         }
         // Every listed feature with a member is recommended (the committed profiles list only
         // exposed features whose extensions' requirements are listed), except the features of the
-        // extensions the core reads nothing of: `VK_EXT_depth_bias_control`, `VK_KHR_shader_fma`,
-        // `VK_EXT_shader_float8` and `VK_EXT_shader_image_atomic_int64`.
+        // extensions the core never enables, or only where a blend reads its colour in order:
+        // `VK_EXT_shader_image_atomic_int64` and `VK_EXT_rasterization_order_attachment_access`.
         let unread = [
-            VkFeature::DepthBiasControl,
-            VkFeature::FloatRepresentation,
-            VkFeature::DepthBiasExact,
-            VkFeature::ShaderFmaFloat16,
-            VkFeature::ShaderFmaFloat32,
-            VkFeature::ShaderFloat8,
             VkFeature::ShaderImageInt64Atomics,
             VkFeature::RasterizationOrderColorAttachmentAccess,
-            VkFeature::RasterizationOrderDepthAttachmentAccess,
-            VkFeature::RasterizationOrderStencilAttachmentAccess,
         ];
         for e in [
-            VkExtension::ExtDepthBiasControl,
-            VkExtension::KhrShaderFma,
-            VkExtension::ExtShaderFloat8,
             VkExtension::ExtShaderImageAtomicInt64,
             VkExtension::ExtRasterizationOrderAttachmentAccess,
         ] {
@@ -111,10 +100,13 @@ fn recommendations_are_closed_fixed_points_on_every_committed_profile() {
     assert!(m.extensions.contains(&VkExtension::KhrPortabilitySubset));
 }
 
-/// Only an ordered subpass reading a 32-bit float destination of a shader blend
-/// needs raster order. None of the committed profiles requires this path.
+/// Only the path that renders through input attachments, a device without the attachment
+/// feedback loop, enables raster order, and there only where a shader
+/// blend reads its destination in order: a 32-bit float format's where it does not blend, and
+/// either linear XR format's even with native float and dual-source blending. None of the
+/// committed profiles requires this path.
 #[test]
-fn only_unblendable_r32_on_the_input_path_enables_colour_order() {
+fn only_shader_blends_on_the_input_path_enable_colour_order() {
     let d = profile("lavapipe");
     let order = VkFeature::RasterizationOrderColorAttachmentAccess;
     let ext = VkExtension::ExtRasterizationOrderAttachmentAccess;
@@ -122,17 +114,34 @@ fn only_unblendable_r32_on_the_input_path_enables_colour_order() {
     assert!(d
         .features
         .contains(&VkFeature::AttachmentFeedbackLoopLayout));
+    assert!(d.features.contains(&VkFeature::DualSrcBlend));
     for fmt in [
         vk::Format::R32_SFLOAT,
         vk::Format::R32G32_SFLOAT,
         vk::Format::R32G32B32A32_SFLOAT,
     ] {
         assert!(d.formats.supports(fmt, FormatUsage::ColorAttachmentBlend));
-        for (feedback, blend) in [(true, true), (true, false), (false, true), (false, false)] {
+        for view in 0..32u32 {
+            let (feedback, blend, dual) = (view & 1 != 0, view & 2 != 0, view & 4 != 0);
+            let (bgra, bgr) = (view & 8 != 0, view & 16 != 0);
+            let what = format!(
+                "{fmt:?} feedback {feedback} blend {blend} dual {dual} bgra {bgra} bgr {bgr}"
+            );
             let mut desc = d.clone();
+            if !bgra {
+                desc.formats.formats.remove(&vk::Format::R16G16B16A16_UNORM);
+            }
+            if !bgr {
+                desc.formats
+                    .formats
+                    .remove(&vk::Format::A2B10G10R10_UNORM_PACK32);
+            }
             if !feedback {
                 desc.features
                     .remove(&VkFeature::AttachmentFeedbackLoopLayout);
+            }
+            if !dual {
+                desc.features.remove(&VkFeature::DualSrcBlend);
             }
             if !blend {
                 let properties = desc.formats.formats.get_mut(&fmt).unwrap();
@@ -141,22 +150,9 @@ fn only_unblendable_r32_on_the_input_path_enables_colour_order() {
                     .difference(vk::FormatFeatureFlags2::COLOR_ATTACHMENT_BLEND);
             }
             let rec = desc.recommended_enables();
-            assert_eq!(
-                rec.features.contains(&order),
-                !feedback && !blend,
-                "{fmt:?}"
-            );
-            assert_eq!(
-                rec.extensions.contains(&ext),
-                !feedback && !blend,
-                "{fmt:?}"
-            );
-            assert!(!rec
-                .features
-                .contains(&VkFeature::RasterizationOrderDepthAttachmentAccess));
-            assert!(!rec
-                .features
-                .contains(&VkFeature::RasterizationOrderStencilAttachmentAccess));
+            let ordered = !feedback && (!blend || !dual || bgra || bgr);
+            assert_eq!(rec.features.contains(&order), ordered, "{what}");
+            assert_eq!(rec.extensions.contains(&ext), ordered, "{what}");
             let restricted = desc.clone().with_enabled(&rec).unwrap();
             for description in [desc, restricted] {
                 assert_eq!(
@@ -164,7 +160,7 @@ fn only_unblendable_r32_on_the_input_path_enables_colour_order() {
                         .unwrap()
                         .required_enables(),
                     rec,
-                    "{fmt:?}"
+                    "{what}"
                 );
             }
         }
@@ -276,8 +272,8 @@ fn extended_dynamic_state2_is_enabled_below_1_3_and_implied_from_it() {
 #[test]
 fn recommendations_close_extension_requirements() {
     let float2 = [
-        VkFeature::ShaderBufferFloat32AtomicMinMax,
-        VkFeature::ShaderSharedFloat32AtomicMinMax,
+        VkFeature::ShaderBufferFloat16Atomics,
+        VkFeature::ShaderSharedFloat16Atomics,
     ];
     let lonely = floor_with(&[VkExtension::ExtShaderAtomicFloat2], &float2);
     let rec = lonely.recommended_enables();
@@ -356,13 +352,7 @@ fn with_enabled_refuses_unsound_sets() {
 /// its VUID, and accepts the two together.
 #[test]
 fn with_enabled_refuses_sets_breaking_a_co_enable_rule() {
-    let d = floor_with(
-        &[],
-        &[
-            VkFeature::MultiviewTessellationShader,
-            VkFeature::MultiviewGeometryShader,
-        ],
-    );
+    let d = floor_with(&[], &[VkFeature::MultiviewTessellationShader]);
     for &(f, needs, vuid) in FEATURE_NEEDS {
         let e = description_error(d.clone().with_enabled(&enables(&[f], &[])));
         assert!(e.contains(vuid) && e.contains(&format!("{needs:?}")), "{e}");
@@ -565,7 +555,7 @@ fn required_enables_follow_version_dependencies_formats_and_flags() {
         Err(Capability::Feature(VkFeature::ComputeFullSubgroups))
     );
     // Extension requirements close transitively.
-    let float2 = [VkFeature::ShaderBufferFloat32AtomicMinMax];
+    let float2 = [VkFeature::ShaderBufferFloat16Atomics];
     let atomics = floor_with(
         &[
             VkExtension::ExtShaderAtomicFloat2,

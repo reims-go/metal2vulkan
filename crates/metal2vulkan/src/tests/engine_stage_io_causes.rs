@@ -1,9 +1,6 @@
 //! A stage-interface refusal names the structure it met (`Cause::StageIo`), over the owned
-//! fixtures `engine/stage_io` and `engine/color_groups_fetch` compiled under lowering inputs a
-//! pipeline would not give them, and over functions written here as text:
+//! fixture `engine/stage_io` compiled under lowering inputs a pipeline would not give it, and over functions written here as text:
 //!
-//! - a zeroed colour of a format with no colour class is `ZeroedColorFormat`, and one the function
-//!   reads as a colour input is `ZeroedColorInput`, each at its attachment;
 //! - a rotated attachment's second output whose factor takes a lane the first output lacks is
 //!   `RotatedFactorLane`;
 //! - a `bool` vertex attribute is `InterfaceType`;
@@ -11,41 +8,13 @@
 //!   `ForeignBuiltin`;
 //! - a fragment function's `[[position]]` read at the centroid is `BuiltinInterpolation`.
 //!
-//! `llvm-as` assembles each; a missing tool skips visibly. No GPU is used.
-
-use std::collections::{BTreeMap, BTreeSet};
+//! No GPU is used.
 
 use crate::error::{Attachment, Cause, Error, StageIoCause};
-use crate::metal::PixelFormat;
-use crate::pipeline::lower_inputs::{FactorLane, LoweringInputs};
+use crate::pipeline::lower_inputs::{ColorForm, FactorLane, LoweringInputs};
 use crate::pipeline::testing::{
-    compile, compile_with, engine_dir, llvm_assemble, llvm_assemble_text, profile, AssembleError,
+    compile, compile_with, engine_fixture, llvm_assemble_text, profile,
 };
-
-/// The bitcode of the owned fixture `stem` (`engine/<stem>.ll`), or `None` (printed) where
-/// `llvm-as` is missing.
-fn fixture(stem: &str) -> Option<Vec<u8>> {
-    match llvm_assemble(&engine_dir().join(format!("{stem}.ll"))) {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected {stem}.ll: {why}"),
-    }
-}
-
-/// The bitcode of `text`, or `None` (printed) where `llvm-as` is missing.
-fn assemble(text: &str) -> Option<Vec<u8>> {
-    match llvm_assemble_text(text) {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected:\n{text}\n{why}"),
-    }
-}
 
 /// `r` is the stage interface's refusal of `cause`, tied to colour attachment `color` where one is
 /// named.
@@ -63,59 +32,26 @@ fn assert_cause<T>(what: &str, r: Result<T, Error>, cause: StageIoCause, color: 
     }
 }
 
-/// A zeroed colour (`LoweringInputs::zeroed_colors`) of a format with no colour class
-/// (`PixelFormat::Invalid`) is `ZeroedColorFormat`, and a zeroed colour the function reads as a
-/// colour input (`cg_fetch` reads colour 4) is `ZeroedColorInput`; each at its attachment.
-#[test]
-fn a_zeroed_color_names_why_it_is_not_lowered() {
-    let (Some(stage_io), Some(fetch)) = (fixture("stage_io"), fixture("color_groups_fetch")) else {
-        return;
-    };
-    let p = profile("lavapipe").expect("profile");
-    for (bc, entry, color, format, cause) in [
-        (
-            &stage_io,
-            "stage_io_fragment",
-            2,
-            PixelFormat::Invalid,
-            StageIoCause::ZeroedColorFormat,
-        ),
-        (
-            &fetch,
-            "cg_fetch",
-            4,
-            PixelFormat::RGBA8Unorm,
-            StageIoCause::ZeroedColorInput,
-        ),
-    ] {
-        let mut inputs = LoweringInputs::new();
-        inputs.zeroed_colors = BTreeMap::from([(color, format)]);
-        let r = compile_with(bc, entry, &p, &inputs);
-        assert_cause(entry, r, cause, Some(color));
-    }
-}
-
-/// A rotated attachment's second output (`LoweringInputs::rotated_factors`) whose factor takes a
+/// A rotated attachment's second output (`HeldColor::factors`) whose factor takes a
 /// lane past the first output's four is `RotatedFactorLane`, at the attachment; its factors from
 /// the output's own lanes compile.
 #[test]
 fn a_rotated_factor_past_the_output_is_rotated_factor_lane() {
-    let Some(bc) = fixture("stage_io") else {
-        return;
-    };
+    let bc = engine_fixture("stage_io");
     let p = profile("lavapipe").expect("profile");
     let inputs = |first: u8| {
         let mut inputs = LoweringInputs::new();
-        inputs.rotated_colors = BTreeSet::from([0]);
-        inputs.rotated_factors = BTreeMap::from([(
-            0,
-            [
-                FactorLane::Output(first),
-                FactorLane::Output(0),
-                FactorLane::Output(1),
-                FactorLane::Zero,
-            ],
-        )]);
+        let held = inputs.held_colors.entry(0).or_default();
+        held.form = ColorForm::Rotated {
+            alpha_in_red: false,
+            inexact: false,
+        };
+        held.factors = Some([
+            FactorLane::Output(first),
+            FactorLane::Output(0),
+            FactorLane::Output(1),
+            FactorLane::Zero,
+        ]);
         inputs
     };
     compile_with(&bc, "stage_io_fragment", &p, &inputs(3)).expect("factors of the output's lanes");
@@ -139,9 +75,7 @@ fn a_bool_attribute_is_interface_type() {
          !2 = !{!\"air.position\", !\"air.arg_type_name\", !\"float4\", !\"air.arg_name\", !\"position\"}\n\
          !3 = !{!4}\n\
          !4 = !{i32 0, !\"air.vertex_input\", !\"air.location_index\", i32 0, i32 1, !\"air.arg_type_name\", !\"bool\", !\"air.arg_name\", !\"a\"}\n";
-    let Some(bc) = assemble(text) else {
-        return;
-    };
+    let bc = llvm_assemble_text(text);
     let p = profile("lavapipe").expect("profile");
     assert_cause(
         "vs",
@@ -169,9 +103,7 @@ fn a_kernel_builtin_read_in_a_vertex_function_is_foreign_builtin() {
          !1 = !{!2}\n\
          !2 = !{!\"air.position\", !\"air.arg_type_name\", !\"float4\", !\"air.arg_name\", !\"position\"}\n\
          !3 = !{}\n";
-    let Some(bc) = assemble(text) else {
-        return;
-    };
+    let bc = llvm_assemble_text(text);
     let p = profile("lavapipe").expect("profile");
     assert_cause(
         "vs",
@@ -199,10 +131,10 @@ fn a_centroid_position_is_builtin_interpolation() {
              !4 = !{{i32 0, !\"air.position\", !\"air.{sampling}\", !\"air.no_perspective\", !\"air.arg_type_name\", !\"float4\", !\"air.arg_name\", !\"position\"}}\n"
         )
     };
-    let (Some(center), Some(centroid)) = (assemble(&text("center")), assemble(&text("centroid")))
-    else {
-        return;
-    };
+    let (center, centroid) = (
+        llvm_assemble_text(&text("center")),
+        llvm_assemble_text(&text("centroid")),
+    );
     let p = profile("lavapipe").expect("profile");
     compile(&center, "fs", &p).expect("the center's position");
     assert_cause(

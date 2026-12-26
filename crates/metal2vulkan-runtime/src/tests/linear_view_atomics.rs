@@ -15,31 +15,28 @@
 //! or another thread's value, never below the texel's end value.
 //!
 //! - With the device tests' stand-in for a device whose linear tiling of `R32_UINT` and `R32_SINT`
-//!   lacks `VK_FORMAT_FEATURE_2_STORAGE_IMAGE_ATOMIC_BIT` (`Core::linear_atomics_dropped`), the
+//!   lacks `VK_FORMAT_FEATURE_2_STORAGE_IMAGE_ATOMIC_BIT` (`Stands::linear_atomics_dropped`), the
 //!   texture is the counted copy for `LinearFeatures`, which `Buffer::texture_copy_cause` answers
-//!   before the make, and the dispatches count their copies in
-//!   `Metrics::over_copies_linear_features`.
+//!   before the make, and the dispatches count their copies under it (`Metrics::over`).
 //! - Without it, the texture takes the form the device's own format features give it, which the
 //!   test does not judge: in place, or copied. It prints one line,
 //!   `M2V-OVER-VIEWS <deviceName> in_place|copy linear_features=<n>`, `n` being
-//!   `Metrics::over_copies_linear_features` after the two dispatches (the metric counts each copy
+//!   the copies counted under `LinearFeatures` after the two dispatches (each copy is counted
 //!   at its use, none at the make), and, where the texture is copied, ` missing=` and each listed
 //!   format whose linear tiling lacks a feature, with the features it lacks, then ` cause=` and the
 //!   copy's cause. A texture in place has no such format.
-//!
-//! `llvm-as` assembles the kernels; without it the tests skip visibly.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 pub(crate) mod on_device {
     use crate::counters::OverCause;
-    use crate::tests::command::on_device::{each_device, finished, Arena};
-    use crate::tests::labels::Label;
+    use crate::tests::command::on_device::{dispatched, each_device, Arena};
+    use crate::tests::draw::on_device::kernel_state;
     use crate::tests::storage_element::on_device::place_id;
-    use crate::tests::texture_buffers::on_device::{library, state};
+    use crate::tests::texture_buffers::on_device::library;
     use crate::texture::{linear_losses, TextureObject};
     use crate::{
-        Buffer, ComputePipelineState, Device, DispatchType, IndexClass, MemoryClass, PixelFormat,
-        Resource, ResourceUsage, Texture, TextureDescriptor, TextureType, TextureUsage,
+        Buffer, ComputePipelineState, Device, IndexClass, MemoryClass, PixelFormat, Resource,
+        ResourceUsage, Texture, TextureDescriptor, TextureType, TextureUsage,
     };
     use ash::vk;
     use metal2vulkan_devtools::llvm_assemble_text;
@@ -252,33 +249,28 @@ declare <4 x i32> @air.atomic_fetch_min_explicit_texture_2d.u.v4i32(ptr addrspac
         view: &Texture,
         (argument, out): (&Buffer, &Buffer),
     ) {
-        let queue = device.new_command_queue(1).expect("a queue");
-        let command_buffer = queue.command_buffer().expect("a command buffer");
-        let mut encoder =
-            (command_buffer.compute_command_encoder(DispatchType::Serial)).expect("an encoder");
-        encoder
-            .set_compute_pipeline_state(state)
-            .expect("the state");
-        if slot {
-            encoder.set_texture(Some(view), 0).expect("a texture");
-            encoder.set_buffer(Some(out), 0, 0).expect("a buffer");
-        } else {
-            place_id(argument, view);
-            let usage = ResourceUsage::READ | ResourceUsage::WRITE;
-            (encoder.use_resource(Resource::Texture(view), usage)).expect("a use");
-            encoder.set_buffer(Some(argument), 0, 0).expect("a buffer");
-            encoder.set_buffer(Some(out), 0, 1).expect("a buffer");
-        }
-        (encoder.dispatch_threadgroups([1, 1, 1], [THREADS, 1, 1]))
-            .unwrap_or_else(|error| panic!("{name}: the dispatch: {error}"));
-        encoder.end_encoding();
-        command_buffer.commit().expect("a commit");
-        finished("linear view atomics", &command_buffer);
-        assert_eq!(command_buffer.error(), None, "{name}");
+        dispatched(name, device, state, |encoder| {
+            if slot {
+                encoder.set_texture(Some(view), 0)?;
+                encoder.set_buffer(Some(out), 0, 0)?;
+            } else {
+                place_id(argument, view);
+                let usage = ResourceUsage::READ | ResourceUsage::WRITE;
+                encoder.use_resource(Resource::Texture(view), usage)?;
+                encoder.set_buffer(Some(argument), 0, 0)?;
+                encoder.set_buffer(Some(out), 0, 1)?;
+            }
+            encoder.dispatch_threadgroups([1, 1, 1], [THREADS, 1, 1])
+        });
+    }
+
+    /// The copies `device` has counted under `LinearFeatures`.
+    fn linear_features(device: &Device) -> u64 {
+        (device.counters().metrics().over(OverCause::LinearFeatures)).copies
     }
 
     /// What a case found: the texture's form (its copy's cause, `None` in place), the device's
-    /// `over_copies_linear_features` after its dispatches, and each listed format whose linear
+    /// copies under `LinearFeatures` after its dispatches, and each listed format whose linear
     /// tiling lacks a feature, with what it lacks.
     struct Found {
         cause: Option<OverCause>,
@@ -349,7 +341,7 @@ declare <4 x i32> @air.atomic_fetch_min_explicit_texture_2d.u.v4i32(ptr addrspac
         }
         Found {
             cause,
-            linear_features: device.counters().metrics().over_copies_linear_features,
+            linear_features: linear_features(device),
             losses,
         }
     }
@@ -360,22 +352,20 @@ declare <4 x i32> @air.atomic_fetch_min_explicit_texture_2d.u.v4i32(ptr addrspac
         library: &crate::Library,
     ) -> (ComputePipelineState, ComputePipelineState) {
         (
-            state(device, library, "view_atomic_slot"),
-            state(device, library, "view_atomic_handle"),
+            kernel_state(device, library, "view_atomic_slot"),
+            kernel_state(device, library, "view_atomic_handle"),
         )
     }
 
     #[test]
     fn every_device_copies_a_texture_whose_listed_format_s_linear_tiling_lacks_the_atomic() {
-        let Some(library) = library("linear view atomics", llvm_assemble_text(KERNELS)) else {
-            return;
-        };
-        each_device(Label::LinearViewAtomics, |name, _, device| {
+        let library = library(llvm_assemble_text(KERNELS));
+        each_device(|name, _, device| {
             let (slot, handle) = states(&device, &library);
-            (device.core().linear_atomics_dropped).store(true, Ordering::Relaxed);
-            let before = device.counters().metrics().over_copies_linear_features;
+            (device.core().stands.linear_atomics_dropped).store(true, Ordering::Relaxed);
+            let before = linear_features(&device);
             let found = case(name, &device, (&slot, &handle));
-            (device.core().linear_atomics_dropped).store(false, Ordering::Relaxed);
+            (device.core().stands.linear_atomics_dropped).store(false, Ordering::Relaxed);
             assert_eq!(
                 found.cause,
                 Some(OverCause::LinearFeatures),
@@ -402,10 +392,8 @@ declare <4 x i32> @air.atomic_fetch_min_explicit_texture_2d.u.v4i32(ptr addrspac
 
     #[test]
     fn every_device_updates_a_texture_over_a_buffer_through_its_r32uint_view_in_its_form() {
-        let Some(library) = library("linear view atomics", llvm_assemble_text(KERNELS)) else {
-            return;
-        };
-        each_device(Label::LinearViewAtomicsR32uintView, |name, _, device| {
+        let library = library(llvm_assemble_text(KERNELS));
+        each_device(|name, _, device| {
             let (slot, handle) = states(&device, &library);
             let found = case(name, &device, (&slot, &handle));
             let line = match found.cause {

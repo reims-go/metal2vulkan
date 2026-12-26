@@ -69,9 +69,7 @@
 //! Every site is a bool, a number, a name or an enumeration. The family declares no tolerance and
 //! announces nothing: no case touches a texture, a sampler or a float.
 
-use crate::case::{
-    Abort, Case, Failure, Input, MeshFunctions, MetalSource, Side, TilePipelineSpec,
-};
+use crate::case::{Abort, Case, Input, MeshFunctions, MetalSource, Side, TilePipelineSpec};
 use crate::fixture::{Fixture, METAL_TEXT, RUNTIME_TEXT};
 use crate::pipeline_facts::ComputeStateSpec;
 use crate::pipeline_handlers::{Form, IMAGEBLOCK};
@@ -143,7 +141,7 @@ const LABEL: &str = "conformance-handler-state";
 /// be built inside `run` and borrowed from a temporary. It is held here, built once when the case
 /// set is built.
 enum Described {
-    Render(RenderPipelineSpec<'static>, Option<u64>),
+    Render(Box<RenderPipelineSpec<'static>>, Option<u64>),
     ComputeFunction(&'static str, Option<u64>),
     ComputeDescriptor(ComputeStateSpec<'static>, u64),
     Tile(TilePipelineSpec<'static>, u64),
@@ -224,6 +222,8 @@ fn mesh_with(mesh: &'static str) -> MeshFunctions<'static> {
         mesh,
         fragment: MESH_FRAGMENT,
         attachments: MESH_ATTACHMENTS,
+        depth: false,
+        constants: None,
     }
 }
 
@@ -298,13 +298,13 @@ pub fn all() -> Vec<PipelineHandlerCase> {
             name: "pipeline-handler-render",
             fixture: RENDER_FIXTURE,
             entry: VERTEX,
-            described: Described::Render(drawing(), None),
+            described: Described::Render(Box::new(drawing()), None),
         },
         PipelineHandlerCase {
             name: "pipeline-handler-render-refused",
             fixture: ATTRIBUTE_FIXTURE,
             entry: ATTRIBUTE_VERTEX,
-            described: Described::Render(drawing_refused(), None),
+            described: Described::Render(Box::new(drawing_refused()), None),
         },
         // `newComputePipelineStateWithFunction:completionHandler:`: the other option-less form.
         PipelineHandlerCase {
@@ -329,7 +329,7 @@ pub fn all() -> Vec<PipelineHandlerCase> {
             name: names.render,
             fixture: RENDER_FIXTURE,
             entry: VERTEX,
-            described: Described::Render(drawing(), Some(options)),
+            described: Described::Render(Box::new(drawing()), Some(options)),
         });
         cases.push(PipelineHandlerCase {
             name: names.compute_descriptor,
@@ -374,7 +374,7 @@ pub fn all() -> Vec<PipelineHandlerCase> {
             name: "pipeline-handler-render-options-refused",
             fixture: ATTRIBUTE_FIXTURE,
             entry: ATTRIBUTE_VERTEX,
-            described: Described::Render(drawing_refused(), Some(BINDING_INFO)),
+            described: Described::Render(Box::new(drawing_refused()), Some(BINDING_INFO)),
         },
         PipelineHandlerCase {
             name: "pipeline-handler-compute-function-options-refused",
@@ -422,16 +422,7 @@ impl Case for PipelineHandlerCase {
 
     fn shaders(&self) -> Result<Vec<ShaderRef>, String> {
         let fixture = self.loaded();
-        [RUNTIME_TEXT, METAL_TEXT]
-            .into_iter()
-            .map(|extension| {
-                Ok(ShaderRef {
-                    fixture: format!("{}{extension}", self.fixture),
-                    entry: self.entry.to_owned(),
-                    source_sha256: crate::sha256_hex(fixture.text(extension)?.as_bytes()),
-                })
-            })
-            .collect()
+        fixture.shaders(&[self.entry])
     }
 
     fn inputs(&self) -> Result<Vec<Input>, String> {
@@ -460,12 +451,7 @@ impl Case for PipelineHandlerCase {
     }
 
     fn run(&self, side: &mut dyn Side, sites: &mut Sites) -> Result<(), Abort> {
-        let stop = |at: &str, why: String| Abort {
-            at: at.to_owned(),
-            failure: Failure::named("FixtureNotRead", why),
-        };
-        let loaded = self.loaded().loaded().map_err(|why| stop(LIBRARY, why))?;
-        let library = crate::case::made(sites, LIBRARY, side.library(&loaded.source()))?;
+        let library = self.loaded().library(side, sites, LIBRARY)?;
         match side.pipeline_both_paths(library, &self.described.form()) {
             Ok(both) => {
                 sites.push(both.node(PIPELINES));

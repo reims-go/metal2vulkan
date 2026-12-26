@@ -38,6 +38,13 @@ pub enum RecordError {
         at: String,
         refusal: String,
     },
+    /// Metal's own run answered `Err` at a site of a case that does not ask for errors
+    /// ([`Case::asks_for_errors`]).
+    Failed {
+        case: String,
+        at: String,
+        failure: String,
+    },
 }
 
 impl std::fmt::Display for RecordError {
@@ -61,6 +68,11 @@ impl std::fmt::Display for RecordError {
                  would hold part of the case and not its answer. Fix what the Metal leg cannot \
                  do, or state the answer by hand if Metal does not come back from the call"
             ),
+            RecordError::Failed { case, at, failure } => write!(
+                out,
+                "{case}: Metal's own run answered {failure} at {at}, and the case asks for no \
+                 errors: fix its Metal leg, or say that it asks for them"
+            ),
         }
     }
 }
@@ -81,7 +93,10 @@ impl std::fmt::Display for RecordError {
 ///
 /// A refusal a [`crate::case::probe`] sweep records at its own site is the deliberate complement:
 /// it emits every other site, so the transcript is the whole case with one query Metal answered nil
-/// for, which is Metal's answer and compares as one. Only a stop truncates.
+/// for, which is Metal's answer and compares as one. Only a stop truncates. A case says that it asks
+/// for such refusals ([`Case::asks_for_errors`]); in any other's transcript an `Err` is a fault of
+/// its Metal leg, such as a wait whose status it read wrong, and is refused too: replayed, our side
+/// would fail alike, and the case would pass with nothing read.
 pub fn record(
     case: &dyn Case,
     side: &mut dyn Side,
@@ -112,7 +127,9 @@ pub fn record(
         }
         let announced = side.announced();
         sites.notices(NOTICES_SITE, &announced);
-        add(&mut outcomes, sites.finish());
+        let transcript = sites.finish();
+        no_failure(case, &transcript)?;
+        add(&mut outcomes, transcript);
     }
     if outcomes.is_empty() {
         return Err(RecordError::NoRuns {
@@ -128,6 +145,19 @@ pub fn record(
         outcomes,
         validated,
     })
+}
+
+/// Refuse a transcript of `case` that holds an `Err` the case does not ask for
+/// ([`Case::asks_for_errors`]).
+pub(crate) fn no_failure(case: &dyn Case, transcript: &Transcript) -> Result<(), RecordError> {
+    match transcript.root.first_error() {
+        Some((at, value)) if !case.asks_for_errors() => Err(RecordError::Failed {
+            case: case.name().to_owned(),
+            at,
+            failure: crate::diff::print(value),
+        }),
+        _ => Ok(()),
+    }
 }
 
 /// The answer a case carries from a measurement this tree already holds: one outcome, the runs the
@@ -181,23 +211,9 @@ pub fn never_returned(
     }
 }
 
-/// Write `answers` as `case`'s recording.
-///
-/// Everything a recording already written holds that Metal does not measure is **kept**
-/// ([`Recording::carrying_the_answers_of`]): the cost half, and any other half another leg
-/// measures on another machine. Re-taking Metal's answer neither refreshes nor invalidates them,
-/// and dropping one here would silently empty its gate every time a case was re-recorded.
-///
-/// The keeping is a default rather than a list, so a half added later is carried without anyone
-/// remembering to add it.
+/// Write `answers` as `case`'s recording, in place of the one already written.
 pub fn write(case: &dyn Case, answers: Vec<Answer>) -> Result<std::path::PathBuf, String> {
-    let shaders = case.shaders()?;
-    let fresh = Recording::new(case.name(), shaders, answers);
-    let recording = match recording::read(case.name()) {
-        Ok(held) => held.carrying_the_answers_of(fresh),
-        Err(_) => fresh,
-    };
-    recording::write(&recording)
+    recording::write(&Recording::new(case.name(), case.shaders()?, answers))
 }
 
 /// Count `transcript` among `outcomes`, as a new outcome or as another run of one already held.

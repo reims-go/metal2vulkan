@@ -20,6 +20,7 @@ use std::{env, fs};
 
 use metal2vulkan::device::{Device, DeviceDescription};
 use metal2vulkan::error::{DescriptorError, Error, RuntimeInput};
+use metal2vulkan::float16::f32_to_f16_bits;
 use metal2vulkan::library::{
     Function, FunctionConstantValue, FunctionConstantValues, FunctionStage, Library,
 };
@@ -27,7 +28,7 @@ use metal2vulkan::metal::{DataType, PixelFormat};
 use metal2vulkan::pipeline::{
     ColorAttachmentDescriptor, ComputePipeline, ComputePipelineDescriptor,
     ComputePipelineMetalInfo, FunctionDescriptor, GraphicsState, PipelineInterface, PipelineLayout,
-    PrecisionNote, Reconvergence, RenderPipeline, RenderPipelineDescriptor, RuntimeDependency,
+    PrecisionNote, RenderPipeline, RenderPipelineDescriptor, RuntimeDependency,
     SpecializationLayout, StageEntries, StageInputDescriptor, StageModule, StageSource,
     TessellationDescriptor, TileRenderPipelineDescriptor, VertexDescriptor, VertexInputState,
 };
@@ -337,7 +338,7 @@ fn compile(args: &Args, device: &Device, library: &Library) -> Result<Compiled, 
             if render_options {
                 return Err(Failure::new(
                     "a kernel takes no render pipeline option (--fragment, --vertex-descriptor, \
-                     --depth-format, --stencil-format, --raster-samples, \
+                     --tessellation, --depth-format, --stencil-format, --raster-samples, \
                      --vertex-amplification-count)",
                 ));
             }
@@ -615,18 +616,16 @@ struct Meta<'a> {
     vertex_input: Option<&'a VertexInputState>,
     #[serde(skip_serializing_if = "Option::is_none")]
     graphics: Option<&'a GraphicsState>,
-    variant_bits: u32,
 }
 
 #[derive(serde::Serialize)]
 struct StageMeta<'a> {
     stage: &'static str,
     spirv: &'a str,
-    entry_point: &'a str,
+    entry_point: std::borrow::Cow<'static, str>,
     specialization: &'a SpecializationLayout,
     required_subgroup_size: Option<u32>,
     stage_flags: vk::PipelineShaderStageCreateFlags,
-    reconvergence: Reconvergence,
     precision_notes: &'a [PrecisionNote],
 }
 
@@ -643,11 +642,10 @@ fn write_meta(
         .map(|(stage, spirv)| StageMeta {
             stage: stage_suffix(stage.stage),
             spirv,
-            entry_point: &stage.entry_point,
+            entry_point: stage.entry_point.to_string_lossy(),
             specialization: &stage.specialization,
             required_subgroup_size: stage.required_subgroup_size,
             stage_flags: stage.stage_flags,
-            reconvergence: stage.reconvergence,
             precision_notes: &stage.precision_notes,
         })
         .collect();
@@ -663,7 +661,6 @@ fn write_meta(
             metal_info: Some(&p.metal_info),
             vertex_input: None,
             graphics: None,
-            variant_bits: p.variant_bits,
         },
         Compiled::Render(p) => Meta {
             kind: "render",
@@ -675,7 +672,6 @@ fn write_meta(
             metal_info: None,
             vertex_input: Some(&p.vertex_input),
             graphics: Some(&p.graphics),
-            variant_bits: p.variant_bits,
         },
     };
     let json = serde_json::to_string_pretty(&meta)
@@ -737,7 +733,7 @@ fn parse_args(args: &[String]) -> Args {
         match arg.as_str() {
             "-h" | "--help" => {
                 print!("{HELP}");
-                print!("{}", metal2vulkan::env_vars::help_text());
+                print!("{}", metal2vulkan::env_vars::HELP);
                 process::exit(0);
             }
             "-V" | "--version" => {
@@ -948,50 +944,11 @@ impl Scalar {
                 in_range.then(|| (v as u64) & (u64::MAX >> (64 - bits)))
             }
             Scalar::Unsigned(_) => text.parse::<u64>().ok().filter(|&b| fits(b)),
-            Scalar::Half => Some(u64::from(f32_to_f16(text.parse().ok()?))),
+            Scalar::Half => Some(u64::from(f32_to_f16_bits(text.parse().ok()?))),
             Scalar::BFloat => Some(u64::from(f32_to_bf16(text.parse().ok()?))),
             Scalar::Float => Some(u64::from(text.parse::<f32>().ok()?.to_bits())),
         }
     }
-}
-
-/// `value` rounded to the nearest `half` (ties to even), as Metal converts a `float` literal.
-fn f32_to_f16(value: f32) -> u16 {
-    let bits = value.to_bits();
-    let sign = ((bits >> 16) & 0x8000) as u16;
-    let exponent = ((bits >> 23) & 0xff) as i32;
-    let mantissa = bits & 0x7f_ffff;
-    if exponent == 0xff {
-        let nan = if mantissa == 0 {
-            0
-        } else {
-            0x200 | (mantissa >> 13) as u16
-        };
-        return sign | 0x7c00 | nan;
-    }
-    let biased = exponent - 127 + 15;
-    if biased >= 0x1f {
-        return sign | 0x7c00;
-    }
-    // A subnormal or zero half keeps the implicit bit in its mantissa.
-    let (significand, shift) = if biased <= 0 {
-        if biased < -10 {
-            return sign;
-        }
-        (mantissa | 0x80_0000, (14 - biased) as u32)
-    } else {
-        ((biased as u32) << 23 | mantissa, 13)
-    };
-    let kept = significand >> shift;
-    let rest = significand & ((1 << shift) - 1);
-    let half = 1 << (shift - 1);
-    // A carry out of the mantissa raises the exponent, up to infinity, as rounding does.
-    let rounded = if rest > half || (rest == half && kept & 1 == 1) {
-        kept + 1
-    } else {
-        kept
-    };
-    sign | rounded as u16
 }
 
 /// `value` rounded to the nearest `bfloat` (ties to even).
@@ -1122,23 +1079,7 @@ mod tests {
     }
 
     #[test]
-    fn halves_round_to_nearest_even() {
-        for (value, bits) in [
-            (1.0f32, 0x3c00u16),
-            (-2.0, 0xc000),
-            (65504.0, 0x7bff),
-            (65520.0, 0x7c00),
-            (f32::INFINITY, 0x7c00),
-            (5.960_464_5e-8, 0x0001),
-            (2.980_232_2e-8, 0x0000),
-            (1.0 + 1.0 / 2048.0, 0x3c00),
-            (1.0 + 3.0 / 2048.0, 0x3c02),
-            (0.0, 0x0000),
-        ] {
-            assert_eq!(f32_to_f16(value), bits, "{value}");
-        }
-        assert_eq!(f32_to_f16(f32::NAN) & 0x7c00, 0x7c00);
-        assert_ne!(f32_to_f16(f32::NAN) & 0x3ff, 0);
+    fn bfloats_round_to_nearest_even() {
         assert_eq!(f32_to_bf16(1.0), 0x3f80);
         assert_eq!(f32_to_bf16(f32::from_bits(0x3f80_8000)), 0x3f80);
         assert_eq!(f32_to_bf16(f32::from_bits(0x3f81_8000)), 0x3f82);

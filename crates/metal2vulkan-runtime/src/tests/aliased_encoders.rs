@@ -16,20 +16,19 @@
 //! A second test bounds the copies where nothing aliases, each texture declared so that its image
 //! is used: one texture over a buffer in an image of its own, written and read, takes the
 //! submission's leading copy in and its copy back, and a second texture over bytes of the buffer
-//! the first's do not meet takes no copy for the first's write. `llvm-as` assembles the kernels'
-//! libraries; without it the tests are skipped, visibly.
+//! the first's do not meet takes no copy for the first's write.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
-    use crate::tests::command::on_device::{each_device, finished};
-    use crate::tests::labels::Label;
+    use crate::tests::command::on_device::{each_device, ran};
+    use crate::tests::draw::on_device::{bytes_of, write};
     use crate::texture::TextureObject;
     use crate::{
         Buffer, ComputeCommandEncoder, ComputePipelineDescriptor, ComputePipelineState, Device,
         DispatchType, FunctionDescriptor, IndexClass, Library, MemoryClass, PixelFormat, Resource,
         ResourceUsage, StageSource, Texture, TextureDescriptor, TextureType, TextureUsage,
     };
-    use metal2vulkan_devtools::{fixtures_dir, llvm_assemble, AssembleError};
+    use metal2vulkan_devtools::{fixtures_dir, llvm_assemble};
 
     const WIDTH: u32 = 64;
     const HEIGHT: u32 = 16;
@@ -37,17 +36,10 @@ mod on_device {
     /// Each buffer's place in its block: a multiple of every memory alignment.
     const AT: u64 = 65_536;
 
-    /// The library of `ll`, or None where `llvm-as` is missing.
-    fn library(ll: &str) -> Option<Library> {
+    /// The library of `ll`.
+    fn library(ll: &str) -> Library {
         let path = fixtures_dir().join(ll);
-        match llvm_assemble(&path) {
-            Ok(bitcode) => Some(Library::from_air(&bitcode).expect("the library")),
-            Err(AssembleError::Missing(why)) => {
-                eprintln!("SKIPPED: aliased encoders: {why}");
-                None
-            }
-            Err(error) => panic!("{}: {error:?}", path.display()),
-        }
+        Library::from_air(&llvm_assemble(&path)).expect("the library")
     }
 
     fn pipeline(
@@ -66,28 +58,10 @@ mod on_device {
         .unwrap_or_else(|error| panic!("{name}: {function}: {error}"))
     }
 
-    /// The bytes of `buffer`, read by the host.
-    fn held(buffer: &Buffer) -> Vec<u8> {
-        let contents = buffer.contents().expect("Shared");
-        // SAFETY: the buffer's bytes, which no command writes while the test reads them.
-        unsafe { std::slice::from_raw_parts(contents.as_ptr(), buffer.length() as usize) }.to_vec()
-    }
-
-    /// Writes `bytes` over `buffer`'s from its start.
-    fn write(buffer: &Buffer, bytes: &[u8]) {
-        let contents = buffer.contents().expect("Shared");
-        // SAFETY: the buffer holds `bytes.len()` bytes, and no command reads them meanwhile.
-        unsafe {
-            contents
-                .as_ptr()
-                .copy_from_nonoverlapping(bytes.as_ptr(), bytes.len())
-        };
-    }
-
     /// The bytes `rows_read` read into `buffer`: each channel's float, written as the byte it is
     /// over 255.
     fn channels(buffer: &Buffer) -> Vec<u8> {
-        (held(buffer).as_chunks::<4>().0.iter())
+        (bytes_of(buffer).as_chunks::<4>().0.iter())
             .map(|f| (f32::from_ne_bytes(*f) * 255.0).round().clamp(0.0, 255.0) as u8)
             .collect()
     }
@@ -202,9 +176,7 @@ mod on_device {
         done(e3.set_buffer(Some(&copy_out), 0, 1));
         done(e3.dispatch_threads([(len / 16) as u32, 1, 1], [16, 1, 1]));
         e3.end_encoding();
-        command_buffer.commit().expect("a commit");
-        finished(name, &command_buffer);
-        assert_eq!(command_buffer.error(), None, "{name}");
+        ran(name, &command_buffer);
 
         let form = match (in_place, declared) {
             (true, _) => "in place",
@@ -230,8 +202,8 @@ mod on_device {
                 );
             }
         };
-        first_wrong("B after encoder 1", &held(&b), &expected);
-        first_wrong("encoder 3's copy of B", &held(&copy_out), &expected);
+        first_wrong("B after encoder 1", &bytes_of(&b), &expected);
+        first_wrong("encoder 3's copy of B", &bytes_of(&copy_out), &expected);
         // Encoder 2's output: each texel's channels as floats, each the byte over 255.
         let read = channels(&read_out);
         let mut want = Vec::with_capacity(read.len());
@@ -338,9 +310,7 @@ mod on_device {
                 encode(false, &t3, &second_read);
             }
         }
-        command_buffer.commit().expect("a commit");
-        finished(name, &command_buffer);
-        assert_eq!(command_buffer.error(), None, "{name}");
+        ran(name, &command_buffer);
         let moved = device.counters().metrics().over_copies - copies;
 
         let first_wrong = |what: &str, now: &[u8], want: &[u8]| {
@@ -365,7 +335,7 @@ mod on_device {
                 under_t3.extend_from_slice(&sentinels[below..below + 4]);
             }
         }
-        first_wrong("B", &held(&b), &expected);
+        first_wrong("B", &bytes_of(&b), &expected);
         match beside {
             false => first_wrong("encoder 2's read of T2", &channels(&first_read), &written),
             true => {
@@ -380,16 +350,13 @@ mod on_device {
     }
 
     /// Runs `body` on every device of the cfg's kind with the kernels, two texture indices granted
-    /// and the device's linear texture alignment for the format; nothing where `llvm-as` is
-    /// missing.
-    fn each(test: Label, mut body: impl FnMut(&str, &Device, &Kernels, u64)) {
-        let (Some(rows), Some(words)) = (
+    /// and the device's linear texture alignment for the format.
+    fn each(mut body: impl FnMut(&str, &Device, &Kernels, u64)) {
+        let (rows, words) = (
             library("examples/texel_rows.ll"),
             library("harness/workloads.ll"),
-        ) else {
-            return;
-        };
-        each_device(test, |name, _, device| {
+        );
+        each_device(|name, _, device| {
             let kernels = Kernels {
                 write: pipeline(name, &device, &rows, "rows_write"),
                 read: pipeline(name, &device, &rows, "rows_read"),
@@ -405,7 +372,7 @@ mod on_device {
 
     #[test]
     fn two_textures_over_a_buffer_and_the_buffer_across_fenced_encoders_read_what_was_written() {
-        each(Label::AliasedEncoders, |name, device, kernels, answer| {
+        each(|name, device, kernels, answer| {
             let own = ROW.next_multiple_of(answer);
             let in_place = run(name, device, kernels, own, false);
             // A pitch the device's linear image does not take: each texture in an image of its
@@ -422,7 +389,7 @@ mod on_device {
 
     #[test]
     fn textures_over_a_buffer_in_images_of_their_own_with_no_alias_take_no_copy_more() {
-        each(Label::UnaliasedOvers, |name, device, kernels, answer| {
+        each(|name, device, kernels, answer| {
             let wider = ROW.next_multiple_of(answer) + answer.max(256);
             // The submission's leading copy into T2, and T2's copy back at the end.
             assert_eq!(

@@ -42,14 +42,17 @@ use std::fmt;
 pub use crate::air::error::{Attachment, DiagName, InputError, InputErrorKind, Location};
 // The detail vocabulary of `InputErrorKind`.
 pub use crate::air::error::{
-    AbiError, BitcodeError, BitstreamError, CanonError, ContainerError, ErrorClass, IntrinsicError,
-    VerifyError,
+    AbiError, BitcodeError, BitstreamError, CanonError, ContainerError, IntrinsicError, VerifyError,
 };
 // The vocabulary the front end and the translator share: the caps, the deadline, internal
 // invariants, and why a linked function cannot resolve a reference.
 pub use crate::air::error::{BudgetExceeded, InternalError, InternalKind, Limit, LinkProblem};
+// What a refusal of the front end's or the translator's names, one vocabulary.
+pub use crate::air::error::{Feature, LowerFamily, PrivateRenderField};
 // The constants-block records a refusal names (`Feature::Constant`).
 pub use crate::air::error::ConstantRecord;
+// What of an instruction record a refusal names (`Feature::Instruction`).
+pub use crate::air::error::InstructionForm;
 // How a refused generic pointer holds a space only the run knows (`Feature::GenericPointer`).
 pub use crate::air::error::GenericPointer;
 use crate::air::error::{MissingInput, RequestError};
@@ -59,6 +62,11 @@ use crate::device::requirements::{
 use crate::metal::PixelFormat;
 use crate::pipeline::sym::{SlotRef, SpecKey, Stage};
 use crate::vk;
+
+/// The error for a state the crate's own code rules out, `detail` naming it.
+pub(crate) fn invariant(detail: impl Into<String>) -> Error {
+    Error::Internal(InternalError::new(InternalKind::Invariant, detail))
+}
 
 /// Why a translation or compile did not produce output.
 #[non_exhaustive]
@@ -179,10 +187,8 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {}
 
 impl From<InputError> for Error {
-    /// The mapping of input error kinds to outcome classes, which the front end's own `Error`
-    /// makes.
     fn from(e: InputError) -> Error {
-        Error::from(crate::air::error::Error::from(e))
+        Error::InvalidInput(e)
     }
 }
 
@@ -216,16 +222,14 @@ impl From<crate::air::error::Unsupported> for Unsupported {
             symbol,
         } = u;
         let cause = match feature {
-            crate::air::error::Feature::Tessellation => {
+            Feature::Tessellation => {
                 Some(Cause::Tessellation(TessellationCause::ControlPointInput))
             }
-            crate::air::error::Feature::Imageblocks => {
-                Some(Cause::Imageblocks(ImageblockCause::MultisampleOperation))
-            }
+            Feature::Imageblocks => Some(Cause::Imageblocks(ImageblockCause::MultisampleOperation)),
             _ => None,
         };
         Unsupported {
-            feature: feature.into(),
+            feature,
             needs: Needs::NotImplemented,
             location,
             symbol,
@@ -238,45 +242,6 @@ impl From<crate::air::error::Unsupported> for Unsupported {
 impl From<crate::air::error::Unsupported> for Error {
     fn from(u: crate::air::error::Unsupported) -> Error {
         Error::Unsupported(u.into())
-    }
-}
-
-impl From<crate::air::error::Feature> for Feature {
-    /// Each front-end feature is the translator's feature of the same name.
-    fn from(f: crate::air::error::Feature) -> Feature {
-        use crate::air::error::Feature as Air;
-        match f {
-            Air::LibraryKind(kind) => Feature::LibraryKind(kind),
-            Air::Stage(tag) => Feature::Stage(tag),
-            Air::AddressSpace(space) => Feature::AddressSpace(space),
-            Air::ModuleRecord { code } => Feature::ModuleRecord { code },
-            Air::Instruction { code } => Feature::Instruction { code },
-            Air::Type { code } => Feature::Type { code },
-            Air::CallingConvention(cc) => Feature::CallingConvention(cc),
-            Air::UnknownIntrinsic => Feature::UnknownIntrinsic,
-            Air::StaticInitializer => Feature::StaticInitializer,
-            Air::Recursion => Feature::Recursion,
-            Air::DynamicCall => Feature::DynamicCall,
-            Air::InlineAsm => Feature::InlineAsm,
-            Air::Linking => Feature::Linking,
-            Air::Constant { record } => Feature::Constant { record },
-            Air::Attribute { kind } => Feature::Attribute { kind },
-            Air::BitcodeRecord { block, code } => Feature::BitcodeRecord { block, code },
-            Air::SyncScope => Feature::SyncScope,
-            Air::DirectCall => Feature::DirectCall,
-            Air::FunctionConstantArgument => Feature::FunctionConstantArgument,
-            Air::IntersectionFunctionTable => Feature::IntersectionFunctionTable,
-            Air::Tessellation => Feature::Tessellation,
-            Air::RayTracing => Feature::RayTracing,
-            Air::Tensors => Feature::Tensors,
-            Air::GpuEncodedIndirectCommands => Feature::GpuEncodedIndirectCommands,
-            Air::Imageblocks => Feature::Imageblocks,
-            Air::ProgramScopeResource => Feature::ProgramScopeResource,
-            Air::ProgramScopeSharedSlot => Feature::ProgramScopeSharedSlot,
-            Air::ProgramScopeLinked => Feature::ProgramScopeLinked,
-            Air::ProgramScopeRead => Feature::ProgramScopeRead,
-            Air::GenericPointer(how) => Feature::GenericPointer(how),
-        }
     }
 }
 
@@ -310,9 +275,6 @@ impl From<RequestError> for DescriptorError {
             }
             RequestError::FunctionConstantType { index } => {
                 DescriptorError::FunctionConstantType { index }
-            }
-            RequestError::DuplicateFunctionConstant { index } => {
-                DescriptorError::DuplicateFunctionConstant { index }
             }
             RequestError::UnknownEnumValue { ty, value } => {
                 DescriptorError::UnknownEnumValue { ty, value }
@@ -535,8 +497,8 @@ impl Unsupported {
         }
     }
 
-    /// The refusal of the use `cause` names of an extended-range colour attachment
-    /// (`Feature::Format`, not implemented); the caller names the attachment.
+    /// The refusal of the use `cause` names of a format (`Feature::Format`, not implemented); the
+    /// caller names the attachment.
     pub(crate) fn format_use(cause: FormatCause) -> Unsupported {
         Unsupported {
             cause: Some(Cause::Format(cause)),
@@ -631,496 +593,6 @@ pub enum Capability {
     ApiVersion(ApiVersion),
 }
 
-/// A Metal-level feature (or input construct) that was refused.
-#[non_exhaustive]
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Feature {
-    // ---- Input constructs outside the typed model ----
-    /// A metallib of a kind the container does not read: its header's `file_type` is none of 0 (an
-    /// executable library), 1 (a Core Image kernel library) and 2 (a dynamic library).
-    LibraryKind(u8),
-    /// A function stage the model does not cover.
-    Stage(u8),
-    /// An LLVM address space the typed model does not define (it defines AIR's `thread` 0
-    /// through `threadgroup_imageblock` 4, `object_data` 6, the mesh output handle's 7 and MSL
-    /// 4.1's generic 8). The 5 of Apple's AGX ray-tracing and tessellation library modules has no
-    /// established meaning and stays refused; a pointer in 6 or 7 outside an object or mesh
-    /// function's payload or mesh handle is refused as this feature too, at analysis.
-    AddressSpace(u32),
-    /// A module-level record outside the accepted subset (alias, ifunc, comdat, …).
-    ModuleRecord {
-        code: u32,
-    },
-    /// An instruction record outside the closed instruction set.
-    Instruction {
-        code: u32,
-    },
-    /// A type outside the typed model.
-    Type {
-        code: u32,
-    },
-    /// A calling convention other than AIR's.
-    CallingConvention(u32),
-    /// An intrinsic outside the closed set.
-    UnknownIntrinsic,
-    /// An AGX intrinsic whose semantics are not modeled.
-    AgxUnmodeled,
-    /// A static initializer that cannot be evaluated.
-    StaticInitializer,
-    /// Recursion (one variant).
-    Recursion,
-    /// Indirect calls, function pointers, visible/intersection function tables (one variant).
-    DynamicCall,
-    /// A call to inline assembly (`asm`) that an entry reaches, other than the empty
-    /// `asm sideeffect "", ""` decode drops: the IR gives no assembly a meaning. The refusal names
-    /// the expression (`asm "nop", ""`).
-    InlineAsm,
-    /// Linkage signatures / stitching / dynamic libraries.
-    Linking,
-
-    // ---- Control flow and simdgroups ----
-    /// Simdgroup width 32 is not achievable for this usage, stage, and device.
-    SimdWidth,
-    /// A kernel's partial-threadgroups variant (`LoweringInputs::partial_threadgroups`) that the
-    /// lowering cannot make, its cause named (`PartialThreadgroupsCause`): a tile function, one
-    /// with compute derivatives, a body whose uniform barriers need a vote word that the stage's workgroup memory cannot hold beside its
-    /// static arena, or the input beside `flat_grid` or `folded_groups`. The
-    /// kernel's dispatches keep the plain module's exact split.
-    PartialThreadgroups,
-    /// An irreducible region containing a convergent instruction.
-    IrreducibleConvergent,
-    /// Compute derivatives in a flattened simd tier.
-    ComputeDerivativesWithSimd,
-    /// Derivatives outside fragment without compute-derivative support.
-    ComputeDerivatives,
-    /// Quad operations in a stage without quad support.
-    QuadOperations,
-    /// Simdgroup matrix operations.
-    SimdgroupMatrix,
-    /// A 16x16x16 simdgroup matrix product
-    /// (`air.simdgroup_matrix_16x16x16_[widening_]multiply_accumulate`), in any stage. Metal makes
-    /// a pipeline of one only on a GPU of the Apple10 family and later: an M3 Max under macOS
-    /// 27.0.1 refuses every one ("simdgroup_matrix<T,16,16x16> operations are supported by
-    /// GPUFamily10 and later"). The translation refuses it on every device
-    /// ([`Needs::NotImplemented`]): its fragment layout, which only such a GPU can show, is not
-    /// measured.
-    SimdgroupMatrix16x16x16,
-
-    // ---- Memory ----
-    /// Argument buffers holding textures or samplers (handle domain).
-    ArgumentBufferTextures,
-    /// Argument-buffer members that are pipeline states, ICBs, function tables, or acceleration
-    /// structures.
-    ArgumentBufferObjects,
-    /// Dereferencing a pointer loaded from memory or made from an integer.
-    DereferenceLoadedPointer,
-    /// A resource handle used as a byte pointer, or conflicting handle provenance.
-    HandleAsPointer,
-    /// A constant global whose address escapes.
-    ConstantGlobalEscaping,
-    /// Threadgroup memory above the device limit.
-    ThreadgroupMemorySize,
-    /// Threadgroup memory that reads zero until the program writes it, on
-    /// `Device::from_queries`' profile: a null initializer of each `Workgroup` variable that holds
-    /// it, which needs `shaderZeroInitializeWorkgroupMemory`.
-    ZeroedThreadgroupMemory,
-    /// `coherent(device)` accesses (Vulkan memory model).
-    CoherentMemory,
-    /// 64-bit atomics.
-    Int64Atomics,
-    /// Image atomics beyond 32-bit integers.
-    ImageAtomics,
-    /// Too many descriptors of one kind in a stage or pipeline.
-    DescriptorCount,
-
-    // ---- Arithmetic ----
-    /// 64-bit float arithmetic.
-    Float64Arithmetic,
-
-    // ---- Textures and samplers (lowering B2, B3) ----
-    /// A pixel or vertex format not supported for the required use; a read of an extended-range
-    /// colour attachment and alpha to coverage over one name their cause (`FormatCause`).
-    Format,
-    /// Divergent implicit-LOD sampling or LOD query through a multi-candidate handle.
-    DivergentImplicitLod,
-    /// Implicit-LOD sampling outside fragment.
-    ImplicitLodOutsideFragment,
-    /// `min_lod_clamp` without `shaderResourceMinLod`.
-    MinLodClamp,
-    /// A texel offset the device cannot apply: outside its range, dynamic without the features
-    /// `Offset` needs, or on a cube (no offset exists there in Metal or SPIR-V).
-    TexelOffset,
-    /// Gather with non-constant offsets or components.
-    GatherExtended,
-    /// A bicubic sample of a texture of a format Metal holds in two planes (`YCBCR10_420_2P`,
-    /// `RGB10A8_2P_XR10`), at a slot `LoweringInputs::two_plane_slots` names or through a handle
-    /// in a function lowered under `LoweringInputs::two_plane_handles`: the filter over the
-    /// converted texels is not built.
-    TwoPlaneBicubic,
-    /// Multisampled storage images.
-    StorageImageMultisample,
-    /// Storage images in the vertex stage.
-    StorageTextureInVertexStage,
-    /// Cube arrays.
-    CubeArray,
-    /// A sampler of `maxAnisotropy` above 1 for a use that filters, on a device without
-    /// `samplerAnisotropy` (`metal::sampler::check_sampler`).
-    SamplerAnisotropy,
-    /// Sampler border colors Vulkan cannot express.
-    SamplerBorderColor,
-    /// Sampler LOD bias.
-    SamplerLodBias,
-    /// Sampler compare functions outside what Vulkan allows for the image.
-    SamplerCompare,
-    /// A constexpr sampler with pixel coordinates and a compare function, which Apple's compiler
-    /// rejects ("invalid values combination in sampler initialization"), so no AIR Metal's
-    /// toolchain writes carries one and Metal gives it no answer.
-    PixelSamplerCompare,
-
-    // ---- Stages and fragment (lowering B7, B9) ----
-    /// Raster order groups without fragment shader interlock.
-    RasterOrderGroups,
-    /// Framebuffer fetch in a shape not implemented (a write the function would compute over its
-    /// own read of the attachment), or that needs a feature the device lacks (sample-rate shading
-    /// for a multisampled pass's read).
-    FramebufferFetch,
-    /// `[[primitive_id]]` in a fragment function: behind a mesh function on a device without
-    /// geometry or tessellation shaders, whose fragment stage reads it from a varying no mesh
-    /// function writes; and, of a pipeline whose vertex function writes that varying, the
-    /// indexed draws its de-indexed form (`VariantKey::primitive_id_indices`) does not run: a
-    /// strip, an indirect draw, indices past their buffer, and a vertex function that writes
-    /// memory (`NotImplemented`).
-    PrimitiveId,
-    /// One of Metal's private primitive types (a line loop, a triangle fan, quads, a quad strip)
-    /// drawn in the pulled list form (`VariantKey::private_list`), whose vertex function reads the
-    /// consumer's list at its device address: on a device without device addresses.
-    PrivatePrimitives,
-    /// Vertex amplification.
-    VertexAmplification,
-    /// Layered rendering (`render_target_array_index`, `viewport_array_index`).
-    LayeredRendering,
-    /// Clip or cull distances.
-    ClipDistance,
-    /// Dual-source blending.
-    DualSourceBlending,
-    /// Barycentric coordinates.
-    Barycentrics,
-    /// Stencil export.
-    StencilExport,
-    /// Per-sample shading.
-    SampleRateShading,
-    /// Metal's pull-model interpolation (`interpolant` fragment inputs and their
-    /// `interpolate_at_center`, `_centroid`, `_sample` and `_offset` functions) in a form not
-    /// lowered: an interpolant read other than as the interpolant of one of its functions (chosen
-    /// at run time, stored or passed on), or one a mesh function writes per primitive. On a device
-    /// without `sampleRateShading` (which the `InterpolationFunction` capability needs), refused as
-    /// needing it. A read at a sample or an offset where some of the quad may have left is
-    /// [`Feature::DivergentInterpolation`].
-    PullModelInterpolation,
-    /// Metal's pull-model interpolation at a sample or an offset (`interpolate_at_sample`,
-    /// `interpolate_at_offset`) outside the fragment function's first block, or after a
-    /// `discard_fragment` in it, where some of the quad's invocations may have left the control
-    /// flow, in a form not lowered, on any device: at a run-time offset, in a function that loops
-    /// over its covered samples, or at a run-time sample index of an interpolant that is not a
-    /// whole variable. A device's `InterpolateAtSample` and `InterpolateAtOffset` may read the
-    /// quad's other invocations, and RADV's read values that are not the input's there, measured
-    /// on the Radeon RX 7900 XTX (RADV NAVI31, Mesa 26.2.6; jobs m3-max-91029 and m3-max-91032):
-    /// in full quads of an 8x8 target, a read in a branch the odd columns take or in a loop whose
-    /// trip count differs by column (`four_branch` read `[0.0, 0.469, 0.0]` where
-    /// `[0.4375, 0.469, 0.094]` is the colour), and in a 1x1 target, whose quad holds three
-    /// helpers, a read in a loop over `[[sample_mask]]` or a branch the helpers skip (values to
-    /// `1e34`). So such a read is made in the function's first block, where every invocation of
-    /// the quad runs: at a constant sample or offset there, at a run-time sample index at every
-    /// sample of the pipeline there, the site taking its sample's; an operand the first block
-    /// cannot have is this gap.
-    DivergentInterpolation,
-    /// The pixel's coverage (`[[sample_mask]]` read) in a fragment function that runs once per
-    /// sample: Metal hands every invocation the whole pixel's coverage, while a Vulkan invocation
-    /// under sample shading sees only the bits of the samples it shades, and nothing gathers a
-    /// pixel's sample invocations.
-    PixelCoverageAtSampleRate,
-    /// Too many interface components or locations.
-    InterfaceComponents,
-    /// A fragment input without a vertex or mesh output of its key and type: a Metal link error
-    /// (`NotRepresentable`, whose [`Error::basis`] is `MetalMeasured`, for the shapes measured in
-    /// conformance case `unmatched-varyings`), or `NotImplemented` (basis `Ours`) for unmeasured
-    /// `bfloat` mismatches.
-    /// Behind a vertex function, an IEEE `half` output widens to a `float` input of equal
-    /// component count. A fragment input that differs from its output in component count alone, behind a
-    /// vertex or mesh function whose module states `agx.allow_mismatched_component_counts` as 1
-    /// (`StageIo::mismatched_component_counts`), Metal links (measured for a vertex function).
-    /// Link places a narrower one behind a vertex function at its output, where the description
-    /// states `maintenance4`, and a render pipeline's compile declares a vertex output a wider
-    /// one reads at its count (`LoweringInputs::widened_varyings`); a wider one behind a vertex
-    /// function compiled without that, one behind a mesh function, and a narrower one on a
-    /// description without `maintenance4` are not implemented (`NotImplemented`). The refusal
-    /// names how the input differs ([`VaryingCause`]).
-    UnmatchedVarying,
-    /// A vertex buffer layout stepped per instance at a rate above 1 on a device without
-    /// `vertexAttributeInstanceRateDivisor`, or at a rate past `maxVertexAttribDivisor`.
-    /// The refusal names the missing feature or the limit.
-    VertexStepRate,
-    /// More fixed-function vertex attributes or bindings than `maxVertexInputAttributes` or
-    /// `maxVertexInputBindings`, or an attribute that ends past its layout's nonzero static
-    /// stride where strides are dynamic state. The shader pulls an attribute whose offset or
-    /// static stride exceeds the device's limit or breaks its alignment or portability rules.
-    VertexInputLayout,
-
-    // ---- the refused families, not implemented yet ----
-    /// Tessellation: a post-tessellation vertex function and its pipeline's patch draws, through
-    /// the device's tessellation stages (`tessellationShader`).
-    Tessellation,
-    MeshShading,
-    TileShading,
-    /// An imageblock outside the forms implemented, its cause named (`ImageblockCause`): a
-    /// multisample imageblock's operation, a fragment function's imageblock view, or an explicit
-    /// imageblock's stage, parameters, layout, data operands, memory or slice write of a shape not
-    /// modelled. Tile functions run on single-sample passes.
-    Imageblocks,
-    RayTracing,
-    Tensors,
-    RasterizationRateMap,
-    GpuEncodedIndirectCommands,
-
-    // ---- Device ----
-    /// The device's Vulkan version is below the 1.2 floor.
-    VulkanVersion,
-    /// The description's `maxPushConstantsSize` is below 128 bytes, Vulkan's least and the least
-    /// push window a stage is lowered for: a compute stage's dispatch region and buffer addresses,
-    /// a render pipeline's two stages together.
-    PushWindow,
-    /// The identity pointer and handle domains, where a pointer is the device address it holds and
-    /// a texture's or sampler's handle is its `gpuResourceID`: on a device without
-    /// `bufferDeviceAddress` and `shaderInt64`
-    /// (needing them, with no cause), and, on any device, a compile of a function holding a form
-    /// they do not lower yet ([`Needs::NotImplemented`], the form named by [`IdentityCause`]).
-    IdentityDomains,
-    /// A constants-block record LLVM defines that the typed model has no form for (a block
-    /// address, a `select` and the other constant expressions of [`ConstantRecord`]), by LLVM's
-    /// name for it.
-    Constant {
-        record: ConstantRecord,
-    },
-    /// An LLVM attribute kind that changes the calling ABI and that AIR does not use
-    /// (`inalloca`, `preallocated`, `byref`, `nest`, the `swift*` kinds).
-    Attribute {
-        kind: u32,
-    },
-    /// A bitcode record LLVM defines in `block` that the typed model does not cover and that has
-    /// no more specific variant (legacy spellings predating module version 2, such as the old
-    /// metadata node and string records and pre-group attribute entries).
-    BitcodeRecord {
-        block: u32,
-        code: u32,
-    },
-    /// An atomic access or fence in a synchronization scope other than LLVM's built-in
-    /// `singlethread` and system scopes.
-    SyncScope,
-    /// Simdgroup operations of a class the stage's subgroups do not support (the stage is not in
-    /// `subgroupSupportedStages`, or an operation class is missing from
-    /// `subgroupSupportedOperations`).
-    SubgroupOperations,
-    /// A call to a defined function the inliner cannot take: a variadic callee, a `byval`
-    /// argument, whose private copy inlining would have to materialize, or a call at another
-    /// function type whose arguments match the parameters (another return type, or identically
-    /// shaped structs of other names). A call at a function type whose arguments differ from the
-    /// parameters in count or shape is `InvalidInput(Canon(CallTypeMismatch))`.
-    DirectCall,
-    /// A switch case literal wider than 32 bits: the structurizer emits 32-bit `OpSwitch`
-    /// selectors.
-    WideSwitchLiteral,
-    /// An instruction, intrinsic, or interface element of a lowering family whose lowering has
-    /// not landed yet (each family narrows its refusals as it lands).
-    Lowering(LowerFamily),
-    /// A sampler address mode the device lacks (`MirrorClampToEdge`).
-    SamplerAddressMode,
-    /// `alphaToOneEnabled` on a device without Vulkan's `alphaToOne` feature, the exact
-    /// counterpart (`VkPipelineMultisampleStateCreateInfo::alphaToOneEnable`). A device that has
-    /// the feature draws the pipeline.
-    AlphaToOne,
-    /// Buffer or image stores or atomics in a vertex or fragment function without the stage's
-    /// store feature (`vertexPipelineStoresAndAtomics`, `fragmentStoresAndAtomics`).
-    StageStoresAndAtomics,
-    /// An observed read of a pointer entry argument that a function-constant predicate removes,
-    /// other than an absent buffer (which reads as null) or an absent texture or sampler read only
-    /// as the texture or sampler operand of texture calls (an absent read): a texture used another
-    /// way, an element of a texture table (a read, query, or sample; a write to or fence of the
-    /// texture itself is dropped, as Metal drops it), threadgroup memory, an object, a
-    /// pointer-typed imageblock or control-point input, or a sampler merged with a present one. The
-    /// argument is not declared (MSL 5.8.1.2) and Metal defines no value for it (its compiler drops
-    /// a store of such a read and gives arithmetic on it NaN), and no contained answer for a
-    /// dereference is established. An absent read yields zero.
-    /// An absent argument passed by value (its parameter is not a pointer: a vertex attribute, a
-    /// stage input, a varying, a color input, a builtin, imageblock data, an indirect constant, a
-    /// per-patch attribute) reads zero instead. A read nothing observes is `undef`, or goes; a
-    /// return observes only the outputs the predicates keep, so a read that feeds only a removed
-    /// output is unobserved.
-    FunctionConstantArgument,
-    /// A use of Metal's bicubic filter that no Metal reading establishes: `min_lod_clamp` (Apple's
-    /// device compiler fails to build the pipeline), `mirrored_repeat`, a dynamic offset, a
-    /// comparison, an LOD query, a 3D, cube, depth, integer, or heap texture, min/max reduction, or
-    /// anisotropy; at bind time, a bound pixel format of no measured family. Every other bicubic
-    /// sample is Metal's measured filter emulated by fetches (`lower::sampler::bicubic`).
-    SamplerBicubicFilter,
-    /// A ray intersection through intersection functions: an `intersect` call with a non-null
-    /// intersection function table or an intersection function buffer, whose candidates Metal
-    /// hands to the table's functions.
-    IntersectionFunctionTable,
-    /// Color attachments whose write masks or blend states differ, as Metal sets them per
-    /// attachment, on a device without `independentBlend`, where no identical set of states
-    /// leaves every attachment as Metal would.
-    IndependentBlending,
-    /// A `rasterSampleCount` outside the device's framebuffer sample counts for the pipeline's
-    /// attachments (`framebuffer*SampleCounts`), and, for a color attachment, outside its own
-    /// format's.
-    RasterSampleCount,
-    /// The render encoder's `MTLTriangleFillModeLines` (`polygonMode` `LINE`) on a device
-    /// without `fillModeNonSolid`.
-    TriangleFillLines,
-    /// The render encoder's `TriangleFillMode::Points` (`polygonMode` `POINT`) on a device
-    /// without `fillModeNonSolid`, or on a portability-subset device without `pointPolygons`.
-    TriangleFillPoints,
-    /// The render encoder's `MTLDepthClipModeClamp` (`depthClampEnable`) on a device without
-    /// `depthClamp`.
-    DepthClipClamp,
-    /// The render encoder's depth bias clamp, nonzero with a nonzero bias, on a device without
-    /// `depthBiasClamp`.
-    DepthBiasClamp,
-    /// `CONSTANT_ALPHA` or `ONE_MINUS_CONSTANT_ALPHA` (Metal's `BlendAlpha` factors) as a color
-    /// blend factor on a portability-subset device without `constantAlphaColorBlendFactors`.
-    ConstantAlphaBlendFactor,
-    // The runtime's refusals of texture objects and texture commands. Each depends on the Vulkan
-    // device or on a Metal measurement, so another device or a later measurement can lift it;
-    // what no Vulkan device can ever have is the runtime's Apple-only class instead.
-    /// A stage whose private memory (its `thread` variables and arrays, and the constants it
-    /// holds per thread) takes more Function storage a thread than the device holds correctly
-    /// (`VkLimit::FunctionStorageBytesPerThread`): its measured value, or on a device not measured
-    /// the floor of 16 KiB, and for a vertex or fragment function there the 192 KiB Metal was
-    /// measured to hold. A stage with a call stack is refused as `Recursion` instead.
-    PrivateMemory,
-    /// Reflection of an argument whose answer Metal's has not been measured for (`reflection`):
-    /// a type the MSL type grammar does not cover, a binding kind no probe has asked Metal about
-    /// (explicit imageblocks and imageblock data, argument-buffer function tables, acceleration
-    /// structures and render pipeline states), or, in a library's answer, an index a function
-    /// constant computes. The symbol names the argument's type.
-    Reflection,
-    /// A `depth_stencil_state` a function reads from an argument buffer or takes as a parameter,
-    /// the state of an indirect render command, which no record holds. (A render command's state
-    /// setters, `render_command::set_cull_mode` and the rest, are `GpuEncodedIndirectCommands`, as
-    /// every encoder operation is.) Metal's Apple10 family alone lists the feature, and Metal's
-    /// compiler refuses such a function on an Apple9 GPU. The translation refuses it on every
-    /// device ([`Needs::NotImplemented`]).
-    IndirectRenderState,
-    /// A fragment function's read of a Metal 3.1 program-scope built-in variable that Metal does
-    /// not lower there: a global `thread_index_in_quadgroup` (`air.get_thread_index_in_quadgroup`),
-    /// which Apple's compiler takes in a fragment function but whose render pipeline the M4 and
-    /// the M3 Max refuse, while they run the same built-in as the fragment's parameter. The
-    /// translation refuses it on every device ([`Needs::NotImplemented`]).
-    GlobalBuiltinInFragment,
-    /// A private fixed-function property of Metal's pipeline descriptor (Apple SPI, OpenGL on
-    /// Metal's) set to a value whose effect the translation has not built: the property it names
-    /// ([`PrivateRenderField`]). Metal's answer for each was measured; building it is open work.
-    PrivateRenderState(PrivateRenderField),
-    /// A texture, a sampler or threadgroup memory bound at program scope (MSL 3.2's
-    /// `!air.global_bindings`), one or an array, that the entry reads: only a bound buffer becomes
-    /// a parameter. Metal takes each: an Apple M3 Max under macOS 27.0.1 runs kernels that read a
-    /// bound texture and sampler, a bound sampler array and bound threadgroup memory.
-    /// Basis: metal-takes (an Apple M3 Max under macOS 27.0.1)
-    ProgramScopeResource,
-    /// A buffer bound at program scope at a slot that a parameter of the entry, or another binding
-    /// it reads, binds with another role or type. Metal takes it: on an Apple M3 Max under macOS
-    /// 27.0.1, a `device float *` and a `constant uint *` bound at one index read the one buffer
-    /// bound there.
-    /// Basis: metal-takes (an Apple M3 Max under macOS 27.0.1)
-    ProgramScopeSharedSlot,
-    /// A program-scope binding in the module of a function a pipeline links (a visible function,
-    /// or a dynamic library's). Metal takes it: on an Apple M3 Max under macOS 27.0.1, a kernel's
-    /// pipeline links another library's visible function, which reads the buffer the kernel's
-    /// stage binds at the global's index.
-    /// Basis: metal-takes (an Apple M3 Max under macOS 27.0.1)
-    ProgramScopeLinked,
-    /// A read of a buffer bound at program scope other than a load of the pointer its global
-    /// holds. `xcrun metal` 32023.922 writes every read so, `&p` included, so only other AIR reaches
-    /// it.
-    ProgramScopeRead,
-    /// A generic pointer (MSL 4.1's `addrspace(8)`) that canonicalization cannot make a pointer of
-    /// one address space, by how it comes to hold a space only the run knows
-    /// ([`GenericPointer`]). Vulkan's logical addressing has no pointer that may point into either
-    /// of two storage classes.
-    GenericPointer(GenericPointer),
-    /// The coverage after the depth and stencil tests (`[[sample_mask, post_depth_coverage]]`).
-    /// Vulkan's one form reads `SampleMask` under `VK_EXT_post_depth_coverage`, which no runtime
-    /// enables; no form is built.
-    PostDepthCoverage,
-    /// Lines at a width other than 1 (Apple's `setLineWidth:`), drawn by the device's own wide
-    /// lines (`wideLines`) or as bands of triangles through synthesized tessellation stages
-    /// (`tessellationShader`, `pipeline::link::band`).
-    WideLines,
-}
-
-/// A private property of Metal's render pipeline descriptor that
-/// [`Feature::PrivateRenderState`] refuses at a value other than Metal's default
-/// (`PrivateRenderState`).
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum PrivateRenderField {
-    /// `sampleCoverage` other than 1 at a sample count past 4, where Metal was not measured.
-    SampleCoverage,
-    /// `alphaTestEnabled` with a test the translation has not built: an `alphaTestFunction` past
-    /// `MTLCompareFunctionAlways`, a pipeline without a fragment function, a fragment function
-    /// whose color 0 is not four `float` or `half` lanes (Metal's compiler fails a function that
-    /// writes no color 0 under the test), or one that loops over its covered samples.
-    AlphaTest,
-    /// `logicOperationEnabled` with an operation other than copy and no-op: on a device without
-    /// `logicOp` (`Unsupported::needs` naming it), or where Vulkan's operation is not Metal's (an
-    /// sRGB attachment, a float attachment that blends, a format whose operation Metal was not
-    /// measured with).
-    LogicOperation,
-    /// `pointSmoothEnabled`.
-    PointSmooth,
-    /// `explicitVisibilityGroupID` other than the default in a pipeline whose
-    /// `maxVertexAmplificationCount` is past 1.
-    ExplicitVisibilityGroup,
-    /// `fragmentDepthCompareClampMask` other than 0 in a pipeline whose fragment function makes a
-    /// depth comparison through an argument buffer's sampler, which no bit of the mask names
-    /// (Metal's answer unmeasured).
-    FragmentDepthCompareClamp,
-}
-
-/// A family of AIR operations the translator lowers, as `Feature::Lowering` names it in a
-/// refusal of an operation it does not lower yet.
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum LowerFamily {
-    /// Math, conversions, comparisons, composites (`lower::arith`).
-    Arith,
-    /// Loads, stores, address arithmetic, atomics, memory intrinsics (`lower::access`).
-    Access,
-    /// Image operations (`lower::texture`).
-    Texture,
-    /// Sampling (`lower::sampler`).
-    Sampler,
-    /// Simdgroup, quad, and matrix operations (`lower::simd`).
-    Simd,
-    /// Barriers and derivatives (`lower::sync::barrier`).
-    Barrier,
-    /// Fences and the memory model (`lower::sync::memory_model`).
-    MemoryModel,
-    /// Fragment-only operations (`lower::fragment`).
-    Fragment,
-    /// Stage inputs, outputs, and varyings (`lower::stage_io`); a refusal names the structure it
-    /// met ([`StageIoCause`]).
-    StageIo,
-    /// Dispatch builtins and regions (`lower::dispatch`).
-    Dispatch,
-    /// A post-tessellation vertex function's patch inputs and builtins (`lower::tessellation`).
-    Tessellation,
-    /// Ray intersection and acceleration structures (`lower::raytracing`).
-    RayTracing,
-    /// An object function's mesh grid and a mesh function's outputs (`lower::mesh`).
-    Mesh,
-}
-
 /// Which of its causes a refusal of a feature of several causes met ([`Unsupported::cause`]): the
 /// structure the translator met, so a log line names the cause without the input.
 #[non_exhaustive]
@@ -1140,8 +612,8 @@ pub enum Cause {
     Identity(IdentityCause),
     /// A kernel's partial-threadgroups variant's refusal (`Feature::PartialThreadgroups`).
     PartialThreadgroups(PartialThreadgroupsCause),
-    /// A colour attachment's format refused for a use the format alone does not name
-    /// (`Feature::Format`, [`Needs::NotImplemented`], at the attachment).
+    /// A format refused for a use the format alone does not name (`Feature::Format`,
+    /// [`Needs::NotImplemented`], at the attachment where it is a colour attachment's).
     Format(FormatCause),
     /// The stage interface's refusal (`Feature::Lowering(LowerFamily::StageIo)`,
     /// [`Needs::NotImplemented`]).
@@ -1180,11 +652,14 @@ impl fmt::Display for Cause {
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ArgumentBufferCause {
-    /// A texture or sampler value that merges a handle loaded from an argument buffer with a
-    /// static one: a bound texture or sampler, an element of a handle array, a constexpr sampler.
+    /// A texture or sampler value that merges a handle loaded from an argument buffer with one
+    /// that has no resource ID to be chosen by: a constexpr sampler with a level bias or Metal's
+    /// bicubic filter, or the handle of an argument the function's constants remove; or a merge of
+    /// a bound handle with an argument buffer's in a form other than a `select` or a `phi`; or a
+    /// merge with an argument buffer's of a written texture whose slot holds it through its storage
+    /// alias (`StorageImageChoice::through_alias`, `LoweringInputs::extended_range`), whose views
+    /// its resource ID does not reach.
     StaticAndHeap,
-    /// A bound texture sampled through a sampler loaded from an argument buffer.
-    HeapSamplerOnSlotTexture,
     /// The member a handle load reads, or one of the members a merge of members' addresses may
     /// read, holds no handle of the kind its use takes: a sampler member used as a texture or the
     /// reverse, a member that holds no handle, or a texture member and a sampler member.
@@ -1209,7 +684,7 @@ pub enum ArgumentBufferCause {
     MemberOffset,
     /// The pointer a handle is loaded through is no buffer pointer whose roots are entry
     /// parameters' argument buffers: it has a root of another kind (a pointer loaded from memory
-    /// merged with an argument buffer's address), or it is a wide pointer.
+    /// merged with an argument buffer's address).
     PointerRoots,
     /// The pointer a handle is loaded through points into what an argument-buffer member that is
     /// no nested argument buffer, or a buffer argument that binds no argument buffer, points at (a
@@ -1220,7 +695,7 @@ pub enum ArgumentBufferCause {
     /// The argument buffer a handle is loaded from has no layout (no `air.struct_type_info`).
     NoLayout,
     /// A nested argument buffer's address the translator does not trace back to its member's
-    /// load: displaced by more than one dynamic index or by anything but `getelementptr`s and
+    /// load: displaced by dynamic indices of more than four strides or by anything but `getelementptr`s and
     /// casts, read through a merge of argument buffers' members or a run of members, or nested
     /// past the bound the translator follows.
     NestedAddress,
@@ -1241,13 +716,9 @@ pub enum ArgumentBufferCause {
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum IdentityCause {
-    /// Constant data past the module's bound (`memory::blob`) that the function reads through
-    /// memory: the module holds no such blob's words.
-    ConstantBlob,
     /// A resource reached through a descriptor of its own: a buffer argument not reached through
     /// its device address, or a descriptor beyond a bound kernel's storage views (an
-    /// intersection function table, an acceleration structure, an argument table, a tile's
-    /// memory).
+    /// intersection function table, an acceleration structure, an argument table).
     Descriptor,
     /// A value of the encoder's that the function reads and the identity push window does not
     /// carry (an acceleration structure's instance count, a replay region's address, and the other
@@ -1258,9 +729,6 @@ pub enum IdentityCause {
     /// decoded, a texture read through another numeric type than its own, or a handle that reads
     /// its table entry beyond its element.
     HeapResource,
-    /// A sample through a sampler the identity sampling does not take: a sampler argument whose
-    /// minimum level the function specializes.
-    SamplerState,
     /// A storage texture access the device takes only with a declared format, whose bound format
     /// no input names under the identity domains.
     StorageTextureFormat,
@@ -1291,10 +759,10 @@ pub enum ArithCause {
     PointerAggregateLoad,
     /// An aggregate that holds a pointer that an instruction other than a `select` or a load makes
     /// (a `freeze`, a call's result), or a member read out of one; or a member of one the arith
-    /// family has no model for: a pointer constant other than null or undefined (a constant
-    /// global's address), a null pointer of no representation (a threadgroup or private one), a
-    /// member of an aggregate holding no pointer read past that aggregate's own value, or a member
-    /// read whole that insertions supply member by member.
+    /// family has no model for: a pointer constant that is neither null or undefined nor a global's
+    /// address or a place in one, a null pointer of no representation (a threadgroup or private
+    /// one), a member of an aggregate holding no pointer read past that aggregate's own value, or a
+    /// member read whole that insertions supply member by member.
     PointerAggregateOther,
     /// A member read out of a parameter that is an aggregate holding a pointer.
     PointerAggregateParameter,
@@ -1318,7 +786,11 @@ pub enum AccessCause {
     /// An address computation (`getelementptr`) the lowering cannot place: a struct field index
     /// that is not a constant or names no field, or an element type with no size.
     AddressComputation,
-    /// An `alloca` whose count is not a constant integer.
+    /// An `alloca` whose count is not a constant integer once the function constants are bound, one
+    /// with a known bound included. Metal takes none either, as far as measured: Apple's offline GPU
+    /// compiler (`metal-tt` of Metal 32023.928) stops at a kernel's `__builtin_alloca` of a count
+    /// read from a buffer and held to 8, for each of six Apple GPUs (`applegpu_g13g`, `g13s`,
+    /// `g14g`, `g15s`, `g16g`, `g17p`), and compiles the same kernel with a constant count.
     AllocaCount,
     /// An access to an argument table (a buffer argument of buffer pointers, `memory::plan`'s
     /// buffer table) other than a load of one of its elements: a pointer into another table, a
@@ -1351,12 +823,12 @@ pub enum AccessCause {
     ConstantCondition,
     /// A constant operand the lowering does not materialize: a pointer constant other than null
     /// or a constant global's address, a phi's incoming pointer constant other than a handle, a
-    /// constant handle of no single candidate of its class, a constant pointer held in a memory
-    /// cell, an integer cast to a threadgroup pointer that is not a literal, or another constant
-    /// of no lowered form.
+    /// threadgroup global's address or a place in the constant blob, a constant handle of no
+    /// single candidate of its class, a constant pointer held in a memory cell, an integer cast
+    /// to a threadgroup pointer that is not a literal, or another constant of no lowered form.
     ConstantOperand,
     /// A pointer whose displacement into its object is not one constant where the lowering needs
-    /// one: into the constant blob, a typed private or threadgroup object, or an arena.
+    /// one: into a typed private or threadgroup object, or an arena.
     DynamicOffset,
     /// A program-scope variable the translator does not place: one in device or thread memory, a
     /// constant one without an initializer, or one of a type with no size.
@@ -1403,18 +875,16 @@ pub enum AccessCause {
     /// inserted into a vector or an aggregate.
     PointerInAggregate,
     /// A cast between a pointer and an integer of a width it has no form for: an integer that is
-    /// not 64 bits cast to a pointer, or a pointer cast to a type that is not an integer of 1 to
-    /// 64 bits.
+    /// not 64 bits (nor 32, for a thread pointer) cast to a pointer, or a pointer cast to a type
+    /// that is not an integer of 1 to 64 bits; or a thread pointer cast either way in a function
+    /// with a call stack.
     PointerInteger,
     /// A `select` or phi of pointers whose sides the lowering cannot hold in one form: pointers
-    /// into different memories or of different shapes, constant data beside a buffer, or a wide
-    /// (64-bit address) pointer beside a static one; and the pointer member of a `phi` of
-    /// aggregates (a struct holding a pointer, merged from two branches) that such pointers reach,
-    /// or only null and undefined ones.
+    /// into different memories or of different shapes, a constant that is neither null nor a place
+    /// in constant data, or a wide (64-bit address) pointer beside a static one; and the pointer
+    /// member of a `phi` of aggregates (a struct holding a pointer, merged from two branches) that
+    /// such pointers reach, or only null and undefined ones.
     PointerJoin,
-    /// A pointer into a typed private or threadgroup object whose shape walk meets a cycle,
-    /// passes its bound, or gathers more strides than it holds.
-    PointerShape,
     /// A pointer stored in or loaded from memory whose size is not 8 bytes.
     PointerSize,
     /// A pointer that comes from an operation the memory model does not follow: a call other than
@@ -1487,9 +957,8 @@ pub enum TessellationCause {
     /// A post-tessellation vertex function that uses SIMD-group semantics, a SIMD-group builtin or
     /// operation of any kind, which the evaluation stage does not model.
     SimdGroup,
-    /// A patch that states no control-point count (`[[patch(kind)]]`, a patch of the draw's
-    /// count) or a count of 0: the control stage fetches each patch's control points with their
-    /// count compiled in, and no pipeline is keyed on a draw's count.
+    /// A function made for indirect command buffers whose patch states no control-point count
+    /// (`[[patch(kind)]]`, a patch of the draw's count): no command's record holds the count.
     UncountedPatch,
     /// An attribute outside the patch input of a post-tessellation vertex function: a vertex
     /// input, which is not a post-tessellation input Metal defines.
@@ -1543,10 +1012,11 @@ pub enum ImageblockCause {
     TwoImageblocks,
 }
 
-/// The use of a colour attachment of one of the extended-range forms (`metal::format::ExtendedRange`
-/// and `BGR10_XR`, `BGRA10_XR`) that is refused `Feature::Format` ([`Needs::NotImplemented`]) at
-/// the attachment, on every device, where the format serves the pipeline's other uses of it.
-/// Refusals that meet the same use name the same cause, wherever the translator meets it.
+/// The use of a format that is refused `Feature::Format` ([`Needs::NotImplemented`]), at the colour
+/// attachment where the format is one's: a use the translator does not build, where the format
+/// serves other uses. An `ExtendedRange` cause is of an extended-range format
+/// (`metal::format::ExtendedRange`, `BGR10_XR` and `BGRA10_XR` among them). Refusals that meet the
+/// same use name the same cause, wherever the translator meets it.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FormatCause {
@@ -1559,6 +1029,20 @@ pub enum FormatCause {
     /// Alpha to coverage over such an attachment 0: the function writes raw texels or codes there,
     /// whose alpha the device's coverage cannot read, and Metal's coverage there is unmeasured.
     ExtendedRangeCoverage,
+    /// A blend into such an attachment that neither Vulkan's blend of its codes nor the fragment
+    /// function's own gives: any blend of one held raw (a padded form's, which the function would
+    /// compute over an ordered read of the attachment, and that of an `_sRGB` twin whose `half`
+    /// Metal's tile holds through the pass), and one of `BGR10_XR`, its twin or `BGRA10_XR` that
+    /// needs the blend colour or a second output of the function's own.
+    ExtendedRangeBlend,
+    /// A write mask of some of the channels one component of such an attachment's raw texel holds,
+    /// or of some of a bfloat form's: no mask of the raw components keeps one code of a word and
+    /// writes another.
+    ExtendedRangeMask,
+    /// An access of a texture bound in such a form past the ones the translator emulates over the
+    /// raw texels: an imageblock slice's write, an atomic, a texture buffer's access, or a sampling
+    /// the emulated filter does not build.
+    ExtendedRangeTexture,
     /// A blend of an `RGB10A8_2P_XR10` attachment whose color terms read what its color plane's
     /// Vulkan blend cannot: the destination alpha, which its alpha plane holds (a source or
     /// destination factor of it, or the saturated source alpha); the source color as a destination
@@ -1574,32 +1058,51 @@ pub enum FormatCause {
     /// structure: any use of the input but an extract of lane 0, 1 or 2, a shuffle that takes none
     /// of lane 3, or an insert over lane 3, of the input or of a value that carries it whole.
     TwoPlaneAlphaRead,
-    /// An `RGB10A8_2P_XR10` attachment of a pipeline that rasterizes more than one sample: its
-    /// alpha plane is an image of one sample, and Metal's multisampled two-plane target is
-    /// unmeasured.
+    /// An `RGB10A8_2P_XR10` attachment of a pipeline that rasterizes more than one sample. Metal
+    /// makes the pipeline, but no texture of the format with more than one sample, so none could
+    /// draw into one.
     TwoPlaneSamples,
+    /// A blend no Vulkan state gives on an attachment whose image holds Metal's channels rotated
+    /// (`ARGB8Unorm`): Metal's destination alpha in a color factor, the saturated source alpha, the
+    /// blend color's red, green or blue, different color and alpha operations, or a factor of the
+    /// function's own second output beside one the rotation needs.
+    RotatedBlend,
+    /// Alpha to coverage over such an attachment 0: Vulkan's coverage reads the output's alpha,
+    /// which holds Metal's blue.
+    RotatedCoverage,
+    /// A fragment output of fewer than four channels to such an attachment, or to one that holds
+    /// Metal's alpha in red (`A8Unorm`).
+    RotatedOutput,
+    /// A fragment function reads (`[[color(n)]]`) such an attachment, whose texels its view gives
+    /// in the image's order.
+    RotatedRead,
+    /// A fragment function reads (`[[color(n)]]`) an attachment held as the unsigned integer words
+    /// of its texels (`metal::format::WordAttachment`), of which the read decodes none.
+    WordRead,
+    /// A fragment function reads (`[[color(n)]]`) an attachment of a YCbCr format or of a packed
+    /// 10-bit one (`R10Unorm_PACKED`, `RG10Unorm_PACKED`).
+    VideoRead,
+    /// A blend into an `A8Unorm` attachment on a device that renders the format's own image and
+    /// blends only the `R8_UNORM` one that holds the alpha in red, for which the function did not
+    /// write it.
+    AlphaInRedBlend,
+    /// A blend of a 32-bit float attachment without native blending that the fragment function
+    /// does not compute: a factor of the blend colour or of a second output.
+    FloatBlend,
 }
 
 /// The structure a kernel's partial-threadgroups variant (`LoweringInputs::partial_threadgroups`)
 /// does not take (`Feature::PartialThreadgroups`): what the kernel holds, or the form the variant
-/// was asked beside. Each is [`Needs::NotImplemented`] but `VoteWord`, which names the limit the
-/// word passes. Refusals that meet the same structure name the same cause, wherever the
+/// was asked beside. Each is [`Needs::NotImplemented`]. Refusals that meet the same structure name the same cause, wherever the
 /// translator meets it.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PartialThreadgroupsCause {
-    /// Compute derivatives: the quads of a threadgroup whose invocations past the grid return
-    /// would be left partial.
-    ComputeDerivatives,
-    /// The variant asked beside `LoweringInputs::flat_grid` or `folded_groups`: each runs a dispatch other than the direct `dispatchThreads` whose invocations past the
-    /// grid the variant walks.
+    /// An object function: its draws run its grid in pieces of its own form, not a kernel's direct
+    /// `dispatchThreads`, whose invocations past the grid the variant walks.
     OtherForm,
     /// A tile function (`LoweringInputs::tile_attachments`): its threadgroups are its tile's.
     TileFunction,
-    /// Workgroup-uniform barriers that the walk takes to with a vote word, which the stage's
-    /// workgroup memory cannot hold beside the kernel's static threadgroup memory: the refusal
-    /// needs `maxComputeSharedMemorySize` at the bytes of both.
-    VoteWord,
 }
 
 /// The structure a stage input or output the translator does not lower met
@@ -1610,9 +1113,10 @@ pub enum PartialThreadgroupsCause {
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum StageIoCause {
-    /// A vertex or kernel stage-input attribute read into a type its format does not convert to: a
-    /// float-class format (float, half, normalized, packed) into an integer attribute, whose
-    /// meaning Metal does not establish, or a signed-integer format fetched in fixed function
+    /// A stage-input attribute read into a type its format does not convert to: a kernel's
+    /// `[[stage_in]]` attribute of a float-class format (float, half, normalized, packed) read as an
+    /// integer or of a 32-bit integer format read as a float, or a vertex attribute of a
+    /// signed-integer format fetched in fixed function
     /// (`VertexFetch::SignedFixedFunction`) into a float attribute.
     AttributeClass,
     /// A builtin read under an interpolation qualifier it does not take: a fragment function's
@@ -1640,27 +1144,14 @@ pub enum StageIoCause {
     /// integers of at most 32 bits or of 16- or 32-bit floats; or a clip distance array whose
     /// length passes 32 bits.
     InterfaceType,
-    /// An integer colour output narrower than 32 bits to a signed-integer attachment
-    /// (`LoweringInputs::signed_color_attachments`): which extension Metal applies to fill the
-    /// attachment's lanes is not established.
-    NarrowSignedColor,
     /// A vertex or kernel stage-input attribute fetched in the shader from a buffer the function
     /// also reaches through a window that starts below the bind offset or ends more than 2^32
     /// bytes above it, which the fetch's shared slot does not cover.
     PulledWindow,
     /// The second output a fragment function writes for a rotated attachment's blend
-    /// (`LoweringInputs::rotated_factors`) whose factor takes a lane of a channel the first output
+    /// (`HeldColor::factors`) whose factor takes a lane of a channel the first output
     /// does not have.
     RotatedFactorLane,
-    /// A colour the function writes zero to because its pipeline lacks the attachment
-    /// (`LoweringInputs::zeroed_colors`), of a pixel format with no colour class: a 64-bit format
-    /// read as one `ulong`, or no colour format.
-    ZeroedColorFormat,
-    /// A colour input (`[[color(n)]]`) at a colour the function writes zero to because its
-    /// pipeline lacks the attachment (`LoweringInputs::zeroed_colors`): plain Metal refuses such a
-    /// pipeline whether or not the body reads the input, so the function compiled under those
-    /// inputs is no pipeline's.
-    ZeroedColorInput,
 }
 
 /// How a fragment input differs from what its pipeline's vertex or mesh function writes
@@ -1703,7 +1194,10 @@ pub enum VaryingCause {
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum RuntimeInput {
-    /// A shader-blended 32-bit float output requires its ordered in-place color input.
+    /// A blend the fragment function computes over its read of the attachment, ordered within a
+    /// draw, requires its ordered in-place color input. This applies to a shader-blended
+    /// 32-bit float output and, without the attachment feedback loop, to a shader blend
+    /// that fetches a `BGR10_XR` or `BGRA10_XR` destination.
     OrderedColorInput,
     /// The format of a storage texture on a profile that cannot access it without one: the
     /// slot's `StorageImageChoice`.
@@ -1750,15 +1244,15 @@ pub enum RuntimeInput {
     /// `PrimitiveId`, and behind a post-tessellation vertex function), and the vertex function was
     /// compiled without `LoweringInputs::primitive_id_varying`, so it writes none; or the vertex
     /// function writes it, or is post-tessellation, and the fragment function, compiled for
-    /// another vertex function, reads Vulkan's `PrimitiveId`. It is compiled for the pipeline
-    /// again.
+    /// another vertex function, reads Vulkan's `PrimitiveId`; or the mesh function, compiled for
+    /// another fragment function, writes no `PrimitiveId` (`LoweringInputs::unread_primitive_id`).
+    /// It is compiled for the pipeline again.
     PrimitiveId,
-    /// A fragment function writes a color attachment whose format converts its float output (a
-    /// normalized, sRGB or half-float format) and was compiled for other attachments, another
-    /// blend state, or another device's conversion: its map of how each such output reaches the
-    /// attachment (`LoweringInputs::color_writes`: a half-float channel's rounding under
-    /// `TextureWriteRoundingMode::NearestEven`) is not the pipeline's. It is compiled for the
-    /// pipeline again.
+    /// A fragment function was compiled for color attachments that hold its outputs otherwise: its
+    /// map of what it does itself for each attachment it writes (`LoweringInputs::held_colors`,
+    /// such as a half-float channel's rounding under `TextureWriteRoundingMode::NearestEven`) is
+    /// not the pipeline's. An attachment whose output the device alone converts has no entry in
+    /// it. The function is compiled for the pipeline again.
     ColorWrites,
     /// A call to a function, or a use of a variable, that the stage's module imports from a
     /// dynamic library (a declaration its `air.dyld_flat_table` names) survived specialization,
@@ -1838,8 +1332,6 @@ pub enum DescriptorError {
     FunctionConstantIndex { index: u32 },
     /// A function-constant value of the wrong type.
     FunctionConstantType { index: u32 },
-    /// The same function constant supplied twice.
-    DuplicateFunctionConstant { index: u32 },
     /// A vertex descriptor attribute the vertex function does not declare, or of the wrong type.
     VertexAttribute { attribute: u32 },
     /// A vertex descriptor's buffer `layout` whose layout and attributes disagree as Metal stops
@@ -1984,17 +1476,20 @@ pub enum DescriptorError {
     /// A mesh render pipeline descriptor's thread, threadgroup or payload field that Metal
     /// refuses ([`MeshPipelineProblem`]).
     MeshPipeline { problem: MeshPipelineProblem },
-    /// A compute pipeline descriptor's `maxTotalThreadsPerThreadgroup` that Metal refuses
+    /// A compute pipeline descriptor's thread maximum or required threadgroup size that Metal refuses
     /// ([`ComputePipelineProblem`]).
     ComputePipeline { problem: ComputePipelineProblem },
 }
 
-/// A compute pipeline descriptor's `maxTotalThreadsPerThreadgroup` that Metal's creation fails
-/// over, an error of code 3, measured on an M3 Max under macOS 27.0.1
-/// (`compute_pipeline_limits.m`, plain and with `MTL_DEBUG_LAYER=1`, which agree). The limit is
-/// Metal's 1024, not a lower one of this device's (the compiled pipeline's
-/// [`ComputePipelineMetalInfo`](crate::pipeline::ComputePipelineMetalInfo) answers that one). A
-/// required threadgroup size beside the maximum is the runtime's check.
+/// A thread field of a compute pipeline descriptor that Metal refuses, measured on an M3 Max under
+/// macOS 27.0.1 (`compute_pipeline_limits.m`): a `maxTotalThreadsPerThreadgroup` its creation fails
+/// over, an error of code 3, plain and with `MTL_DEBUG_LAYER=1`, which agree, and a required size
+/// its descriptor validation ends the process at, plain. The limit is Metal's 1024, not a lower one
+/// of this device's (the compiled pipeline's
+/// [`ComputePipelineMetalInfo`](crate::pipeline::ComputePipelineMetalInfo) answers that one). Metal
+/// also fails its first compile of a kernel, code 3, over a required size of fewer threads than the
+/// descriptor's maximum, and over one of more than the kernel's own, which a later compile of the
+/// same kernel makes: neither is refused here.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ComputePipelineProblem {
@@ -2008,6 +1503,15 @@ pub enum ComputePipelineProblem {
     /// (64) must match compute pipeline specified max total threads per threadgroup (32)". A
     /// descriptor of the kernel's own maximum is made.
     MaxThreadsDiffer { specified: u32, max: u32 },
+    /// The required threads per threadgroup, `threads` in all (`u64::MAX` where they pass 64
+    /// bits), above Metal's `limit`: the process ends, "must be <= 1024 (device limit)".
+    RequiredOverLimit { threads: u64, limit: u32 },
+    /// The required threads per threadgroup with an axis of 0, though not every axis (all three 0
+    /// is no requirement): the process ends, "must not be 0".
+    RequiredEmptyAxis { required: [u32; 3] },
+    /// The required threads per threadgroup, `threads` in all, above the descriptor's maximum
+    /// `max`: the process ends, "must be <= maxTotalThreadsPerThreadgroup (32)".
+    RequiredOverMax { threads: u64, max: u32 },
 }
 
 /// A field of a mesh render pipeline descriptor (`MTLMeshRenderPipelineDescriptor`) that Metal
@@ -2038,8 +1542,8 @@ pub enum MeshPipelineProblem {
     /// `stage`'s required threads per threadgroup with an axis of 0, though not every axis (all
     /// three 0 is no requirement): the process ends, "(4 * 0 * 1)(0) must not be 0.".
     RequiredEmptyAxis { stage: Stage, required: [u32; 3] },
-    /// `stage`'s required threads per threadgroup, `threads` in all, above Metal's `limit`: the
-    /// process ends, "must be <= 1024 (device limit)".
+    /// `stage`'s required threads per threadgroup, `threads` in all (`u64::MAX` where they pass 64
+    /// bits), above Metal's `limit`: the process ends, "must be <= 1024 (device limit)".
     RequiredOverLimit {
         stage: Stage,
         threads: u64,

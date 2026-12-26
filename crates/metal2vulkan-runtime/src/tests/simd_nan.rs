@@ -37,18 +37,15 @@
 //! after the tier: how many of the pass's dispatches ran an emulated-SIMD-group module. A `half` is held in an `f32` across lanes on
 //! every device, so the `half` kernels need no 16-bit subgroup feature; a device that refuses
 //! them prints `skipped` with the refusal.
-//!
-//! `llvm-as` assembles the kernels; without it the test skips visibly.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
-    use crate::tests::command::on_device::{each_device, finished};
-    use crate::tests::labels::Label;
+    use crate::tests::command::on_device::{dispatched, each_device};
     use crate::{
-        ComputePipelineDescriptor, ComputePipelineState, Device, DispatchType, Error,
-        FunctionDescriptor, Library, MemoryClass, PrecisionNote, StageSource,
+        ComputePipelineDescriptor, ComputePipelineState, Device, Error, FunctionDescriptor,
+        Library, MemoryClass, PrecisionNote, StageSource,
     };
-    use metal2vulkan_devtools::{llvm_assemble_text, loop_kernels, AssembleError};
+    use metal2vulkan_devtools::{llvm_assemble_text, loop_kernels};
 
     /// The threads of the threadgroup: two simdgroups.
     const N: usize = 64;
@@ -246,7 +243,7 @@ mod on_device {
 
     /// The kernel `name`: `if (limits[t] != 0) out[t] = <call>(limits[64 + t])`, `call` carrying
     /// `flags`.
-    fn kernel(name: &str, ty: Ty, call: &str, flags: &str) -> Result<Vec<u8>, AssembleError> {
+    fn kernel(name: &str, ty: Ty, call: &str, flags: &str) -> Vec<u8> {
         let body = format!(
             r#"entry:
   %tz = zext i32 %t to i64
@@ -283,9 +280,8 @@ done:
         library: Library,
     }
 
-    /// The sixteen kernels (`simd_min`, `simd_max`, `quad_min` and `quad_max`), or `None` where
-    /// `llvm-as` is missing.
-    fn kernels() -> Option<Vec<Kernel>> {
+    /// The sixteen kernels (`simd_min`, `simd_max`, `quad_min` and `quad_max`).
+    fn kernels() -> Vec<Kernel> {
         let mut out = Vec::new();
         for quad in [false, true] {
             for ty in [Ty::F32, Ty::F16] {
@@ -303,14 +299,7 @@ done:
                             if nnan { "_nnan" } else { "" }
                         );
                         let flags = if nnan { "nnan " } else { "" };
-                        let bitcode = match kernel(&name, ty, call, flags) {
-                            Ok(bitcode) => bitcode,
-                            Err(AssembleError::Missing(why)) => {
-                                eprintln!("SKIPPED: {why}");
-                                return None;
-                            }
-                            Err(error) => panic!("{name}: {error:?}"),
-                        };
+                        let bitcode = kernel(&name, ty, call, flags);
                         let library = Library::from_air(&bitcode).expect("the library");
                         out.push(Kernel {
                             ty,
@@ -324,7 +313,7 @@ done:
                 }
             }
         }
-        Some(out)
+        out
     }
 
     /// One pass of a kernel over the cases.
@@ -432,21 +421,11 @@ done:
                 unsafe { contents.as_ptr().cast::<u32>().add(i).write_unaligned(w) };
             }
         }
-        let queue = device.new_command_queue(4).expect("a queue");
-        let command_buffer = queue.command_buffer().expect("a command buffer");
-        let mut encoder = command_buffer
-            .compute_command_encoder(DispatchType::Serial)
-            .expect("an encoder");
-        encoder.set_compute_pipeline_state(state).expect("a state");
-        encoder.set_buffer(Some(&limits), 0, 0).expect("a buffer");
-        encoder.set_buffer(Some(&out), 0, 1).expect("a buffer");
-        encoder
-            .dispatch_threadgroups([1, 1, 1], [threads as u32, 1, 1])
-            .unwrap_or_else(|error| panic!("{label}: {error}"));
-        encoder.end_encoding();
-        command_buffer.commit().expect("a commit");
-        finished(label, &command_buffer);
-        assert_eq!(command_buffer.error(), None, "{label}");
+        dispatched(label, device, state, |encoder| {
+            encoder.set_buffer(Some(&limits), 0, 0)?;
+            encoder.set_buffer(Some(&out), 0, 1)?;
+            encoder.dispatch_threadgroups([1, 1, 1], [threads as u32, 1, 1])
+        });
         let contents = out.contents().expect("a Shared buffer");
         (0..N)
             // SAFETY: the word lies in the buffer, which is alive, and its work completed.
@@ -534,11 +513,9 @@ done:
     /// emulated-SIMD-group module), and for a quad's.
     #[test]
     fn every_device_answers_metals_nan_or_number_for_a_float_simd_min_or_max() {
-        let Some(kernels) = kernels() else {
-            return;
-        };
+        let kernels = kernels();
         let cases = cases();
-        each_device(Label::SimdNanMinMax, |name, _, device| {
+        each_device(|name, _, device| {
             let mut found: [Found; 3] = Default::default();
             let mut f16_refused = None;
             for kernel in &kernels {

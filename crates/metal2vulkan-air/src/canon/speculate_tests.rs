@@ -2,18 +2,16 @@
 //! shapes measured on the M3 Max (macOS 27.0.1), and what `expand` makes of them.
 
 use super::speculate::{decisions, expand, Decision};
+use super::tests::air_call;
+use crate::budget::tests::meter;
 use crate::budget::{Budget, Meter};
+use crate::error::{Error, Limit};
 use crate::graph::{Cfg, DomTree};
-use crate::intrinsics::AirIntrinsic;
 use crate::ir::build::{FunctionBuilder, ModuleBuilder};
 use crate::ir::{
-    AddrSpace, BinOp, BlockId, Body, Call, Callee, ConstTable, FastMath, InstId, InstKind,
-    IntPredicate, Param, TailKind, Type, TypeId, TypeTable, Value,
+    AddrSpace, BinOp, BlockId, Body, Const, ConstTable, FastMath, InstId, InstKind, IntPredicate,
+    Param, Type, TypeId, TypeTable, Value,
 };
-
-fn meter() -> Meter {
-    Meter::new(&Budget::default())
-}
 
 /// The types a body uses.
 struct Types {
@@ -62,15 +60,17 @@ impl Built {
     /// The expanded body and whether `expand` reports a branch of a group operation no
     /// measurement decides.
     fn expanded_noting(self) -> (Body, bool) {
-        let mut m = meter();
+        self.expanded_under(&mut meter()).unwrap()
+    }
+
+    fn expanded_under(self, m: &mut Meter) -> Result<(Body, bool), Error> {
         let params = self.params();
         expand(
             self.body,
             (&self.types, &self.consts),
             (&self.param_tys, &params),
-            &mut m,
+            m,
         )
-        .unwrap()
     }
 }
 
@@ -91,7 +91,7 @@ fn built(build: impl FnOnce(&mut FunctionBuilder<'_>, &Types)) -> Built {
     let body = parts
         .funcs
         .get(id)
-        .and_then(|func| func.body.clone())
+        .and_then(|func| func.body.as_deref().cloned())
         .expect("a defined body");
     let fty = parts.funcs.get(id).map(|f| f.ty).expect("the function");
     let Some(Type::Function { params, .. }) = parts.types.get(fty) else {
@@ -104,30 +104,6 @@ fn built(build: impl FnOnce(&mut FunctionBuilder<'_>, &Types)) -> Built {
         consts: parts.consts,
         param_tys,
     }
-}
-
-/// A call of the `air.*` intrinsic `name` of type `ret(params)`.
-fn air_call(
-    f: &mut FunctionBuilder<'_>,
-    name: &str,
-    ret: TypeId,
-    params: &[TypeId],
-    args: &[Value],
-) -> Value {
-    let ty = f.module().fn_ty(ret, params);
-    let decl = f.module().declare(name, ty);
-    let op = AirIntrinsic::parse(name).unwrap_or_else(|| panic!("{name}"));
-    f.push(
-        ret,
-        InstKind::Call(Box::new(Call {
-            callee: Callee::Air { decl, op },
-            args: args.into(),
-            fmf: FastMath::NONE,
-            tail: TailKind::None,
-            attrs: None,
-            range: None,
-        })),
-    )
 }
 
 fn first(f: &mut FunctionBuilder<'_>, t: &Types, x: Value) -> Value {
@@ -143,14 +119,7 @@ fn skips(f: &mut FunctionBuilder<'_>, t: &Types) -> Value {
     let three = f.module().const_int(t.i32t, 3);
     let zero = f.module().const_int(t.i32t, 0);
     let r = f.bin(BinOp::URem, f.arg(0), three);
-    f.push(
-        t.i1,
-        InstKind::ICmp {
-            pred: IntPredicate::Eq,
-            a: r,
-            b: zero,
-        },
-    )
+    f.push(t.i1, InstKind::icmp(IntPredicate::Eq, r, zero))
 }
 
 /// `10 t + 1` then `n` more instructions (alternately `^ t` and `+ t`): `n + 2` in all.
@@ -182,13 +151,7 @@ fn phi(f: &mut FunctionBuilder<'_>, t: &Types, incoming: &[(Value, BlockId)]) ->
 /// `out[t] = v`.
 fn store_out(f: &mut FunctionBuilder<'_>, t: &Types, v: Value) {
     let p = gep_out(f, t);
-    f.push_void(InstKind::Store {
-        val: v,
-        ptr: p,
-        align: None,
-        volatile: false,
-        atomic: None,
-    });
+    f.push_void(InstKind::store(v, p, None));
 }
 
 fn gep_out(f: &mut FunctionBuilder<'_>, t: &Types) -> Value {
@@ -202,6 +165,16 @@ fn gep_out(f: &mut FunctionBuilder<'_>, t: &Types) -> Value {
             inbounds: true,
         },
     )
+}
+
+/// `x` through lane 0 of a vector: two instructions no measurement covers.
+fn lane(f: &mut FunctionBuilder<'_>, t: &Types, x: Value) -> Value {
+    let pair = f.module().vector(t.i32t, 2);
+    let zeros = Value::Const(f.module().constant(pair, Const::Null));
+    let idx = f.module().const_int(t.i32t, 0);
+    let (vec, elt) = (zeros, x);
+    let vec = f.push(pair, InstKind::InsertElement { vec, elt, idx });
+    f.push(t.i32t, InstKind::ExtractElement { vec, idx })
 }
 
 /// `r = 7777; if (t % 3 != 0) r = arm(); out[t] = r;`, the arm a block of its own.
@@ -353,17 +326,7 @@ fn a_quad_reduction_keeps_its_arm() {
 
 /// The load of `k`, a `constant` reference, then `+ t`.
 fn read_k(f: &mut FunctionBuilder<'_>, t: &Types) -> Value {
-    let x = f.push(
-        t.i32t,
-        InstKind::Load {
-            ptr: f.arg(2),
-            align: None,
-            volatile: false,
-            atomic: None,
-            range: None,
-            speculative: false,
-        },
-    );
+    let x = f.push(t.i32t, InstKind::load(f.arg(2), None));
     f.bin(BinOp::Add, x, f.arg(0))
 }
 
@@ -407,17 +370,7 @@ fn a_constant_reference_load_of_a_speculated_arm_is_speculative() {
 fn a_device_read_keeps_its_arm() {
     let b = triangle(|f, t| {
         let p = gep_out(f, t);
-        let x = f.push(
-            t.i32t,
-            InstKind::Load {
-                ptr: p,
-                align: None,
-                volatile: false,
-                atomic: None,
-                range: None,
-                speculative: false,
-            },
-        );
+        let x = f.push(t.i32t, InstKind::load(p, None));
         first(f, t, x)
     });
     assert_eq!(b.decisions(), [Decision::Kept]);
@@ -455,25 +408,10 @@ fn an_arm_of_other_kinds_is_known_speculated_up_to_twenty_one() {
         triangle(move |f, t| {
             let x = chain(f, t, n - 5);
             let nine = f.module().const_int(t.i32t, 9);
-            let c = f.push(
-                t.i1,
-                InstKind::ICmp {
-                    pred: IntPredicate::Ne,
-                    a: x,
-                    b: nine,
-                },
-            );
+            let c = f.push(t.i1, InstKind::icmp(IntPredicate::Ne, x, nine));
             let v = air_call(f, "air.quad_all", t.i1, &[t.i1], &[c]);
             let seven = f.module().const_int(t.i32t, 7);
-            f.push(
-                t.i32t,
-                InstKind::Select {
-                    c: v,
-                    t: x,
-                    f: seven,
-                    fmf: FastMath::NONE,
-                },
-            )
+            f.push(t.i32t, InstKind::select(v, x, seven))
         })
     };
     for (n, decision) in [
@@ -570,25 +508,13 @@ fn a_store_repeating_the_branchs_store_stores_the_chosen_value() {
         let join = f.block();
         let p = gep_out(f, t);
         let k = f.module().const_int(t.i32t, 7777);
-        f.push_void(InstKind::Store {
-            val: k,
-            ptr: p,
-            align: None,
-            volatile: false,
-            atomic: None,
-        });
+        f.push_void(InstKind::store(k, p, None));
         let c = skips(f, t);
         f.cond_br(c, join, a);
         f.switch_to(a);
         let x = chain(f, t, 0);
         let v = first(f, t, x);
-        f.push_void(InstKind::Store {
-            val: v,
-            ptr: p,
-            align: None,
-            volatile: false,
-            atomic: None,
-        });
+        f.push_void(InstKind::store(v, p, None));
         f.br(join);
         f.switch_to(join);
         f.ret(None);
@@ -657,14 +583,7 @@ fn a_short_branch_inside_an_arm_folds_with_it() {
         let three = f.module().const_int(t.i32t, 3);
         let zero = f.module().const_int(t.i32t, 0);
         let q = f.bin(BinOp::And, f.arg(0), three);
-        let d = f.push(
-            t.i1,
-            InstKind::ICmp {
-                pred: IntPredicate::Eq,
-                a: q,
-                b: zero,
-            },
-        );
+        let d = f.push(t.i1, InstKind::icmp(IntPredicate::Eq, q, zero));
         f.cond_br(d, rejoin, inner);
         f.switch_to(inner);
         let w = f.bin(BinOp::Mul, q, q);
@@ -699,16 +618,49 @@ fn an_arm_without_such_an_operation_is_left() {
     assert_eq!(conditional_branches(&b.expanded()), 1);
 }
 
-/// An address computation in the arm: no measurement covers its count, so the arm is left.
+/// A body with no such operation costs `expand` no work unit: it folds no branch of it.
+#[test]
+fn a_body_without_such_an_operation_is_not_analysed() {
+    let under = |b: Built| {
+        let mut m = Meter::with_caps(&Budget::default(), 0, u64::MAX);
+        b.expanded_under(&mut m).map(|(_, unmeasured)| unmeasured)
+    };
+    assert_eq!(under(triangle(|f, t| chain(f, t, 3))), Ok(false));
+    let grouped = under(triangle(|f, t| {
+        let x = chain(f, t, 3);
+        first(f, t, x)
+    }));
+    assert_eq!(grouped, Err(Error::LimitExceeded(Limit::WorkUnits)));
+}
+
+/// A vector operation in the arm: no measurement covers its count, so the arm is left.
 #[test]
 fn an_unmeasured_instruction_leaves_the_arm() {
+    let b = triangle(|f, t| {
+        let x = chain(f, t, 0);
+        let x = lane(f, t, x);
+        first(f, t, x)
+    });
+    assert_eq!(b.decisions(), [Decision::Unknown]);
+    assert_eq!(conditional_branches(&b.expanded()), 1);
+}
+
+/// An address computation in the arm that nothing reads, as SCCP leaves one whose load it folded:
+/// Metal's compiler has none left, so the arm is speculated as without it, and it goes.
+#[test]
+fn a_value_nothing_reads_leaves_the_arm_measured() {
     let b = triangle(|f, t| {
         gep_out(f, t);
         let x = chain(f, t, 0);
         first(f, t, x)
     });
-    assert_eq!(b.decisions(), [Decision::Unknown]);
-    assert_eq!(conditional_branches(&b.expanded()), 1);
+    assert_eq!(b.decisions(), [Decision::Speculated]);
+    let body = b.expanded();
+    assert_eq!(conditional_branches(&body), 0);
+    let addresses = body.insts.values();
+    let addresses = addresses.filter(|i| matches!(i.kind, InstKind::Gep { .. }));
+    assert_eq!(addresses.count(), 1, "the store's own address alone");
+    assert_defined_at_uses(&body);
 }
 
 /// An integer division by a variable in the arm: speculated, it would divide by zero where the
@@ -733,8 +685,8 @@ fn a_division_by_a_variable_leaves_the_arm() {
 #[test]
 fn only_an_unmeasured_branch_of_a_group_operation_is_reported() {
     let unmeasured_first = triangle(|f, t| {
-        gep_out(f, t);
         let x = chain(f, t, 0);
+        let x = lane(f, t, x);
         first(f, t, x)
     });
     let divided_first = triangle(|f, t| {
@@ -769,8 +721,8 @@ fn only_an_unmeasured_branch_of_a_group_operation_is_reported() {
         quad_sum(f, t, x)
     });
     let unmeasured_plain = triangle(|f, t| {
-        gep_out(f, t);
-        chain(f, t, 0)
+        let x = chain(f, t, 0);
+        lane(f, t, x)
     });
     for (what, b, decision) in [
         ("a measured arm", speculated, Decision::Speculated),

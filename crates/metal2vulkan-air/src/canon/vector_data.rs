@@ -28,48 +28,12 @@ use crate::budget::Meter;
 use crate::error::Error;
 use crate::intrinsics::{AirIntrinsic, Elem, VectorData};
 use crate::ir::{
-    ArgIdx, BinOp, Body, CallConv, Callee, CastOp, Const, FnAttrs, FuncId, Function, InstId,
-    InstKind, Linkage, ModuleParts, Param, ParamAttrs, Type, TypeId, UnnamedAddr, Value,
-    Visibility,
+    ArgIdx, BinOp, Body, Call, CastOp, Const, FuncId, InstKind, ModuleParts, Type, Value,
 };
 
 use super::inline;
 use super::out::Out;
 use super::rewrite::invariant;
-
-/// The vector data function `kind` calls, with its declaration.
-fn site(kind: &InstKind) -> Option<(VectorData, FuncId)> {
-    let InstKind::Call(call) = kind else {
-        return None;
-    };
-    match call.callee {
-        Callee::Air {
-            decl,
-            op: AirIntrinsic::VectorData(v),
-        } => Some((v, decl)),
-        _ => None,
-    }
-}
-
-/// Whether `parts` declares a vector data function. Every site calls one, so a module that
-/// declares none has none, and [`expand`] need not read its instructions.
-fn declares_sites(parts: &ModuleParts, m: &mut Meter) -> Result<bool, Error> {
-    for f in parts.funcs.values() {
-        m.tick(1)?;
-        if f.body.is_some() {
-            continue;
-        }
-        let air = parts
-            .symbols
-            .get(f.name)
-            .and_then(|n| std::str::from_utf8(n).ok())
-            .and_then(AirIntrinsic::parse);
-        if matches!(air, Some(AirIntrinsic::VectorData(_))) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
 
 /// Make each vector data call of the entry `func`'s inlined `body` a call of a function built for
 /// it, and inline the result.
@@ -79,47 +43,17 @@ pub(super) fn expand(
     func: FuncId,
     m: &mut Meter,
 ) -> Result<Body, Error> {
-    if !declares_sites(parts, m)? {
-        return Ok(body);
-    }
-    // One function per operation and declaration, and each call's.
-    let mut made: Vec<((VectorData, FuncId), FuncId)> = Vec::new();
-    let mut calls: Vec<(InstId, FuncId)> = Vec::new();
-    for (id, inst) in body.insts.iter() {
-        m.tick(1)?;
-        let Some(key) = site(&inst.kind) else {
-            continue;
-        };
-        let f = match made.iter().find(|(k, _)| *k == key) {
-            Some(&(_, f)) => f,
-            None => {
-                let f = function(parts, key, m)?;
-                m.reserve(&mut made, 1)?;
-                made.push((key, f));
-                f
-            }
-        };
-        m.reserve(&mut calls, 1)?;
-        calls.push((id, f));
-    }
-    m.release(made.capacity() * std::mem::size_of::<((VectorData, FuncId), FuncId)>());
-    drop(made);
-    if calls.is_empty() {
-        m.release(calls.capacity() * std::mem::size_of::<(InstId, FuncId)>());
-        return Ok(body);
-    }
-    inline::inline_calls(
-        body,
-        parts,
-        func,
-        calls,
-        "an expanded vector data function was not inlined",
-        m,
-    )
+    // One function for each operation and declaration.
+    let key = |_: &ModuleParts, _: &Body, kind: &InstKind| match kind.air_call()? {
+        (decl, AirIntrinsic::VectorData(v), _) => Some((v, decl)),
+        _ => None,
+    };
+    let build = |parts: &mut ModuleParts, key, _: &Call, m: &mut Meter| function(parts, key, m);
+    inline::inline_built(body, parts, func, key, build, m)
 }
 
 /// The IR type of an element `e` of vector data.
-fn element(e: Elem) -> Result<Type, Error> {
+pub(super) fn element(e: Elem) -> Result<Type, Error> {
     Ok(match e {
         Elem::I8 | Elem::I16 | Elem::I32 | Elem::I64 => {
             Type::Int(u8::try_from(e.bits()).map_err(|_| invariant("an element's width"))?)
@@ -137,19 +71,7 @@ fn function(
     (v, decl): (VectorData, FuncId),
     m: &mut Meter,
 ) -> Result<FuncId, Error> {
-    let ty = parts
-        .funcs
-        .get(decl)
-        .map(|f| f.ty)
-        .ok_or_else(|| invariant("a declaration out of range"))?;
-    let (ret, params): (TypeId, Vec<TypeId>) = match parts.types.get(ty) {
-        Some(Type::Function {
-            ret,
-            params,
-            vararg: false,
-        }) => (*ret, params.to_vec()),
-        _ => return Err(invariant("a vector data function is not a function")),
-    };
+    let (_, ty, ret, params) = inline::declared(parts, decl)?;
     let arg = |i: u32| Value::Arg(ArgIdx::new(i));
     // A store's value comes first; then the offset and the pointer.
     let (value, offset, p) = if v.stores() {
@@ -167,7 +89,7 @@ fn function(
     let widened = v.data() != v.ty.elem;
     let bytes = u64::from(v.data().bits() / 8);
     let mut out = Out::new(parts);
-    out.open(None)?;
+    out.blocks.open(None)?;
     let lane_ty = out.ty(element(v.ty.elem)?, m)?;
     let data_ty = out.ty(element(v.data())?, m)?;
     let i64t = out.int_ty(64, m)?;
@@ -244,25 +166,5 @@ fn function(
         None => Some(loaded.ok_or_else(|| invariant("a vector data load of no lane"))?),
     };
     out.ret(result, m)?;
-    let Out { body, parts, .. } = out;
-    let name = format!("__m2v.vector_data.{}", parts.funcs.len());
-    let name = parts.symbols.intern(name.as_bytes(), m)?;
-    let mut ps = Vec::new();
-    m.reserve(&mut ps, params.len())?;
-    ps.resize(params.len(), Param::default());
-    let f = Function {
-        name,
-        ty,
-        linkage: Linkage::Internal,
-        visibility: Visibility::Default,
-        unnamed_addr: UnnamedAddr::Significant,
-        cconv: CallConv::C,
-        attrs: FnAttrs::default(),
-        ret_attrs: ParamAttrs::default(),
-        params: ps.into_boxed_slice(),
-        body: Some(body),
-        section: None,
-        align: None,
-    };
-    parts.funcs.push(f, m)
+    out.define("vector_data", (ty, params.len()), m)
 }

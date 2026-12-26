@@ -8,15 +8,12 @@
 //! time (`Metrics::pipeline_creation_nanos`), its translation's and its modules' SPIR-V bytes. The
 //! driver's own shader cache is the job's: a job that times a cold make gives the process an empty
 //! one.
-//!
-//! `llvm-as` assembles the functions; without it the test skips visibly.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
     use crate::kernel_map::{Aliases, Chroma};
     use crate::tests::command::on_device::each_device;
     use crate::tests::draw::on_device::{descriptor, examples, forms, library};
-    use crate::tests::labels::Label;
     use crate::{
         ColorAttachmentDescriptor, FunctionDescriptor, PixelFormat, RenderPipelineDescriptor,
         RenderPipelineState, StageSource,
@@ -25,13 +22,11 @@ mod on_device {
 
     #[test]
     fn four_two_two_content_make_time() {
-        let (Some(examples), Some(levels), Some(many)) = (
+        let (examples, levels, many) = (
             examples(),
             library(&engine_dir().join("device_level.ll")),
             library(&engine_dir().join("grd_half_many_samples.ll")),
-        ) else {
-            return;
-        };
+        );
         let function = |library: &crate::Library, name| {
             StageSource::Function(FunctionDescriptor::new(
                 library.function(name).expect("the function"),
@@ -45,7 +40,7 @@ mod on_device {
             *color = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA16Float));
         }
         let cases = [("1 site", one, 1u128), ("40 sites", forty, 1 << 3)];
-        each_device(Label::Chroma422ContentMakeTime, |name, _, device| {
+        each_device(|name, _, device| {
             for (case, d, slots) in &cases {
                 let made = |what: &str, state: &RenderPipelineState| {
                     let before = device.counters().metrics();
@@ -76,7 +71,7 @@ mod on_device {
                     slots: [0, *slots],
                     ..Chroma::default()
                 };
-                let decoded = (state.for_draws(&device, (0, &Aliases::default(), chroma)))
+                let decoded = (state.for_draws((0, &Aliases::default(), chroma)))
                     .unwrap_or_else(|error| panic!("{name}: {case}: {error}"));
                 let after = device.counters().metrics();
                 let contents = after.chroma_contents - before.chroma_contents;

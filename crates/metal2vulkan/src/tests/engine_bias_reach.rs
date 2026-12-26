@@ -21,69 +21,39 @@
 //! `[-150, 126]`, so a huge positive bias saturates at a finite level past every texture's top
 //! level and a huge negative one at zero gradients (magnified), never `0 · ∞`. The interpreter
 //! does not model `Exp2` (the device's precision), so these are shape tests on the emitted
-//! SPIR-V, every module validated by `spirv-val` under its profile (`G-val`).
-//!
-//! `llvm-as` assembles the fixtures; without it the tests skip visibly.
+//! SPIR-V, every module validated by `spirv-val` under its profile .
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::device::profile::DeviceProfile;
 use crate::library::FunctionArtifact;
 use crate::pipeline::artifact::PrecisionNote;
 use crate::pipeline::testing::{
-    compile, engine_dir, link_and_validate, llvm_assemble, profile, AssembleError,
+    compiled, engine_dir, llvm_assemble, llvm_assemble_text, profile, HEADER,
 };
-
-const HEADER: &str = "target datalayout = \"e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32\"\ntarget triple = \"air64_v28-apple-macosx26.0.0\"\n\n";
 
 /// `a2_fragment_bias_clamp`'s constexpr sampler: magnify nearest, minify linear, repeat.
 const SAMPLER_WORDS: u64 = 34901797601020050;
 
-const OP_CONSTANT: u16 = 43;
-const OP_EXT_INST: u16 = 12;
-const OP_IMAGE_SAMPLE_IMPLICIT_LOD: u16 = 87;
-const OP_IMAGE_SAMPLE_EXPLICIT_LOD: u16 = 88;
-const OP_F_ORD_GREATER_THAN: u16 = 186;
-const OP_DPDX: u16 = 207;
-const OP_DPDY: u16 = 208;
+const OP_CONSTANT: u16 = crate::spv::Op::Constant as u16;
+const OP_EXT_INST: u16 = crate::spv::Op::ExtInst as u16;
+const OP_IMAGE_SAMPLE_IMPLICIT_LOD: u16 = crate::spv::Op::ImageSampleImplicitLod as u16;
+const OP_IMAGE_SAMPLE_EXPLICIT_LOD: u16 = crate::spv::Op::ImageSampleExplicitLod as u16;
+const OP_F_ORD_GREATER_THAN: u16 = crate::spv::Op::FOrdGreaterThan as u16;
+const OP_DPDX: u16 = crate::spv::Op::DPdx as u16;
+const OP_DPDY: u16 = crate::spv::Op::DPdy as u16;
 const GLSL_EXP2: u32 = 29;
 const GLSL_FCLAMP: u32 = 43;
 const GLSL_FREXP_STRUCT: u32 = 52;
 const GLSL_LDEXP: u32 = 53;
 const GLSL_LENGTH: u32 = 66;
 
-fn assemble_file(name: &str) -> Option<Vec<u8>> {
-    match llvm_assemble(&engine_dir().join(name)) {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected {name}: {why}"),
-    }
+fn assemble_file(name: &str) -> Vec<u8> {
+    llvm_assemble(&engine_dir().join(name))
 }
 
-fn assemble(name: &str, body: &str) -> Option<Vec<u8>> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!(
-        "m2v-bias-reach-{}-{}-{name}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&dir).expect("scratch");
-    let ll = dir.join("k.ll");
-    std::fs::write(&ll, format!("{HEADER}{body}")).expect("write");
-    let r = llvm_assemble(&ll);
-    let _ = std::fs::remove_dir_all(&dir);
-    match r {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected {name}: {why}\n{body}"),
-    }
+fn assemble(body: &str) -> Vec<u8> {
+    llvm_assemble_text(&format!("{HEADER}{body}"))
 }
 
 /// A fragment function sampling `texture2d<float>` slot 0 at its position over 16 through a
@@ -121,18 +91,8 @@ declare {{ <4 x float>, i8 }} @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr
     )
 }
 
-fn p(stem: &str) -> DeviceProfile {
-    profile(stem).expect(stem)
-}
-
 fn max_bias(p: &DeviceProfile) -> f32 {
     f32::from_bits(p.fields().limits.max_sampler_lod_bias_bits)
-}
-
-fn ok(bc: &[u8], entry: &str, p: &DeviceProfile) -> std::sync::Arc<FunctionArtifact> {
-    let a = compile(bc, entry, p).unwrap_or_else(|e| panic!("{entry}: compile: {e}"));
-    link_and_validate(&a, p).unwrap_or_else(|e| panic!("{entry}: L3: {e}"));
-    a
 }
 
 /// One instruction: its opcode and its words after the first.
@@ -276,23 +236,21 @@ impl Shape {
 fn a_bias_without_the_samplers_own_is_the_bias_operand() {
     use crate::device::requirements::VkProperty;
     let mut fixtures = Vec::new();
-    if let Some(bc) = assemble_file("a2_fragment_bias_clamp.ll") {
-        fixtures.push(("dynamic", bc, "a2_fragment_bias_clamp"));
-    }
+    let bc = assemble_file("a2_fragment_bias_clamp.ll");
+    fixtures.push(("dynamic", bc, "a2_fragment_bias_clamp"));
     for (what, bias) in [
         ("constant past", "-2.000000e+01"),
         ("constant, huge", "1.000000e+03"),
     ] {
-        if let Some(bc) = assemble(what, &biased_fragment(bias, 0)) {
-            fixtures.push((what, bc, "k"));
-        }
+        let bc = assemble(&biased_fragment(bias, 0));
+        fixtures.push((what, bc, "k"));
     }
     for stem in ["moltenvk-m3", "amd-780m-radv", "lavapipe", "runtime-floor"] {
-        let prof = p(stem);
+        let prof = profile(stem).expect("profile");
         let property = VkProperty::DeviceSampling;
         for (what, bc, entry) in &fixtures {
             let what = format!("{stem}, {what}");
-            let a = ok(bc, entry, &prof);
+            let a = compiled(bc, entry, &prof);
             let s = shape(&a);
             let uses = |name: &str| a.strategies.entries.get(name).map_or(0, |u| u.uses);
             assert_eq!(
@@ -324,7 +282,7 @@ fn a_bias_without_the_samplers_own_is_the_bias_operand() {
 /// a sampler.)
 #[test]
 fn a_constant_bias_is_decided_at_compile_time_with_the_samplers_own() {
-    let radv = p("amd-780m-radv");
+    let radv = profile("amd-780m-radv").expect("profile");
     assert_eq!(max_bias(&radv), 16.0);
     // Half 10.0 is 0x4900.
     for (what, bias, half_bias, past) in [
@@ -342,10 +300,8 @@ fn a_constant_bias_is_decided_at_compile_time_with_the_samplers_own() {
             true,
         ),
     ] {
-        let Some(bc) = assemble(what, &biased_fragment(bias, half_bias)) else {
-            return;
-        };
-        let a = ok(&bc, "k", &radv);
+        let bc = assemble(&biased_fragment(bias, half_bias));
+        let a = compiled(&bc, "k", &radv);
         let s = shape(&a);
         let uses = |name: &str| a.strategies.entries.get(name).map_or(0, |u| u.uses);
         if past {
@@ -377,11 +333,13 @@ fn a_constant_bias_is_decided_at_compile_time_with_the_samplers_own() {
 /// candidates takes them into the device's own filter, anisotropic where its sampler is.
 #[test]
 fn hoisted_derivatives_take_the_whole_bias() {
-    let Some(bc) = assemble_file("sampling_completion.ll") else {
-        return;
-    };
+    let bc = assemble_file("sampling_completion.ll");
     let stem = "moltenvk-m3";
-    let a = ok(&bc, "fragment_mixed_samplers", &p(stem));
+    let a = compiled(
+        &bc,
+        "fragment_mixed_samplers",
+        &profile(stem).expect("profile"),
+    );
     let s = shape(&a);
     assert_eq!(
         a.strategies
@@ -401,11 +359,9 @@ fn hoisted_derivatives_take_the_whole_bias() {
 /// (`lower::texture::extended_unorm`).
 #[test]
 fn a_base_level_takes_the_whole_bias() {
-    let Some(bc) = assemble_file("sampling_completion.ll") else {
-        return;
-    };
+    let bc = assemble_file("sampling_completion.ll");
     for stem in ["moltenvk-m3", "runtime-floor"] {
-        let a = ok(&bc, "sample_bias_kernel", &p(stem));
+        let a = compiled(&bc, "sample_bias_kernel", &profile(stem).expect("profile"));
         let s = shape(&a);
         assert_eq!(s.glsl_count(GLSL_FCLAMP), 3, "{stem}");
         assert_eq!(s.count(OP_IMAGE_SAMPLE_EXPLICIT_LOD), 3, "{stem}");
@@ -425,15 +381,12 @@ const ANISOTROPIC_WORDS: u64 = (SAMPLER_WORDS & !(0xf << 20)) | (15 << 20);
 #[test]
 fn an_anisotropic_sampler_takes_the_axis_gradients() {
     for stem in ["amd-780m-radv", "lavapipe"] {
-        let prof = p(stem);
+        let prof = profile(stem).expect("profile");
         // Half 10.0 is 0x4900: the sampler's own bias.
         for (what, bias) in [("within", "2.000000e+00"), ("past", "-3.000000e+01")] {
             let what = format!("{stem}, {what}");
-            let Some(bc) = assemble(&what, &biased_fragment_of(ANISOTROPIC_WORDS, bias, 0x4900))
-            else {
-                return;
-            };
-            let a = ok(&bc, "k", &prof);
+            let bc = assemble(&biased_fragment_of(ANISOTROPIC_WORDS, bias, 0x4900));
+            let a = compiled(&bc, "k", &prof);
             let s = shape(&a);
             let uses = |name: &str| a.strategies.entries.get(name).map_or(0, |u| u.uses);
             assert_eq!(uses("sampler.sample_bias_gradients"), 1, "{what}");

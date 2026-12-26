@@ -89,6 +89,7 @@ fn every_precision_note_has_its_table_row() {
             N::ExtendedRangeDocumentedPadding,
             Allowance::Recorded { holds: true },
         ),
+        (N::ThreadPointerBits, Allowance::Recorded { holds: true }),
         (N::ExtendedRangeFetch, Allowance::Recorded { holds: true }),
         (
             N::UnorderedFetchWithinDraw,
@@ -113,7 +114,6 @@ fn every_precision_note_has_its_table_row() {
             N::SwizzledOpaqueBlackBorder,
             Allowance::Recorded { holds: true },
         ),
-        (N::SimdgroupAccessOrder, Allowance::Unbounded),
         (N::DeviceLineRasterization, Allowance::Unbounded),
         (N::DeviceFragmentRuns, Allowance::Unbounded),
         (N::DeviceOcclusionCount, Allowance::Recorded { holds: true }),
@@ -159,6 +159,7 @@ fn every_recorded_note_answers_whether_it_holds_a_word() {
         (N::ExtendedRangeBlend, true),
         (N::ExtendedRangeBlendWindow, true),
         (N::ExtendedRangeDocumentedPadding, true),
+        (N::ThreadPointerBits, true),
         (N::ExtendedRangeFetch, true),
         (N::HalfOutputPrecision, true),
         (N::DevicePointSize, true),
@@ -198,42 +199,6 @@ fn every_recorded_note_answers_whether_it_holds_a_word() {
         "{notes} notes read from the enum's source"
     );
     assert_eq!(recorded, expected);
-}
-
-/// Two notes' differences can be told value by value; no other note's is judged so.
-#[test]
-fn only_the_environment_notes_are_told_value_by_value() {
-    let per_value = [
-        (N::DeviceNanEncoding, ValueDifference::NanEncoding),
-        (N::DeviceDenormals, ValueDifference::Denormal),
-    ];
-    for (note, kind) in per_value {
-        assert_eq!(value_difference(note), Some(kind), "{note:?}");
-    }
-    for note in [
-        N::F16FmaDoubleRounding,
-        N::ReductionOrder,
-        N::GradFromBias,
-        N::DeviceTranscendentals,
-        N::PixelSamplerScaling,
-        N::DeviceArithmetic,
-        N::DeviceSignedZeroInfNan,
-        N::DeviceRayIntersection,
-        N::FastMathRewrites,
-        N::TessellationWinding,
-        N::TessellationFactorEdgeCases,
-        N::TessellationFactorScale,
-        N::TessellationFactorInstance,
-        N::TessellationFractionalSpacing,
-        N::Fp8Value,
-        N::MultisamplePosition,
-        N::BicubicFilterArithmetic,
-        N::PlaneSampleConversion,
-        N::ViewBaseTexelOffset,
-        N::DeviceColorConversion,
-    ] {
-        assert_eq!(value_difference(note), None, "{note:?}");
-    }
 }
 
 #[test]

@@ -743,8 +743,8 @@ MTLArgumentEncoder.h	MTLArgumentEncoder	method	setRenderPipelineState:atIndex:		
 MTLArgumentEncoder.h	MTLArgumentEncoder	method	setRenderPipelineStates:withRange:		M			argument encoders	M	argument-encoders
 MTLArgumentEncoder.h	MTLArgumentEncoder	method	setComputePipelineState:atIndex:		M			argument encoders	M	argument-encoders
 MTLArgumentEncoder.h	MTLArgumentEncoder	method	setComputePipelineStates:withRange:		M			argument encoders	M	argument-encoders
-MTLArgumentEncoder.h	MTLArgumentEncoder	method	setIndirectCommandBuffer:atIndex:		M			indirect command buffers past GPU-encoded plain or indexed triangle or patch draws with an inherited pipeline state (`Gap::IndirectCommandBuffers`)	L	icb
-MTLArgumentEncoder.h	MTLArgumentEncoder	method	setIndirectCommandBuffers:withRange:		M			indirect command buffers past GPU-encoded plain or indexed triangle or patch draws with an inherited pipeline state (`Gap::IndirectCommandBuffers`)	L	icb
+MTLArgumentEncoder.h	MTLArgumentEncoder	method	setIndirectCommandBuffer:atIndex:		M			indirect command buffers past plain, indexed and patch draws (`Gap::IndirectCommandBuffers`)	L	icb
+MTLArgumentEncoder.h	MTLArgumentEncoder	method	setIndirectCommandBuffers:withRange:		M			indirect command buffers past plain, indexed and patch draws (`Gap::IndirectCommandBuffers`)	L	icb
 MTLArgumentEncoder.h	MTLArgumentEncoder	method	setAccelerationStructure:atIndex:		O			ray tracing		
 MTLArgumentEncoder.h	MTLArgumentEncoder	method	newArgumentEncoderForBufferAtIndex:		M			argument encoders	M	argument-encoders
 MTLArgumentEncoder.h	MTLArgumentEncoder	method	setVisibleFunctionTable:atIndex:		M			argument encoders	M	argument-encoders
@@ -767,7 +767,7 @@ MTLBinaryArchive.h	MTLBinaryArchive	method	serializeToURL:error:		O			the consum
 MTLBinaryArchive.h	MTLBinaryArchive	method	addFunctionWithDescriptor:library:error:		M			one function in a binary archive	S	archive
 MTLBlitCommandEncoder.h	MTLBlitCommandEncoder	protocol	MTLBlitCommandEncoder		I	runtime	BlitCommandEncoder			
 MTLBlitCommandEncoder.h	MTLBlitCommandEncoder	method	synchronizeResource:	yes	I	runtime	BlitCommandEncoder::synchronize_resource			
-MTLBlitCommandEncoder.h	MTLBlitCommandEncoder	method	synchronizeTexture:slice:level:	yes	M			one slice and level of `BlitCommandEncoder::synchronize_resource`	S	encoder-calls
+MTLBlitCommandEncoder.h	MTLBlitCommandEncoder	method	synchronizeTexture:slice:level:	yes	I	runtime	BlitCommandEncoder::synchronize_texture			
 MTLBlitCommandEncoder.h	MTLBlitCommandEncoder	method	copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:		I	runtime	BlitCommandEncoder::copy_from_texture			
 MTLBlitCommandEncoder.h	MTLBlitCommandEncoder	method	copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:		I	runtime	BlitCommandEncoder::copy_from_buffer			
 MTLBlitCommandEncoder.h	MTLBlitCommandEncoder	method	copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:options:		I	runtime	BlitCommandEncoder::copy_from_buffer_with_options	but for `MTLBlitOptionRowLinearPVRTC`		
@@ -775,19 +775,19 @@ MTLBlitCommandEncoder.h	MTLBlitCommandEncoder	method	copyFromTexture:sourceSlice
 MTLBlitCommandEncoder.h	MTLBlitCommandEncoder	method	copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:destinationOffset:destinationBytesPerRow:destinationBytesPerImage:options:		I	runtime	BlitCommandEncoder::copy_from_texture_to_buffer_with_options	but for `MTLBlitOptionRowLinearPVRTC`		
 MTLBlitCommandEncoder.h	MTLBlitCommandEncoder	method	generateMipmapsForTexture:		I	runtime	BlitCommandEncoder::generate_mipmaps			
 MTLBlitCommandEncoder.h	MTLBlitCommandEncoder	method	fillBuffer:range:value:		I	runtime	BlitCommandEncoder::fill_buffer			
-MTLBlitCommandEncoder.h	MTLBlitCommandEncoder	method	copyFromTexture:sourceSlice:sourceLevel:toTexture:destinationSlice:destinationLevel:sliceCount:levelCount:		M			whole slices and levels, as copies `BlitCommandEncoder::copy_from_texture` makes	S	encoder-calls
-MTLBlitCommandEncoder.h	MTLBlitCommandEncoder	method	copyFromTexture:toTexture:		M			every slice and level, as copies `BlitCommandEncoder::copy_from_texture` makes	S	encoder-calls
+MTLBlitCommandEncoder.h	MTLBlitCommandEncoder	method	copyFromTexture:sourceSlice:sourceLevel:toTexture:destinationSlice:destinationLevel:sliceCount:levelCount:		I	runtime	BlitCommandEncoder::copy_from_texture_slices_and_levels			
+MTLBlitCommandEncoder.h	MTLBlitCommandEncoder	method	copyFromTexture:toTexture:		I	runtime	BlitCommandEncoder::copy_from_texture_to_texture			
 MTLBlitCommandEncoder.h	MTLBlitCommandEncoder	method	copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:		I	runtime	BlitCommandEncoder::copy_from_buffer_to_buffer			
 MTLBlitCommandEncoder.h	MTLBlitCommandEncoder	method	updateFence:		I	runtime	BlitCommandEncoder::update_fence			
 MTLBlitCommandEncoder.h	MTLBlitCommandEncoder	method	waitForFence:		I	runtime	BlitCommandEncoder::wait_for_fence			
 MTLBlitCommandEncoder.h	MTLBlitCommandEncoder	method	getTextureAccessCounters:region:mipLevel:slice:resetCounters:countersBuffer:countersBufferOffset:	yes	M			not scheduled: Metal's counts are its texture hardware's units, nondeterministic, and differ between an M3 Max and an M4, so no exact answer exists	L	access-counters
 MTLBlitCommandEncoder.h	MTLBlitCommandEncoder	method	resetTextureAccessCounters:region:mipLevel:slice:	yes	M			as `getTextureAccessCounters:...`	L	access-counters
-MTLBlitCommandEncoder.h	MTLBlitCommandEncoder	method	optimizeContentsForGPUAccess:		M			an encoder call metal2vulkan-runtime does not build	S	encoder-calls
-MTLBlitCommandEncoder.h	MTLBlitCommandEncoder	method	optimizeContentsForGPUAccess:slice:level:		M			an encoder call metal2vulkan-runtime does not build	S	encoder-calls
-MTLBlitCommandEncoder.h	MTLBlitCommandEncoder	method	optimizeContentsForCPUAccess:		M			an encoder call metal2vulkan-runtime does not build	S	encoder-calls
-MTLBlitCommandEncoder.h	MTLBlitCommandEncoder	method	optimizeContentsForCPUAccess:slice:level:		M			an encoder call metal2vulkan-runtime does not build	S	encoder-calls
+MTLBlitCommandEncoder.h	MTLBlitCommandEncoder	method	optimizeContentsForGPUAccess:		I	runtime	BlitCommandEncoder::optimize_contents_for_gpu_access			
+MTLBlitCommandEncoder.h	MTLBlitCommandEncoder	method	optimizeContentsForGPUAccess:slice:level:		I	runtime	BlitCommandEncoder::optimize_contents_for_gpu_access_of_level			
+MTLBlitCommandEncoder.h	MTLBlitCommandEncoder	method	optimizeContentsForCPUAccess:		I	runtime	BlitCommandEncoder::optimize_contents_for_cpu_access			
+MTLBlitCommandEncoder.h	MTLBlitCommandEncoder	method	optimizeContentsForCPUAccess:slice:level:		I	runtime	BlitCommandEncoder::optimize_contents_for_cpu_access_of_level			
 MTLBlitCommandEncoder.h	MTLBlitCommandEncoder	method	resetCommandsInBuffer:withRange:		I	runtime	BlitCommandEncoder::reset_commands_in_buffer			
-MTLBlitCommandEncoder.h	MTLBlitCommandEncoder	method	copyIndirectCommandBuffer:sourceRange:destination:destinationIndex:		M			indirect command buffers past GPU-encoded plain or indexed triangle or patch draws with an inherited pipeline state (`Gap::IndirectCommandBuffers`)	L	icb
+MTLBlitCommandEncoder.h	MTLBlitCommandEncoder	method	copyIndirectCommandBuffer:sourceRange:destination:destinationIndex:		I	runtime	BlitCommandEncoder::copy_indirect_command_buffer			
 MTLBlitCommandEncoder.h	MTLBlitCommandEncoder	method	optimizeIndirectCommandBuffer:withRange:		I	runtime	BlitCommandEncoder::optimize_indirect_command_buffer	records nothing		
 MTLBlitCommandEncoder.h	MTLBlitCommandEncoder	method	sampleCountersInBuffer:atSampleIndex:withBarrier:		M			counter sample buffers	M	counters
 MTLBlitCommandEncoder.h	MTLBlitCommandEncoder	method	resolveCounters:inRange:destinationBuffer:destinationOffset:		M			counter sample buffers	M	counters
@@ -872,7 +872,7 @@ MTLCommandBuffer.h	MTLCommandBuffer	property	status		I	runtime	CommandBuffer::st
 MTLCommandBuffer.h	MTLCommandBuffer	property	error		I	runtime	CommandBuffer::error			
 MTLCommandBuffer.h	MTLCommandBuffer	method	blitCommandEncoder		I	runtime	CommandBuffer::blit_command_encoder			
 MTLCommandBuffer.h	MTLCommandBuffer	method	renderCommandEncoderWithDescriptor:		I	runtime	CommandBuffer::render_command_encoder			
-MTLCommandBuffer.h	MTLCommandBuffer	method	computeCommandEncoderWithDescriptor:		M			the pass descriptor's dispatch type (`compute_command_encoder_with_dispatch_type` takes it); its sample buffer attachments are counters'	S	passdesc
+MTLCommandBuffer.h	MTLCommandBuffer	method	computeCommandEncoderWithDescriptor:		I	runtime	CommandBuffer::compute_command_encoder	the descriptor's `dispatchType` is its argument; the descriptor's sample buffers are counters'		
 MTLCommandBuffer.h	MTLCommandBuffer	method	blitCommandEncoderWithDescriptor:		M			a blit pass descriptor holds only counter sample attachments	S	passdesc
 MTLCommandBuffer.h	MTLCommandBuffer	method	computeCommandEncoder		I	runtime	CommandBuffer::compute_command_encoder			
 MTLCommandBuffer.h	MTLCommandBuffer	method	computeCommandEncoderWithDispatchType:		I	runtime	CommandBuffer::compute_command_encoder			
@@ -906,8 +906,8 @@ MTLCommandQueue.h	MTLCommandQueue	method	addResidencySet:		M			residency sets	M	
 MTLCommandQueue.h	MTLCommandQueue	method	addResidencySets:count:		M			residency sets	M	residency
 MTLCommandQueue.h	MTLCommandQueue	method	removeResidencySet:		M			residency sets	M	residency
 MTLCommandQueue.h	MTLCommandQueue	method	removeResidencySets:count:		M			residency sets	M	residency
-MTLCommandQueue.h	MTLCommandQueueDescriptor	class	MTLCommandQueueDescriptor		M			the descriptor of `newCommandQueueWithDescriptor:`	S	queue
-MTLCommandQueue.h	MTLCommandQueueDescriptor	property	maxCommandBufferCount		M			as `new_command_queue_with_max_command_buffer_count` takes it	S	queue
+MTLCommandQueue.h	MTLCommandQueueDescriptor	class	MTLCommandQueueDescriptor		I	runtime	Device::new_command_queue	its one plain value is an argument		
+MTLCommandQueue.h	MTLCommandQueueDescriptor	property	maxCommandBufferCount		I	runtime	Device::new_command_queue	its argument		
 MTLCommandQueue.h	MTLCommandQueueDescriptor	property	logState		M			shader logging	M	logging
 MTLComputeCommandEncoder.h	MTLComputeCommandEncoder	protocol	MTLComputeCommandEncoder		I	runtime	ComputeCommandEncoder			
 MTLComputeCommandEncoder.h	MTLComputeCommandEncoder	property	dispatchType		O			the consumer's (metal2vulkan-runtime's README, What the consumer implements)		
@@ -934,7 +934,7 @@ MTLComputeCommandEncoder.h	MTLComputeCommandEncoder	method	setSamplerStates:lodM
 MTLComputeCommandEncoder.h	MTLComputeCommandEncoder	method	setThreadgroupMemoryLength:atIndex:		I	runtime	ComputeCommandEncoder::set_threadgroup_memory_length			
 MTLComputeCommandEncoder.h	MTLComputeCommandEncoder	method	setImageblockWidth:height:		I	runtime	ComputeCommandEncoder::set_imageblock_size	a specialization: a new size makes a pipeline at its first dispatch		
 MTLComputeCommandEncoder.h	MTLComputeCommandEncoder	method	setStageInRegion:		I	runtime	ComputeCommandEncoder::set_stage_in_region			
-MTLComputeCommandEncoder.h	MTLComputeCommandEncoder	method	setStageInRegionWithIndirectBuffer:indirectBufferOffset:		I	runtime	ComputeCommandEncoder::set_stage_in_region_with_indirect_buffer	always refused: a stage-in region the GPU reads is not built (`Gap::StageIn`)		
+MTLComputeCommandEncoder.h	MTLComputeCommandEncoder	method	setStageInRegionWithIndirectBuffer:indirectBufferOffset:		I	runtime	ComputeCommandEncoder::set_stage_in_region_with_indirect_buffer			
 MTLComputeCommandEncoder.h	MTLComputeCommandEncoder	method	dispatchThreadgroups:threadsPerThreadgroup:		I	runtime	ComputeCommandEncoder::dispatch_threadgroups			
 MTLComputeCommandEncoder.h	MTLComputeCommandEncoder	method	dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:		I	runtime	ComputeCommandEncoder::dispatch_threadgroups_with_indirect_buffer			
 MTLComputeCommandEncoder.h	MTLComputeCommandEncoder	method	dispatchThreads:threadsPerThreadgroup:		I	runtime	ComputeCommandEncoder::dispatch_threads			
@@ -944,8 +944,8 @@ MTLComputeCommandEncoder.h	MTLComputeCommandEncoder	method	useResource:usage:		I
 MTLComputeCommandEncoder.h	MTLComputeCommandEncoder	method	useResources:count:usage:		I	runtime	ComputeCommandEncoder::use_resource	a loop of it		
 MTLComputeCommandEncoder.h	MTLComputeCommandEncoder	method	useHeap:		I	runtime	ComputeCommandEncoder::use_heap			
 MTLComputeCommandEncoder.h	MTLComputeCommandEncoder	method	useHeaps:count:		I	runtime	ComputeCommandEncoder::use_heap	a loop of it		
-MTLComputeCommandEncoder.h	MTLComputeCommandEncoder	method	executeCommandsInBuffer:withRange:		M			indirect command buffers past GPU-encoded plain or indexed triangle or patch draws with an inherited pipeline state (`Gap::IndirectCommandBuffers`)	L	icb
-MTLComputeCommandEncoder.h	MTLComputeCommandEncoder	method	executeCommandsInBuffer:indirectBuffer:indirectBufferOffset:		M			indirect command buffers past GPU-encoded plain or indexed triangle or patch draws with an inherited pipeline state (`Gap::IndirectCommandBuffers`)	L	icb
+MTLComputeCommandEncoder.h	MTLComputeCommandEncoder	method	executeCommandsInBuffer:withRange:		I	runtime	ComputeCommandEncoder::execute_commands_in_buffer			
+MTLComputeCommandEncoder.h	MTLComputeCommandEncoder	method	executeCommandsInBuffer:indirectBuffer:indirectBufferOffset:		I	runtime	ComputeCommandEncoder::execute_commands_in_buffer_with_range			
 MTLComputeCommandEncoder.h	MTLComputeCommandEncoder	method	memoryBarrierWithScope:		I	runtime	ComputeCommandEncoder::memory_barrier	one global memory barrier		
 MTLComputeCommandEncoder.h	MTLComputeCommandEncoder	method	memoryBarrierWithResources:count:		I	runtime	ComputeCommandEncoder::memory_barrier	one global memory barrier		
 MTLComputeCommandEncoder.h	MTLComputeCommandEncoder	method	sampleCountersInBuffer:atSampleIndex:withBarrier:		M			counter sample buffers	M	counters
@@ -956,9 +956,9 @@ MTLComputePass.h	MTLComputePassSampleBufferAttachmentDescriptor	property	endOfEn
 MTLComputePass.h	MTLComputePassSampleBufferAttachmentDescriptorArray	class	MTLComputePassSampleBufferAttachmentDescriptorArray		M			counter sample buffers	M	counters
 MTLComputePass.h	MTLComputePassSampleBufferAttachmentDescriptorArray	method	objectAtIndexedSubscript:		M			counter sample buffers	M	counters
 MTLComputePass.h	MTLComputePassSampleBufferAttachmentDescriptorArray	method	setObject:atIndexedSubscript:		M			counter sample buffers	M	counters
-MTLComputePass.h	MTLComputePassDescriptor	class	MTLComputePassDescriptor		M			see `computeCommandEncoderWithDescriptor:`	S	passdesc
-MTLComputePass.h	MTLComputePassDescriptor	class method	computePassDescriptor		M			see `computeCommandEncoderWithDescriptor:`	S	passdesc
-MTLComputePass.h	MTLComputePassDescriptor	property	dispatchType		M			see `computeCommandEncoderWithDescriptor:`	S	passdesc
+MTLComputePass.h	MTLComputePassDescriptor	class	MTLComputePassDescriptor		I	runtime	CommandBuffer::compute_command_encoder	its one plain value is an argument		
+MTLComputePass.h	MTLComputePassDescriptor	class method	computePassDescriptor		I	runtime	CommandBuffer::compute_command_encoder			
+MTLComputePass.h	MTLComputePassDescriptor	property	dispatchType		I	runtime	CommandBuffer::compute_command_encoder	its argument		
 MTLComputePass.h	MTLComputePassDescriptor	property	sampleBufferAttachments		M			counter sample buffers	M	counters
 MTLComputePipeline.h	MTLComputePipelineReflection	class	MTLComputePipelineReflection		I	translator	ComputePipelineReflection			
 MTLComputePipeline.h	MTLComputePipelineReflection	property	bindings		I	translator	ComputePipelineReflection::bindings			
@@ -987,8 +987,8 @@ MTLComputePipeline.h	MTLComputePipelineState	protocol	MTLComputePipelineState		I
 MTLComputePipeline.h	MTLComputePipelineState	property	label		O			the consumer's (metal2vulkan-runtime's README, What the consumer implements)		
 MTLComputePipeline.h	MTLComputePipelineState	property	reflection		M			the state's reflection after creation (macOS 26), nil for a state a device made, set only by Metal 4's compiler	S	reflection
 MTLComputePipeline.h	MTLComputePipelineState	method	functionHandleWithName:		M			a handle by function name	S	function-handles
-MTLComputePipeline.h	MTLComputePipelineState	method	functionHandleWithBinaryFunction:		M			function tables of the render stages, binary functions and dynamic libraries; a draw's function that reads a function table is refused (`Gap::DrawInput`)	L	function-tables
-MTLComputePipeline.h	MTLComputePipelineState	method	newComputePipelineStateWithBinaryFunctions:error:		M			function tables of the render stages, binary functions and dynamic libraries; a draw's function that reads a function table is refused (`Gap::DrawInput`)	L	function-tables
+MTLComputePipeline.h	MTLComputePipelineState	method	functionHandleWithBinaryFunction:		M			tile functions' function tables, binary functions and dynamic libraries	L	function-tables
+MTLComputePipeline.h	MTLComputePipelineState	method	newComputePipelineStateWithBinaryFunctions:error:		M			tile functions' function tables, binary functions and dynamic libraries	L	function-tables
 MTLComputePipeline.h	MTLComputePipelineState	property	device		M			a query or call metal2vulkan-runtime does not answer	S	queries
 MTLComputePipeline.h	MTLComputePipelineState	property	maxTotalThreadsPerThreadgroup		I	runtime	ComputePipelineState::max_total_threads_per_threadgroup			
 MTLComputePipeline.h	MTLComputePipelineState	property	threadExecutionWidth		I	runtime	ComputePipelineState::thread_execution_width			
@@ -997,7 +997,7 @@ MTLComputePipeline.h	MTLComputePipelineState	method	imageblockMemoryLengthForDim
 MTLComputePipeline.h	MTLComputePipelineState	property	supportIndirectCommandBuffers		I	runtime	ComputePipelineState::support_indirect_command_buffers			
 MTLComputePipeline.h	MTLComputePipelineState	property	gpuResourceID		M			a query or call metal2vulkan-runtime does not answer	S	queries
 MTLComputePipeline.h	MTLComputePipelineState	method	functionHandleWithFunction:		I	runtime	ComputePipelineState::function_handle			
-MTLComputePipeline.h	MTLComputePipelineState	method	newComputePipelineStateWithAdditionalBinaryFunctions:error:		M			function tables of the render stages, binary functions and dynamic libraries; a draw's function that reads a function table is refused (`Gap::DrawInput`)	L	function-tables
+MTLComputePipeline.h	MTLComputePipelineState	method	newComputePipelineStateWithAdditionalBinaryFunctions:error:		I	runtime	ComputePipelineState::new_compute_pipeline_state_with_additional_binary_functions			
 MTLComputePipeline.h	MTLComputePipelineState	method	newVisibleFunctionTableWithDescriptor:		I	runtime	ComputePipelineState::new_visible_function_table			
 MTLComputePipeline.h	MTLComputePipelineState	method	newIntersectionFunctionTableWithDescriptor:		O			ray tracing		
 MTLComputePipeline.h	MTLComputePipelineState	property	shaderValidation		M			shader validation (not scheduled)	L	shadervalidation
@@ -1074,7 +1074,7 @@ MTLDevice.h	MTLDevice	property	currentAllocatedSize		M			the runtime's sub-alloc
 MTLDevice.h	MTLDevice	method	newLogStateWithDescriptor:error:		M			shader logging	M	logging
 MTLDevice.h	MTLDevice	method	newCommandQueue		I	runtime	Device::new_command_queue			
 MTLDevice.h	MTLDevice	method	newCommandQueueWithMaxCommandBufferCount:		I	runtime	Device::new_command_queue			
-MTLDevice.h	MTLDevice	method	newCommandQueueWithDescriptor:		M			the descriptor form of `new_command_queue_with_max_command_buffer_count`	S	queue
+MTLDevice.h	MTLDevice	method	newCommandQueueWithDescriptor:		I	runtime	Device::new_command_queue	the descriptor's `maxCommandBufferCount` is its argument		
 MTLDevice.h	MTLDevice	method	heapTextureSizeAndAlignWithDescriptor:		I	runtime	Device::heap_texture_size_and_align			
 MTLDevice.h	MTLDevice	method	heapBufferSizeAndAlignWithLength:options:		I	runtime	Device::heap_buffer_size_and_align			
 MTLDevice.h	MTLDevice	method	newHeapWithDescriptor:		O			the consumer's (metal2vulkan-runtime's README, What the consumer implements)		
@@ -1087,7 +1087,7 @@ MTLDevice.h	MTLDevice	method	newTextureWithDescriptor:iosurface:plane:		O			IOSu
 MTLDevice.h	MTLDevice	method	newSharedTextureWithDescriptor:		M			texture and event handles shared across processes	M	sharing
 MTLDevice.h	MTLDevice	method	newSharedTextureWithHandle:		M			texture and event handles shared across processes	M	sharing
 MTLDevice.h	MTLDevice	method	newSamplerStateWithDescriptor:		I	runtime	Device::new_sampler_state			
-MTLDevice.h	MTLDevice	method	newDefaultLibrary		O			an app bundle's `default.metallib`: bundles are macOS's; read the metallib and call `new_library_with_data`		
+MTLDevice.h	MTLDevice	method	newDefaultLibrary		O			an app bundle's `default.metallib`: bundles are macOS's; read the metallib and call `Library::from_metallib`		
 MTLDevice.h	MTLDevice	method	newDefaultLibraryWithBundle:error:		O			an `NSBundle`'s `default.metallib`: bundles are macOS's		
 MTLDevice.h	MTLDevice	method	newLibraryWithFile:error:	yes	M			a metallib read from a path	S	library
 MTLDevice.h	MTLDevice	method	newLibraryWithURL:error:		M			a metallib read from a file URL	S	library
@@ -1114,15 +1114,15 @@ MTLDevice.h	MTLDevice	method	minimumLinearTextureAlignmentForPixelFormat:		I	run
 MTLDevice.h	MTLDevice	method	minimumTextureBufferAlignmentForPixelFormat:		I	runtime	Device::minimum_texture_buffer_alignment			
 MTLDevice.h	MTLDevice	method	newRenderPipelineStateWithTileDescriptor:options:reflection:error:		M			tile render pipelines; metal2vulkan-runtime makes none	L	tile
 MTLDevice.h	MTLDevice	method	newRenderPipelineStateWithTileDescriptor:options:completionHandler:		M			tile render pipelines; metal2vulkan-runtime makes none	L	tile
-MTLDevice.h	MTLDevice	method	newRenderPipelineStateWithMeshDescriptor:options:reflection:error:		M			mesh render pipelines; metal2vulkan-runtime makes none	L	mesh
-MTLDevice.h	MTLDevice	method	newRenderPipelineStateWithMeshDescriptor:options:completionHandler:		M			mesh render pipelines; metal2vulkan-runtime makes none	L	mesh
+MTLDevice.h	MTLDevice	method	newRenderPipelineStateWithMeshDescriptor:options:reflection:error:		I	runtime	Device::new_mesh_render_pipeline_state	without reflection, which the consumer builds		
+MTLDevice.h	MTLDevice	method	newRenderPipelineStateWithMeshDescriptor:options:completionHandler:		M			a pipeline creation form metal2vulkan-runtime does not take	S	pipelines
 MTLDevice.h	MTLDevice	property	maxThreadgroupMemoryLength		I	runtime	Device::max_threadgroup_memory_length			
 MTLDevice.h	MTLDevice	property	maxArgumentBufferSamplerCount		M			a query or call metal2vulkan-runtime does not answer	S	queries
 MTLDevice.h	MTLDevice	property	programmableSamplePositionsSupported		I	runtime	Device::programmable_sample_positions_supported			
 MTLDevice.h	MTLDevice	method	getDefaultSamplePositions:count:		I	runtime	Device::default_sample_positions			
 MTLDevice.h	MTLDevice	method	newArgumentEncoderWithArguments:		M			argument encoders	M	argument-encoders
 MTLDevice.h	MTLDevice	method	supportsRasterizationRateMapWithLayerCount:		M			rasterization rate maps; the render pass descriptor has no field for one	L	rasterization
-MTLDevice.h	MTLDevice	method	newRasterizationRateMapWithDescriptor:		M			rasterization rate maps; the render pass descriptor has no field for one	L	rasterization
+MTLDevice.h	MTLDevice	method	newRasterizationRateMapWithDescriptor:		I	translator	RasterizationRateMap::new	the map and its parameter data; no render pass draws through one		
 MTLDevice.h	MTLDevice	method	newIndirectCommandBufferWithDescriptor:maxCommandCount:options:		I	runtime	Device::new_indirect_command_buffer	plain or indexed triangle or patch draws (one kind a buffer) with an inherited pipeline state		
 MTLDevice.h	MTLDevice	method	newEvent		I	runtime	Device::new_event			
 MTLDevice.h	MTLDevice	method	newSharedEvent		I	runtime	Device::new_shared_event			
@@ -1150,8 +1150,8 @@ MTLDevice.h	MTLDevice	method	supportsCounterSampling:		M			the runtime samples n
 MTLDevice.h	MTLDevice	method	supportsVertexAmplificationCount:		M			a query or call metal2vulkan-runtime does not answer	S	queries
 MTLDevice.h	MTLDevice	property	supportsDynamicLibraries		M			capability query	S	queries
 MTLDevice.h	MTLDevice	property	supportsRenderDynamicLibraries		M			capability query	S	queries
-MTLDevice.h	MTLDevice	method	newDynamicLibrary:error:		M			function tables of the render stages, binary functions and dynamic libraries; a draw's function that reads a function table is refused (`Gap::DrawInput`)	L	function-tables
-MTLDevice.h	MTLDevice	method	newDynamicLibraryWithURL:error:		M			function tables of the render stages, binary functions and dynamic libraries; a draw's function that reads a function table is refused (`Gap::DrawInput`)	L	function-tables
+MTLDevice.h	MTLDevice	method	newDynamicLibrary:error:		I	translator	DynamicLibrary::new			
+MTLDevice.h	MTLDevice	method	newDynamicLibraryWithURL:error:		M			the bytes read from a file URL; `DynamicLibrary::new` takes their library	S	library
 MTLDevice.h	MTLDevice	method	newBinaryArchiveWithDescriptor:error:		O			the consumer's (metal2vulkan-runtime's README, What the consumer implements)		
 MTLDevice.h	MTLDevice	property	supportsPlacementSparse		M			capability query; the runtime makes no placement-sparse buffers, so NO	S	queries
 MTLDevice.h	MTLDevice	property	supportsRaytracing		M			capability query: the runtime builds no ray tracing, so NO is its answer (the query, not ray tracing)	S	queries
@@ -1161,7 +1161,7 @@ MTLDevice.h	MTLDevice	method	newAccelerationStructureWithDescriptor:		O			ray tr
 MTLDevice.h	MTLDevice	method	heapAccelerationStructureSizeAndAlignWithSize:		O			ray tracing		
 MTLDevice.h	MTLDevice	method	heapAccelerationStructureSizeAndAlignWithDescriptor:		O			ray tracing		
 MTLDevice.h	MTLDevice	property	supportsFunctionPointers		I	runtime	Device::supports_function_pointers			
-MTLDevice.h	MTLDevice	property	supportsFunctionPointersFromRender		M			capability query	S	queries
+MTLDevice.h	MTLDevice	property	supportsFunctionPointersFromRender		I	runtime	Device::supports_function_pointers_from_render			
 MTLDevice.h	MTLDevice	property	supportsRaytracingFromRender		M			capability query: NO (as `supportsRaytracing`)	S	queries
 MTLDevice.h	MTLDevice	property	supportsPrimitiveMotionBlur		M			capability query: NO (as `supportsRaytracing`)	S	queries
 MTLDevice.h	MTLDevice	property	shouldMaximizeConcurrentCompilation		M			a compile-concurrency hint; the runtime compiles on the calling thread	S	queries
@@ -1200,11 +1200,11 @@ MTLDrawable.h	MTLDrawable	method	presentAfterMinimumDuration:		O			presentation:
 MTLDrawable.h	MTLDrawable	method	addPresentedHandler:		O			presentation: no `CAMetalLayer` or drawables; the consumer presents the Vulkan image		
 MTLDrawable.h	MTLDrawable	property	presentedTime		O			presentation: no `CAMetalLayer` or drawables; the consumer presents the Vulkan image		
 MTLDrawable.h	MTLDrawable	property	drawableID		O			presentation: no `CAMetalLayer` or drawables; the consumer presents the Vulkan image		
-MTLDynamicLibrary.h	MTLDynamicLibrary	protocol	MTLDynamicLibrary		M			function tables of the render stages, binary functions and dynamic libraries; a draw's function that reads a function table is refused (`Gap::DrawInput`)	L	function-tables
+MTLDynamicLibrary.h	MTLDynamicLibrary	protocol	MTLDynamicLibrary		I	translator	DynamicLibrary			
 MTLDynamicLibrary.h	MTLDynamicLibrary	property	label		O			the consumer's (metal2vulkan-runtime's README, What the consumer implements)		
-MTLDynamicLibrary.h	MTLDynamicLibrary	property	device		M			function tables of the render stages, binary functions and dynamic libraries; a draw's function that reads a function table is refused (`Gap::DrawInput`)	L	function-tables
-MTLDynamicLibrary.h	MTLDynamicLibrary	property	installName		M			function tables of the render stages, binary functions and dynamic libraries; a draw's function that reads a function table is refused (`Gap::DrawInput`)	L	function-tables
-MTLDynamicLibrary.h	MTLDynamicLibrary	method	serializeToURL:error:		M			function tables of the render stages, binary functions and dynamic libraries; a draw's function that reads a function table is refused (`Gap::DrawInput`)	L	function-tables
+MTLDynamicLibrary.h	MTLDynamicLibrary	property	device		M			the device it was made on, which the translator's value has none of	S	queries
+MTLDynamicLibrary.h	MTLDynamicLibrary	property	installName		I	translator	DynamicLibrary::install_name			
+MTLDynamicLibrary.h	MTLDynamicLibrary	method	serializeToURL:error:		M			the bytes of `DynamicLibrary::library` written to a file URL	S	library
 MTLEvent.h	MTLEvent	protocol	MTLEvent		I	runtime	Event			
 MTLEvent.h	MTLEvent	property	device		I	runtime	Event::device			
 MTLEvent.h	MTLEvent	property	label		O			the consumer's (metal2vulkan-runtime's README, What the consumer implements)		
@@ -1234,7 +1234,7 @@ MTLFunctionDescriptor.h	MTLFunctionDescriptor	property	name		I	translator	Librar
 MTLFunctionDescriptor.h	MTLFunctionDescriptor	property	specializedName		M			a specialized function's own name	S	functions
 MTLFunctionDescriptor.h	MTLFunctionDescriptor	property	constantValues		I	translator	FunctionDescriptor.constants			
 MTLFunctionDescriptor.h	MTLFunctionDescriptor	property	options		M			a function's options (`MTLFunctionOptions`)	S	library-objects
-MTLFunctionDescriptor.h	MTLFunctionDescriptor	property	binaryArchives		M			binary archives searched for one function's compile (`PipelineOptions.binary_archives` serves pipelines)	S	archive
+MTLFunctionDescriptor.h	MTLFunctionDescriptor	property	binaryArchives		M			binary archives searched for one function's compile; a pipeline's are the consumer's	S	archive
 MTLFunctionDescriptor.h	MTLIntersectionFunctionDescriptor	class	MTLIntersectionFunctionDescriptor		O			ray tracing		
 MTLFunctionHandle.h	MTLFunctionHandle	protocol	MTLFunctionHandle		I	translator	FunctionHandle			
 MTLFunctionHandle.h	MTLFunctionHandle	property	functionType		M			a handle's function type (the runtime's `FunctionHandle` names its function)	S	function-handles
@@ -1345,66 +1345,66 @@ MTLIOCompressor.h		function	MTLIOCompressionContextAppendData		M			fast resource
 MTLIOCompressor.h		function	MTLIOFlushAndDestroyCompressionContext		M			fast resource loading (`MTLIOCommandQueue`)	L	io
 MTLIndirectCommandBuffer.h	MTLIndirectCommandBufferDescriptor	class	MTLIndirectCommandBufferDescriptor		I	runtime	IndirectCommandBufferDescriptor			
 MTLIndirectCommandBuffer.h	MTLIndirectCommandBufferDescriptor	property	commandTypes		I	runtime	IndirectCommandBufferDescriptor.command_types			
-MTLIndirectCommandBuffer.h	MTLIndirectCommandBufferDescriptor	property	inheritPipelineState		I	runtime	IndirectCommandBufferDescriptor.inherit_pipeline_state	true alone		
-MTLIndirectCommandBuffer.h	MTLIndirectCommandBufferDescriptor	property	inheritBuffers		I	runtime	IndirectCommandBufferDescriptor.inherit_buffers	false alone		
-MTLIndirectCommandBuffer.h	MTLIndirectCommandBufferDescriptor	property	inheritDepthStencilState		M			indirect command buffers past GPU-encoded plain or indexed triangle or patch draws with an inherited pipeline state (`Gap::IndirectCommandBuffers`)	L	icb
-MTLIndirectCommandBuffer.h	MTLIndirectCommandBufferDescriptor	property	inheritDepthBias		M			indirect command buffers past GPU-encoded plain or indexed triangle or patch draws with an inherited pipeline state (`Gap::IndirectCommandBuffers`)	L	icb
-MTLIndirectCommandBuffer.h	MTLIndirectCommandBufferDescriptor	property	inheritDepthClipMode		M			indirect command buffers past GPU-encoded plain or indexed triangle or patch draws with an inherited pipeline state (`Gap::IndirectCommandBuffers`)	L	icb
-MTLIndirectCommandBuffer.h	MTLIndirectCommandBufferDescriptor	property	inheritCullMode		M			indirect command buffers past GPU-encoded plain or indexed triangle or patch draws with an inherited pipeline state (`Gap::IndirectCommandBuffers`)	L	icb
-MTLIndirectCommandBuffer.h	MTLIndirectCommandBufferDescriptor	property	inheritFrontFacingWinding		M			indirect command buffers past GPU-encoded plain or indexed triangle or patch draws with an inherited pipeline state (`Gap::IndirectCommandBuffers`)	L	icb
-MTLIndirectCommandBuffer.h	MTLIndirectCommandBufferDescriptor	property	inheritTriangleFillMode		M			indirect command buffers past GPU-encoded plain or indexed triangle or patch draws with an inherited pipeline state (`Gap::IndirectCommandBuffers`)	L	icb
+MTLIndirectCommandBuffer.h	MTLIndirectCommandBufferDescriptor	property	inheritPipelineState		I	runtime	IndirectCommandBufferDescriptor.inherit_pipeline_state			
+MTLIndirectCommandBuffer.h	MTLIndirectCommandBufferDescriptor	property	inheritBuffers		I	runtime	IndirectCommandBufferDescriptor.inherit_buffers			
+MTLIndirectCommandBuffer.h	MTLIndirectCommandBufferDescriptor	property	inheritDepthStencilState		M			indirect command buffers past plain, indexed and patch draws (`Gap::IndirectCommandBuffers`)	L	icb
+MTLIndirectCommandBuffer.h	MTLIndirectCommandBufferDescriptor	property	inheritDepthBias		M			indirect command buffers past plain, indexed and patch draws (`Gap::IndirectCommandBuffers`)	L	icb
+MTLIndirectCommandBuffer.h	MTLIndirectCommandBufferDescriptor	property	inheritDepthClipMode		M			indirect command buffers past plain, indexed and patch draws (`Gap::IndirectCommandBuffers`)	L	icb
+MTLIndirectCommandBuffer.h	MTLIndirectCommandBufferDescriptor	property	inheritCullMode		M			indirect command buffers past plain, indexed and patch draws (`Gap::IndirectCommandBuffers`)	L	icb
+MTLIndirectCommandBuffer.h	MTLIndirectCommandBufferDescriptor	property	inheritFrontFacingWinding		M			indirect command buffers past plain, indexed and patch draws (`Gap::IndirectCommandBuffers`)	L	icb
+MTLIndirectCommandBuffer.h	MTLIndirectCommandBufferDescriptor	property	inheritTriangleFillMode		M			indirect command buffers past plain, indexed and patch draws (`Gap::IndirectCommandBuffers`)	L	icb
 MTLIndirectCommandBuffer.h	MTLIndirectCommandBufferDescriptor	property	maxVertexBufferBindCount		I	runtime	IndirectCommandBufferDescriptor.max_vertex_buffer_bind_count			
 MTLIndirectCommandBuffer.h	MTLIndirectCommandBufferDescriptor	property	maxFragmentBufferBindCount		I	runtime	IndirectCommandBufferDescriptor.max_fragment_buffer_bind_count			
 MTLIndirectCommandBuffer.h	MTLIndirectCommandBufferDescriptor	property	maxKernelBufferBindCount		I	runtime	IndirectCommandBufferDescriptor.max_kernel_buffer_bind_count	read by no render command		
-MTLIndirectCommandBuffer.h	MTLIndirectCommandBufferDescriptor	property	maxKernelThreadgroupMemoryBindCount		M			indirect command buffers past GPU-encoded plain or indexed triangle or patch draws with an inherited pipeline state (`Gap::IndirectCommandBuffers`)	L	icb
-MTLIndirectCommandBuffer.h	MTLIndirectCommandBufferDescriptor	property	maxObjectBufferBindCount		M			indirect command buffers past GPU-encoded plain or indexed triangle or patch draws with an inherited pipeline state (`Gap::IndirectCommandBuffers`)	L	icb
-MTLIndirectCommandBuffer.h	MTLIndirectCommandBufferDescriptor	property	maxMeshBufferBindCount		M			indirect command buffers past GPU-encoded plain or indexed triangle or patch draws with an inherited pipeline state (`Gap::IndirectCommandBuffers`)	L	icb
-MTLIndirectCommandBuffer.h	MTLIndirectCommandBufferDescriptor	property	maxObjectThreadgroupMemoryBindCount		M			indirect command buffers past GPU-encoded plain or indexed triangle or patch draws with an inherited pipeline state (`Gap::IndirectCommandBuffers`)	L	icb
+MTLIndirectCommandBuffer.h	MTLIndirectCommandBufferDescriptor	property	maxKernelThreadgroupMemoryBindCount		I	runtime	IndirectCommandBufferDescriptor.max_kernel_threadgroup_memory_bind_count			
+MTLIndirectCommandBuffer.h	MTLIndirectCommandBufferDescriptor	property	maxObjectBufferBindCount		M			indirect command buffers past plain, indexed and patch draws (`Gap::IndirectCommandBuffers`)	L	icb
+MTLIndirectCommandBuffer.h	MTLIndirectCommandBufferDescriptor	property	maxMeshBufferBindCount		M			indirect command buffers past plain, indexed and patch draws (`Gap::IndirectCommandBuffers`)	L	icb
+MTLIndirectCommandBuffer.h	MTLIndirectCommandBufferDescriptor	property	maxObjectThreadgroupMemoryBindCount		M			indirect command buffers past plain, indexed and patch draws (`Gap::IndirectCommandBuffers`)	L	icb
 MTLIndirectCommandBuffer.h	MTLIndirectCommandBufferDescriptor	property	supportRayTracing		O			ray tracing		
-MTLIndirectCommandBuffer.h	MTLIndirectCommandBufferDescriptor	property	supportDynamicAttributeStride		M			indirect command buffers past GPU-encoded plain or indexed triangle or patch draws with an inherited pipeline state (`Gap::IndirectCommandBuffers`)	L	icb
-MTLIndirectCommandBuffer.h	MTLIndirectCommandBufferDescriptor	property	supportColorAttachmentMapping		M			indirect command buffers past GPU-encoded plain or indexed triangle or patch draws with an inherited pipeline state (`Gap::IndirectCommandBuffers`)	L	icb
+MTLIndirectCommandBuffer.h	MTLIndirectCommandBufferDescriptor	property	supportDynamicAttributeStride		I	runtime	IndirectCommandBufferDescriptor.support_dynamic_attribute_stride			
+MTLIndirectCommandBuffer.h	MTLIndirectCommandBufferDescriptor	property	supportColorAttachmentMapping		M			indirect command buffers past plain, indexed and patch draws (`Gap::IndirectCommandBuffers`)	L	icb
 MTLIndirectCommandBuffer.h	MTLIndirectCommandBuffer	protocol	MTLIndirectCommandBuffer		I	runtime	IndirectCommandBuffer			
 MTLIndirectCommandBuffer.h	MTLIndirectCommandBuffer	property	size		I	runtime	IndirectCommandBuffer::size			
 MTLIndirectCommandBuffer.h	MTLIndirectCommandBuffer	property	gpuResourceID		I	runtime	IndirectCommandBuffer::gpu_resource_id	the records' device address		
-MTLIndirectCommandBuffer.h	MTLIndirectCommandBuffer	method	resetWithRange:		M			indirect command buffers past GPU-encoded plain or indexed triangle or patch draws with an inherited pipeline state (`Gap::IndirectCommandBuffers`)	L	icb
-MTLIndirectCommandBuffer.h	MTLIndirectCommandBuffer	method	indirectRenderCommandAtIndex:		M			indirect command buffers past GPU-encoded plain or indexed triangle or patch draws with an inherited pipeline state (`Gap::IndirectCommandBuffers`)	L	icb
-MTLIndirectCommandBuffer.h	MTLIndirectCommandBuffer	method	indirectComputeCommandAtIndex:		M			indirect command buffers past GPU-encoded plain or indexed triangle or patch draws with an inherited pipeline state (`Gap::IndirectCommandBuffers`)	L	icb
-MTLIndirectCommandBuffer.h		function	MTLIndirectCommandBufferExecutionRangeMake		M			indirect command buffers past GPU-encoded plain or indexed triangle or patch draws with an inherited pipeline state (`Gap::IndirectCommandBuffers`)	L	icb
-MTLIndirectCommandEncoder.h	MTLIndirectRenderCommand	protocol	MTLIndirectRenderCommand		M			indirect command buffers past GPU-encoded plain or indexed triangle or patch draws with an inherited pipeline state (`Gap::IndirectCommandBuffers`)	L	icb
-MTLIndirectCommandEncoder.h	MTLIndirectRenderCommand	method	setRenderPipelineState:		M			indirect command buffers past GPU-encoded plain or indexed triangle or patch draws with an inherited pipeline state (`Gap::IndirectCommandBuffers`)	L	icb
-MTLIndirectCommandEncoder.h	MTLIndirectRenderCommand	method	setVertexBuffer:offset:atIndex:		M			indirect command buffers past GPU-encoded plain or indexed triangle or patch draws with an inherited pipeline state (`Gap::IndirectCommandBuffers`)	L	icb
-MTLIndirectCommandEncoder.h	MTLIndirectRenderCommand	method	setFragmentBuffer:offset:atIndex:		M			indirect command buffers past GPU-encoded plain or indexed triangle or patch draws with an inherited pipeline state (`Gap::IndirectCommandBuffers`)	L	icb
-MTLIndirectCommandEncoder.h	MTLIndirectRenderCommand	method	setVertexBuffer:offset:attributeStride:atIndex:		M			indirect command buffers past GPU-encoded plain or indexed triangle or patch draws with an inherited pipeline state (`Gap::IndirectCommandBuffers`)	L	icb
-MTLIndirectCommandEncoder.h	MTLIndirectRenderCommand	method	drawPatches:patchStart:patchCount:patchIndexBuffer:patchIndexBufferOffset:instanceCount:baseInstance:tessellationFactorBuffer:tessellationFactorBufferOffset:tessellationFactorBufferInstanceStride:		M			indirect command buffers past GPU-encoded plain or indexed triangle or patch draws with an inherited pipeline state (`Gap::IndirectCommandBuffers`)	L	icb
-MTLIndirectCommandEncoder.h	MTLIndirectRenderCommand	method	drawIndexedPatches:patchStart:patchCount:patchIndexBuffer:patchIndexBufferOffset:controlPointIndexBuffer:controlPointIndexBufferOffset:instanceCount:baseInstance:tessellationFactorBuffer:tessellationFactorBufferOffset:tessellationFactorBufferInstanceStride:		M			indirect command buffers past GPU-encoded plain or indexed triangle or patch draws with an inherited pipeline state (`Gap::IndirectCommandBuffers`)	L	icb
-MTLIndirectCommandEncoder.h	MTLIndirectRenderCommand	method	drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:		M			indirect command buffers past GPU-encoded plain or indexed triangle or patch draws with an inherited pipeline state (`Gap::IndirectCommandBuffers`)	L	icb
-MTLIndirectCommandEncoder.h	MTLIndirectRenderCommand	method	drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:baseVertex:baseInstance:		M			indirect command buffers past GPU-encoded plain or indexed triangle or patch draws with an inherited pipeline state (`Gap::IndirectCommandBuffers`)	L	icb
-MTLIndirectCommandEncoder.h	MTLIndirectRenderCommand	method	setObjectThreadgroupMemoryLength:atIndex:		M			indirect command buffers past GPU-encoded plain or indexed triangle or patch draws with an inherited pipeline state (`Gap::IndirectCommandBuffers`)	L	icb
-MTLIndirectCommandEncoder.h	MTLIndirectRenderCommand	method	setObjectBuffer:offset:atIndex:		M			indirect command buffers past GPU-encoded plain or indexed triangle or patch draws with an inherited pipeline state (`Gap::IndirectCommandBuffers`)	L	icb
-MTLIndirectCommandEncoder.h	MTLIndirectRenderCommand	method	setMeshBuffer:offset:atIndex:		M			indirect command buffers past GPU-encoded plain or indexed triangle or patch draws with an inherited pipeline state (`Gap::IndirectCommandBuffers`)	L	icb
-MTLIndirectCommandEncoder.h	MTLIndirectRenderCommand	method	drawMeshThreadgroups:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:		M			indirect command buffers past GPU-encoded plain or indexed triangle or patch draws with an inherited pipeline state (`Gap::IndirectCommandBuffers`)	L	icb
-MTLIndirectCommandEncoder.h	MTLIndirectRenderCommand	method	drawMeshThreads:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:		M			indirect command buffers past GPU-encoded plain or indexed triangle or patch draws with an inherited pipeline state (`Gap::IndirectCommandBuffers`)	L	icb
-MTLIndirectCommandEncoder.h	MTLIndirectRenderCommand	method	setBarrier		M			indirect command buffers past GPU-encoded plain or indexed triangle or patch draws with an inherited pipeline state (`Gap::IndirectCommandBuffers`)	L	icb
-MTLIndirectCommandEncoder.h	MTLIndirectRenderCommand	method	clearBarrier		M			indirect command buffers past GPU-encoded plain or indexed triangle or patch draws with an inherited pipeline state (`Gap::IndirectCommandBuffers`)	L	icb
-MTLIndirectCommandEncoder.h	MTLIndirectRenderCommand	method	setDepthStencilState:		M			indirect command buffers past GPU-encoded plain or indexed triangle or patch draws with an inherited pipeline state (`Gap::IndirectCommandBuffers`)	L	icb
-MTLIndirectCommandEncoder.h	MTLIndirectRenderCommand	method	setDepthBias:slopeScale:clamp:		M			indirect command buffers past GPU-encoded plain or indexed triangle or patch draws with an inherited pipeline state (`Gap::IndirectCommandBuffers`)	L	icb
-MTLIndirectCommandEncoder.h	MTLIndirectRenderCommand	method	setDepthClipMode:		M			indirect command buffers past GPU-encoded plain or indexed triangle or patch draws with an inherited pipeline state (`Gap::IndirectCommandBuffers`)	L	icb
-MTLIndirectCommandEncoder.h	MTLIndirectRenderCommand	method	setCullMode:		M			indirect command buffers past GPU-encoded plain or indexed triangle or patch draws with an inherited pipeline state (`Gap::IndirectCommandBuffers`)	L	icb
-MTLIndirectCommandEncoder.h	MTLIndirectRenderCommand	method	setFrontFacingWinding:		M			indirect command buffers past GPU-encoded plain or indexed triangle or patch draws with an inherited pipeline state (`Gap::IndirectCommandBuffers`)	L	icb
-MTLIndirectCommandEncoder.h	MTLIndirectRenderCommand	method	setTriangleFillMode:		M			indirect command buffers past GPU-encoded plain or indexed triangle or patch draws with an inherited pipeline state (`Gap::IndirectCommandBuffers`)	L	icb
-MTLIndirectCommandEncoder.h	MTLIndirectRenderCommand	method	reset		M			indirect command buffers past GPU-encoded plain or indexed triangle or patch draws with an inherited pipeline state (`Gap::IndirectCommandBuffers`)	L	icb
-MTLIndirectCommandEncoder.h	MTLIndirectComputeCommand	protocol	MTLIndirectComputeCommand		M			indirect command buffers past GPU-encoded plain or indexed triangle or patch draws with an inherited pipeline state (`Gap::IndirectCommandBuffers`)	L	icb
-MTLIndirectCommandEncoder.h	MTLIndirectComputeCommand	method	setComputePipelineState:		M			indirect command buffers past GPU-encoded plain or indexed triangle or patch draws with an inherited pipeline state (`Gap::IndirectCommandBuffers`)	L	icb
-MTLIndirectCommandEncoder.h	MTLIndirectComputeCommand	method	setKernelBuffer:offset:atIndex:		M			indirect command buffers past GPU-encoded plain or indexed triangle or patch draws with an inherited pipeline state (`Gap::IndirectCommandBuffers`)	L	icb
-MTLIndirectCommandEncoder.h	MTLIndirectComputeCommand	method	setKernelBuffer:offset:attributeStride:atIndex:		M			indirect command buffers past GPU-encoded plain or indexed triangle or patch draws with an inherited pipeline state (`Gap::IndirectCommandBuffers`)	L	icb
-MTLIndirectCommandEncoder.h	MTLIndirectComputeCommand	method	concurrentDispatchThreadgroups:threadsPerThreadgroup:		M			indirect command buffers past GPU-encoded plain or indexed triangle or patch draws with an inherited pipeline state (`Gap::IndirectCommandBuffers`)	L	icb
-MTLIndirectCommandEncoder.h	MTLIndirectComputeCommand	method	concurrentDispatchThreads:threadsPerThreadgroup:		M			indirect command buffers past GPU-encoded plain or indexed triangle or patch draws with an inherited pipeline state (`Gap::IndirectCommandBuffers`)	L	icb
-MTLIndirectCommandEncoder.h	MTLIndirectComputeCommand	method	setBarrier		M			indirect command buffers past GPU-encoded plain or indexed triangle or patch draws with an inherited pipeline state (`Gap::IndirectCommandBuffers`)	L	icb
-MTLIndirectCommandEncoder.h	MTLIndirectComputeCommand	method	clearBarrier		M			indirect command buffers past GPU-encoded plain or indexed triangle or patch draws with an inherited pipeline state (`Gap::IndirectCommandBuffers`)	L	icb
-MTLIndirectCommandEncoder.h	MTLIndirectComputeCommand	method	setImageblockWidth:height:		M			indirect command buffers past GPU-encoded plain or indexed triangle or patch draws with an inherited pipeline state (`Gap::IndirectCommandBuffers`)	L	icb
-MTLIndirectCommandEncoder.h	MTLIndirectComputeCommand	method	reset		M			indirect command buffers past GPU-encoded plain or indexed triangle or patch draws with an inherited pipeline state (`Gap::IndirectCommandBuffers`)	L	icb
-MTLIndirectCommandEncoder.h	MTLIndirectComputeCommand	method	setThreadgroupMemoryLength:atIndex:		M			indirect command buffers past GPU-encoded plain or indexed triangle or patch draws with an inherited pipeline state (`Gap::IndirectCommandBuffers`)	L	icb
-MTLIndirectCommandEncoder.h	MTLIndirectComputeCommand	method	setStageInRegion:		M			indirect command buffers past GPU-encoded plain or indexed triangle or patch draws with an inherited pipeline state (`Gap::IndirectCommandBuffers`)	L	icb
+MTLIndirectCommandBuffer.h	MTLIndirectCommandBuffer	method	resetWithRange:		I	runtime	IndirectCommandBuffer::reset			
+MTLIndirectCommandBuffer.h	MTLIndirectCommandBuffer	method	indirectRenderCommandAtIndex:		I	runtime	IndirectCommandBuffer::indirect_render_command			
+MTLIndirectCommandBuffer.h	MTLIndirectCommandBuffer	method	indirectComputeCommandAtIndex:		I	runtime	IndirectCommandBuffer::indirect_compute_command			
+MTLIndirectCommandBuffer.h		function	MTLIndirectCommandBufferExecutionRangeMake		M			indirect command buffers past plain, indexed and patch draws (`Gap::IndirectCommandBuffers`)	L	icb
+MTLIndirectCommandEncoder.h	MTLIndirectRenderCommand	protocol	MTLIndirectRenderCommand		I	runtime	IndirectRenderCommand			
+MTLIndirectCommandEncoder.h	MTLIndirectRenderCommand	method	setRenderPipelineState:		I	runtime	IndirectRenderCommand::set_render_pipeline_state			
+MTLIndirectCommandEncoder.h	MTLIndirectRenderCommand	method	setVertexBuffer:offset:atIndex:		I	runtime	IndirectRenderCommand::set_vertex_buffer			
+MTLIndirectCommandEncoder.h	MTLIndirectRenderCommand	method	setFragmentBuffer:offset:atIndex:		I	runtime	IndirectRenderCommand::set_fragment_buffer			
+MTLIndirectCommandEncoder.h	MTLIndirectRenderCommand	method	setVertexBuffer:offset:attributeStride:atIndex:		I	runtime	IndirectRenderCommand::set_vertex_buffer_with_attribute_stride			
+MTLIndirectCommandEncoder.h	MTLIndirectRenderCommand	method	drawPatches:patchStart:patchCount:patchIndexBuffer:patchIndexBufferOffset:instanceCount:baseInstance:tessellationFactorBuffer:tessellationFactorBufferOffset:tessellationFactorBufferInstanceStride:		I	runtime	IndirectRenderCommand::draw_patches			
+MTLIndirectCommandEncoder.h	MTLIndirectRenderCommand	method	drawIndexedPatches:patchStart:patchCount:patchIndexBuffer:patchIndexBufferOffset:controlPointIndexBuffer:controlPointIndexBufferOffset:instanceCount:baseInstance:tessellationFactorBuffer:tessellationFactorBufferOffset:tessellationFactorBufferInstanceStride:		I	runtime	IndirectRenderCommand::draw_indexed_patches			
+MTLIndirectCommandEncoder.h	MTLIndirectRenderCommand	method	drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:		I	runtime	IndirectRenderCommand::draw_primitives			
+MTLIndirectCommandEncoder.h	MTLIndirectRenderCommand	method	drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:baseVertex:baseInstance:		I	runtime	IndirectRenderCommand::draw_indexed_primitives			
+MTLIndirectCommandEncoder.h	MTLIndirectRenderCommand	method	setObjectThreadgroupMemoryLength:atIndex:		M			indirect command buffers past plain, indexed and patch draws (`Gap::IndirectCommandBuffers`)	L	icb
+MTLIndirectCommandEncoder.h	MTLIndirectRenderCommand	method	setObjectBuffer:offset:atIndex:		M			indirect command buffers past plain, indexed and patch draws (`Gap::IndirectCommandBuffers`)	L	icb
+MTLIndirectCommandEncoder.h	MTLIndirectRenderCommand	method	setMeshBuffer:offset:atIndex:		M			indirect command buffers past plain, indexed and patch draws (`Gap::IndirectCommandBuffers`)	L	icb
+MTLIndirectCommandEncoder.h	MTLIndirectRenderCommand	method	drawMeshThreadgroups:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:		M			indirect command buffers past plain, indexed and patch draws (`Gap::IndirectCommandBuffers`)	L	icb
+MTLIndirectCommandEncoder.h	MTLIndirectRenderCommand	method	drawMeshThreads:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:		M			indirect command buffers past plain, indexed and patch draws (`Gap::IndirectCommandBuffers`)	L	icb
+MTLIndirectCommandEncoder.h	MTLIndirectRenderCommand	method	setBarrier		I	runtime	IndirectRenderCommand::set_barrier			
+MTLIndirectCommandEncoder.h	MTLIndirectRenderCommand	method	clearBarrier		I	runtime	IndirectRenderCommand::clear_barrier			
+MTLIndirectCommandEncoder.h	MTLIndirectRenderCommand	method	setDepthStencilState:		M			indirect command buffers past plain, indexed and patch draws (`Gap::IndirectCommandBuffers`)	L	icb
+MTLIndirectCommandEncoder.h	MTLIndirectRenderCommand	method	setDepthBias:slopeScale:clamp:		M			indirect command buffers past plain, indexed and patch draws (`Gap::IndirectCommandBuffers`)	L	icb
+MTLIndirectCommandEncoder.h	MTLIndirectRenderCommand	method	setDepthClipMode:		M			indirect command buffers past plain, indexed and patch draws (`Gap::IndirectCommandBuffers`)	L	icb
+MTLIndirectCommandEncoder.h	MTLIndirectRenderCommand	method	setCullMode:		M			indirect command buffers past plain, indexed and patch draws (`Gap::IndirectCommandBuffers`)	L	icb
+MTLIndirectCommandEncoder.h	MTLIndirectRenderCommand	method	setFrontFacingWinding:		M			indirect command buffers past plain, indexed and patch draws (`Gap::IndirectCommandBuffers`)	L	icb
+MTLIndirectCommandEncoder.h	MTLIndirectRenderCommand	method	setTriangleFillMode:		M			indirect command buffers past plain, indexed and patch draws (`Gap::IndirectCommandBuffers`)	L	icb
+MTLIndirectCommandEncoder.h	MTLIndirectRenderCommand	method	reset		I	runtime	IndirectRenderCommand::reset			
+MTLIndirectCommandEncoder.h	MTLIndirectComputeCommand	protocol	MTLIndirectComputeCommand		I	runtime	IndirectComputeCommand			
+MTLIndirectCommandEncoder.h	MTLIndirectComputeCommand	method	setComputePipelineState:		I	runtime	IndirectComputeCommand::set_compute_pipeline_state			
+MTLIndirectCommandEncoder.h	MTLIndirectComputeCommand	method	setKernelBuffer:offset:atIndex:		I	runtime	IndirectComputeCommand::set_kernel_buffer			
+MTLIndirectCommandEncoder.h	MTLIndirectComputeCommand	method	setKernelBuffer:offset:attributeStride:atIndex:		I	runtime	IndirectComputeCommand::set_kernel_buffer_with_attribute_stride			
+MTLIndirectCommandEncoder.h	MTLIndirectComputeCommand	method	concurrentDispatchThreadgroups:threadsPerThreadgroup:		I	runtime	IndirectComputeCommand::concurrent_dispatch_threadgroups			
+MTLIndirectCommandEncoder.h	MTLIndirectComputeCommand	method	concurrentDispatchThreads:threadsPerThreadgroup:		I	runtime	IndirectComputeCommand::concurrent_dispatch_threads			
+MTLIndirectCommandEncoder.h	MTLIndirectComputeCommand	method	setBarrier		I	runtime	IndirectComputeCommand::set_barrier			
+MTLIndirectCommandEncoder.h	MTLIndirectComputeCommand	method	clearBarrier		I	runtime	IndirectComputeCommand::clear_barrier			
+MTLIndirectCommandEncoder.h	MTLIndirectComputeCommand	method	setImageblockWidth:height:		I	runtime	IndirectComputeCommand::set_imageblock_size			
+MTLIndirectCommandEncoder.h	MTLIndirectComputeCommand	method	reset		I	runtime	IndirectComputeCommand::reset			
+MTLIndirectCommandEncoder.h	MTLIndirectComputeCommand	method	setThreadgroupMemoryLength:atIndex:		I	runtime	IndirectComputeCommand::set_threadgroup_memory_length			
+MTLIndirectCommandEncoder.h	MTLIndirectComputeCommand	method	setStageInRegion:		I	runtime	IndirectComputeCommand::set_stage_in_region			
 MTLIntersectionFunctionTable.h	MTLIntersectionFunctionTableDescriptor	class	MTLIntersectionFunctionTableDescriptor		O			ray tracing		
 MTLIntersectionFunctionTable.h	MTLIntersectionFunctionTableDescriptor	class method	intersectionFunctionTableDescriptor		O			ray tracing		
 MTLIntersectionFunctionTable.h	MTLIntersectionFunctionTableDescriptor	property	functionCount		O			ray tracing		
@@ -1537,17 +1537,17 @@ MTLRasterizationRate.h	MTLRasterizationRateMapDescriptor	property	layers		I	tran
 MTLRasterizationRate.h	MTLRasterizationRateMapDescriptor	property	screenSize		I	translator	RateMapDescriptor.screen_size			
 MTLRasterizationRate.h	MTLRasterizationRateMapDescriptor	property	label		I	translator	RateMapDescriptor.label			
 MTLRasterizationRate.h	MTLRasterizationRateMapDescriptor	property	layerCount		I	translator	RateMapDescriptor.layers			
-MTLRasterizationRate.h	MTLRasterizationRateMap	protocol	MTLRasterizationRateMap		M			rasterization rate maps; the render pass descriptor has no field for one	L	rasterization
-MTLRasterizationRate.h	MTLRasterizationRateMap	property	device		M			rasterization rate maps; the render pass descriptor has no field for one	L	rasterization
+MTLRasterizationRate.h	MTLRasterizationRateMap	protocol	MTLRasterizationRateMap		I	translator	RasterizationRateMap	its values; no render pass draws through one		
+MTLRasterizationRate.h	MTLRasterizationRateMap	property	device		M			the device it was made on, which the translator's value has none of	S	queries
 MTLRasterizationRate.h	MTLRasterizationRateMap	property	label		O			the consumer's (metal2vulkan-runtime's README, What the consumer implements)		
-MTLRasterizationRate.h	MTLRasterizationRateMap	property	screenSize		M			rasterization rate maps; the render pass descriptor has no field for one	L	rasterization
-MTLRasterizationRate.h	MTLRasterizationRateMap	property	physicalGranularity		M			rasterization rate maps; the render pass descriptor has no field for one	L	rasterization
-MTLRasterizationRate.h	MTLRasterizationRateMap	property	layerCount		M			rasterization rate maps; the render pass descriptor has no field for one	L	rasterization
-MTLRasterizationRate.h	MTLRasterizationRateMap	property	parameterBufferSizeAndAlign		M			rasterization rate maps; the render pass descriptor has no field for one	L	rasterization
-MTLRasterizationRate.h	MTLRasterizationRateMap	method	copyParameterDataToBuffer:offset:		M			rasterization rate maps; the render pass descriptor has no field for one	L	rasterization
-MTLRasterizationRate.h	MTLRasterizationRateMap	method	physicalSizeForLayer:		M			rasterization rate maps; the render pass descriptor has no field for one	L	rasterization
-MTLRasterizationRate.h	MTLRasterizationRateMap	method	mapScreenToPhysicalCoordinates:forLayer:		M			rasterization rate maps; the render pass descriptor has no field for one	L	rasterization
-MTLRasterizationRate.h	MTLRasterizationRateMap	method	mapPhysicalToScreenCoordinates:forLayer:		M			rasterization rate maps; the render pass descriptor has no field for one	L	rasterization
+MTLRasterizationRate.h	MTLRasterizationRateMap	property	screenSize		I	translator	RasterizationRateMap::screen_size			
+MTLRasterizationRate.h	MTLRasterizationRateMap	property	physicalGranularity		M			32 by 32 for every map; no item gives it	S	rate-map-queries
+MTLRasterizationRate.h	MTLRasterizationRateMap	property	layerCount		I	translator	RasterizationRateMap::layer_count			
+MTLRasterizationRate.h	MTLRasterizationRateMap	property	parameterBufferSizeAndAlign		M			the size is the length of `RasterizationRateMap::to_bytes`; no item gives the alignment	S	rate-map-queries
+MTLRasterizationRate.h	MTLRasterizationRateMap	method	copyParameterDataToBuffer:offset:		I	translator	RasterizationRateMap::to_bytes	the bytes; the caller writes them		
+MTLRasterizationRate.h	MTLRasterizationRateMap	method	physicalSizeForLayer:		I	translator	RasterizationRateMap::physical_size			
+MTLRasterizationRate.h	MTLRasterizationRateMap	method	mapScreenToPhysicalCoordinates:forLayer:		I	translator	RasterizationRateMap::screen_to_physical			
+MTLRasterizationRate.h	MTLRasterizationRateMap	method	mapPhysicalToScreenCoordinates:forLayer:		M			the inverse of `RasterizationRateMap::screen_to_physical`, which the translator keeps to its own tests	S	rate-map-queries
 MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	protocol	MTLRenderCommandEncoder		I	runtime	RenderCommandEncoder			
 MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setRenderPipelineState:		I	runtime	RenderCommandEncoder::set_render_pipeline_state			
 MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setVertexBytes:length:atIndex:		I	runtime	RenderCommandEncoder::set_vertex_bytes	copied at the call; more than 4096 bytes refused		
@@ -1564,8 +1564,8 @@ MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setVertexSamplerState:a
 MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setVertexSamplerStates:withRange:		I	runtime	RenderCommandEncoder::set_vertex_sampler_state	a loop of it		
 MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setVertexSamplerState:lodMinClamp:lodMaxClamp:atIndex:		I	runtime	RenderCommandEncoder::set_vertex_sampler_state_with_lod_clamps			
 MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setVertexSamplerStates:lodMinClamps:lodMaxClamps:withRange:		I	runtime	RenderCommandEncoder::set_vertex_sampler_state_with_lod_clamps	a loop of it		
-MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setVertexVisibleFunctionTable:atBufferIndex:		M			function tables of the render stages, binary functions and dynamic libraries; a draw's function that reads a function table is refused (`Gap::DrawInput`)	L	function-tables
-MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setVertexVisibleFunctionTables:withBufferRange:		M			function tables of the render stages, binary functions and dynamic libraries; a draw's function that reads a function table is refused (`Gap::DrawInput`)	L	function-tables
+MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setVertexVisibleFunctionTable:atBufferIndex:		I	runtime	RenderCommandEncoder::set_vertex_visible_function_table			
+MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setVertexVisibleFunctionTables:withBufferRange:		I	runtime	RenderCommandEncoder::set_vertex_visible_function_table	a loop of it		
 MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setVertexIntersectionFunctionTable:atBufferIndex:		O			ray tracing		
 MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setVertexIntersectionFunctionTables:withBufferRange:		O			ray tracing		
 MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setVertexAccelerationStructure:atBufferIndex:		O			ray tracing		
@@ -1590,8 +1590,8 @@ MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setFragmentSamplerState
 MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setFragmentSamplerStates:withRange:		I	runtime	RenderCommandEncoder::set_fragment_sampler_state	a loop of it		
 MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setFragmentSamplerState:lodMinClamp:lodMaxClamp:atIndex:		I	runtime	RenderCommandEncoder::set_fragment_sampler_state_with_lod_clamps			
 MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setFragmentSamplerStates:lodMinClamps:lodMaxClamps:withRange:		I	runtime	RenderCommandEncoder::set_fragment_sampler_state_with_lod_clamps	a loop of it		
-MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setFragmentVisibleFunctionTable:atBufferIndex:		M			function tables of the render stages, binary functions and dynamic libraries; a draw's function that reads a function table is refused (`Gap::DrawInput`)	L	function-tables
-MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setFragmentVisibleFunctionTables:withBufferRange:		M			function tables of the render stages, binary functions and dynamic libraries; a draw's function that reads a function table is refused (`Gap::DrawInput`)	L	function-tables
+MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setFragmentVisibleFunctionTable:atBufferIndex:		I	runtime	RenderCommandEncoder::set_fragment_visible_function_table			
+MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setFragmentVisibleFunctionTables:withBufferRange:		I	runtime	RenderCommandEncoder::set_fragment_visible_function_table	a loop of it		
 MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setFragmentIntersectionFunctionTable:atBufferIndex:		O			ray tracing		
 MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setFragmentIntersectionFunctionTables:withBufferRange:		O			ray tracing		
 MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setFragmentAccelerationStructure:atBufferIndex:		O			ray tracing		
@@ -1606,30 +1606,30 @@ MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setStencilStoreAction:	
 MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setColorStoreActionOptions:atIndex:	yes	M			store action options, whose one option needs more than one sample	S	encoder-calls
 MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setDepthStoreActionOptions:	yes	M			store action options, whose one option needs more than one sample	S	encoder-calls
 MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setStencilStoreActionOptions:	yes	M			store action options, whose one option needs more than one sample	S	encoder-calls
-MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setObjectBytes:length:atIndex:		M			mesh render pipelines; metal2vulkan-runtime makes none	L	mesh
-MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setObjectBuffer:offset:atIndex:		M			mesh render pipelines; metal2vulkan-runtime makes none	L	mesh
-MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setObjectBufferOffset:atIndex:		M			mesh render pipelines; metal2vulkan-runtime makes none	L	mesh
-MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setObjectBuffers:offsets:withRange:		M			mesh render pipelines; metal2vulkan-runtime makes none	L	mesh
-MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setObjectTexture:atIndex:		M			mesh render pipelines; metal2vulkan-runtime makes none	L	mesh
-MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setObjectTextures:withRange:		M			mesh render pipelines; metal2vulkan-runtime makes none	L	mesh
-MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setObjectSamplerState:atIndex:		M			mesh render pipelines; metal2vulkan-runtime makes none	L	mesh
-MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setObjectSamplerStates:withRange:		M			mesh render pipelines; metal2vulkan-runtime makes none	L	mesh
-MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setObjectSamplerState:lodMinClamp:lodMaxClamp:atIndex:		M			mesh render pipelines; metal2vulkan-runtime makes none	L	mesh
-MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setObjectSamplerStates:lodMinClamps:lodMaxClamps:withRange:		M			mesh render pipelines; metal2vulkan-runtime makes none	L	mesh
-MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setObjectThreadgroupMemoryLength:atIndex:		M			mesh render pipelines; metal2vulkan-runtime makes none	L	mesh
-MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setMeshBytes:length:atIndex:		M			mesh render pipelines; metal2vulkan-runtime makes none	L	mesh
-MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setMeshBuffer:offset:atIndex:		M			mesh render pipelines; metal2vulkan-runtime makes none	L	mesh
-MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setMeshBufferOffset:atIndex:		M			mesh render pipelines; metal2vulkan-runtime makes none	L	mesh
-MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setMeshBuffers:offsets:withRange:		M			mesh render pipelines; metal2vulkan-runtime makes none	L	mesh
-MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setMeshTexture:atIndex:		M			mesh render pipelines; metal2vulkan-runtime makes none	L	mesh
-MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setMeshTextures:withRange:		M			mesh render pipelines; metal2vulkan-runtime makes none	L	mesh
-MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setMeshSamplerState:atIndex:		M			mesh render pipelines; metal2vulkan-runtime makes none	L	mesh
-MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setMeshSamplerStates:withRange:		M			mesh render pipelines; metal2vulkan-runtime makes none	L	mesh
-MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setMeshSamplerState:lodMinClamp:lodMaxClamp:atIndex:		M			mesh render pipelines; metal2vulkan-runtime makes none	L	mesh
-MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setMeshSamplerStates:lodMinClamps:lodMaxClamps:withRange:		M			mesh render pipelines; metal2vulkan-runtime makes none	L	mesh
-MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	drawMeshThreadgroups:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:		M			mesh render pipelines; metal2vulkan-runtime makes none	L	mesh
-MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	drawMeshThreads:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:		M			mesh render pipelines; metal2vulkan-runtime makes none	L	mesh
-MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	drawMeshThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:		M			mesh render pipelines; metal2vulkan-runtime makes none	L	mesh
+MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setObjectBytes:length:atIndex:		I	runtime	RenderCommandEncoder::set_object_bytes			
+MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setObjectBuffer:offset:atIndex:		I	runtime	RenderCommandEncoder::set_object_buffer			
+MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setObjectBufferOffset:atIndex:		I	runtime	RenderCommandEncoder::set_object_buffer_offset			
+MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setObjectBuffers:offsets:withRange:		I	runtime	RenderCommandEncoder::set_object_buffer	a loop of it		
+MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setObjectTexture:atIndex:		I	runtime	RenderCommandEncoder::set_object_texture			
+MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setObjectTextures:withRange:		I	runtime	RenderCommandEncoder::set_object_texture	a loop of it		
+MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setObjectSamplerState:atIndex:		I	runtime	RenderCommandEncoder::set_object_sampler_state			
+MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setObjectSamplerStates:withRange:		I	runtime	RenderCommandEncoder::set_object_sampler_state	a loop of it		
+MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setObjectSamplerState:lodMinClamp:lodMaxClamp:atIndex:		I	runtime	RenderCommandEncoder::set_object_sampler_state_with_lod_clamps			
+MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setObjectSamplerStates:lodMinClamps:lodMaxClamps:withRange:		I	runtime	RenderCommandEncoder::set_object_sampler_state_with_lod_clamps	a loop of it		
+MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setObjectThreadgroupMemoryLength:atIndex:		I	runtime	RenderCommandEncoder::set_object_threadgroup_memory_length			
+MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setMeshBytes:length:atIndex:		I	runtime	RenderCommandEncoder::set_mesh_bytes			
+MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setMeshBuffer:offset:atIndex:		I	runtime	RenderCommandEncoder::set_mesh_buffer			
+MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setMeshBufferOffset:atIndex:		I	runtime	RenderCommandEncoder::set_mesh_buffer_offset			
+MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setMeshBuffers:offsets:withRange:		I	runtime	RenderCommandEncoder::set_mesh_buffer	a loop of it		
+MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setMeshTexture:atIndex:		I	runtime	RenderCommandEncoder::set_mesh_texture			
+MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setMeshTextures:withRange:		I	runtime	RenderCommandEncoder::set_mesh_texture	a loop of it		
+MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setMeshSamplerState:atIndex:		I	runtime	RenderCommandEncoder::set_mesh_sampler_state			
+MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setMeshSamplerStates:withRange:		I	runtime	RenderCommandEncoder::set_mesh_sampler_state	a loop of it		
+MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setMeshSamplerState:lodMinClamp:lodMaxClamp:atIndex:		I	runtime	RenderCommandEncoder::set_mesh_sampler_state_with_lod_clamps			
+MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setMeshSamplerStates:lodMinClamps:lodMaxClamps:withRange:		I	runtime	RenderCommandEncoder::set_mesh_sampler_state_with_lod_clamps	a loop of it		
+MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	drawMeshThreadgroups:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:		I	runtime	RenderCommandEncoder::draw_mesh_threadgroups			
+MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	drawMeshThreads:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:		I	runtime	RenderCommandEncoder::draw_mesh_threads			
+MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	drawMeshThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:		I	runtime	RenderCommandEncoder::draw_mesh_threadgroups_indirect			
 MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	drawPrimitives:vertexStart:vertexCount:instanceCount:		I	runtime	RenderCommandEncoder::draw_primitives			
 MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	drawPrimitives:vertexStart:vertexCount:		I	runtime	RenderCommandEncoder::draw_primitives			
 MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:		I	runtime	RenderCommandEncoder::draw_indexed_primitives			
@@ -1642,7 +1642,7 @@ MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	textureBarrier	yes	M			
 MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	updateFence:afterStages:		I	runtime	RenderCommandEncoder::update_fence			
 MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	waitForFence:beforeStages:		I	runtime	RenderCommandEncoder::wait_for_fence			
 MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setTessellationFactorBuffer:offset:instanceStride:		I	runtime	RenderCommandEncoder::set_tessellation_factor_buffer			
-MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setTessellationFactorScale:		M			a tessellation factor scale; a state that enables one is refused (`RenderPipelineKind::Tessellation`)	S	encoder-calls
+MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setTessellationFactorScale:		I	runtime	RenderCommandEncoder::set_tessellation_factor_scale			
 MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	drawPatches:patchStart:patchCount:patchIndexBuffer:patchIndexBufferOffset:instanceCount:baseInstance:		I	runtime	RenderCommandEncoder::draw_patches			
 MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	drawPatches:patchIndexBuffer:patchIndexBufferOffset:indirectBuffer:indirectBufferOffset:		I	runtime	RenderCommandEncoder::draw_patches_indirect			
 MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	drawIndexedPatches:patchStart:patchCount:patchIndexBuffer:patchIndexBufferOffset:controlPointIndexBuffer:controlPointIndexBufferOffset:instanceCount:baseInstance:		I	runtime	RenderCommandEncoder::draw_indexed_patches			
@@ -1659,8 +1659,8 @@ MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setTileSamplerState:atI
 MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setTileSamplerStates:withRange:		M			tile render pipelines; metal2vulkan-runtime makes none	L	tile
 MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setTileSamplerState:lodMinClamp:lodMaxClamp:atIndex:		M			tile render pipelines; metal2vulkan-runtime makes none	L	tile
 MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setTileSamplerStates:lodMinClamps:lodMaxClamps:withRange:		M			tile render pipelines; metal2vulkan-runtime makes none	L	tile
-MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setTileVisibleFunctionTable:atBufferIndex:		M			function tables of the render stages, binary functions and dynamic libraries; a draw's function that reads a function table is refused (`Gap::DrawInput`)	L	function-tables
-MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setTileVisibleFunctionTables:withBufferRange:		M			function tables of the render stages, binary functions and dynamic libraries; a draw's function that reads a function table is refused (`Gap::DrawInput`)	L	function-tables
+MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setTileVisibleFunctionTable:atBufferIndex:		M			tile functions' function tables, binary functions and dynamic libraries	L	function-tables
+MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setTileVisibleFunctionTables:withBufferRange:		M			tile functions' function tables, binary functions and dynamic libraries	L	function-tables
 MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setTileIntersectionFunctionTable:atBufferIndex:		O			ray tracing		
 MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setTileIntersectionFunctionTables:withBufferRange:		O			ray tracing		
 MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setTileAccelerationStructure:atBufferIndex:		O			ray tracing		
@@ -1679,7 +1679,7 @@ MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	executeCommandsInBuffer
 MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	memoryBarrierWithScope:afterStages:beforeStages:		I	runtime	RenderCommandEncoder::memory_barrier	one global memory barrier		
 MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	memoryBarrierWithResources:count:afterStages:beforeStages:		I	runtime	RenderCommandEncoder::memory_barrier	one global memory barrier		
 MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	sampleCountersInBuffer:atSampleIndex:withBarrier:		M			counter sample buffers	M	counters
-MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setColorAttachmentMap:		M			color attachment mapping	M	colormap
+MTLRenderCommandEncoder.h	MTLRenderCommandEncoder	method	setColorAttachmentMap:		O			the consumer's (metal2vulkan-runtime's README, What the consumer implements): a map changes nothing for a pipeline a device makes (an Apple M3 Max, macOS 27.0.1)		
 MTLRenderPass.h	MTLRenderPassAttachmentDescriptor	class	MTLRenderPassAttachmentDescriptor		I	runtime	RenderPassColorAttachmentDescriptor			
 MTLRenderPass.h	MTLRenderPassAttachmentDescriptor	property	texture		I	runtime	RenderPassColorAttachmentDescriptor.texture			
 MTLRenderPass.h	MTLRenderPassAttachmentDescriptor	property	level		I	runtime	RenderPassColorAttachmentDescriptor.level			
@@ -1723,7 +1723,7 @@ MTLRenderPass.h	MTLRenderPassDescriptor	property	imageblockSampleLength		M			a p
 MTLRenderPass.h	MTLRenderPassDescriptor	property	threadgroupMemoryLength		M			a pass's threadgroup memory, which tile functions use	M	render-pass
 MTLRenderPass.h	MTLRenderPassDescriptor	property	tileWidth		M			tile render pipelines; metal2vulkan-runtime makes none	L	tile
 MTLRenderPass.h	MTLRenderPassDescriptor	property	tileHeight		M			tile render pipelines; metal2vulkan-runtime makes none	L	tile
-MTLRenderPass.h	MTLRenderPassDescriptor	property	defaultRasterSampleCount		M			a pass with no attachment, which is refused (`RenderPassKind::NoAttachment`)	M	render-pass
+MTLRenderPass.h	MTLRenderPassDescriptor	property	defaultRasterSampleCount		I	runtime	RenderPassDescriptor.default_raster_sample_count			
 MTLRenderPass.h	MTLRenderPassDescriptor	property	renderTargetWidth		I	runtime	RenderPassDescriptor.render_target_width			
 MTLRenderPass.h	MTLRenderPassDescriptor	property	renderTargetHeight		I	runtime	RenderPassDescriptor.render_target_height			
 MTLRenderPass.h	MTLRenderPassDescriptor	method	setSamplePositions:count:		I	runtime	RenderPassDescriptor.sample_positions			
@@ -1731,7 +1731,7 @@ MTLRenderPass.h	MTLRenderPassDescriptor	method	getSamplePositions:count:		I	runt
 MTLRenderPass.h	MTLRenderPassDescriptor	property	rasterizationRateMap		M			rasterization rate maps	L	render-pass
 MTLRenderPass.h	MTLRenderPassDescriptor	property	sampleBufferAttachments		M			counter sample buffers	M	counters
 MTLRenderPass.h	MTLRenderPassDescriptor	property	visibilityResultType		I	runtime	RenderPassDescriptor.visibility_result_type			
-MTLRenderPass.h	MTLRenderPassDescriptor	property	supportColorAttachmentMapping		M			color attachment mapping	M	colormap
+MTLRenderPass.h	MTLRenderPassDescriptor	property	supportColorAttachmentMapping		O			the consumer's (metal2vulkan-runtime's README, What the consumer implements): a map changes nothing for a pipeline a device makes (an Apple M3 Max, macOS 27.0.1)		
 MTLRenderPass.h		function	MTLClearColorMake		I	runtime	ClearColor::new			
 MTLRenderPipeline.h	MTLRenderPipelineColorAttachmentDescriptor	class	MTLRenderPipelineColorAttachmentDescriptor		I	translator	ColorAttachmentDescriptor			
 MTLRenderPipeline.h	MTLRenderPipelineColorAttachmentDescriptor	property	pixelFormat		I	translator	ColorAttachmentDescriptor.pixel_format			
@@ -1743,10 +1743,10 @@ MTLRenderPipeline.h	MTLRenderPipelineColorAttachmentDescriptor	property	sourceAl
 MTLRenderPipeline.h	MTLRenderPipelineColorAttachmentDescriptor	property	destinationAlphaBlendFactor		I	translator	ColorAttachmentDescriptor.destination_alpha_blend_factor			
 MTLRenderPipeline.h	MTLRenderPipelineColorAttachmentDescriptor	property	alphaBlendOperation		I	translator	ColorAttachmentDescriptor.alpha_blend_operation			
 MTLRenderPipeline.h	MTLRenderPipelineColorAttachmentDescriptor	property	writeMask		I	translator	ColorAttachmentDescriptor.write_mask			
-MTLRenderPipeline.h	MTLLogicalToPhysicalColorAttachmentMap	class	MTLLogicalToPhysicalColorAttachmentMap		M			color attachment mapping	M	colormap
-MTLRenderPipeline.h	MTLLogicalToPhysicalColorAttachmentMap	method	setPhysicalIndex:forLogicalIndex:		M			color attachment mapping	M	colormap
-MTLRenderPipeline.h	MTLLogicalToPhysicalColorAttachmentMap	method	getPhysicalIndexForLogicalIndex:		M			color attachment mapping	M	colormap
-MTLRenderPipeline.h	MTLLogicalToPhysicalColorAttachmentMap	method	reset		M			color attachment mapping	M	colormap
+MTLRenderPipeline.h	MTLLogicalToPhysicalColorAttachmentMap	class	MTLLogicalToPhysicalColorAttachmentMap		O			the consumer's (metal2vulkan-runtime's README, What the consumer implements): a map changes nothing for a pipeline a device makes (an Apple M3 Max, macOS 27.0.1)		
+MTLRenderPipeline.h	MTLLogicalToPhysicalColorAttachmentMap	method	setPhysicalIndex:forLogicalIndex:		O			the consumer's (metal2vulkan-runtime's README, What the consumer implements): a map changes nothing for a pipeline a device makes (an Apple M3 Max, macOS 27.0.1)		
+MTLRenderPipeline.h	MTLLogicalToPhysicalColorAttachmentMap	method	getPhysicalIndexForLogicalIndex:		O			the consumer's (metal2vulkan-runtime's README, What the consumer implements): a map changes nothing for a pipeline a device makes (an Apple M3 Max, macOS 27.0.1)		
+MTLRenderPipeline.h	MTLLogicalToPhysicalColorAttachmentMap	method	reset		O			the consumer's (metal2vulkan-runtime's README, What the consumer implements): a map changes nothing for a pipeline a device makes (an Apple M3 Max, macOS 27.0.1)		
 MTLRenderPipeline.h	MTLRenderPipelineReflection	class	MTLRenderPipelineReflection		I	translator	RenderPipelineReflection			
 MTLRenderPipeline.h	MTLRenderPipelineReflection	property	vertexBindings		I	translator	RenderPipelineReflection::vertex_bindings			
 MTLRenderPipeline.h	MTLRenderPipelineReflection	property	fragmentBindings		I	translator	RenderPipelineReflection::fragment_bindings			
@@ -1792,37 +1792,37 @@ MTLRenderPipeline.h	MTLRenderPipelineDescriptor	property	maxVertexCallStackDepth
 MTLRenderPipeline.h	MTLRenderPipelineDescriptor	property	maxFragmentCallStackDepth		I	translator	RenderPipelineDescriptor.max_fragment_call_stack_depth			
 MTLRenderPipeline.h	MTLRenderPipelineDescriptor	method	reset		I	translator	RenderPipelineDescriptor::new	a plain value: assign a new one		
 MTLRenderPipeline.h	MTLRenderPipelineDescriptor	property	shaderValidation		M			shader validation (not scheduled)	L	shadervalidation
-MTLRenderPipeline.h	MTLRenderPipelineFunctionsDescriptor	class	MTLRenderPipelineFunctionsDescriptor		M			function tables of the render stages, binary functions and dynamic libraries; a draw's function that reads a function table is refused (`Gap::DrawInput`)	L	function-tables
-MTLRenderPipeline.h	MTLRenderPipelineFunctionsDescriptor	property	vertexAdditionalBinaryFunctions		M			function tables of the render stages, binary functions and dynamic libraries; a draw's function that reads a function table is refused (`Gap::DrawInput`)	L	function-tables
-MTLRenderPipeline.h	MTLRenderPipelineFunctionsDescriptor	property	fragmentAdditionalBinaryFunctions		M			function tables of the render stages, binary functions and dynamic libraries; a draw's function that reads a function table is refused (`Gap::DrawInput`)	L	function-tables
-MTLRenderPipeline.h	MTLRenderPipelineFunctionsDescriptor	property	tileAdditionalBinaryFunctions		M			function tables of the render stages, binary functions and dynamic libraries; a draw's function that reads a function table is refused (`Gap::DrawInput`)	L	function-tables
+MTLRenderPipeline.h	MTLRenderPipelineFunctionsDescriptor	class	MTLRenderPipelineFunctionsDescriptor		I	runtime	RenderPipelineFunctionsDescriptor			
+MTLRenderPipeline.h	MTLRenderPipelineFunctionsDescriptor	property	vertexAdditionalBinaryFunctions		I	runtime	RenderPipelineFunctionsDescriptor.vertex_additional_binary_functions			
+MTLRenderPipeline.h	MTLRenderPipelineFunctionsDescriptor	property	fragmentAdditionalBinaryFunctions		I	runtime	RenderPipelineFunctionsDescriptor.fragment_additional_binary_functions			
+MTLRenderPipeline.h	MTLRenderPipelineFunctionsDescriptor	property	tileAdditionalBinaryFunctions		I	runtime	RenderPipelineFunctionsDescriptor.tile_additional_binary_functions			
 MTLRenderPipeline.h	MTLRenderPipelineState	protocol	MTLRenderPipelineState		I	runtime	RenderPipelineState			
 MTLRenderPipeline.h	MTLRenderPipelineState	property	label		O			the consumer's (metal2vulkan-runtime's README, What the consumer implements)		
 MTLRenderPipeline.h	MTLRenderPipelineState	property	device		M			a query or call metal2vulkan-runtime does not answer	S	queries
 MTLRenderPipeline.h	MTLRenderPipelineState	property	reflection		M			the state's reflection after creation (macOS 26), nil for a state a device made, set only by Metal 4's compiler	S	reflection
 MTLRenderPipeline.h	MTLRenderPipelineState	method	functionHandleWithName:stage:		M			a handle by function name	S	function-handles
-MTLRenderPipeline.h	MTLRenderPipelineState	method	functionHandleWithBinaryFunction:stage:		M			function tables of the render stages, binary functions and dynamic libraries; a draw's function that reads a function table is refused (`Gap::DrawInput`)	L	function-tables
-MTLRenderPipeline.h	MTLRenderPipelineState	method	newRenderPipelineStateWithBinaryFunctions:error:		M			function tables of the render stages, binary functions and dynamic libraries; a draw's function that reads a function table is refused (`Gap::DrawInput`)	L	function-tables
+MTLRenderPipeline.h	MTLRenderPipelineState	method	functionHandleWithBinaryFunction:stage:		M			tile functions' function tables, binary functions and dynamic libraries	L	function-tables
+MTLRenderPipeline.h	MTLRenderPipelineState	method	newRenderPipelineStateWithBinaryFunctions:error:		M			tile functions' function tables, binary functions and dynamic libraries	L	function-tables
 MTLRenderPipeline.h	MTLRenderPipelineState	method	newRenderPipelineDescriptorForSpecialization		M			pipeline specialization (macOS 26): a descriptor to finish an unspecialized state	M	specialization
 MTLRenderPipeline.h	MTLRenderPipelineState	property	maxTotalThreadsPerThreadgroup		M			tile render pipelines; metal2vulkan-runtime makes none	L	tile
 MTLRenderPipeline.h	MTLRenderPipelineState	property	threadgroupSizeMatchesTileSize		M			tile render pipelines; metal2vulkan-runtime makes none	L	tile
 MTLRenderPipeline.h	MTLRenderPipelineState	property	imageblockSampleLength		I	runtime	RenderPipelineState::imageblock_sample_length			
 MTLRenderPipeline.h	MTLRenderPipelineState	method	imageblockMemoryLengthForDimensions:		I	runtime	RenderPipelineState::imageblock_memory_length_for_dimensions			
 MTLRenderPipeline.h	MTLRenderPipelineState	property	supportIndirectCommandBuffers		I	runtime	RenderPipelineState::support_indirect_command_buffers			
-MTLRenderPipeline.h	MTLRenderPipelineState	property	maxTotalThreadsPerObjectThreadgroup		M			mesh render pipelines; metal2vulkan-runtime makes none	L	mesh
-MTLRenderPipeline.h	MTLRenderPipelineState	property	maxTotalThreadsPerMeshThreadgroup		M			mesh render pipelines; metal2vulkan-runtime makes none	L	mesh
-MTLRenderPipeline.h	MTLRenderPipelineState	property	objectThreadExecutionWidth		M			mesh render pipelines; metal2vulkan-runtime makes none	L	mesh
-MTLRenderPipeline.h	MTLRenderPipelineState	property	meshThreadExecutionWidth		M			mesh render pipelines; metal2vulkan-runtime makes none	L	mesh
-MTLRenderPipeline.h	MTLRenderPipelineState	property	maxTotalThreadgroupsPerMeshGrid		M			mesh render pipelines; metal2vulkan-runtime makes none	L	mesh
+MTLRenderPipeline.h	MTLRenderPipelineState	property	maxTotalThreadsPerObjectThreadgroup		I	runtime	RenderPipelineState::max_total_threads_per_object_threadgroup			
+MTLRenderPipeline.h	MTLRenderPipelineState	property	maxTotalThreadsPerMeshThreadgroup		I	runtime	RenderPipelineState::max_total_threads_per_mesh_threadgroup			
+MTLRenderPipeline.h	MTLRenderPipelineState	property	objectThreadExecutionWidth		I	runtime	RenderPipelineState::object_thread_execution_width			
+MTLRenderPipeline.h	MTLRenderPipelineState	property	meshThreadExecutionWidth		I	runtime	RenderPipelineState::mesh_thread_execution_width			
+MTLRenderPipeline.h	MTLRenderPipelineState	property	maxTotalThreadgroupsPerMeshGrid		I	runtime	RenderPipelineState::max_total_threadgroups_per_mesh_grid			
 MTLRenderPipeline.h	MTLRenderPipelineState	property	gpuResourceID		M			a query or call metal2vulkan-runtime does not answer	S	queries
-MTLRenderPipeline.h	MTLRenderPipelineState	method	functionHandleWithFunction:stage:		M			function tables of the render stages, binary functions and dynamic libraries; a draw's function that reads a function table is refused (`Gap::DrawInput`)	L	function-tables
-MTLRenderPipeline.h	MTLRenderPipelineState	method	newVisibleFunctionTableWithDescriptor:stage:		M			function tables of the render stages, binary functions and dynamic libraries; a draw's function that reads a function table is refused (`Gap::DrawInput`)	L	function-tables
+MTLRenderPipeline.h	MTLRenderPipelineState	method	functionHandleWithFunction:stage:		I	runtime	RenderPipelineState::function_handle			
+MTLRenderPipeline.h	MTLRenderPipelineState	method	newVisibleFunctionTableWithDescriptor:stage:		I	runtime	RenderPipelineState::new_visible_function_table			
 MTLRenderPipeline.h	MTLRenderPipelineState	method	newIntersectionFunctionTableWithDescriptor:stage:		O			ray tracing		
-MTLRenderPipeline.h	MTLRenderPipelineState	method	newRenderPipelineStateWithAdditionalBinaryFunctions:error:		M			function tables of the render stages, binary functions and dynamic libraries; a draw's function that reads a function table is refused (`Gap::DrawInput`)	L	function-tables
+MTLRenderPipeline.h	MTLRenderPipelineState	method	newRenderPipelineStateWithAdditionalBinaryFunctions:error:		I	runtime	RenderPipelineState::new_render_pipeline_state_with_additional_binary_functions			
 MTLRenderPipeline.h	MTLRenderPipelineState	property	shaderValidation		M			shader validation (not scheduled)	L	shadervalidation
 MTLRenderPipeline.h	MTLRenderPipelineState	property	requiredThreadsPerTileThreadgroup		M			tile render pipelines; metal2vulkan-runtime makes none	L	tile
-MTLRenderPipeline.h	MTLRenderPipelineState	property	requiredThreadsPerObjectThreadgroup		M			mesh render pipelines; metal2vulkan-runtime makes none	L	mesh
-MTLRenderPipeline.h	MTLRenderPipelineState	property	requiredThreadsPerMeshThreadgroup		M			mesh render pipelines; metal2vulkan-runtime makes none	L	mesh
+MTLRenderPipeline.h	MTLRenderPipelineState	property	requiredThreadsPerObjectThreadgroup		I	runtime	RenderPipelineState::required_threads_per_object_threadgroup			
+MTLRenderPipeline.h	MTLRenderPipelineState	property	requiredThreadsPerMeshThreadgroup		I	runtime	RenderPipelineState::required_threads_per_mesh_threadgroup			
 MTLRenderPipeline.h	MTLRenderPipelineColorAttachmentDescriptorArray	class	MTLRenderPipelineColorAttachmentDescriptorArray		I	translator	RenderPipelineDescriptor.color_attachments	an array		
 MTLRenderPipeline.h	MTLRenderPipelineColorAttachmentDescriptorArray	method	objectAtIndexedSubscript:		I	translator	RenderPipelineDescriptor.color_attachments			
 MTLRenderPipeline.h	MTLRenderPipelineColorAttachmentDescriptorArray	method	setObject:atIndexedSubscript:		I	translator	RenderPipelineDescriptor.color_attachments			

@@ -35,10 +35,13 @@
 //! meets a non-demotable merge. Non-pointer values have no `Repr` here: their lowered
 //! representation is the arithmetic family's.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::air::abi::{AbiHandle, AbiInt, Member, MemberKind, ParamBinding, ParamRole};
-use crate::air::intrinsics::{AirIntrinsic, HandleKind, Operand, ResultField, Signature};
+use crate::air::intrinsics::{
+    AirIntrinsic, HandleKind, LlvmIntrinsic, Operand, ResultField, Signature,
+};
+use crate::air::ir::gep::{Over, Step};
 use crate::air::ir::{
     AddrSpace, BlockId, Body, Callee, CastOp, Const, ConstExpr, ConstId, GlobalId, Inst, InstId,
     InstKind, Type, TypeId, TypeLayouts, Value, ValueIndex,
@@ -46,7 +49,8 @@ use crate::air::ir::{
 use crate::air::Entry;
 use crate::budget::Meter;
 use crate::error::{
-    AccessCause, Error, Feature, ImageblockCause, InternalError, InternalKind, Unsupported,
+    invariant, AccessCause, Error, Feature, ImageblockCause, InternalError, InternalKind,
+    Unsupported,
 };
 use crate::memory::abi_index::AbiIndex;
 use crate::memory::alloca::{self, Strides};
@@ -58,7 +62,7 @@ mod words;
 
 pub use cells::CellFacts;
 use cells::{Cells, Slot, SlotGroups};
-use objects::{is_object, ObjectBuffer, ObjectLayouts};
+use objects::is_object;
 pub use words::{Member as WordMember, Source as WordSource, WordWebs};
 
 // ---- Roots and root sets ----
@@ -266,6 +270,15 @@ pub enum Shape {
 }
 
 impl Shape {
+    /// The shape as a typed access resolves it, `None` for no single shape.
+    pub fn known(self) -> Option<alloca::Shape> {
+        match self {
+            Shape::Exact(c) => Some(alloca::Shape::Exact(c)),
+            Shape::Strided { base, strides } => Some(alloca::Shape::Strided { base, strides }),
+            Shape::Empty | Shape::Top => None,
+        }
+    }
+
     fn join(self, o: Shape) -> Shape {
         match (self, o) {
             (Shape::Empty, x) | (x, Shape::Empty) => x,
@@ -282,11 +295,12 @@ pub const ALIGN_LOG_CAP: u8 = 4;
 /// The base-2 logarithm of the greatest power of two, up to [`ALIGN_LOG_CAP`], that divides `x`
 /// (the cap for 0, which every power divides).
 pub fn twos(x: i128) -> u8 {
-    if x == 0 {
-        ALIGN_LOG_CAP
-    } else {
-        (x.trailing_zeros() as u8).min(ALIGN_LOG_CAP)
-    }
+    low_zeros_of(x, ALIGN_LOG_CAP)
+}
+
+/// The low zero bits of `x`, at most `cap` (`cap` for 0).
+fn low_zeros_of(x: i128, cap: u8) -> u8 {
+    x.trailing_zeros().min(u32::from(cap)) as u8
 }
 
 /// The analysis fact of one pointer value.
@@ -298,7 +312,7 @@ pub struct PtrFact {
     /// The base-2 logarithm of a power of two (at most [`ALIGN_LOG_CAP`]) that divides every
     /// offset the value may take from its root: the least over the values a `phi` or `select`
     /// merges, and over a GEP's base and terms, a dynamic index's stride times the factor of two
-    /// its index is known to carry ([`known_twos`]). It is never widened: it only falls, and has
+    /// its index is known to carry ([`low_zeros`]). It is never widened: it only falls, and has
     /// five values.
     pub align: u8,
 }
@@ -330,6 +344,16 @@ impl PtrFact {
             shape: Shape::Top,
             align: 0,
         }
+    }
+
+    /// The fact of a pointer that is either of two.
+    fn join(self, o: PtrFact, sets: &mut RootSets, m: &mut Meter) -> Result<PtrFact, Error> {
+        Ok(PtrFact {
+            roots: sets.join(self.roots, o.roots, m)?,
+            range: self.range.join(o.range),
+            shape: self.shape.join(o.shape),
+            align: self.align.min(o.align),
+        })
     }
 }
 
@@ -555,6 +579,10 @@ pub struct RootUse {
     /// A pointer into this root becomes an integer (`ptrtoint`) or is stored as a value into
     /// memory that does not forward it.
     pub escapes: bool,
+    /// A pointer into this root is an operand of an intrinsic that is not known to do no more than
+    /// access memory through it ([`only_accesses`]), so the operation may keep the address. No
+    /// lowering reads it: it answers what a function keeps (`memory::plan::SlotPlan::kept`).
+    pub handed: bool,
     /// A pointer into this root is stored into a forwarding pointer cell: its loads read it back as
     /// the pointer's lowered representation, not through its definitions.
     pub stored: bool,
@@ -578,6 +606,7 @@ impl Default for RootUse {
             typed: true,
             merged: false,
             escapes: false,
+            handed: false,
             stored: false,
             cross_compare: false,
             dereferenced: false,
@@ -615,10 +644,6 @@ pub struct Provenance {
     pub array_geps: Vec<(InstId, i64)>,
     /// The handle words merged at a join ([`WordWebs`]).
     pub words: WordWebs,
-}
-
-fn invariant(detail: &str) -> Error {
-    Error::Internal(InternalError::new(InternalKind::Invariant, detail))
 }
 
 /// Make room for `need` more elements of `v`, charging the ledger for any growth before it is
@@ -664,12 +689,7 @@ pub(crate) fn push_working<T>(
     bytes: &mut usize,
     m: &mut Meter,
 ) -> Result<(), Error> {
-    if v.len() == v.capacity() {
-        let before = v.capacity();
-        grow(v, 1, m)?;
-        let additional = before.max(1).max(4);
-        *bytes = bytes.saturating_add(additional.saturating_mul(std::mem::size_of::<T>()));
-    }
+    grow_working(v, 1, bytes, m)?;
     v.push(x);
     Ok(())
 }
@@ -691,12 +711,15 @@ impl Marks {
     const STORED: Marks = Marks(1 | 4);
     /// Compared with a pointer that may have another root.
     const CROSS_COMPARE: Marks = Marks(8);
+    /// An operand of an operation that may keep the address.
+    const HANDED: Marks = Marks(16);
 
     fn apply(self, u: &mut RootUse) {
         u.referenced |= self.0 & 1 != 0;
         u.escapes |= self.0 & 2 != 0;
         u.stored |= self.0 & 4 != 0;
         u.cross_compare |= self.0 & 8 != 0;
+        u.handed |= self.0 & 16 != 0;
     }
 }
 
@@ -713,6 +736,30 @@ fn root_use<'u>(
         m.charge(USE_ENTRY_BYTES)?;
     }
     Ok(uses.entry(r).or_default())
+}
+
+/// Whether an intrinsic does no more with a pointer operand than read and write memory through it
+/// in the call: an atomic, a coherent, simdgroup-matrix or vector access, an asynchronous copy,
+/// a texture operation (whose pointers are the thread's), and the `llvm.mem*` forms. Any other
+/// may keep the address: the filling of an intersection function table's buffer slot does, and an
+/// intersection hands its function buffer to the functions it runs. An operation is one of these
+/// only where it is listed here.
+fn only_accesses(callee: &Callee) -> bool {
+    matches!(
+        callee,
+        Callee::Air {
+            op: AirIntrinsic::Atomic(_)
+                | AirIntrinsic::Coherent(_)
+                | AirIntrinsic::SimdMatrix(_)
+                | AirIntrinsic::AsyncCopy(_)
+                | AirIntrinsic::VectorData(_)
+                | AirIntrinsic::Texture(_),
+            ..
+        } | Callee::Llvm {
+            op: LlvmIntrinsic::Memset { .. } | LlvmIntrinsic::Memcpy { .. } | LlvmIntrinsic::Agx(_),
+            ..
+        }
+    )
 }
 
 /// The access family's refusal of the structure `cause` names.
@@ -780,22 +827,6 @@ fn aggregate_store(e: &Entry, val: Value, m: &mut Meter) -> Result<Error, Error>
     })
 }
 
-/// Constant integer index `v` of `e`'s module, sign-extended from its width; `None` when not
-/// constant.
-fn const_index(e: &Entry, v: Value) -> Option<i64> {
-    let Value::Const(c) = v else { return None };
-    let k = e.module.consts().get(c)?;
-    match (&k.value, e.module.types().get(k.ty)?) {
-        (Const::Int(u), Type::Int(w)) => {
-            let w = u32::from(*w).clamp(1, 64);
-            let shift = 64 - w;
-            Some(((*u << shift) as i64) >> shift)
-        }
-        (Const::Null, Type::Int(_)) => Some(0),
-        _ => None,
-    }
-}
-
 /// The byte displacement of `getelementptr src_ty, _, idx..` in `e`'s module under `layouts`:
 /// the sum of its constant indices' displacements (`None` once it leaves `i64`), and the stride
 /// of each dynamic index (one per array level; an index over zero-sized elements adds none). A
@@ -810,36 +841,17 @@ pub(crate) fn gep_displacement(
     // which makes the offset unknown (`Top`) like any displacement outside `i64`.
     let mut konst: Option<i128> = Some(0);
     let mut strides: Vec<u64> = Vec::new();
-    let mut cur = src_ty;
-    for (n, &i) in idx.iter().enumerate() {
-        let scale = if n == 0 {
-            layouts.alloc_size(src_ty)
-        } else {
-            match e.module.types().get(cur) {
-                Some(Type::Struct { fields, .. }) => {
-                    let k = const_index(e, i)
-                        .ok_or_else(|| not_lowered(AccessCause::AddressComputation))?;
-                    let k = usize::try_from(k)
-                        .map_err(|_| not_lowered(AccessCause::AddressComputation))?;
-                    let off = layouts
-                        .field_offsets(cur)
-                        .and_then(|o| o.get(k).copied())
-                        .ok_or_else(|| not_lowered(AccessCause::AddressComputation))?;
-                    konst = konst.and_then(|c| c.checked_add(i128::from(off)));
-                    cur = *fields
-                        .get(k)
-                        .ok_or_else(|| not_lowered(AccessCause::AddressComputation))?;
-                    continue;
-                }
-                Some(Type::Array { elem, .. } | Type::Vector { elem, .. }) => {
-                    cur = *elem;
-                    layouts.alloc_size(*elem)
-                }
-                _ => None,
+    let unread = || not_lowered(AccessCause::AddressComputation);
+    for step in e.module.gep_steps(layouts, src_ty, idx) {
+        let (konstant, elem) = match step.ok_or_else(unread)? {
+            Step::Field(offset) => {
+                konst = konst.and_then(|c| c.checked_add(i128::from(offset)));
+                continue;
             }
-        }
-        .ok_or_else(|| not_lowered(AccessCause::AddressComputation))?;
-        match const_index(e, i) {
+            Step::Elements { konst, elem, .. } => (konst, elem),
+        };
+        let scale = layouts.alloc_size(elem).ok_or_else(unread)?;
+        match konstant {
             Some(k) => {
                 konst = konst.and_then(|c| {
                     i128::from(k)
@@ -860,31 +872,24 @@ pub(crate) fn gep_displacement(
 /// other GEP: one with no run-time index, a run-time pointer index (a flattened or byte offset),
 /// a run-time index over a vector's lanes, or a sum outside `i64`.
 fn array_extent(e: &Entry, layouts: &TypeLayouts, src_ty: TypeId, idx: &[Value]) -> Option<i64> {
-    let mut cur = src_ty;
     let mut extent: Option<i64> = None;
-    for (n, &i) in idx.iter().enumerate() {
-        let k = const_index(e, i);
-        if n == 0 {
-            k?;
+    for step in e.module.gep_steps(layouts, src_ty, idx) {
+        let Step::Elements {
+            konst: None,
+            elem,
+            over,
+            ..
+        } = step?
+        else {
             continue;
-        }
-        match e.module.types().get(cur)? {
-            Type::Struct { fields, .. } => cur = *fields.get(usize::try_from(k?).ok()?)?,
-            Type::Array { elem, len } => {
-                cur = *elem;
-                if k.is_none() {
-                    let past = i64::try_from(len.checked_sub(1)?).ok()?;
-                    let stride = i64::try_from(layouts.alloc_size(*elem)?).ok()?;
-                    let add = past.checked_mul(stride)?;
-                    extent = Some(extent.unwrap_or(0).checked_add(add)?);
-                }
-            }
-            Type::Vector { elem, .. } => {
-                k?;
-                cur = *elem;
-            }
-            _ => return None,
-        }
+        };
+        let Over::Array(len) = over else {
+            return None;
+        };
+        let past = i64::try_from(len.checked_sub(1)?).ok()?;
+        let stride = i64::try_from(layouts.alloc_size(elem)?).ok()?;
+        let add = past.checked_mul(stride)?;
+        extent = Some(extent.unwrap_or(0).checked_add(add)?);
     }
     extent
 }
@@ -962,60 +967,45 @@ fn array_geps(
 /// The base-2 logarithm of the alignment (at most [`ALIGN_LOG_CAP`]) that the displacement of
 /// `getelementptr src_ty, _, idx..` is known to have: the least over its terms, a constant index's
 /// displacement and a dynamic index's stride times the factor of two its index carries
-/// ([`known_twos`]). The walk is [`gep_displacement`]'s, which refuses what it cannot size first; a
+/// ([`low_zeros`]). The walk is [`gep_displacement`]'s, which refuses what it cannot size first; a
 /// term it cannot read here counts as unaligned.
 fn gep_twos(e: &Entry, layouts: &TypeLayouts, src_ty: TypeId, idx: &[Value]) -> u8 {
     let mut least = ALIGN_LOG_CAP;
-    let mut cur = src_ty;
-    for (n, &i) in idx.iter().enumerate() {
-        let scale = if n == 0 {
-            layouts.alloc_size(src_ty)
-        } else {
-            match e.module.types().get(cur) {
-                Some(Type::Struct { fields, .. }) => {
-                    let field = const_index(e, i).and_then(|k| usize::try_from(k).ok());
-                    let off = field.and_then(|k| layouts.field_offsets(cur)?.get(k).copied());
-                    match (field.and_then(|k| fields.get(k)), off) {
-                        (Some(f), Some(off)) => {
-                            least = least.min(twos(i128::from(off)));
-                            cur = *f;
-                            continue;
-                        }
-                        _ => return 0,
-                    }
+    for step in e.module.gep_steps(layouts, src_ty, idx) {
+        let term = match step {
+            None => return 0,
+            Some(Step::Field(offset)) => twos(i128::from(offset)),
+            Some(Step::Elements {
+                index, konst, elem, ..
+            }) => {
+                let Some(scale) = layouts.alloc_size(elem) else {
+                    return 0;
+                };
+                match konst {
+                    Some(k) => twos(i128::from(k) * i128::from(scale)),
+                    None => twos(i128::from(scale))
+                        .saturating_add(low_zeros(e, index, KNOWN_TWOS_DEPTH, ALIGN_LOG_CAP))
+                        .min(ALIGN_LOG_CAP),
                 }
-                Some(Type::Array { elem, .. } | Type::Vector { elem, .. }) => {
-                    cur = *elem;
-                    layouts.alloc_size(*elem)
-                }
-                _ => None,
             }
-        };
-        let Some(scale) = scale else { return 0 };
-        let term = match const_index(e, i) {
-            Some(k) => twos(i128::from(k) * i128::from(scale)),
-            None => twos(i128::from(scale))
-                .saturating_add(known_twos(e, i, KNOWN_TWOS_DEPTH))
-                .min(ALIGN_LOG_CAP),
         };
         least = least.min(term);
     }
     least
 }
 
-/// How deep [`known_twos`] reads an index's definition.
-const KNOWN_TWOS_DEPTH: u8 = 4;
+/// How deep [`low_zeros`] reads an index's definition.
+const KNOWN_TWOS_DEPTH: u32 = 4;
 
-/// The base-2 logarithm of a power of two (at most [`ALIGN_LOG_CAP`]) that divides integer `v` in
-/// every execution, read from its definition up to `depth` instructions deep: a constant's own; a
-/// shift left by a constant adds the shift and a product adds its factors'; an `and` keeps the
-/// larger of its operands', a sum, difference, `or`, `xor` or `select` the smaller; an extension or
-/// truncation keeps its operand's (the cap is below every integer width but `i1`, whose values
-/// 0 and 1 a truncation to it would not keep, so that one is 0). Anything else is 0.
-fn known_twos(e: &Entry, v: Value, depth: u8) -> u8 {
+/// How many of integer `v`'s low bits, at most `cap`, are zero in every execution, read from its
+/// definition up to `depth` instructions deep: a constant's own; a shift left by a constant adds
+/// the shift and a product adds its factors'; an `and` keeps the larger of its operands', a sum,
+/// difference, `or`, `xor` or `select` the smaller; an extension or truncation keeps its operand's
+/// (more zero bits than its type has are the value 0). Anything else is 0.
+pub(crate) fn low_zeros(e: &Entry, v: Value, depth: u32, cap: u8) -> u8 {
     use crate::air::ir::BinOp as IntOp;
-    if let Some(k) = const_index(e, v) {
-        return twos(i128::from(k));
+    if let Some(k) = e.module.signed_int(v) {
+        return low_zeros_of(i128::from(k), cap);
     }
     let Value::Inst(id) = v else { return 0 };
     if depth == 0 {
@@ -1025,45 +1015,23 @@ fn known_twos(e: &Entry, v: Value, depth: u8) -> u8 {
     let Some(inst) = body.and_then(|b| b.insts.get(id)) else {
         return 0;
     };
-    let d = depth - 1;
-    let of = |x: Value| known_twos(e, x, d);
+    let of = |x: Value| low_zeros(e, x, depth - 1, cap);
     match &inst.kind {
-        InstKind::BinOp {
-            op: IntOp::Shl,
-            a,
-            b,
-            ..
-        } => match const_index(e, *b).and_then(|s| u8::try_from(s).ok()) {
-            Some(s) => of(*a).saturating_add(s).min(ALIGN_LOG_CAP),
-            None => 0,
+        InstKind::BinOp { op, a, b, .. } => match op {
+            IntOp::Shl => match e.module.int(*b) {
+                Some(s) => (u64::from(of(*a)).saturating_add(s)).min(u64::from(cap)) as u8,
+                None => 0,
+            },
+            IntOp::Mul => of(*a).saturating_add(of(*b)).min(cap),
+            IntOp::And => of(*a).max(of(*b)),
+            IntOp::Add | IntOp::Sub | IntOp::Or | IntOp::Xor => of(*a).min(of(*b)),
+            _ => 0,
         },
-        InstKind::BinOp {
-            op: IntOp::Mul,
-            a,
-            b,
-            ..
-        } => of(*a).saturating_add(of(*b)).min(ALIGN_LOG_CAP),
-        InstKind::BinOp {
-            op: IntOp::And,
-            a,
-            b,
-            ..
-        } => of(*a).max(of(*b)),
-        InstKind::BinOp {
-            op: IntOp::Add | IntOp::Sub | IntOp::Or | IntOp::Xor,
-            a,
-            b,
-            ..
-        } => of(*a).min(of(*b)),
         InstKind::Select { t, f, .. } => of(*t).min(of(*f)),
         InstKind::Cast {
-            op: CastOp::ZExt | CastOp::SExt,
+            op: CastOp::ZExt | CastOp::SExt | CastOp::Trunc,
             v,
         } => of(*v),
-        InstKind::Cast {
-            op: CastOp::Trunc,
-            v,
-        } if !matches!(e.module.types().get(inst.ty), Some(Type::Int(1))) => of(*v),
         _ => 0,
     }
 }
@@ -1088,6 +1056,9 @@ struct Cx<'a> {
     extracts: Vec<(InstId, Extract)>,
     /// Store-to-load forwarding through pointer cells.
     cells: Cells,
+    /// Every threadgroup pointer a `ptrtoint` makes an integer of: what an `inttoptr` to
+    /// threadgroup memory may point to ([`Cx::threadgroup_word`]).
+    words_of_threadgroup: Vec<Value>,
     /// The entry's bindings and layouts, indexed once.
     abi: AbiIndex,
     /// The GEPs into array fields ([`array_geps`]), with each one's extent, sorted.
@@ -1419,7 +1390,7 @@ impl<'a> Cx<'a> {
         }
     }
 
-    /// Refuse vectors of pointers: no corpus row needs them and memory has no model for them.
+    /// Refuse vectors of pointers: memory has no model for them.
     fn check_ty(&self, t: TypeId) -> Result<(), Error> {
         match self.ty(t) {
             Some(Type::Vector { elem, .. }) if matches!(self.ty(*elem), Some(Type::Ptr { .. })) => {
@@ -1552,7 +1523,7 @@ impl<'a> Cx<'a> {
 
     /// A constant integer index, sign-extended from its width; `None` when not constant.
     fn const_index(&self, v: Value) -> Option<i64> {
-        const_index(self.e, v)
+        self.e.module.signed_int(v)
     }
 
     /// The fact of `getelementptr src_ty, base, idx..`. Over a base not reached yet
@@ -1574,12 +1545,7 @@ impl<'a> Cx<'a> {
             _ => OffsetRange::Top,
         };
         // Each dynamic term adds its stride (one per nested array level).
-        let added = strides
-            .iter()
-            .try_fold(None::<Strides>, |acc, s| match acc {
-                None => Strides::one(*s).map(Some),
-                Some(acc) => acc.with(*s).map(Some),
-            });
+        let added = Strides::of(strides);
         let shape = match (base.shape, delta, added) {
             (Shape::Empty, _, _) => Shape::Empty,
             (_, None, _) | (_, _, None) => Shape::Top,
@@ -1655,9 +1621,7 @@ impl<'a> Cx<'a> {
     fn web_handle(&self, source: WordSource, fact: PtrFact) -> bool {
         let roots = self.sets.get(fact.roots);
         match source {
-            WordSource::Element(_) => {
-                matches!(roots, [Root::Param(p)] if self.abi.handle_array(*p).is_some())
-            }
+            WordSource::Element(_) => self.abi.handle_arrays(roots).is_some(),
             WordSource::Bits { .. } => roots.iter().all(|r| match r {
                 Root::Null => true,
                 Root::Param(p) => {
@@ -1737,7 +1701,8 @@ impl<'a> Cx<'a> {
     /// The transfer function of pointer-typed instruction `id`.
     fn transfer(&mut self, id: InstId, inst: &Inst, m: &mut Meter) -> Result<PtrFact, Error> {
         // An element of a handle-array parameter is one of that parameter's handles: the
-        // candidate stays the parameter and the offset names the element.
+        // candidate stays the parameter and the offset names the element. One of several arrays
+        // of one class is a handle of any of them.
         if let InstKind::Load { ptr, .. } = &inst.kind {
             let f = self.get(*ptr, m)?;
             // The operand is not reached yet (layout order may put a use before its
@@ -1749,11 +1714,11 @@ impl<'a> Cx<'a> {
             if let Some(null) = self.loaded_through_null(*ptr, f, m)? {
                 return Ok(null);
             }
+            if self.abi.handle_arrays(self.sets.get(f.roots)).is_some() {
+                return Ok(f);
+            }
             if let [Root::Param(p)] = self.sets.get(f.roots) {
                 let p = *p;
-                if self.abi.handle_array(p).is_some() {
-                    return Ok(f);
-                }
                 if let Some(t) = self.abi.buffer_table(p) {
                     return self.table_load(p, t, f, inst.ty, m);
                 }
@@ -1784,10 +1749,8 @@ impl<'a> Cx<'a> {
                 if let Some(null) = self.loaded_through_null(ptr, f, m)? {
                     return Ok(null);
                 }
-                if let [Root::Param(p)] = self.sets.get(f.roots) {
-                    if self.abi.handle_array(*p).is_some() {
-                        return Ok(f);
-                    }
+                if self.abi.handle_arrays(self.sets.get(f.roots)).is_some() {
+                    return Ok(f);
                 }
                 // A pointer word read from a forwarding cell is one of the pointers stored at
                 // its slot, as a pointer load of it is.
@@ -1866,6 +1829,17 @@ impl<'a> Cx<'a> {
                 op: CastOp::IntToPtr,
                 ..
             } => {
+                let made = matches!(inst.kind, InstKind::Cast { .. })
+                    && self.space_of(inst.ty) == Some(AddrSpace::Thread);
+                if let Some(f) = made.then(|| self.spilled(m)).transpose()?.flatten() {
+                    return Ok(f);
+                }
+                let cast = matches!(inst.kind, InstKind::Cast { .. });
+                if cast && self.space_of(inst.ty) == Some(AddrSpace::Threadgroup) {
+                    if let Some(f) = self.threadgroup_word(m)? {
+                        return Ok(f);
+                    }
+                }
                 let s = self.sets.single(Root::Dynamic, m)?;
                 PtrFact::unknown(s)
             }
@@ -1915,6 +1889,28 @@ impl<'a> Cx<'a> {
             // producer has no model.
             _ => return Err(not_lowered(AccessCause::PointerSource)),
         })
+    }
+
+    /// A threadgroup pointer made of an integer, in a function that makes an integer of one: a
+    /// pointer one of those integers holds, at an unknown offset, or null. No other object's
+    /// address was ever data, so Metal defines no pointer to one. `None` in any other function.
+    fn threadgroup_word(&mut self, m: &mut Meter) -> Result<Option<PtrFact>, Error> {
+        if self.words_of_threadgroup.is_empty() {
+            return Ok(None);
+        }
+        let null = self.sets.single(Root::Null, m)?;
+        let mut f = PtrFact::at(null, 0);
+        for i in 0..self.words_of_threadgroup.len() {
+            m.tick(1)?;
+            let Some(&v) = self.words_of_threadgroup.get(i) else {
+                break;
+            };
+            let of = self.get(v, m)?;
+            if of != PtrFact::BOTTOM {
+                f = self.join(f, PtrFact::unknown(of.roots), m)?;
+            }
+        }
+        Ok(Some(f))
     }
 
     /// The fact of a pointer loaded through buffer table `p` at offsets `f`: the elements whose
@@ -1975,18 +1971,8 @@ impl<'a> Cx<'a> {
     }
 
     fn join(&mut self, a: PtrFact, b: PtrFact, m: &mut Meter) -> Result<PtrFact, Error> {
-        Ok(PtrFact {
-            roots: self.sets.join(a.roots, b.roots, m)?,
-            range: a.range.join(b.range),
-            shape: a.shape.join(b.shape),
-            align: a.align.min(b.align),
-        })
+        a.join(b, &mut self.sets, m)
     }
-}
-
-/// The byte size of a value of type `t` in memory (its store size).
-fn store_size(layouts: &TypeLayouts, t: TypeId) -> Option<u64> {
-    layouts.store_size(t)
 }
 
 /// Whether an access of type `a` at offset shape `shape` into an object of type `obj` (an array
@@ -2001,16 +1987,9 @@ fn typed_access(
     shape: Shape,
     a: TypeId,
 ) -> bool {
-    alloca_shape(shape).is_some_and(|s| alloca::path(e, layouts, obj, count, s, a).is_some())
-}
-
-/// A pointer's offset shape as a typed access resolves it, `None` for no single shape.
-fn alloca_shape(shape: Shape) -> Option<alloca::Shape> {
-    match shape {
-        Shape::Exact(c) => Some(alloca::Shape::Exact(c)),
-        Shape::Strided { base, strides } => Some(alloca::Shape::Strided { base, strides }),
-        Shape::Empty | Shape::Top => None,
-    }
+    shape
+        .known()
+        .is_some_and(|s| alloca::path(e, layouts, obj, count, s, a).is_some())
 }
 
 /// The handle class of the parameter entry binding `b` binds when it is an array of resource
@@ -2154,21 +2133,12 @@ fn buffer_object_param(abi: &AbiIndex, r: Root) -> Option<u32> {
     }
 }
 
-/// The argument-buffer member a pointer of `fact` addresses exactly: one root, a parameter (or
-/// buffer-table element) of an argument buffer with a layout, at a constant offset that starts one
-/// of the member's elements within the layout ([`member_at`](AbiIndex::member_at)). A load of a
-/// pointer there is the member's handle (`Walk::seed_loaded`).
+/// The argument-buffer member a pointer whose roots are `roots` and whose offset range is `range`
+/// addresses exactly: one root, a parameter (or buffer-table element) of an argument buffer with a
+/// layout, at a constant offset that starts one of the member's elements within the layout
+/// ([`member_at`](AbiIndex::member_at)). A load of a pointer there is the member's handle
+/// (`Walk::seed_loaded`).
 fn exact_member<'e>(
-    e: &'e Entry,
-    abi: &AbiIndex,
-    roots: &[Root],
-    fact: PtrFact,
-) -> Option<&'e Member> {
-    exact_member_at(e, abi, roots, fact.range)
-}
-
-/// [`exact_member`] of a pointer whose roots are `roots` and whose offset range is `range`.
-fn exact_member_at<'e>(
     e: &'e Entry,
     abi: &AbiIndex,
     roots: &[Root],
@@ -2196,7 +2166,7 @@ pub(crate) fn object_handle_load(
     range: OffsetRange,
     bytes: u64,
 ) -> Option<AbiHandle> {
-    let mem = exact_member_at(e, abi, roots, range)?;
+    let mem = exact_member(e, abi, roots, range)?;
     let h = mem.handle().filter(|h| is_object(*h))?;
     (bytes == u64::from(member_element_size(mem))).then_some(h)
 }
@@ -2346,9 +2316,9 @@ pub fn analyze(e: &Entry, layouts: &TypeLayouts, m: &mut Meter) -> Result<Proven
     let count = param_tys.iter().filter(|&&t| is_ptr(t)).count()
         + body.insts.values().filter(|i| is_ptr(i.ty)).count();
     let mut slot: Vec<u32> = Vec::new();
-    m.reserve(&mut slot, local)?;
+    m.reserve_exact(&mut slot, local)?;
     let mut ptr_values: Vec<crate::air::ir::ValueId> = Vec::new();
-    m.reserve(&mut ptr_values, count)?;
+    m.reserve_exact(&mut ptr_values, count)?;
     let locals = param_tys
         .iter()
         .map(|&t| is_ptr(t))
@@ -2365,10 +2335,10 @@ pub fn analyze(e: &Entry, layouts: &TypeLayouts, m: &mut Meter) -> Result<Proven
     }
     let n = ptr_values.len();
     let mut facts = Vec::new();
-    m.reserve(&mut facts, n)?;
+    m.reserve_exact(&mut facts, n)?;
     facts.resize(n, PtrFact::BOTTOM);
     let mut changes = Vec::new();
-    m.reserve(&mut changes, n)?;
+    m.reserve_exact(&mut changes, n)?;
     changes.resize(n, 0u8);
     let mut cx = Cx {
         e,
@@ -2382,6 +2352,7 @@ pub fn analyze(e: &Entry, layouts: &TypeLayouts, m: &mut Meter) -> Result<Proven
         const_facts: BTreeMap::new(),
         extracts: Vec::new(),
         cells: Cells::default(),
+        words_of_threadgroup: Vec::new(),
         abi: AbiIndex::of(e, m)?,
         array_geps: array_geps(e, layouts, body, m)?,
         words: words::webs(e, layouts, body, m)?,
@@ -2392,7 +2363,7 @@ pub fn analyze(e: &Entry, layouts: &TypeLayouts, m: &mut Meter) -> Result<Proven
 
     // Flow edges: pointer operand -> the pointer instructions that merge or offset it (CSR).
     let mut out_deg: Vec<u32> = Vec::new();
-    m.reserve(&mut out_deg, n + 1)?;
+    m.reserve_exact(&mut out_deg, n + 1)?;
     out_deg.resize(n + 1, 0);
     // Pointers read out of aggregates: their sources, found once (SSA structure is static),
     // pushed in instruction order so the table is sorted.
@@ -2409,7 +2380,7 @@ pub fn analyze(e: &Entry, layouts: &TypeLayouts, m: &mut Meter) -> Result<Proven
                 if cx.space_of(inst.ty).is_some() {
                     let x =
                         resolve_extract(e, body, *agg, indices, &mut chains, m).map_err(|err| {
-                            match block_of(body, id) {
+                            match body.block_of(id) {
                                 Some(b) => located(err, e, b, id),
                                 None => err,
                             }
@@ -2422,7 +2393,21 @@ pub fn analyze(e: &Entry, layouts: &TypeLayouts, m: &mut Meter) -> Result<Proven
     })();
     chains.release(m);
     resolved?;
+    for inst in body.insts.values() {
+        let InstKind::Cast {
+            op: CastOp::PtrToInt,
+            v,
+        } = inst.kind
+        else {
+            continue;
+        };
+        if cx.space_of_value(v) == Some(AddrSpace::Threadgroup) {
+            grow(&mut cx.words_of_threadgroup, 1, m)?;
+            cx.words_of_threadgroup.push(v);
+        }
+    }
     let (extracts, webs) = (&cx.extracts, &cx.words);
+    let of_threadgroup = &cx.words_of_threadgroup;
     let flow = |id: InstId, inst: &Inst, f: &mut dyn FnMut(Value)| match &inst.kind {
         InstKind::ExtractValue { .. } => {
             if let Some(x) = find_extract(extracts, id) {
@@ -2442,6 +2427,10 @@ pub fn analyze(e: &Entry, layouts: &TypeLayouts, m: &mut Meter) -> Result<Proven
             } else if let Some((w, WordMember::Sink)) = webs.member(id) {
                 webs.sources(w).iter().for_each(|(_, s)| f(s.ptr()));
             }
+            // One made of an integer in a function that makes integers of others is any of them.
+            if cx.space_of(inst.ty) == Some(AddrSpace::Threadgroup) {
+                of_threadgroup.iter().for_each(|v| f(*v));
+            }
         }
         InstKind::Phi { incoming, .. } => incoming.iter().for_each(|(v, _)| f(*v)),
         InstKind::Select { t, f: e, .. } => {
@@ -2455,12 +2444,14 @@ pub fn analyze(e: &Entry, layouts: &TypeLayouts, m: &mut Meter) -> Result<Proven
         } => f(*v),
         _ => {}
     };
-    let at = |err: Error, id: InstId| match block_of(body, id) {
+    let at = |err: Error, id: InstId| match body.block_of(id) {
         Some(b) => located(err, e, b, id),
         None => err,
     };
+    let mut allocas = false;
     for (id, inst) in body.insts.iter() {
         m.tick(1)?;
+        allocas |= matches!(inst.kind, InstKind::Alloca { .. });
         cx.check_ty(inst.ty).map_err(|err| at(err, id))?;
         if cx.space_of(inst.ty).is_none() {
             continue;
@@ -2474,17 +2465,17 @@ pub fn analyze(e: &Entry, layouts: &TypeLayouts, m: &mut Meter) -> Result<Proven
         });
     }
     let mut start: Vec<u32> = Vec::new();
-    m.reserve(&mut start, n + 1)?;
+    m.reserve_exact(&mut start, n + 1)?;
     let mut acc = 0u32;
     for d in &out_deg {
         start.push(acc);
         acc = acc.saturating_add(*d);
     }
     let mut users: Vec<u32> = Vec::new();
-    m.reserve(&mut users, acc as usize)?;
+    m.reserve_exact(&mut users, acc as usize)?;
     users.resize(acc as usize, 0);
     let mut fill: Vec<u32> = Vec::new();
-    m.reserve(&mut fill, start.len())?;
+    m.reserve_exact(&mut fill, start.len())?;
     fill.extend_from_slice(&start);
     for (id, inst) in body.insts.iter() {
         if cx.space_of(inst.ty).is_none() {
@@ -2506,64 +2497,12 @@ pub fn analyze(e: &Entry, layouts: &TypeLayouts, m: &mut Meter) -> Result<Proven
     }
     drop(fill);
 
-    // The pointer stores and loads forwarding reads, found once; a store of a pointer's bits stores
-    // that pointer when its cells forward.
-    let bit_stores = cells::bit_stores(&cx, body, m)?;
-    grow(&mut cx.cells.stores, bit_stores.len(), m)?;
-    for &(_, _, p, ptr) in &bit_stores {
-        cx.cells.stores.push((p, ptr));
-    }
-    cx.cells.bit_stores = bit_stores;
-    // And a pointer-word load is a load of the pointer its `inttoptr`s are.
-    let word_loads = cells::word_loads(&cx, body, m)?;
-    for (addr, casts) in word_loads.values() {
-        for &c in casts {
-            if let Some(me) = cx.ptr_index(Value::Inst(c)) {
-                grow(&mut cx.cells.loads, 1, m)?;
-                cx.cells.loads.push((me as u32, *addr));
-            }
-        }
-    }
-    cx.cells.word_loads = word_loads;
-    // And a copy of pointer bits is a slot copy of their 8 bytes where its cells forward.
-    let bit_copies = cells::bit_copies(&cx, body, m)?;
-    grow(&mut cx.cells.copies, bit_copies.len(), m)?;
-    for &(l, s) in &bit_copies {
-        if let (Some(InstKind::Load { ptr: src, .. }), Some(InstKind::Store { ptr: dst, .. })) = (
-            body.insts.get(l).map(|i| &i.kind),
-            body.insts.get(s).map(|i| &i.kind),
-        ) {
-            cx.cells.copies.push((*dst, *src, 8));
-        }
-    }
-    cx.cells.bit_copies = bit_copies;
-    // And the pointers data may carry into a pool.
-    cx.cells.escapes = cells::escapes(&cx, body, m)?;
-    for (id, inst) in body.insts.iter() {
-        match &inst.kind {
-            InstKind::Store { val, ptr, .. } if cx.space_of_value(*val).is_some() => {
-                grow(&mut cx.cells.stores, 1, m)?;
-                cx.cells.stores.push((*val, *ptr));
-            }
-            InstKind::Load { ptr, .. } if cx.space_of(inst.ty).is_some() => {
-                if let Some(me) = cx.ptr_index(Value::Inst(id)) {
-                    grow(&mut cx.cells.loads, 1, m)?;
-                    cx.cells.loads.push((me as u32, *ptr));
-                }
-            }
-            InstKind::Call(call) => {
-                if let Some(copy) = cells::constant_copy(&cx, call) {
-                    grow(&mut cx.cells.copies, 1, m)?;
-                    cx.cells.copies.push(copy);
-                }
-                // A zero fill writes null over the cell slots it covers.
-                if let Some(fill) = cells::zero_fill(&cx, call) {
-                    grow(&mut cx.cells.zero_fills, 1, m)?;
-                    cx.cells.zero_fills.push(fill);
-                }
-            }
-            _ => {}
-        }
+    // The accesses forwarding reads, found once. No other root forwards, so a function without an
+    // alloca needs none of them and no verification.
+    if allocas {
+        cells::list_accesses(&mut cx, body, m)?;
+    } else {
+        cx.cells.facts.all_open = true;
     }
 
     // The fixpoint, in rounds: every alloca forwards until the verification of a round's facts
@@ -2624,7 +2563,6 @@ fn classify(
 ) -> Result<Provenance, Error> {
     let (values, n) = (cx.values, cx.ptr_values.len());
     let mut uses: BTreeMap<Root, RootUse> = BTreeMap::new();
-    let mut dynamic_deref = None;
 
     // ABI seeds on parameters, and on the removed textures and samplers the body still reads.
     for b in e.ep.params.iter().chain(&e.absent_handles) {
@@ -2644,31 +2582,12 @@ fn classify(
         }
     }
     let static_sampler = |g: GlobalId| e.static_samplers.iter().any(|(s, _)| *s == g);
-    // The argument buffers whose layout holds an indirect-command object, or its address; the
-    // layout tables only when some argument buffer has a layout.
-    let layouts = if e
-        .ep
-        .params
-        .iter()
-        .any(|b| matches!(&b.role, ParamRole::ArgumentBuffer(arg) if arg.layout.is_some()))
-    {
-        ObjectLayouts::of(&e.structs, m)?
-    } else {
-        ObjectLayouts::default()
-    };
-    let mut objects = Vec::new();
-    for b in &e.ep.params {
-        let table = cx.abi.buffer_table(b.param).is_some();
-        if let Some(o) = ObjectBuffer::of(b, table, &e.structs, &layouts) {
-            m.grow(&mut objects, 1)?;
-            objects.push(o);
-        }
-    }
+    let encoded = objects::encoded(&e.structs, body, m)?;
 
     // Which word webs hold handles, read once from the final facts.
     let webs = cx.words.count();
     let mut handle_webs: Vec<bool> = Vec::new();
-    m.reserve(&mut handle_webs, webs as usize)?;
+    m.reserve_exact(&mut handle_webs, webs as usize)?;
     for web in 0..webs {
         handle_webs.push(cx.web_holds_handles(web, m)?);
     }
@@ -2676,12 +2595,9 @@ fn classify(
         cx: &mut cx,
         classes,
         uses: &mut uses,
-        dynamic_deref: &mut dynamic_deref,
         static_sampler: &static_sampler,
         slots: Vec::new(),
-        objects,
-        layouts,
-        object_address: false,
+        encoded,
         marked: HashMap::new(),
         handle_webs,
     };
@@ -2701,27 +2617,6 @@ fn classify(
     w.join_slot_classes(m)?;
     m.release(w.marked.len().saturating_mul(MARKED_ENTRY_BYTES));
     m.release(w.handle_webs.len() * std::mem::size_of::<bool>());
-    // An object's bytes reached through a run-time address, which the rule at each access cannot
-    // see: once an object-holding argument buffer's address escapes, or a read may load the address
-    // of an object's memory, every run-time dereference is refused.
-    let escaped = w.uses.iter().any(|(r, u)| {
-        u.escapes
-            && buffer_object_param(&w.cx.abi, *r).is_some_and(|p| {
-                w.objects
-                    .iter()
-                    .any(|o| o.param == p && o.reaches_objects())
-            })
-    });
-    if escaped || w.object_address {
-        if let Some((b, id)) = *w.dynamic_deref {
-            return Err(located(
-                Unsupported::not_implemented(Feature::ArgumentBufferObjects).into(),
-                e,
-                b,
-                id,
-            ));
-        }
-    }
     // Merges: every root of a multi-root set is merged. Each set is walked once, however many
     // pointers name it, one work unit per pointer and per root.
     let sets = w.cx.sets.len();
@@ -2750,20 +2645,21 @@ fn classify(
                 _ => None,
             });
         let err: Error = Unsupported::not_representable(Feature::HandleAsPointer).into();
-        return Err(
-            match at.and_then(|id| block_of(body, id).map(|b| (b, id))) {
-                Some((b, id)) => located(err, e, b, id),
-                None => err,
-            },
-        );
+        return Err(match at.and_then(|id| body.block_of(id).map(|b| (b, id))) {
+            Some((b, id)) => located(err, e, b, id),
+            None => err,
+        });
     }
     let mut resolved: Vec<Class> = Vec::new();
-    m.reserve(&mut resolved, n)?;
+    m.reserve_exact(&mut resolved, n)?;
     for i in 0..n {
         resolved.push(classes.class_of(i, m)?);
     }
+    let bits = &cx.cells.facts.bits;
+    let spilled = (cx.cells.spills.iter()).any(|(c, _)| !bits.contains_key(c));
+    cx.cells.facts.spilled = spilled;
     let mut facts = Vec::new();
-    m.reserve(&mut facts, n)?;
+    m.reserve_exact(&mut facts, n)?;
     facts.extend(cx.ptr_values.iter().copied().zip(cx.facts.iter().copied()));
     Ok(Provenance {
         values,
@@ -2814,7 +2710,7 @@ fn fixpoint(
     }
     let n = cx.ptr_values.len();
     let mut queued: Vec<bool> = Vec::new();
-    m.reserve(&mut queued, n).map_err(metered)?;
+    m.reserve_exact(&mut queued, n).map_err(metered)?;
     queued.resize(n, false);
     // Each pointer index is queued at most once at a time, so `n` entries never grow.
     let mut work: std::collections::VecDeque<u32> = std::collections::VecDeque::new();
@@ -2924,13 +2820,6 @@ fn fixpoint(
     Ok(())
 }
 
-fn block_of(body: &crate::air::ir::Body, id: InstId) -> Option<BlockId> {
-    body.blocks
-        .iter()
-        .find(|(_, blk)| blk.start <= id && id < blk.end)
-        .map(|(b, _)| b)
-}
-
 /// Attach the instruction's location to an unlocated refusal.
 pub fn located(err: Error, e: &Entry, b: BlockId, id: InstId) -> Error {
     match err {
@@ -2946,19 +2835,12 @@ struct Walk<'c, 'a> {
     cx: &'c mut Cx<'a>,
     classes: &'c mut Classes,
     uses: &'c mut BTreeMap<Root, RootUse>,
-    dynamic_deref: &'c mut Option<(BlockId, InstId)>,
     static_sampler: &'c dyn Fn(GlobalId) -> bool,
     /// The pointers stored into and loaded from each forwarding cell slot: `(cell, slot, pointer,
     /// the store or load that moves it)`.
     slots: Vec<(InstId, Slot, Value, InstId)>,
-    /// The argument buffers whose layout holds an indirect-command object, or the address of
-    /// memory that does.
-    objects: Vec<ObjectBuffer>,
-    /// Which layouts hold an object, by value or behind a pointer member.
-    layouts: ObjectLayouts,
-    /// Some read may load the address of an object's memory: a pointer member whose pointee
-    /// layout holds an object.
-    object_address: bool,
+    /// The instructions whose value an encoder operation takes ([`objects::encoded`]).
+    encoded: BTreeSet<InstId>,
     /// The marks each root set has been given ([`Walk::mark`]), charged per entry.
     marked: HashMap<RootSetId, u8>,
     /// By word web, whether it holds handles ([`Cx::web_holds_handles`]).
@@ -3060,7 +2942,6 @@ impl Walk<'_, '_> {
     /// store); `None` when some byte it touches is not a constant displacement.
     fn access(
         &mut self,
-        at: (BlockId, InstId),
         ptr: Value,
         touch: Touch,
         reach: Option<Reach>,
@@ -3069,45 +2950,11 @@ impl Walk<'_, '_> {
     ) -> Result<(), Error> {
         self.seed(ptr, Class::Byte, m)?;
         let fact = self.cx.get(ptr, m)?;
-        let space = self.cx.value_ty(ptr).and_then(|t| self.cx.space_of(t));
         let extent = Extent::of(fact.range, reach);
         let roots = self.cx.sets.get(fact.roots).to_vec();
-        if roots.contains(&Root::Dynamic)
-            && matches!(space, Some(AddrSpace::Device | AddrSpace::Constant))
-            && self.dynamic_deref.is_none()
-        {
-            *self.dynamic_deref = Some(at);
-        }
         let single = roots.len() == 1;
-        let e = self.cx.e;
-        // The handle load: a plain pointer load of exactly one object member's field at a
-        // constant offset, the load `seed_loaded` classes as that object's handle.
-        let handle_load = touch == Touch::Read
-            && plain.and_then(|a| self.cx.space_of(a)).is_some()
-            && exact_member(e, &self.cx.abi, &roots, fact).is_some_and(|mem| {
-                mem.handle().is_some_and(is_object)
-                    && reach.is_some_and(|r| {
-                        r.start == 0 && r.end == u64::from(member_element_size(mem))
-                    })
-            });
         for r in roots.iter().copied() {
             m.tick(1)?;
-            // The bytes of an argument buffer's command-buffer or pipeline-state member are an
-            // indirect-command object, which only its handle load reads.
-            let object = buffer_object_param(&self.cx.abi, r)
-                .and_then(|p| self.objects.iter().find(|o| o.param == p))
-                .copied();
-            if let Some(o) = object {
-                if !handle_load && o.touches_object(&e.structs, &self.layouts, fact, reach, m)? {
-                    return Err(Unsupported::not_implemented(Feature::ArgumentBufferObjects).into());
-                }
-                if touch != Touch::Write
-                    && !self.object_address
-                    && o.reads_object_address(&e.structs, &self.layouts, fact, reach, m)?
-                {
-                    self.object_address = true;
-                }
-            }
             // A buffer table is only read, one element pointer at a time; any other access (a
             // store, an atomic, an intrinsic, a load of its bytes as data) has no model.
             if let Root::Param(p) = r {
@@ -3164,7 +3011,7 @@ impl Walk<'_, '_> {
         // An access of a simdgroup matrix's held elements is typed too: the plan holds such an
         // alloca typed only when its matrices hold fragments (`memory::fragment`).
         typed_access(e, self.cx.layouts, *ty, count, shape, a)
-            || alloca_shape(shape).is_some_and(|s| {
+            || shape.known().is_some_and(|s| {
                 alloca::fragment_path(e, self.cx.layouts, *ty, count, s, a).is_some()
             })
     }
@@ -3194,13 +3041,7 @@ impl Walk<'_, '_> {
         m.charge(map_entry_bytes::<InstId, ()>())?;
         self.cx.cells.facts.accesses.insert(id);
         let slot = Slot::of(f.range);
-        let cells: Vec<InstId> = roots
-            .iter()
-            .filter_map(|r| match r {
-                Root::Alloca(a) => Some(*a),
-                _ => None,
-            })
-            .collect();
+        let cells = cells::allocas(roots);
         grow(&mut self.slots, cells.len(), m)?;
         for a in cells {
             self.slots.push((a, slot, v, id));
@@ -3250,7 +3091,7 @@ impl Walk<'_, '_> {
                     if rep.is_none() && !matches!(v, Value::Const(_)) {
                         rep = Some(v);
                     }
-                    groups.union(first, access);
+                    groups.union(first, access, m)?;
                     e += 1;
                 }
                 if let Some(rep) = rep {
@@ -3266,7 +3107,7 @@ impl Walk<'_, '_> {
                     match pools {
                         None => pools = Some((first, rep)),
                         Some((other, other_rep)) => {
-                            groups.union(other, first);
+                            groups.union(other, first, m)?;
                             if let (Some(a), Some(b)) = (other_rep, rep) {
                                 self.join_class(a, b, m)?;
                             } else if other_rep.is_none() {
@@ -3398,17 +3239,17 @@ impl Walk<'_, '_> {
             self.reference(v, m)?;
         }
         let this = Value::Inst(id);
-        let size = |cx: &Cx<'_>, v: Value| cx.value_ty(v).and_then(|t| store_size(cx.layouts, t));
+        let size = |cx: &Cx<'_>, v: Value| cx.value_ty(v).and_then(|t| cx.layouts.store_size(t));
         match &inst.kind {
             InstKind::Load { ptr, .. } => {
-                let n = store_size(self.cx.layouts, inst.ty);
+                let n = self.cx.layouts.store_size(inst.ty);
                 // A pointer word from forwarding cells loads the pointer its `inttoptr`s are: each
                 // joins the slot.
                 let word = self.cx.cells.facts.words.get(&id).copied();
                 let plain = word
                     .and_then(|c| self.cx.e.module.value_ty(self.cx.e.func, Value::Inst(c)))
                     .unwrap_or(inst.ty);
-                self.access((b, id), *ptr, Touch::Read, n.map(Reach::at), Some(plain), m)?;
+                self.access(*ptr, Touch::Read, n.map(Reach::at), Some(plain), m)?;
                 if self.is_ptr(this) {
                     self.seed_loaded(id, *ptr, m)?;
                     self.cell_slot(id, *ptr, this, m)?;
@@ -3441,7 +3282,7 @@ impl Walk<'_, '_> {
                 // A store of pointer bits into forwarding cells stores the pointer.
                 let val = self.cx.cells.facts.bits_of(*val).unwrap_or(*val);
                 let ty = self.cx.value_ty(val);
-                self.access((b, id), *ptr, Touch::Write, n.map(Reach::at), ty, m)?;
+                self.access(*ptr, Touch::Write, n.map(Reach::at), ty, m)?;
                 if self.is_ptr(val) {
                     // A pointer stored into a forwarding cell is read back by its loads; into
                     // any other memory, its address escapes.
@@ -3455,7 +3296,6 @@ impl Walk<'_, '_> {
             InstKind::AtomicRmw { ptr, val, .. } => {
                 let n = size(self.cx, *val);
                 self.access(
-                    (b, id),
                     *ptr,
                     Touch::ReadWrite { atomic: true },
                     n.map(Reach::at),
@@ -3469,7 +3309,6 @@ impl Walk<'_, '_> {
             InstKind::CmpXchg { ptr, cmp, new, .. } => {
                 let n = size(self.cx, *new);
                 self.access(
-                    (b, id),
                     *ptr,
                     Touch::ReadWrite { atomic: true },
                     n.map(Reach::at),
@@ -3516,10 +3355,9 @@ impl Walk<'_, '_> {
                     match s {
                         WordSource::Element(p) => {
                             let fact = self.cx.get(p, m)?;
-                            if let [Root::Param(q)] = self.cx.sets.get(fact.roots) {
-                                if let Some(class) = self.cx.abi.handle_array(*q) {
-                                    self.seed(this, Class::Handle(class), m)?;
-                                }
+                            let roots = self.cx.sets.get(fact.roots);
+                            if let Some(class) = self.cx.abi.handle_arrays(roots) {
+                                self.seed(this, Class::Handle(class), m)?;
                             }
                         }
                         WordSource::Bits { ptr, .. } => self.merge(this, ptr, m)?,
@@ -3532,10 +3370,9 @@ impl Walk<'_, '_> {
                 ..
             } => {
                 let fact = self.cx.get(this, m)?;
-                if let [Root::Param(p)] = self.cx.sets.get(fact.roots) {
-                    if let Some(class) = self.cx.abi.handle_array(*p) {
-                        self.seed(this, Class::Handle(class), m)?;
-                    }
+                let roots = self.cx.sets.get(fact.roots);
+                if let Some(class) = self.cx.abi.handle_arrays(roots) {
+                    self.seed(this, Class::Handle(class), m)?;
                 }
             }
             InstKind::Cast {
@@ -3595,21 +3432,26 @@ impl Walk<'_, '_> {
     }
 
     /// A pointer loaded from memory: a handle when the load reads an argument-buffer member
-    /// whose `air.struct_type_info` kind is a resource.
+    /// whose `air.struct_type_info` kind is a resource, an indirect-command object where an encoder
+    /// operation takes it.
     fn seed_loaded(&mut self, id: InstId, ptr: Value, m: &mut Meter) -> Result<(), Error> {
         let fact = self.cx.get(ptr, m)?;
         let roots = self.cx.sets.get(fact.roots);
         let e = self.cx.e;
+        if let Some(class) = self.cx.abi.handle_arrays(roots) {
+            return self.seed(Value::Inst(id), Class::Handle(class), m);
+        }
         if let [Root::Param(p)] = roots {
-            if let Some(class) = self.cx.abi.handle_array(*p) {
-                return self.seed(Value::Inst(id), Class::Handle(class), m);
-            }
             // An element of a buffer table is a buffer.
             if self.cx.abi.buffer_table(*p).is_some() {
                 return self.seed(Value::Inst(id), Class::Byte, m);
             }
         }
-        if let Some(h) = exact_member(e, &self.cx.abi, roots, fact).and_then(|mem| mem.handle()) {
+        // An indirect-command object no encoder operation takes is its field's bytes.
+        if let Some(h) = exact_member(e, &self.cx.abi, roots, fact.range)
+            .and_then(|mem| mem.handle())
+            .filter(|h| !is_object(*h) || self.encoded.contains(&id))
+        {
             self.seed(Value::Inst(id), Class::Handle(HandleClass::of_abi(h)), m)?;
         }
         Ok(())
@@ -3681,7 +3523,10 @@ impl Walk<'_, '_> {
                         .copied()
                         .flatten()
                         .unwrap_or((Touch::ReadWrite { atomic: false }, None));
-                    self.access(at, arg, touch, reach, None, m)?;
+                    self.access(arg, touch, reach, None, m)?;
+                    if !only_accesses(&call.callee) {
+                        self.mark(arg, m, Marks::HANDED)?;
+                    }
                 }
                 _ => self.escape(arg, m)?,
             }
@@ -3700,6 +3545,9 @@ impl Walk<'_, '_> {
                 .and_then(|n| u64::try_from(n).ok())
                 .map(Reach::at)
         };
+        let bytes = |ty: crate::air::intrinsics::NumTy| {
+            Reach::at(u64::from(ty.elem.bits().div_ceil(8)) * u64::from(ty.lanes))
+        };
         let mut set = |i: usize, t: Touch, r: Option<Reach>| {
             if let Some(s) = out.get_mut(i) {
                 *s = Some((t, r));
@@ -3710,9 +3558,7 @@ impl Walk<'_, '_> {
                 op: AirIntrinsic::Atomic(a),
                 ..
             } => {
-                let n = Some(Reach::at(
-                    u64::from(a.ty.elem.bits().div_ceil(8)) * u64::from(a.ty.lanes),
-                ));
+                let n = Some(bytes(a.ty));
                 match a.op {
                     AtomicOp::Load => set(0, Touch::Read, n),
                     AtomicOp::Store => set(0, Touch::Write, n),
@@ -3727,9 +3573,7 @@ impl Walk<'_, '_> {
                 op: AirIntrinsic::Coherent(c),
                 ..
             } => {
-                let n = Some(Reach::at(
-                    u64::from(c.ty.elem.bits().div_ceil(8)) * u64::from(c.ty.lanes),
-                ));
+                let n = Some(bytes(c.ty));
                 match c.kind {
                     AccessKind::Load => set(0, Touch::Read, n),
                     AccessKind::Store => set(1, Touch::Write, n),
@@ -3745,8 +3589,7 @@ impl Walk<'_, '_> {
                     t.layout().index(crate::air::intrinsics::TexRole::Expected),
                     t.texel,
                 ) {
-                    let n = u64::from(texel.ty.elem.bits().div_ceil(8)) * u64::from(texel.ty.lanes);
-                    set(i, Touch::ReadWrite { atomic: false }, Some(Reach::at(n)));
+                    set(i, Touch::ReadWrite { atomic: false }, Some(bytes(texel.ty)));
                 }
             }
             // A slice write reads cells of the imageblock its pointer names a field of: in each,
@@ -3759,10 +3602,7 @@ impl Walk<'_, '_> {
                     .layout()
                     .index(crate::air::intrinsics::TexRole::Imageblock)
                 {
-                    let n = t
-                        .texel
-                        .map(|e| u64::from(e.ty.elem.bits().div_ceil(8)) * u64::from(e.ty.lanes));
-                    set(i, Touch::Read, n.map(Reach::at));
+                    set(i, Touch::Read, t.texel.map(|e| bytes(e.ty)));
                 }
             }
             Callee::Llvm {
@@ -3770,7 +3610,7 @@ impl Walk<'_, '_> {
                 ..
             } => set(0, Touch::Write, konst(call.args.get(2))),
             Callee::Llvm {
-                op: LlvmIntrinsic::Memcpy { .. } | LlvmIntrinsic::Memmove { .. },
+                op: LlvmIntrinsic::Memcpy { .. },
                 ..
             } => {
                 let n = konst(call.args.get(2));

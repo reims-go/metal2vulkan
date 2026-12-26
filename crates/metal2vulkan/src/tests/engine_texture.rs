@@ -1,8 +1,8 @@
 //! Texture reads, writes, fences, queries, and null checks end to end.
 //!
 //! These are structural and L3 tests: every compiled module passes `spirv-val` under the
-//! profile (`G-val`), and the tests check the declarations, strategies, facts, and interface the
-//! lowering chose. Texel values are checked on the CPU interpreter's image model in
+//! profile , and the tests check the declarations, strategies, facts, and interface the lowering
+//! chose. Texel values are checked on the CPU interpreter's image model in
 //! `src/tests/engine_texture_interp.rs`.
 //!
 //! - The storage-image format follows the slot's `StorageImageChoice`: without one, a formatless
@@ -13,16 +13,11 @@
 //! - Writes are guarded exactly when `robustImageAccess` is missing; reads clamp exactly under
 //!   containment without it.
 //! - The image-operand legality matrix: the refusals of unmodelled forms.
-//!
-//! `llvm-as` assembles the fixtures; without it the tests skip visibly.
-
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::engine_word_phases::identity_profiles;
 use crate::budget::SPIRV_WORDS;
 use crate::device::profile::DeviceProfile;
 use crate::device::requirements::VkFeature;
-use crate::device::{Device, DeviceDescription};
 use crate::error::{Cause, Error, Feature, IdentityCause, LowerFamily, RuntimeInput, Unsupported};
 use crate::library::{FunctionArtifact, FunctionConstantValues};
 use crate::lower::select::LowerInputs;
@@ -35,59 +30,20 @@ use crate::pipeline::interface::SlotInterface;
 use crate::pipeline::link::{link, LinkInputs};
 use crate::pipeline::lower_inputs::StorageImageClass;
 use crate::pipeline::sym::{
-    HandleClass, ImageAccess, ImageDim, ImageHandleClass, ResourceKind, SampledType, SlotClass,
-    SlotRef, Stage, StorageFormatClass,
+    HandleClass, ImageAccess, ImageDim, ImageHandleClass, ResourceKind, SampledType,
+    StorageFormatClass,
 };
 use crate::pipeline::testing::{
-    compile, compile_kept, engine_dir, link_and_validate, llvm_assemble, meter, profile,
-    AssembleError,
+    compile, compile_kept, engine_dir, engine_fixture, link_and_validate, llvm_assemble_text,
+    meter, profile, profile_without, spirv_insts, texture_ref, uses, DATALAYOUT,
 };
 use crate::spirv::testing::committed_profiles;
 
-const DATALAYOUT: &str = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32";
-
-fn fixture(name: &str) -> Option<Vec<u8>> {
-    match llvm_assemble(&engine_dir().join(format!("{name}.ll"))) {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected {name}: {why}"),
-    }
-}
-
-fn assemble(name: &str, body: &str) -> Option<Vec<u8>> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
+fn assemble(body: &str) -> Vec<u8> {
     let text = format!(
         "target datalayout = \"{DATALAYOUT}\"\ntarget triple = \"air64_v28-apple-macosx26.0.0\"\n\n{body}"
     );
-    let dir = std::env::temp_dir().join(format!(
-        "m2v-texture-{}-{}-{name}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&dir).expect("scratch");
-    let ll = dir.join("k.ll");
-    std::fs::write(&ll, &text).expect("write");
-    let r = llvm_assemble(&ll);
-    let _ = std::fs::remove_dir_all(&dir);
-    match r {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected {name}: {why}\n{text}"),
-    }
-}
-
-fn texture_slot(index: u32) -> SlotRef {
-    SlotRef {
-        stage: Stage::Kernel,
-        class: SlotClass::Texture,
-        index,
-    }
+    llvm_assemble_text(&text)
 }
 
 fn with_inputs(
@@ -120,36 +76,27 @@ fn ok(
 /// The opcodes of a SPIR-V module, in order.
 fn opcodes(words: &[u32]) -> Vec<u16> {
     let mut out = Vec::new();
-    let mut i = 5;
-    while i < words.len() {
-        let n = (words[i] >> 16) as usize;
-        out.push((words[i] & 0xFFFF) as u16);
-        i += n.max(1);
+    for inst in spirv_insts(words) {
+        out.push((inst[0] & 0xFFFF) as u16);
     }
     out
 }
 
-const OP_IMAGE_QUERY_SIZE: u16 = 104;
-const OP_IMAGE_QUERY_LEVELS: u16 = 106;
-const OP_IMAGE_SAMPLE_EXPLICIT_LOD: u16 = 88;
-const OP_IMAGE_FETCH: u16 = 95;
-const OP_IMAGE_READ: u16 = 98;
-const OP_IMAGE_WRITE: u16 = 99;
-
-fn uses(a: &FunctionArtifact, name: &str) -> u32 {
-    a.strategies.entries.get(name).map_or(0, |u| u.uses)
-}
+const OP_IMAGE_QUERY_SIZE: u16 = crate::spv::Op::ImageQuerySize as u16;
+const OP_IMAGE_QUERY_LEVELS: u16 = crate::spv::Op::ImageQueryLevels as u16;
+const OP_IMAGE_SAMPLE_EXPLICIT_LOD: u16 = crate::spv::Op::ImageSampleExplicitLod as u16;
+const OP_IMAGE_FETCH: u16 = crate::spv::Op::ImageFetch as u16;
+const OP_IMAGE_READ: u16 = crate::spv::Op::ImageRead as u16;
+const OP_IMAGE_WRITE: u16 = crate::spv::Op::ImageWrite as u16;
 
 /// Without a choice, a profile that writes storage images without a format (every committed one)
 /// declares the write-only storage image `Unknown`, and any other needs the slot's format. With
-/// the planner's rgba8 choice, a formatless choice compiles, and a declared format is refused: the
+/// the consumer's rgba8 choice, a formatless choice compiles, and a declared format is refused: the
 /// identity arrays hold formatless storage images only.
 #[test]
 fn storage_format_follows_the_choice_and_the_profile() {
-    let Some(bc) = fixture("storage_texture_write") else {
-        return;
-    };
-    let slot = texture_slot(0);
+    let bc = engine_fixture("storage_texture_write");
+    let slot = texture_ref(0);
     let (mut formatless, mut declared) = (0, 0);
     for (stem, p) in committed_profiles().expect("profiles") {
         let images = &p.fields().images;
@@ -208,13 +155,11 @@ fn storage_format_follows_the_choice_and_the_profile() {
 /// A texture buffer is a buffer image, read by a fetch and written by an image write.
 #[test]
 fn texel_buffers_are_buffer_images() {
-    let Some(bc) = fixture("texture_ops") else {
-        return;
-    };
+    let bc = engine_fixture("texture_ops");
     let p = profile("moltenvk-m3").expect("profile");
     let a = ok(compile(&bc, "texel_buffers", &p), &p, "texel_buffers");
     for i in [0, 1] {
-        match a.interface.slots.get(&texture_slot(i)) {
+        match a.interface.slots.get(&texture_ref(i)) {
             Some(SlotInterface::Texture(t)) => {
                 assert_eq!(t.texture_type, TextureType::TextureBuffer)
             }
@@ -231,9 +176,7 @@ fn texel_buffers_are_buffer_images() {
 /// arithmetic, does not.
 #[test]
 fn a_half_texel_read_records_the_device_nan_encoding() {
-    let Some(bc) = fixture("texture_ops") else {
-        return;
-    };
+    let bc = engine_fixture("texture_ops");
     let mut half = 0;
     for (stem, p) in committed_profiles().expect("profiles") {
         let f = ok(compile(&bc, "cube_faces", &p), &p, &stem);
@@ -259,7 +202,7 @@ fn a_half_texel_read_records_the_device_nan_encoding() {
 }
 
 /// OpIsNan.
-const OP_IS_NAN: u16 = 156;
+const OP_IS_NAN: u16 = crate::spv::Op::IsNan as u16;
 
 /// A `half` written to a storage texture stores a NaN as the device converts the half widened,
 /// noted where that need not be Metal's (the half's own bits in a 16-bit float channel,
@@ -269,9 +212,7 @@ const OP_IS_NAN: u16 = 156;
 /// committed profile that compiles it.
 #[test]
 fn a_half_texel_write_records_the_device_nan_encoding_where_it_may_not_be_metal_s() {
-    let Some(bc) = fixture("txt_level_write") else {
-        return;
-    };
+    let bc = engine_fixture("txt_level_write");
     let mut compiled = 0;
     for (stem, p) in committed_profiles().expect("profiles") {
         let a = match compile(&bc, "txt_level_write", &p) {
@@ -302,9 +243,7 @@ fn a_half_texel_write_records_the_device_nan_encoding_where_it_may_not_be_metal_
 /// float).
 #[test]
 fn a_half_texel_write_s_nan_into_wide_and_small_float_images_is_the_device_s() {
-    let Some(bc) = fixture("fpv_srgb_storage") else {
-        return;
-    };
+    let bc = engine_fixture("fpv_srgb_storage");
     for stem in ["moltenvk-m3", "lavapipe"] {
         let p = profile(stem).expect(stem);
         let a = ok(compile(&bc, "fpv_srgb_write_half", &p), &p, stem);
@@ -330,9 +269,7 @@ fn a_half_texel_write_s_nan_into_wide_and_small_float_images_is_the_device_s() {
 fn a_constant_texel_without_a_nan_records_no_nan_encoding() {
     use crate::pipeline::lower_inputs::StorageImageChoice;
     use crate::vk::Format as F;
-    let Some(computed) = fixture("txt_level_write") else {
-        return;
-    };
+    let computed = engine_fixture("txt_level_write");
     let text = std::fs::read_to_string(engine_dir().join("txt_level_write.ll")).expect("fixture");
     let body: String = text
         .lines()
@@ -342,21 +279,14 @@ fn a_constant_texel_without_a_nan_records_no_nan_encoding() {
     let texel = "<4 x half> %9, i16 %10";
     assert_eq!(body.matches(texel).count(), 1, "txt_level_write's write");
     let constant = |lanes: &str| body.replace(texel, &format!("<4 x half> <{lanes}>, i16 %10"));
-    let Some(zero) = assemble(
-        "half-constant",
-        &constant("half 0xH0000, half 0xH3C00, half 0xH8000, half 0xH7BFF"),
-    ) else {
-        return;
-    };
-    let nan = assemble(
-        "half-nan",
-        &constant("half 0xH0000, half 0xH7E00, half 0xH0000, half 0xH3C00"),
-    )
-    .expect("assembled");
-    let Some(float) = fixture("storage_texture_write") else {
-        return;
-    };
-    let slot = texture_slot(0);
+    let zero = assemble(&constant(
+        "half 0xH0000, half 0xH3C00, half 0xH8000, half 0xH7BFF",
+    ));
+    let nan = assemble(&constant(
+        "half 0xH0000, half 0xH7E00, half 0xH0000, half 0xH3C00",
+    ));
+    let float = engine_fixture("storage_texture_write");
+    let slot = texture_ref(0);
     let mut formatless = 0;
     for (stem, p) in committed_profiles().expect("profiles") {
         for format in [
@@ -425,9 +355,7 @@ fn an_identity_cube_read_by_face_samples_its_cube_element() {
         ("texture_ops", "cube_faces", false),
         ("unk_read_depth_cube", "unk_read_depth_cube", true),
     ] {
-        let Some(bc) = fixture(name) else {
-            return;
-        };
+        let bc = engine_fixture(name);
         for (stem, p) in &profiles {
             let (a, plan, _) =
                 compile_kept(&bc, entry, p).unwrap_or_else(|e| panic!("{stem}: {entry}: {e}"));
@@ -468,13 +396,43 @@ fn an_identity_cube_read_by_face_samples_its_cube_element() {
     }
 }
 
+/// `texture.fence()` orders a thread's own accesses of one texture, which program order orders in
+/// Vulkan too: a fence, in a branch or outside one, is no instruction. The write and the read
+/// behind it stay, and a threadgroup barrier over textures keeps its `OpControlBarrier`.
+#[test]
+fn a_texture_fence_is_no_instruction() {
+    for (stem, entry, writes, reads, barriers) in [
+        ("texture_ops", "read_write_fence", 2, 2, 0),
+        ("spse_write_probes", "spse_write_probes", 1, 1, 0),
+        ("spse_write_barrier", "spse_write_barrier", 1, 1, 1),
+    ] {
+        let bc = engine_fixture(stem);
+        let mut taken = 0;
+        for (name, p) in identity_profiles() {
+            let what = format!("{name}: {entry}");
+            let a = match compile(&bc, entry, &p) {
+                // Without the storage access without a format.
+                Err(Error::Unsupported(_)) => continue,
+                a => ok(a, &p, &what),
+            };
+            let ops = opcodes(&a.module.words);
+            let count = |op: crate::spv::Op| ops.iter().filter(|o| **o == op as u16).count();
+            assert_eq!(uses(&a, "texture.fence"), 1, "{what}");
+            assert_eq!(count(crate::spv::Op::MemoryBarrier), 0, "{what}");
+            assert_eq!(count(crate::spv::Op::ControlBarrier), barriers, "{what}");
+            assert_eq!(count(crate::spv::Op::ImageWrite), writes, "{what}");
+            assert_eq!(count(crate::spv::Op::ImageRead), reads, "{what}");
+            taken += 1;
+        }
+        assert!(taken > 0, "{entry}: no profile takes it");
+    }
+}
+
 /// `is_null_texture` reads the slot's resource ID; a storage slot only queried needs no format
 /// feature; a size query at a nonzero level answers from the first level on every profile.
 #[test]
 fn queries_and_null_checks() {
-    let Some(bc) = fixture("texture_ops") else {
-        return;
-    };
+    let bc = engine_fixture("texture_ops");
     for (stem, p) in committed_profiles().expect("profiles") {
         let a = ok(compile(&bc, "queries", &p), &p, &stem);
         // The two queries at level 1 answer from the first level.
@@ -485,42 +443,25 @@ fn queries_and_null_checks() {
     }
 }
 
-/// Profile `stem` without the robustness features `drop`.
-fn without(stem: &str, drop: &[VkFeature]) -> DeviceProfile {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../metal2vulkan-validation/profiles")
-        .join(format!("{stem}.json"));
-    let text = std::fs::read_to_string(path).expect("profile");
-    let mut desc = DeviceDescription::from_khronos_json(&text, None).expect("description");
-    for f in drop {
-        desc.features.remove(f);
-    }
-    Device::from_queries(desc)
-        .expect("device")
-        .profile()
-        .clone()
-}
-
 /// A write is guarded by an image-size check exactly when `robustImageAccess` (either level)
 /// does not discard it, and a read is checked in the shader (clamped, and Metal's out-of-bounds
 /// texel selected) exactly under containment without `robustImageAccess2`, the one level whose
 /// out-of-bounds read is Metal's; the guarded and checked forms pass L3 too.
 #[test]
 fn containment_follows_image_robustness() {
-    let Some(bc) = fixture("texture_ops") else {
-        return;
-    };
+    let bc = engine_fixture("texture_ops");
     let mut profiles = committed_profiles().expect("profiles");
     profiles.push((
         "moltenvk-m3 without robustImageAccess2".to_owned(),
-        without("moltenvk-m3", &[VkFeature::RobustImageAccess2]),
+        profile_without("moltenvk-m3", &[VkFeature::RobustImageAccess2]).expect("profile"),
     ));
     profiles.push((
         "moltenvk-m3 without image robustness".to_owned(),
-        without(
+        profile_without(
             "moltenvk-m3",
             &[VkFeature::RobustImageAccess, VkFeature::RobustImageAccess2],
-        ),
+        )
+        .expect("profile"),
     ));
     let (mut robust2, mut robust1, mut not) = (0, 0, 0);
     for (stem, p) in profiles {
@@ -558,9 +499,7 @@ fn containment_follows_image_robustness() {
 /// The legality matrix of unmodelled forms: each is a typed refusal, never output.
 #[test]
 fn unmodelled_texture_forms_are_refused() {
-    let Some(bc) = fixture("texture_ops") else {
-        return;
-    };
+    let bc = engine_fixture("texture_ops");
     let not_implemented = Unsupported::not_implemented(Feature::Lowering(LowerFamily::Texture));
     // A write at a dynamic level indexes the slot's level views by a non-uniform value: where the
     // profile cannot, the typed refusal names the feature (before any storage-format input, which
@@ -607,18 +546,14 @@ fn unmodelled_texture_forms_are_refused() {
     let p = profile("moltenvk-m3").expect("profile");
     // A read whose status word is read.
     let status = "%st = extractvalue { <4 x float>, i8 } %r, 1\n  %w = zext i8 %st to i32\n  store i32 %w, ptr addrspace(1) %out, align 4";
-    let Some(bc) = assemble("status", &read_kernel(status)) else {
-        return;
-    };
+    let bc = assemble(&read_kernel(status));
     match compile(&bc, "k", &p) {
         Err(Error::Unsupported(u)) => assert_eq!(u.needs, not_implemented.needs),
         other => panic!("status read: {:?}", other.map(|_| ())),
     }
     // The same read of the texel only compiles, as a fetch.
     let texel = "%v = extractvalue { <4 x float>, i8 } %r, 0\n  %x = extractelement <4 x float> %v, i32 0\n  %w = bitcast float %x to i32\n  store i32 %w, ptr addrspace(1) %out, align 4";
-    let Some(bc) = assemble("texel", &read_kernel(texel)) else {
-        return;
-    };
+    let bc = assemble(&read_kernel(texel));
     let a = ok(compile(&bc, "k", &p), &p, "texel");
     let ops = opcodes(&a.module.words);
     assert!(ops.contains(&OP_IMAGE_FETCH) && !ops.contains(&OP_IMAGE_READ));
@@ -649,18 +584,15 @@ declare {{ <4 x float>, i8 }} @air.read_texture_2d.v4f32(ptr addrspace(1), ptr a
     )
 }
 
-const OP_TYPE_IMAGE: u16 = 25;
+const OP_TYPE_IMAGE: u16 = crate::spv::Op::TypeImage as u16;
 
 /// The `Image Format` operands of a module's `OpTypeImage`s.
 fn image_formats(words: &[u32]) -> Vec<u32> {
     let mut out = Vec::new();
-    let mut i = 5;
-    while i < words.len() {
-        let n = (words[i] >> 16) as usize;
-        if (words[i] & 0xFFFF) as u16 == OP_TYPE_IMAGE {
-            out.extend(words.get(i + 8).copied());
+    for inst in spirv_insts(words) {
+        if (inst[0] & 0xFFFF) as u16 == OP_TYPE_IMAGE {
+            out.extend(inst.get(8).copied());
         }
-        i += n.max(1);
     }
     out
 }
@@ -683,23 +615,17 @@ declare i32 @air.get_width_texture_2d(ptr addrspace(1), i32)
 "#;
 
 /// VUID-StandaloneSpirv-Image-04965: a storage slot only queried is declared `Unknown` whatever the
-/// choice (the planner's own `R32Uint` choice, and choices whose numeric type or width disagree
+/// choice (the consumer's own `R32Uint` choice, and choices whose numeric type or width disagree
 /// with the declared `float`), so every committed profile validates; a read or written slot whose
 /// choice disagrees with its texel class or width is `NotRepresentable`.
 #[test]
 fn storage_choices_must_match_the_texel_class() {
-    let Some(query_only) = assemble("uint_query_only", UINT_QUERY_ONLY) else {
-        return;
-    };
-    let Some(ops) = fixture("texture_ops") else {
-        return;
-    };
-    let Some(write) = fixture("storage_texture_write") else {
-        return;
-    };
+    let query_only = assemble(UINT_QUERY_ONLY);
+    let ops = engine_fixture("texture_ops");
+    let write = engine_fixture("storage_texture_write");
     use crate::pipeline::lower_inputs::StorageImageChoice;
     use crate::vk::Format as F;
-    let slot = texture_slot(0);
+    let slot = texture_ref(0);
     let identity = |f: F| {
         let mut inputs = LowerInputs::new();
         inputs.storage_images.insert(

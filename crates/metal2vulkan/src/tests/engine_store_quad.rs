@@ -4,7 +4,7 @@
 //! - `sst_block` writes the four in one block; `sst_split` writes the first in one block and the
 //!   other three in the block its branch takes where the row holds all four, the other way writing
 //!   the next two or the next one under guards of its own.
-//! - Under the identity domains, which order no lanes (`lower::simd::lockstep`), each kernel on
+//! - Under the identity domains, which order no lanes between barriers, each kernel on
 //!   every committed profile stores the four as one 16-byte store where the first word's address
 //!   is a multiple of 16, and as the four word stores elsewhere: one `uvec4` store, through the
 //!   slot's `uvec4` view where the kernel binds its buffers (`DeviceProfile::binds_kernel_buffers`)
@@ -13,15 +13,13 @@
 //! - On the interpreter, which traps a device-address access its `Aligned` operand does not divide,
 //!   with `out` bound at offsets 0, 4, 8 and 12 and rows of 5 to 8 `float`s (so rows start at every
 //!   residue of 16), every word of `out` is the one the kernel's stores leave there, in each form.
-//!
-//! `llvm-as` assembles the fixture; without it the tests skip visibly.
 
 use std::collections::BTreeMap;
 
-use super::engine_access::{assemble_file, check_l3, eight_threads, kslot, views_of};
+use super::engine_access::{eight_threads, views_of};
 use super::engine_store_quad_exchange::exchanges;
 use super::engine_word_phases::{
-    bound_identity_profiles, bounds_word, identity_profiles, slot_word, ZERO_UNMAPPED,
+    bound_identity_profiles, bounds_word, identity_profiles, slot_word,
 };
 use crate::air::ir::InstKind;
 use crate::air::Entry;
@@ -29,9 +27,10 @@ use crate::device::profile::DeviceProfile;
 use crate::library::FunctionConstantValues;
 use crate::lower::dispatch::region_bytes;
 use crate::lower::select::Plan;
-use crate::pipeline::interface::PushLoc;
 use crate::pipeline::sym::PushField;
-use crate::pipeline::testing::{meter, specialized_entry, typed_module, AssembleError};
+use crate::pipeline::testing::{
+    buffer_slot, check_l3, engine_fixture, meter, specialized_entry, typed_module,
+};
 use crate::spirv::interp::{run, Buffer, Config, Resources};
 use crate::spirv::ir::{Inst, StorageClass, Type, TypedModule};
 
@@ -137,37 +136,29 @@ fn run_out(plan: &Plan, m: &TypedModule, w: u32, bind: u32) -> Result<Vec<u32>, 
     }
     let binds = [0u32, bind, 0];
     let contents = [input, out, args];
-    let mut push = vec![0u8; plan.push.push_range.map_or(0, |(_, end)| end as usize)];
     let region = region_bytes([0; 3], [THREADS, 1, 1], [THREADS, 1, 1]).expect("packs");
-    for f in &plan.push.fields {
-        let PushLoc::Push { offset } = f.loc else {
-            return Err(format!("{f:?} spilled"));
-        };
-        let o = offset as usize;
+    let push = super::identity_harness::push_block(plan, |field| {
         let slot = |s: u32| s as usize;
-        match f.field {
-            PushField::SlotBindOffset(s) => {
-                push[o..o + 4].copy_from_slice(&binds[slot(s.index)].to_le_bytes());
-            }
+        match field {
+            PushField::SlotBindOffset(s) => Some(binds[slot(s.index)].to_le_bytes().to_vec()),
             PushField::SlotGuestBase(s) => {
                 let at = ADDRESSES[slot(s.index)] + u64::from(binds[slot(s.index)]);
-                push[o..o + 8].copy_from_slice(&slot_word(at).to_le_bytes());
+                Some(slot_word(at).to_le_bytes().to_vec())
             }
             PushField::SlotBounds(s) => {
                 let bounds =
                     bounds_word(contents[slot(s.index)].len(), binds[slot(s.index)].into());
-                push[o..o + 8].copy_from_slice(&bounds);
+                Some(bounds.to_vec())
             }
-            PushField::ZeroAddress => push[o..o + 8].copy_from_slice(&ZERO_UNMAPPED.to_le_bytes()),
-            PushField::DispatchRegion => push[o..o + 32].copy_from_slice(&region),
-            _ => return Err(format!("unexpected push field {f:?}")),
+            PushField::DispatchRegion => Some(region.to_vec()),
+            _ => None,
         }
-    }
+    });
     let res = Resources {
         buffers: (0..3u32)
             .zip(contents)
             .map(|(i, bytes)| Buffer {
-                slot: Some(kslot(i)),
+                slot: Some(buffer_slot(i)),
                 address: Some(ADDRESSES[i as usize]),
                 bytes,
             })
@@ -219,9 +210,7 @@ fn identity_forms() -> Vec<(String, DeviceProfile)> {
 /// address), and on the interpreter every word of `out` is the kernel's.
 #[test]
 fn four_word_stores_of_one_block_are_one_sixteen_byte_store_where_aligned() {
-    let Some(bc) = assemble_file(FIXTURE) else {
-        return;
-    };
+    let bc = engine_fixture(FIXTURE);
     let forms = identity_forms();
     assert!(
         forms.iter().any(|(s, _)| s.ends_with(" bound")),
@@ -333,18 +322,11 @@ fn lanes_entry(bc: &[u8]) -> Entry {
         .unwrap_or_else(|e| panic!("the ordered entry: {e}"))
 }
 
-/// The identity domains order no lanes (`lower::simd::lockstep`): the store before `sst_lanes`'
+/// The identity domains order no lanes between barriers: the store before `sst_lanes`'
 /// branch moves into both ways (seven stores).
 #[test]
 fn a_store_before_a_divergent_branch_moves_into_both_ways() {
-    let bc = match metal2vulkan_devtools::llvm_assemble_text(LANES) {
-        Ok(b) => b,
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            return;
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected sst_lanes: {why}"),
-    };
+    let bc = metal2vulkan_devtools::llvm_assemble_text(LANES);
     let e = lanes_entry(&bc);
     assert_eq!(entry_stores(&e), 7, "the store moves into both ways");
 }

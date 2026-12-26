@@ -13,7 +13,7 @@ use super::*;
 use crate::lower::access::psb;
 use crate::lower::arith::legal::{f16_to_f64, f64_to_f16};
 use crate::memory::views;
-use crate::pipeline::sym::{ResourceKind, ResourceSlot};
+use crate::pipeline::testing::buffer_slot;
 use crate::spirv::builder::ModuleBuilder;
 use crate::spirv::interp::{self, Buffer, Config, Resources};
 use crate::spirv::ir::{ExecMode, ExecModel, Type, TypedModule};
@@ -34,14 +34,6 @@ enum Elem {
 const DATA: u64 = 0x2000_0000;
 const ZERO: u64 = 0x3000_0000;
 
-fn kslot(index: u32) -> ResourceSlot {
-    ResourceSlot {
-        stage: Stage::Kernel,
-        kind: ResourceKind::Buffer,
-        index,
-    }
-}
-
 /// A compute module fetching `encoding` into `form`, checked, from the data at [`DATA`] bound at
 /// the bind offset of buffer 1's parameters (`index`, `base`, `stride`, bind offset, the data's
 /// length), writing each lane's bits to buffer 2.
@@ -58,13 +50,13 @@ fn module_from(
     offset: u32,
 ) -> TypedModule {
     let mut mb = ModuleBuilder::new();
-    let params = views::declare_at(&mut mb, kslot(1)).expect("params");
-    let out = views::declare_at(&mut mb, kslot(2)).expect("out");
+    let params = views::declare_at(&mut mb, buffer_slot(1)).expect("params");
+    let out = views::declare_at(&mut mb, buffer_slot(2)).expect("out");
     let void = mb.ty(Type::Void).expect("void");
     let mut f = mb.function(void).expect("function");
     let fb = &mut f;
     let p = |fb: &mut FunctionBuilder<'_>, i: u32| -> SValue {
-        let w = k32(fb, i).expect("k");
+        let w = fb.u32_value(i).expect("k");
         views::read_word(fb, params, w).expect("param")
     };
     let (index, base, stride, bind) = (p(fb, 0), p(fb, 1), p(fb, 2), p(fb, 3));
@@ -109,7 +101,7 @@ fn module_from(
     let read = SourceRead {
         mem: pulled::SourceMem(mem),
         off: read.off,
-        inb: read.inb,
+        inb: None,
     };
     let v = fetch_from(fb, read, encoding, form).expect("fetch");
     let u32_ = ops::ty(fb, u32_scalar()).expect("u32");
@@ -124,7 +116,7 @@ fn module_from(
         } else {
             x
         };
-        let w = k32(fb, i).expect("k");
+        let w = fb.u32_value(i).expect("k");
         let ptr = views::word_ptr(fb, out, w).expect("ptr");
         fb.store(ptr, x, MemAccess::default()).expect("store");
     }
@@ -150,14 +142,14 @@ fn run(m: &TypedModule, data: &[u8], params: [u32; 4], lanes: u8) -> Vec<u32> {
             bytes: data.to_vec(),
         },
         Buffer {
-            slot: Some(kslot(1)),
+            slot: Some(buffer_slot(1)),
             address: None,
             bytes: (params.iter().chain([&length]))
                 .flat_map(|w| w.to_le_bytes())
                 .collect(),
         },
         Buffer {
-            slot: Some(kslot(2)),
+            slot: Some(buffer_slot(2)),
             address: None,
             bytes: vec![0; 16],
         },
@@ -309,14 +301,25 @@ fn a_half_parameter_rounds_float_formats() {
 /// `half` parameter rounds it to nearest even, 65520 and above to infinity. The rows are Metal's
 /// measured ones on an M4 (row `r`'s component `c` the width's value `(r + 3 c) %
 /// 8`; 65519 read as 65504, 65520 and 65535 as infinity, 2051 as 2052), through a view, contained
-/// or not. A 32-bit integer format into a float parameter is an invalid descriptor, as Metal
-/// refuses its pipeline.
+/// or not. A 32-bit format's value converts the same way, which is our reading of a cast that
+/// Apple's documentation takes and Metal on an M3 Max refuses.
 #[test]
 fn integer_formats_read_into_float_parameters_take_their_values() {
     let u8s = [0i64, 1, 2, 127, 128, 200, 254, 255];
     let i8s = [0i64, 1, -1, 127, -128, -2, 100, -100];
     let u16s = [0i64, 1, 2049, 2051, 65504, 65519, 65520, 65535];
     let i16s = [0i64, -1, 32767, -32768, 2049, -2051, 1000, -1000];
+    let u32s = [0i64, 1, 65520, 1 << 24, 2051, 0x8000_0000, 0xffff_ff00, 255];
+    let i32s = [
+        0i64,
+        -1,
+        i64::from(i32::MIN),
+        65519,
+        -2051,
+        1 << 24,
+        -65536,
+        7,
+    ];
     let mut converted = 0;
     for &format in VertexFormat::ALL {
         let Ok(
@@ -331,16 +334,6 @@ fn integer_formats_read_into_float_parameters_take_their_values() {
             continue;
         };
         assert_eq!(class_match(e, false, 3), Ok(ClassMatch::Same), "{format:?}");
-        if bits == 32 {
-            assert_eq!(
-                class_match(e, true, 3),
-                Err(Error::InvalidDescriptor(DescriptorError::VertexAttribute {
-                    attribute: 3
-                })),
-                "{format:?}"
-            );
-            continue;
-        }
         assert_eq!(
             class_match(e, true, 3),
             Ok(ClassMatch::IntToFloat),
@@ -350,8 +343,10 @@ fn integer_formats_read_into_float_parameters_take_their_values() {
         let values = match (bits, signed) {
             (8, false) => u8s,
             (8, true) => i8s,
-            (_, false) => u16s,
-            (_, true) => i16s,
+            (16, false) => u16s,
+            (16, true) => i16s,
+            (_, false) => u32s,
+            (_, true) => i32s,
         };
         let width = usize::from(bits / 8);
         let stride = width * usize::from(count);
@@ -375,7 +370,7 @@ fn integer_formats_read_into_float_parameters_take_their_values() {
             }
         }
     }
-    assert_eq!(converted, 16);
+    assert_eq!(converted, 24);
     // Metal's half answers, exactly.
     let e = encoding(VertexFormat::UShort4).expect("encoding");
     let data: Vec<u8> = [65519u16, 65520, 2051, 2049]
@@ -540,18 +535,22 @@ fn encodings_agree_with_the_vulkan_vertex_formats() {
     }
 }
 
-/// The opcode of every instruction in a module's words.
-fn opcodes(m: TypedModule) -> Vec<u32> {
+/// The opcode of every instruction in a module's words, and how many are a `Fma`.
+fn opcodes(m: TypedModule) -> (Vec<u32>, usize) {
     let words = crate::spirv::serialize::serialize(m)
         .expect("serialize")
         .words;
     let mut at = 5;
-    let mut ops = Vec::new();
+    let (mut ops, mut fmas) = (Vec::new(), 0);
     while let Some(w) = words.get(at) {
         ops.push(w & 0xFFFF);
+        fmas += usize::from(
+            w & 0xFFFF == crate::spv::Op::ExtInst as u32
+                && words.get(at + 4) == Some(&(crate::spv::GlslStd450Op::Fma as u32)),
+        );
         at += (w >> 16).max(1) as usize;
     }
-    ops
+    (ops, fmas)
 }
 
 /// The normalized encodings: integer fields over `2^b - 1` (or `2^(b-1) - 1`).
@@ -572,17 +571,23 @@ fn normalized_encodings() -> Vec<(VertexFormat, Encoding)> {
         .collect()
 }
 
-/// A normalized decode is the device's product of the code and its maximum's reciprocal: an
-/// `OpFMul`, with neither an integer division sequence (`OpUDiv`) nor an `OpFDiv`.
+/// A normalized decode is the device's product of the code and its maximum's reciprocal, an
+/// unsigned 10-bit field's of 1025 times its code: one `OpFMul` a component, with neither an
+/// integer division sequence (`OpUDiv`) nor an `OpFDiv`, a `Fma` or an `OpFAdd`.
 #[test]
 fn a_normalized_decode_is_a_product_by_the_reciprocal() {
     let formats = normalized_encodings();
     assert_eq!(formats.len(), 19, "{formats:?}");
     for (format, e) in formats {
         let m = module(e, float(4), Elem::Direct, 0);
-        let ops = opcodes(m);
+        let (ops, fmas) = opcodes(m);
         assert!(ops.contains(&(crate::spv::Op::FMul as u32)), "{format:?}");
-        for op in [crate::spv::Op::UDiv, crate::spv::Op::FDiv] {
+        assert_eq!(fmas, 0, "{format:?}");
+        for op in [
+            crate::spv::Op::UDiv,
+            crate::spv::Op::FDiv,
+            crate::spv::Op::FAdd,
+        ] {
             assert!(
                 !ops.contains(&(op as u32)),
                 "{format:?} decodes with {op:?}"
@@ -601,6 +606,44 @@ fn exact_quotient(c: i64, d: u32) -> f64 {
 /// `-1`.
 fn product(c: i64, d: u32) -> f64 {
     f64::from(((c as f32) * (1.0 / d as f32)).max(-1.0))
+}
+
+/// The decode's one product gives every 10-bit code its correctly rounded quotient, the constant and
+/// the converted `1025 · c` exact, whether a device answers it as a product or as a multiply-add of
+/// zero. The sum of the code's products with two parts of `1 / 1023`, the first of 14 significant
+/// bits so that its product is exact, is that value too where the device keeps the two products,
+/// fused with the sum or not; where it joins them into one, by the parts' sum, the 24 codes the
+/// reciprocal product misses are missed, code 17 as Intel's Windows driver for the UHD Graphics 630
+/// (101.2140) answered it, under `NoContraction` on both.
+#[test]
+fn one_product_gives_every_ten_bit_code_its_quotient_where_two_joined_do_not() {
+    let r = RECIPROCAL_OF_1023_TIMES_1025;
+    assert_eq!(f64::from(r), 2f64.powi(-20) + 2f64.powi(-40));
+    let reciprocal = 1.0 / 1023.0f64;
+    let hi = f32::from_bits((reciprocal as f32).to_bits() & !0x3FF);
+    let lo = (reciprocal - f64::from(hi)) as f32;
+    let mut missed = Vec::new();
+    for c in 0..=1023u16 {
+        let want = exact_quotient(i64::from(c), 1023);
+        let n = (1025 * u32::from(c)) as f32;
+        assert_eq!(f64::from(n), f64::from(1025 * u32::from(c)), "{c}");
+        assert_eq!(f64::from(n * r), want, "{c}");
+        assert_eq!(f64::from(n.mul_add(r, 0.0)), want, "{c}");
+        let n = f32::from(c);
+        assert_eq!(f64::from(n * hi + n * lo), want, "{c}");
+        assert_eq!(f64::from(n.mul_add(hi, n * lo)), want, "{c}");
+        if f64::from(n * (hi + lo)) != want {
+            missed.push(c);
+        }
+    }
+    let product_misses =
+        |&c: &u16| product(i64::from(c), 1023) != exact_quotient(i64::from(c), 1023);
+    assert_eq!(
+        missed,
+        (0..=1023).filter(product_misses).collect::<Vec<_>>()
+    );
+    assert_eq!((missed.len(), missed[0]), (24, 17));
+    assert_eq!((17.0 * (hi + lo)).to_bits(), 1_015_554_568);
 }
 
 /// Every byte decodes as UNORM8 / SNORM8 (and BGRA8's reordered UNORM8) to the reciprocal
@@ -639,12 +682,13 @@ fn every_normalized_byte_is_the_reciprocal_product() {
     assert_eq!((off(0..=255, 255), off(-128..=127, 127)), (126, 16));
 }
 
-/// Every 10-bit and 2-bit code of the packed 10:10:10:2 formats decodes to the reciprocal
-/// product: Metal's own answer for a signed 10-bit field, which Metal computes so (an ULP toward
-/// zero of the quotient at 96 of the 1,024 codes), and Metal's correctly rounded quotient but at
-/// 24 unsigned 10-bit codes (one ulp low); every 2-bit code is exact.
+/// Every 10-bit and 2-bit code of the packed 10:10:10:2 formats decodes to Metal's value: a signed
+/// 10-bit field to the reciprocal product, which Metal computes so (an ULP toward zero of the
+/// quotient at 96 of the 1,024 codes), an unsigned one to the correctly rounded quotient, which the
+/// reciprocal product misses at 24 codes (one ulp low), and a 2-bit field to its product, exact at
+/// every code.
 #[test]
-fn every_ten_and_two_bit_code_is_the_reciprocal_product() {
+fn every_ten_and_two_bit_code_decodes_as_metal_s() {
     let n = 1024u32.div_ceil(3);
     let words: Vec<u32> = (0..n)
         .map(|i| {
@@ -667,7 +711,7 @@ fn every_ten_and_two_bit_code_is_the_reciprocal_product() {
                     let s = 32 - bits;
                     product(i64::from(((c << s) as i32) >> s), (1 << (bits - 1)) - 1)
                 } else {
-                    product(i64::from(c), (1 << bits) - 1)
+                    exact_quotient(i64::from(c), (1 << bits) - 1)
                 }
             });
             assert_eq!(want, reference(e, &data[4 * i..]), "{format:?}");
@@ -693,7 +737,7 @@ fn every_ten_and_two_bit_code_is_the_reciprocal_product() {
 /// `decode_notes` records `DeviceVertexConversion` for exactly the reads whose product misses
 /// Metal's fetch at some code, over every code of every normalized format's fields: into a
 /// `float`, every format but `Int1010102Normalized` (whose 10-bit fields Metal computes as the
-/// product); into a `half`, the 16-bit formats alone, at codes 65455 and 65519 unsigned and
+/// product) and `UInt1010102Normalized` (whose 10-bit fields decode to the quotient); into a `half`, the 16-bit formats alone, at codes 65455 and 65519 unsigned and
 /// -32759 and 32759 signed (Metal rounds the quotient once to `half`).
 #[test]
 fn the_conversion_note_marks_the_reads_whose_product_misses_metal_s() {
@@ -715,7 +759,11 @@ fn the_conversion_note_marks_the_reads_whose_product_misses_metal_s() {
                 false => (0, (1u32 << bits) - 1),
             };
             for c in lo..=i64::from(d) {
-                let ours = product(c, d);
+                // An unsigned 10-bit field's decode is no product.
+                let ours = match (bits, signed) {
+                    (10, false) => exact_quotient(c, d),
+                    _ => product(c, d),
+                };
                 // Metal's `float`: the quotient, but a signed 10-bit field's product.
                 let metal = match e == (Encoding::Rgb10A2 { signed: true }) && bits == 10 {
                     true => product(c, d),
@@ -746,7 +794,7 @@ fn the_conversion_note_marks_the_reads_whose_product_misses_metal_s() {
             assert_eq!(misses[1], codes, "{format:?}");
         }
     }
-    assert_eq!(noted, [18, 8]);
+    assert_eq!(noted, [17, 8]);
 }
 
 /// A `half` field's widening to a `float` or `half` parameter, and a `FloatRG11B10` field's (a
@@ -799,12 +847,12 @@ fn a_narrow_floats_widening_carries_the_fields_nan_bits() {
     assert!(widens(&got, &want), "FloatRG11B10 into float4: {got:x?}");
 }
 
-/// A float-class format (float, half, normalized, packed) read into an integer attribute is not a
-/// conversion whose Metal meaning is established: refused naming its cause, `AttributeClass`, for
-/// every such format; into a float attribute it is the format's own class.
+/// A float-class format (float, half, normalized, packed) read into an integer attribute is an
+/// invalid descriptor naming the attribute, as Metal refuses its pipeline; into a float attribute it
+/// is the format's own class.
 #[test]
-fn a_float_class_format_into_an_integer_attribute_names_its_cause() {
-    let refused: Error = Unsupported::stage_io(StageIoCause::AttributeClass).into();
+fn a_float_class_format_into_an_integer_attribute_is_an_invalid_descriptor() {
+    let refused = Error::InvalidDescriptor(DescriptorError::VertexAttribute { attribute: 3 });
     let mut checked = 0;
     for &format in VertexFormat::ALL {
         let Ok(e) = encoding(format) else {

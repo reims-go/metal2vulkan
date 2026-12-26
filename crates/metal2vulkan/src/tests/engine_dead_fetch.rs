@@ -16,10 +16,8 @@
 //! `UnorderedFetchWithinDraw`.
 //! No GPU is used.
 
-use std::path::Path;
-
 use crate::budget::Budget;
-use crate::device::{Device, DeviceDescription};
+use crate::device::Device;
 use crate::error::Error;
 use crate::library::{FunctionConstantValue, FunctionConstantValues, Library};
 use crate::metal::{BlendFactor, BlendOperation, DataType, PixelFormat};
@@ -27,31 +25,20 @@ use crate::pipeline::artifact::{PrecisionNote, RenderPipeline};
 use crate::pipeline::descriptor::{
     ColorAttachmentDescriptor, FunctionDescriptor, RenderPipelineDescriptor, StageSource,
 };
-use crate::pipeline::testing::{engine_dir, fetched_colors, llvm_assemble, AssembleError};
+use crate::pipeline::testing::{description, engine_dir, fetched_colors, llvm_assemble};
 use crate::spirv::testing::{check_words_valid, committed_profiles};
 
 /// The fixture's fragment functions.
 const ENTRIES: [&str; 3] = ["dfk_branch", "dfk_scaled", "dfk_gated"];
 
-/// The fixture's library, assembled with `llvm-as`; `None` where the tool is missing (the test
-/// then skips visibly).
-fn fixture_library() -> Option<Library> {
-    match llvm_assemble(&engine_dir().join("dfk_dead_fetch.ll")) {
-        Ok(bc) => Some(Library::from_air(&bc).expect("library")),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected dfk_dead_fetch: {why}"),
-    }
+/// The fixture's library, assembled with `llvm-as`.
+fn fixture_library() -> Library {
+    Library::from_air(&llvm_assemble(&engine_dir().join("dfk_dead_fetch.ll"))).expect("library")
 }
 
 /// The device of committed profile `stem`.
 fn device(stem: &str) -> Device {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join(format!("../metal2vulkan-validation/profiles/{stem}.json"));
-    let text = std::fs::read_to_string(path).expect("profile");
-    let desc = DeviceDescription::from_khronos_json(&text, None).expect("description");
+    let desc = description(stem).expect("description");
     Device::from_queries(desc).expect("device")
 }
 
@@ -118,9 +105,7 @@ fn dead_misses(pipe: &RenderPipeline, blended: bool) -> Vec<&'static str> {
 
 #[test]
 fn a_framebuffer_read_dead_after_specialization_takes_no_fetch_form() {
-    let Some(library) = fixture_library() else {
-        return;
-    };
+    let library = fixture_library();
     let mut misses = std::collections::BTreeMap::<&str, Vec<String>>::new();
     // Pipelines checked dead.
     let mut dead = 0;

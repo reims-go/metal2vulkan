@@ -146,14 +146,9 @@ impl Case for PlanePair {
     fn allowances(&self) -> Vec<Allowance> {
         // `xr_plane_pair` is a fast-math module whose `half4` outputs a pipeline blends, as
         // `rt6_samples`' fill is in `extended_range_blends`.
-        // And a declaration, which loosens no value: `xpp_gather` stores at `2 i` and `2 i + 1` of
-        // an index of the texture's width, which the translator does not find disjoint between two
-        // threads of one SIMD-group, so the runtime's pipeline notes SIMD-group access pairs on
-        // every device (`crate::replay::simdgroup_access_order_notice`).
-        let mut allowances = vec![
-            crate::replay::notice_allowance(Degradation::HalfOutputFastMathBlend.code()),
-            crate::replay::simdgroup_access_order_notice(),
-        ];
+        let mut allowances = vec![crate::replay::notice_allowance(
+            Degradation::HalfOutputFastMathBlend.code(),
+        )];
         allowances.extend(blend_notices(TWO, Some(&self.blend)));
         allowances
     }
@@ -190,10 +185,7 @@ impl Case for PlanePair {
     }
 
     fn run(&self, side: &mut dyn Side, sites: &mut Sites) -> Result<(), Abort> {
-        let pair = fixture(PAIR, VERTEX)
-            .loaded()
-            .map_err(|why| not_read("library/pair", why))?;
-        let library = made(sites, "library/pair", side.library(&pair.source()))?;
+        let library = fixture(PAIR, VERTEX).library(side, sites, "library/pair")?;
         let colors = self.colors();
         let pipeline = made(
             sites,

@@ -10,6 +10,7 @@ pub mod attrs;
 pub mod build;
 pub mod cfg;
 pub mod constant;
+pub mod gep;
 pub mod id;
 pub mod inst;
 pub(crate) mod intern;
@@ -20,14 +21,13 @@ pub mod module;
 pub mod print;
 pub mod symbols;
 pub mod types;
+pub mod users;
 pub mod value;
 pub mod verify;
 
 pub use attrs::{CallAttrs, FnAttrs, MemoryEffects, ModRef, ParamAttrs};
 pub use constant::{Const, ConstExpr, ConstTable, Constant, InlineAsm};
 pub use id::{Arena, ArgIdx, BlockId, ConstId, FuncId, GlobalId, Idx, InstId, MdId, Sym, TypeId};
-#[cfg(test)]
-pub use inst::Opcode;
 pub use inst::{
     Align, Atomic, AtomicRmwOp, BinOp, Call, CallConv, Callee, CastOp, FastMath, FloatPredicate,
     Inst, InstKind, IntFlags, IntPredicate, LoopHints, Ordering, RangeMd, SyncScope, TailKind,
@@ -40,6 +40,7 @@ pub use module::{
 };
 pub use symbols::Symbols;
 pub use types::{AddrSpace, Type, TypeTable};
+pub use users::Users;
 pub use value::{ValueId, ValueIndex};
 pub use verify::Module;
 

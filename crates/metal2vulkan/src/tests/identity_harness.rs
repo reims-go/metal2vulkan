@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 use crate::lower::select::Plan;
 use crate::metal::resource_word::TextureWord;
 use crate::metal::{PixelFormat, TextureSwizzleChannels};
+use crate::pipeline::artifact::ConstantData;
 use crate::pipeline::interface::PushLoc;
 use crate::pipeline::sym::{
     HandleClass, PushField, ResourceKind, ResourceSlot, SlotClass, SlotRef,
@@ -47,8 +48,8 @@ pub(crate) fn texture_slot(plan: &Plan, index: u32) -> ResourceSlot {
     let class = match plan.families.texture.slots[&index].decl {
         Some(decl) => crate::lower::texture::identity_class(&decl)
             .unwrap_or_else(|| panic!("texture slot {index} has no identity class: {decl:?}")),
-        None => (plan.families.sampler.identity.iter())
-            .find(|(key, _)| key.texture == index)
+        None => (plan.families.sampler.sampled_slots())
+            .find(|(slot, _)| *slot == index)
             .map(|(_, i)| i.class)
             .unwrap_or_else(|| panic!("texture slot {index} is neither declared nor sampled")),
     };
@@ -78,6 +79,7 @@ pub(crate) fn fills(field: PushField) -> bool {
             | PushField::SlotBindOffset(_)
             | PushField::ZeroAddress
             | PushField::ConstexprSampler(_)
+            | PushField::TextureSize(_)
     )
 }
 
@@ -95,7 +97,8 @@ pub(crate) fn address(buffers: &mut [Buffer]) {
 /// `SlotBindOffset` its bind offset (0 unless [`field_at`] names one),
 /// `ZeroAddress` the unmapped zero range, a texture or sampler slot's `SlotGuestBase` its
 /// resource ID in `ids`, and a constexpr sampler's element 1 of its sampler array (the
-/// interpreter's image model reads no sampler state). `None` for every other field.
+/// interpreter's image model reads no sampler state). A texture slot's `TextureSize` is 0, which
+/// the interpreter replaces by its image's (`spirv::interp`). `None` for every other field.
 pub(crate) fn field(
     field: PushField,
     buffers: &[Buffer],
@@ -145,8 +148,37 @@ pub(crate) fn field_at(
         PushField::SlotBindOffset(s) => bind(s).to_le_bytes().to_vec(),
         PushField::ZeroAddress => ZERO_UNMAPPED.to_le_bytes().to_vec(),
         PushField::ConstexprSampler(_) => 1u32.to_le_bytes().to_vec(),
+        PushField::TextureSize(_) => vec![0; 4],
         _ => return None,
     })
+}
+
+/// `plan`'s push block: what `answer` gives for each field, the unmapped zero range for
+/// `ZeroAddress`, and zero for the others [`fills`] names, which [`bind`] writes. A field past the
+/// push window and one nothing answers fail.
+#[track_caller]
+pub(crate) fn push_block(
+    plan: &Plan,
+    mut answer: impl FnMut(PushField) -> Option<Vec<u8>>,
+) -> Vec<u8> {
+    let mut push = vec![0u8; plan.push.push_range.map_or(0, |(_, end)| end as usize)];
+    for f in &plan.push.fields {
+        let PushLoc::Push { offset } = f.loc else {
+            panic!("{f:?}: past the push window");
+        };
+        let zero = (f.field == PushField::ZeroAddress).then(|| ZERO_UNMAPPED.to_le_bytes());
+        match answer(f.field).or(zero.map(Vec::from)) {
+            Some(bytes) => push[offset as usize..][..bytes.len()].copy_from_slice(&bytes),
+            None => assert!(fills(f.field), "unexpected push field {f:?}"),
+        }
+    }
+    push
+}
+
+/// What [`push_block`] asks a test whose kernel reads its dispatch's region and no value of it:
+/// zeros.
+pub(crate) fn no_region(field: PushField) -> Option<Vec<u8>> {
+    (field == PushField::DispatchRegion).then(|| vec![0; 32])
 }
 
 /// `res` completed for module `m`: its buffers [`address`]ed, and each of `m`'s push members
@@ -215,6 +247,34 @@ pub(crate) fn with_fence_word(mut res: Resources) -> Resources {
     res
 }
 
+/// The device address of [`with_constants`]' bytes.
+pub(crate) const CONSTANTS: u64 = 0x6_0000_0000;
+
+/// `res` with `plan`'s constant data mapped at [`CONSTANTS`], the buffer after `res`'s, where the
+/// pipeline holds it (`PushField::ConstantDataAddress`).
+pub(crate) fn with_constants(plan: &Plan, mut res: Resources) -> Resources {
+    let Some(blob) = plan.families.access.blob.as_ref().filter(|b| b.device) else {
+        return res;
+    };
+    res.buffers.push(Buffer {
+        slot: None,
+        address: Some(CONSTANTS),
+        bytes: ConstantData::new(blob.bytes.clone(), blob.addresses.clone())
+            .at(CONSTANTS)
+            .into_owned(),
+    });
+    let field = (plan.push.fields.iter()).find(|f| f.field == PushField::ConstantDataAddress);
+    let Some(PushLoc::Push { offset }) = field.map(|f| f.loc) else {
+        panic!("the constant data's address is not pushed");
+    };
+    let at = offset as usize;
+    if res.push.len() < at + 8 {
+        res.push.resize(at + 8, 0);
+    }
+    res.push[at..at + 8].copy_from_slice(&CONSTANTS.to_le_bytes());
+    res
+}
+
 /// The device address of [`with_zero`]'s zero range.
 pub(crate) const ZERO: u64 = 0x7_0000_0000;
 
@@ -270,7 +330,8 @@ impl Placed {
     }
 
     /// `res` completed for module `m` ([`bind`]) with these slots' resource IDs, texture slot
-    /// `t`'s carrying `word(t)`, and each slot's `PushField::TextureLevelBase` its first element.
+    /// `t`'s carrying `word(t)`, and each slot's `PushField::TextureLevelBase` its first element
+    /// and `PushField::TextureSize` the size of its image there.
     pub(crate) fn bind(
         &self,
         m: &TypedModule,
@@ -281,17 +342,33 @@ impl Placed {
             (self.images.first()).map_or(crate::pipeline::sym::Stage::Kernel, |i| i.slot.stage);
         let mut res = bind(m, res, &self.ids(stage, word));
         for member in m.push_members() {
-            let PushField::TextureLevelBase(slot) = member.field else {
-                continue;
+            let word = match member.field {
+                PushField::TextureLevelBase(slot) => {
+                    self.base.get(&slot.index).copied().unwrap_or(0)
+                }
+                PushField::TextureSize(slot) => self.size(slot.index),
+                _ => continue,
             };
-            let base = self.base.get(&slot.index).copied().unwrap_or(0);
             let at = member.offset as usize;
             if res.push.len() < at + 4 {
                 res.push.resize(at + 4, 0);
             }
-            res.push[at..at + 4].copy_from_slice(&base.to_le_bytes());
+            res.push[at..at + 4].copy_from_slice(&word.to_le_bytes());
         }
         res
+    }
+
+    /// The size word of texture slot `t`: its first image's width and, 16 bits up, its height; 0
+    /// where the slot holds none.
+    pub(crate) fn size(&self, t: u32) -> u32 {
+        let placed = self.images.iter().zip(&self.from);
+        let mut first = placed.filter_map(|(image, from)| {
+            let (_, slot, element) = (*from)?;
+            (slot.index == t && element == 0).then_some(image.extent)
+        });
+        first
+            .next()
+            .map_or(0, |[width, height, _]| width | height << 16)
     }
 
     /// The interpreter's images after a run, back in the caller's order with the caller's slots

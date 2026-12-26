@@ -6,33 +6,29 @@
 //! offsets with the buffer family's index rule (`access::gep_offset`), and `bitcast`,
 //! `addrspacecast`, `freeze`, and `select` copy or select the offset. Several blob globals in one
 //! root set share the representation, since their offsets are all blob offsets. A load is a
-//! word-composed leaf from the blob's words (`memory::blob`): a bound blob's storage view, under
-//! the normative check against the bound size, or under the identity domains the module's
-//! `Private` words, checked against their length on every load.
+//! word-composed leaf from the blob's words (`memory::blob`), the module's or the pipeline's at
+//! their pushed address, checked against their length on every load.
 //!
-//! The blob is constant: a store through a blob pointer is refused, as is a root set that mixes
-//! the blob with a parameter slot or null (not implemented: it needs the blob's root in the
-//! switch-at-use of `access`), and a phi with a constant pointer operand.
+//! The blob is constant: a store through a blob pointer is refused. A pointer that is either into
+//! the blob or into a parameter slot is a static fat pointer, which names the blob
+//! `access::BLOB_ROOT`; one that is either into the blob or an address loaded from memory is a wide
+//! pointer, and the blob the pipeline's, whose bytes have an address (`access::dynamic`).
 
-use std::sync::Arc;
-
-use crate::air::ir::{CastOp, Const, Inst, InstId, InstKind, Value, ValueId};
-use crate::error::{AccessCause, DiagName, Error, IdentityCause, Unsupported};
+use crate::air::ir::{CastOp, Const, ConstId, Inst, InstId, InstKind, Value, ValueId};
+use crate::error::{AccessCause, Error};
 use crate::lower::emit::EmitCx;
 use crate::lower::select::SelectCx;
-use crate::memory::blob::{BlobUse, ModuleWords, MODULE_BYTES};
+use crate::memory::blob::{BlobPlace, BlobWords};
 use crate::memory::contain;
-use crate::memory::leaf::{self, k32, Leaf, WordMem};
+use crate::memory::leaf::{self, Leaf, WordMem};
 use crate::memory::plan::{ConstGlobalForm, MemoryPlan};
-use crate::memory::provenance::{OffsetRange, Repr, RootSetId};
+use crate::memory::provenance::Repr;
+use crate::pipeline::sym::PushField;
 use crate::spirv::builder::FunctionBuilder;
 use crate::spirv::error::BResult;
 use crate::spirv::ids::{DemoteTy, Value as SValue};
-use crate::spirv::ir::BinOp;
 
-use super::emit::index_u32;
-use super::local::LocalPtr;
-use super::root_sets::SetFacts;
+use super::local::{ptr_value, LocalPtr};
 use super::{is_ptr_ty, operand, refuse, GepTerms};
 
 /// A leaf load from the blob, checked in the shader against the blob's length.
@@ -40,6 +36,13 @@ use super::{is_ptr_ty, operand, refuse, GepTerms};
 pub struct BlobLoad {
     pub ptr: LocalPtr,
     pub leaf: Leaf,
+}
+
+impl BlobLoad {
+    /// An upper estimate of the SPIR-V words the load emits.
+    pub fn words(&self) -> u32 {
+        self.leaf.cost().saturating_add(80)
+    }
 }
 
 /// The blob strategies.
@@ -84,7 +87,7 @@ impl BlobStrategy {
             }
             BlobStrategy::Copy { .. } => 4,
             BlobStrategy::Select { .. } => 6,
-            BlobStrategy::Load(l) => l.leaf.cost().saturating_add(64).saturating_add(16),
+            BlobStrategy::Load(l) => l.words(),
         }
     }
 }
@@ -103,66 +106,37 @@ pub fn is_blob(cx: &SelectCx<'_>, v: Value) -> Result<bool, Error> {
     let Some(Repr::BufPtr { roots, wide: false }) = cx.memory.repr(v) else {
         return Ok(false);
     };
-    Ok(set_facts(cx, roots)?.blob)
-}
-
-/// A root set holding a blob global and anything else: a static fat pointer under
-/// `access::BLOB_ROOT`, unless it is wide.
-fn mixed(cx: &SelectCx<'_>, v: Value) -> Result<bool, Error> {
-    let Some(Repr::BufPtr { roots, .. }) = cx.memory.repr(v) else {
-        return Ok(false);
-    };
-    Ok(set_facts(cx, roots)?.any_blob && !is_blob(cx, v)?)
-}
-
-/// The facts of a buffer pointer's root set; one selection did not read is an invariant
-/// violation, as in `access::statics`.
-fn set_facts<'c>(cx: &'c SelectCx<'_>, roots: RootSetId) -> Result<&'c SetFacts, Error> {
     cx.root_sets
         .get(roots)
+        .map(|set| set.blob)
         .ok_or_else(|| cx.invariant("a buffer pointer's root set was not read"))
 }
 
 /// The lowered representation of blob pointer `v` (`DemoteTy::ArenaOffset`), `None` for any other
-/// pointer. A phi with a constant incoming pointer is refused.
+/// pointer. A phi's constant incoming pointer is its blob offset (`local::plan_phi_offset`).
 pub fn lowered_pointer(cx: &SelectCx<'_>, v: Value) -> Result<Option<DemoteTy>, Error> {
-    if mixed(cx, v)? {
-        // A static fat pointer (`access::lowered_pointer`); the blob in a wide root set is not
-        // implemented.
-        return match cx.memory.repr(v) {
-            Some(Repr::BufPtr { wide: false, .. }) => Ok(None),
-            _ => Err(refuse(AccessCause::PointerJoin)),
-        };
-    }
     if !is_blob(cx, v)? {
         return Ok(None);
     }
-    if super::phis::incoming(cx, v)?.is_some_and(|i| i.constant) {
+    if super::phis::incoming(cx, v)?.is_some_and(|i| i.constant && !i.placed_only) {
         return Err(refuse(AccessCause::ConstantOperand));
     }
     Ok(Some(DemoteTy::ArenaOffset))
 }
 
-/// Record that the function reads the blob, its bytes shared with the memory plan's: the module's
-/// words, with no descriptor. A blob past [`MODULE_BYTES`] is refused here, at the first read
-/// through memory, naming its size (`Unsupported{IdentityDomains}`, not implemented: the module
-/// holds no such blob's words).
+/// Record that the function reads the blob, its bytes shared with the memory plan's, and where the
+/// pipeline holds it, that the function is pushed its address.
 pub fn use_blob(cx: &mut SelectCx<'_>) -> Result<(), Error> {
     if cx.families.access.blob.is_some() {
         return Ok(());
     }
-    let bytes = match &cx.memory.blob {
-        Some(b) => Arc::clone(&b.bytes),
-        None => return Err(cx.invariant("a blob pointer without a blob")),
+    let Some(blob) = cx.memory.blob.clone() else {
+        return Err(cx.invariant("a blob pointer without a blob"));
     };
-    let len = bytes.len() as u64;
-    if len > MODULE_BYTES {
-        let form = format!("constant data of {len} bytes read through memory");
-        return Err(Unsupported::identity(IdentityCause::ConstantBlob)
-            .naming(DiagName::new(form))
-            .into());
+    if blob.device {
+        cx.push.insert(PushField::ConstantDataAddress);
     }
-    cx.families.access.blob = Some(BlobUse { bytes });
+    cx.families.access.blob = Some(blob);
     Ok(())
 }
 
@@ -171,23 +145,31 @@ pub fn use_blob(cx: &mut SelectCx<'_>) -> Result<(), Error> {
 /// its exact displacement, modulo 2³² as a `getelementptr`'s constant (a load is contained
 /// wherever it lands).
 pub fn blob_ptr(cx: &SelectCx<'_>, v: Value) -> Result<LocalPtr, Error> {
-    let Value::Const(c) = v else {
-        return Ok(LocalPtr::Value(operand(cx, v)?));
-    };
-    let g = super::local::addressed_global(cx, c)
-        .ok_or_else(|| refuse(AccessCause::ConstantOperand))?;
-    let off = global_offset(cx.memory, g).ok_or_else(|| refuse(AccessCause::ConstantOperand))?;
-    let off = u32::try_from(off).map_err(|_| refuse(AccessCause::OffsetWidth))?;
+    match v {
+        Value::Const(c) => constant_offset(cx, c)
+            .map(LocalPtr::Offset)
+            .ok_or_else(|| refuse(AccessCause::ConstantOperand)),
+        _ => Ok(LocalPtr::Value(operand(cx, v)?)),
+    }
+}
+
+/// The blob offset constant pointer `c` names ([`blob_ptr`]); `None` for a constant that names no
+/// place in the blob.
+pub(crate) fn constant_offset(cx: &SelectCx<'_>, c: ConstId) -> Option<u32> {
+    // The truncation is the wrap.
+    constant_place(cx, c).map(|at| at as u32)
+}
+
+/// Where constant pointer `c` points, in bytes from the blob's start: negative before it, as an
+/// address made of it needs. `None` for a constant that names no place in the blob.
+pub(super) fn constant_place(cx: &SelectCx<'_>, c: ConstId) -> Option<i64> {
+    let g = super::local::addressed_global(cx, c)?;
+    let off = i64::try_from(global_offset(cx.memory, g)?).ok()?;
     let displacement = match cx.entry.module.consts().get(c).map(|k| &k.value) {
         Some(Const::GlobalAddr(_)) => 0,
-        _ => cx
-            .memory
-            .offset(v)
-            .and_then(OffsetRange::exact)
-            .ok_or_else(|| refuse(AccessCause::DynamicOffset))?,
+        _ => cx.memory.offset(Value::Const(c))?.exact()?,
     };
-    // The truncation is the wrap.
-    Ok(LocalPtr::Offset(off.wrapping_add(displacement as u32)))
+    Some(off.wrapping_add(displacement))
 }
 
 /// A leaf load of AIR type `ty` with alignment `align` through blob pointer `ptr`.
@@ -199,7 +181,7 @@ pub fn load(
 ) -> Result<BlobLoad, Error> {
     use_blob(cx)?;
     let align = align.map_or(1, |a| a.bytes());
-    let proven = cx.memory.proven_align(cx.entry, ptr);
+    let proven = cx.proven_align(ptr);
     let leaf = leaf::leaf_of(cx.entry, cx.profile, &cx.memory.layouts, ty, align, proven)?;
     Ok(BlobLoad {
         ptr: blob_ptr(cx, ptr)?,
@@ -289,16 +271,26 @@ pub fn select(
     }))
 }
 
-/// The offset value of blob pointer operand `p`.
-pub fn ptr_value(
+/// The declared blob's words as the open function reaches them: where the pipeline holds them, at
+/// the function's placed address of them.
+pub(super) fn words_of(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> BResult<BlobWords> {
+    let Some(mut words) = cx.decl.families.access.blob else {
+        return Err(cx.fail("the constant blob is not declared"));
+    };
+    if let BlobPlace::Device(_) = words.place {
+        words.place = BlobPlace::Device(Some(cx.constant_data(fb)?));
+    }
+    Ok(words)
+}
+
+/// The leaf `l` loads, contained.
+pub(super) fn load_through(
     cx: &mut EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,
-    p: LocalPtr,
+    l: &BlobLoad,
 ) -> BResult<SValue> {
-    match p {
-        LocalPtr::Value(v) => cx.operand(fb, v),
-        LocalPtr::Offset(o) => k32(fb, o),
-    }
+    let off = ptr_value(cx, fb, l.ptr)?;
+    load_at(cx, fb, &l.leaf, off)
 }
 
 /// Load `leaf` at blob byte offset `off`, contained.
@@ -308,21 +300,19 @@ pub fn load_at(
     leaf: &Leaf,
     off: SValue,
 ) -> BResult<SValue> {
-    let Some(decl) = cx.decl.families.access.blob else {
-        return Err(cx.fail("the constant blob is not declared"));
-    };
-    load_decl(fb, decl, leaf, off)
+    let words = words_of(cx, fb)?;
+    load_decl(fb, words, leaf, off)
 }
 
 /// Load `leaf` at byte offset `off` of the declared blob `words`, contained.
 pub fn load_decl(
     fb: &mut FunctionBuilder<'_>,
-    mut words: ModuleWords,
+    mut words: BlobWords,
     leaf: &Leaf,
     off: SValue,
 ) -> BResult<SValue> {
     // The blob is read-only: its words are the same on every load, which stay plain.
-    let size = k32(fb, words.words.saturating_mul(4))?;
+    let size = fb.u32_value(words.words.saturating_mul(4))?;
     contained(fb, &mut words, leaf, off, size)
 }
 
@@ -336,7 +326,7 @@ fn contained(
     size: SValue,
 ) -> BResult<SValue> {
     let inb = contain::in_bounds(fb, off, size, u64::from(leaf.bytes))?;
-    let zero = k32(fb, 0)?;
+    let zero = fb.u32_value(0)?;
     let at = fb.select(inb, off, zero)?;
     let v = leaf::load(fb, mem, leaf, at)?;
     leaf::contained(fb, leaf, inb, v)
@@ -351,21 +341,8 @@ pub fn emit(
 ) -> BResult<()> {
     let r = match s {
         BlobStrategy::Gep { base, konst, terms } => {
-            let mut off = ptr_value(cx, fb, *base)?;
-            if *konst != 0 {
-                let c = k32(fb, *konst)?;
-                off = fb.binary(BinOp::IAdd, off, c)?;
-            }
-            for (v, stride, form) in terms {
-                let x = cx.operand(fb, *v)?;
-                let mut x = index_u32(fb, x, *form)?;
-                if *stride != 1 {
-                    let s = k32(fb, *stride)?;
-                    x = fb.binary(BinOp::IMul, x, s)?;
-                }
-                off = fb.binary(BinOp::IAdd, off, x)?;
-            }
-            off
+            let base = ptr_value(cx, fb, *base)?;
+            super::emit::gep_offset(cx, fb, base, (*konst, terms), None)?
         }
         BlobStrategy::Copy { of } => ptr_value(cx, fb, *of)?,
         BlobStrategy::Select { c, t, f } => {
@@ -374,10 +351,7 @@ pub fn emit(
             let f = ptr_value(cx, fb, *f)?;
             fb.select(c, t, f)?
         }
-        BlobStrategy::Load(l) => {
-            let off = ptr_value(cx, fb, l.ptr)?;
-            load_at(cx, fb, &l.leaf, off)?
-        }
+        BlobStrategy::Load(l) => load_through(cx, fb, l)?,
     };
     cx.define(vid, r);
     Ok(())

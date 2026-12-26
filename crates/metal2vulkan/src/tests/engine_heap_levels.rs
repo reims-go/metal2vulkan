@@ -5,11 +5,9 @@
 //! so the count is the level count of the sampled view the set-1 sampled array holds at the same
 //! element (`HeapPlan::levels`): the group declares a sampled class beside its storage class. A
 //! `write` member's texture need not have such a view, so its count stays refused. No GPU is used;
-//! the CPU interpreter runs the kernel; `llvm-as` assembles the kernels, and without it the tests
-//! skip visibly.
+//! the CPU interpreter runs the kernel; `llvm-as` assembles the kernels.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::engine_heap_groups::{push, ARGS, OUT, THREADS};
 use super::engine_word_phases::identity_profiles;
@@ -19,10 +17,8 @@ use crate::pipeline::link::{link, LinkInputs};
 use crate::pipeline::sym::{
     HandleClass, ImageAccess, ImageDim, ResourceKind, SampledType, StorageFormatClass,
 };
-use crate::pipeline::testing::{compile_kept, link_and_validate, llvm_assemble, AssembleError};
+use crate::pipeline::testing::{compile_kept, link_and_validate, llvm_assemble_text, HEADER};
 use crate::spirv::interp::{run_with_images, Buffer, Config, Image, Resources};
-
-const HEADER: &str = "target datalayout = \"e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32\"\ntarget triple = \"air64_v28-apple-macosx26.0.0\"\n\n";
 
 /// A kernel over the `texture2d_array<uint, read_write>` argument buffer 0 holds: `heap_levels`
 /// stores its level count at buffer 1's `gid`.
@@ -77,36 +73,18 @@ declare i32 @air.get_num_mip_levels_texture_2d_array(ptr addrspace(1))
 !10 = !{!"Metal", i32 4, i32 0, i32 0}
 "#;
 
-/// [`KERNELS`], assembled; `None` where `llvm-as` is missing.
-fn kernels() -> Option<Vec<u8>> {
-    assemble("levels", KERNELS)
+/// [`KERNELS`], assembled.
+fn kernels() -> Vec<u8> {
+    assemble(KERNELS)
 }
 
 /// [`WRITE_KERNELS`], assembled.
-fn write_kernels() -> Option<Vec<u8>> {
-    assemble("write", WRITE_KERNELS)
+fn write_kernels() -> Vec<u8> {
+    assemble(WRITE_KERNELS)
 }
 
-fn assemble(name: &str, body: &str) -> Option<Vec<u8>> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!(
-        "m2v-heap-levels-{}-{}-{name}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&dir).expect("scratch");
-    let ll = dir.join("k.ll");
-    std::fs::write(&ll, format!("{HEADER}{body}")).expect("write");
-    let r = llvm_assemble(&ll);
-    let _ = std::fs::remove_dir_all(&dir);
-    match r {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected {name}: {why}"),
-    }
+fn assemble(body: &str) -> Vec<u8> {
+    llvm_assemble_text(&format!("{HEADER}{body}"))
 }
 
 /// The heap classes `entry` of `bc` declares on every profile the identity domains derive, each
@@ -149,9 +127,7 @@ type Classes = Vec<(ImageAccess, ImageDim, bool, SampledType, StorageFormatClass
 /// sampled class of that shape beside it.
 #[test]
 fn a_heap_storage_textures_level_count_reads_its_sampled_view() {
-    let Some(bc) = kernels() else {
-        return;
-    };
+    let bc = kernels();
     let want = |access, format| (access, ImageDim::D2, true, SampledType::Float, format);
     for (stem, got) in classes(&bc, "heap_levels") {
         assert!(
@@ -174,9 +150,7 @@ const ELEMENT: u32 = 3;
 /// so a count read from another element or from the storage view is another number.
 #[test]
 fn a_read_write_heap_textures_level_count_is_the_sampled_views_at_its_element() {
-    let Some(bc) = kernels() else {
-        return;
-    };
+    let bc = kernels();
     let word = TextureWord::of(PixelFormat::R32Uint, TextureSwizzleChannels::DEFAULT)
         .expect("a word")
         .0;
@@ -213,7 +187,7 @@ fn a_read_write_heap_textures_level_count_is_the_sampled_views_at_its_element() 
                     bytes: bytes.clone(),
                 })
                 .to_vec(),
-            push: push(&plan, &what, [(ARGS, args.len()), (OUT, out.len())]),
+            push: push(&plan, [(ARGS, args.len()), (OUT, out.len())]),
             spec: BTreeMap::from(crate::pipeline::threadgroup_constants([THREADS, 1, 1])),
         };
         let (got, _) = run_with_images(&module, &Config::default(), res, images)
@@ -229,9 +203,7 @@ fn a_read_write_heap_textures_level_count_is_the_sampled_views_at_its_element() 
 /// is refused, on every profile the identity domains derive.
 #[test]
 fn a_write_heap_textures_level_count_stays_refused() {
-    let Some(bc) = write_kernels() else {
-        return;
-    };
+    let bc = write_kernels();
     for (stem, p) in identity_profiles() {
         let e = compile_kept(&bc, "heap_levels_write", &p)
             .map(|_| ())
@@ -305,9 +277,7 @@ fn a_run_of_members_with_a_write_one_stays_refused() {
             ("write", "read_write", true),
             ("read_write", "read_write", false),
         ] {
-            let Some(bc) = assemble("run", &run_kernel(first, second, merge)) else {
-                return;
-            };
+            let bc = assemble(&run_kernel(first, second, merge));
             for (stem, p) in identity_profiles() {
                 let r = compile_kept(&bc, "heap_levels_run", &p).map(|_| ());
                 let what = format!("{first}, {second}, phi {merge}: {stem}");
@@ -377,9 +347,7 @@ fn a_nested_structs_member_access_decides_its_level_count() {
         ("read_write", "write", true),
         ("write", "read_write", false),
     ] {
-        let Some(bc) = assemble("nested", &nested_kernel(outer, inner)) else {
-            return;
-        };
+        let bc = assemble(&nested_kernel(outer, inner));
         let entry = "heap_levels_nested";
         if refused {
             for (stem, p) in identity_profiles() {

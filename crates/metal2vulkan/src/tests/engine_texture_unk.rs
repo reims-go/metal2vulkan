@@ -9,55 +9,23 @@
 //!   `engine_texture`'s cube test compiles `unk_read_depth_cube`.
 //!
 //! Previously each of these kernels was refused `UnknownIntrinsic`, so every test here fails
-//! without it. A profile that lacks a capability a kernel needs (a cube array on `vk12-floor`)
+//! without it. A profile that lacks a capability a kernel needs (a cube array on `runtime-floor`)
 //! refuses it with the typed device gap, which the tests accept and count.
-//!
-//! `llvm-as` assembles the fixtures; without it the tests skip visibly.
 
 use std::collections::BTreeMap;
 
 use crate::device::profile::DeviceProfile;
-use crate::device::requirements::VkFeature;
-use crate::device::{Device, DeviceDescription};
 use crate::error::{Error, Needs};
 use crate::lower::select::Plan;
 use crate::metal::PixelFormat;
-use crate::pipeline::interface::PushLoc;
-use crate::pipeline::sym::{PushField, ResourceKind, ResourceSlot, Stage};
+use crate::pipeline::sym::{ResourceKind, ResourceSlot, Stage};
 use crate::pipeline::testing::{
-    compile, engine_dir, link_and_validate, llvm_assemble, typed_module, AssembleError,
+    compile, engine_fixture, le_words, link_and_validate, texture_slot, typed_module, unrobust,
 };
 use crate::spirv::interp::{run_with_images, Buffer, Config, Image, Order, Resources};
 use crate::spirv::ir::TypedModule;
 use crate::spirv::testing::committed_profiles;
 use crate::tests::identity_harness;
-
-fn fixture(name: &str) -> Option<Vec<u8>> {
-    match llvm_assemble(&engine_dir().join(format!("{name}.ll"))) {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected {name}: {why}"),
-    }
-}
-
-/// `stem` with the robustness features removed, so the shader contains its own accesses.
-fn unrobust(stem: &str) -> DeviceProfile {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../metal2vulkan-validation/profiles")
-        .join(format!("{stem}.json"));
-    let text = std::fs::read_to_string(path).expect("profile");
-    let mut desc = DeviceDescription::from_khronos_json(&text, None).expect("description");
-    for f in [VkFeature::RobustImageAccess, VkFeature::RobustImageAccess2] {
-        desc.features.remove(&f);
-    }
-    Device::from_queries(desc)
-        .expect("device")
-        .profile()
-        .clone()
-}
 
 /// Every committed profile, and `moltenvk-m3` and `lavapipe` without robustness.
 fn profiles() -> Vec<(String, DeviceProfile)> {
@@ -68,9 +36,9 @@ fn profiles() -> Vec<(String, DeviceProfile)> {
     out
 }
 
-/// The module of `entry` on `p`: every module also links and passes L3 (`G-val`). `None` when
-/// `p` needs a runtime input for it, or lacks a capability it needs (a typed device gap); any
-/// other refusal fails the test.
+/// The module of `entry` on `p`: every module also links and passes L3 . `None` when `p` needs a
+/// runtime input for it, or lacks a capability it needs (a typed device gap); any other refusal
+/// fails the test.
 fn module(bc: &[u8], entry: &str, stem: &str, p: &DeviceProfile) -> Option<(Plan, TypedModule)> {
     match typed_module(bc, entry, p) {
         Ok(m) => {
@@ -88,15 +56,7 @@ fn module(bc: &[u8], entry: &str, stem: &str, p: &DeviceProfile) -> Option<(Plan
 fn resources(plan: &Plan, init: &[Vec<u8>]) -> Resources {
     let mut spec = BTreeMap::new();
     spec.extend(crate::pipeline::threadgroup_constants([1, 1, 1]));
-    let push = vec![0u8; plan.push.push_range.map_or(0, |(_, end)| end as usize)];
-    for f in &plan.push.fields {
-        match (f.field, f.loc) {
-            (PushField::SlotBindOffset(_) | PushField::DispatchRegion, PushLoc::Push { .. }) => {}
-            // Filled for the images placed (`identity_harness::bind`).
-            (field, _) if identity_harness::fills(field) => {}
-            other => panic!("unexpected push field {other:?}"),
-        }
-    }
+    let push = super::identity_harness::push_block(plan, super::identity_harness::no_region);
     let buffers = init
         .iter()
         .enumerate()
@@ -114,14 +74,6 @@ fn resources(plan: &Plan, init: &[Vec<u8>]) -> Resources {
         buffers,
         push,
         spec,
-    }
-}
-
-fn texture(index: u32) -> ResourceSlot {
-    ResourceSlot {
-        stage: Stage::Kernel,
-        kind: crate::spirv::testing::heap_image(),
-        index,
     }
 }
 
@@ -158,15 +110,6 @@ fn fl(x: f32) -> u32 {
     x.to_bits()
 }
 
-fn words(bytes: &[u8]) -> Vec<u32> {
-    bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect()
-}
-
 /// Set texel `(x, layer)` (and `y`, `sample`) of level 0 of `img` to `t`.
 fn put(img: &mut Image, layer: u32, sample: u32, xy: [u32; 2], t: [u32; 4]) {
     let i = img
@@ -181,9 +124,7 @@ fn put(img: &mut Image, layer: u32, sample: u32, xy: [u32; 2], t: [u32; 4]) {
 /// coordinates, `half`).
 #[test]
 fn one_d_array_reads_address_texel_then_slice() {
-    let Some(bc) = fixture("unk_read_1d_array") else {
-        return;
-    };
+    let bc = engine_fixture("unk_read_1d_array");
     let (w, n) = (5u32, 3u32);
     let ft = |x: u32, l: u32| {
         [
@@ -202,9 +143,9 @@ fn one_d_array_reads_address_texel_then_slice() {
             continue;
         };
         let mut images = [
-            Image::new(texture(0), [w, 1, 1], n, 1, 1),
-            Image::new(texture(1), [w, 1, 1], n, 1, 1),
-            Image::new(texture(2), [w, 1, 1], n, 1, 1),
+            Image::new(texture_slot(0), [w, 1, 1], n, 1, 1),
+            Image::new(texture_slot(1), [w, 1, 1], n, 1, 1),
+            Image::new(texture_slot(2), [w, 1, 1], n, 1, 1),
         ];
         for l in 0..n {
             for x in 0..w {
@@ -215,7 +156,7 @@ fn one_d_array_reads_address_texel_then_slice() {
         }
         let lanes = w * n + 2;
         let res = resources(&plan, &[vec![0; 64 * lanes as usize]]);
-        let out = words(&run_both(&plan, &m, &res, &images, [lanes, 1, 1])[0]);
+        let out = le_words(&run_both(&plan, &m, &res, &images, [lanes, 1, 1])[0]);
         for i in 0..lanes {
             let (x, l) = (i % w, (i / w) % n);
             let at = 16 * i as usize;
@@ -233,9 +174,7 @@ fn one_d_array_reads_address_texel_then_slice() {
 /// texture and texture array, and a depth cube and cube array read their bound images.
 #[test]
 fn size_queries_of_multisampled_buffer_and_depth_cube_textures() {
-    let Some(bc) = fixture("unk_size_queries") else {
-        return;
-    };
+    let bc = engine_fixture("unk_size_queries");
     let mut ran = 0;
     let mut gaps = 0;
     for (stem, p) in profiles() {
@@ -244,15 +183,15 @@ fn size_queries_of_multisampled_buffer_and_depth_cube_textures() {
             continue;
         };
         let images = [
-            Image::new(texture(0), [3, 2, 1], 4, 1, 2),
-            Image::new(texture(1), [7, 1, 1], 1, 1, 1),
-            Image::new(texture(2), [5, 3, 1], 1, 1, 4),
-            Image::new(texture(3), [2, 6, 1], 3, 1, 2),
-            Image::new(texture(4), [4, 4, 1], 6, 3, 1),
-            Image::new(texture(5), [2, 2, 1], 12, 1, 1),
+            Image::new(texture_slot(0), [3, 2, 1], 4, 1, 2),
+            Image::new(texture_slot(1), [7, 1, 1], 1, 1, 1),
+            Image::new(texture_slot(2), [5, 3, 1], 1, 1, 4),
+            Image::new(texture_slot(3), [2, 6, 1], 3, 1, 2),
+            Image::new(texture_slot(4), [4, 4, 1], 6, 3, 1),
+            Image::new(texture_slot(5), [2, 2, 1], 12, 1, 1),
         ];
         let res = resources(&plan, &[vec![0; 80]]);
-        let out = words(&run_both(&plan, &m, &res, &images, [1, 1, 1])[0]);
+        let out = le_words(&run_both(&plan, &m, &res, &images, [1, 1, 1])[0]);
         assert_eq!(
             out,
             [3, 2, 4, 2, 7, 5, 3, 4, 2, 6, 3, 2, 4, 4, 2, 2, 2, 3, 1, 0],
@@ -267,9 +206,7 @@ fn size_queries_of_multisampled_buffer_and_depth_cube_textures() {
 /// coordinate width.
 #[test]
 fn depth_multisampled_array_reads_address_sample_texel_then_slice() {
-    let Some(bc) = fixture("unk_read_depth_ms_array") else {
-        return;
-    };
+    let bc = engine_fixture("unk_read_depth_ms_array");
     let (w, h, s, n) = (2u32, 3u32, 4u32, 2u32);
     let depth = |l: u32, sample: u32, x: u32, y: u32| {
         fl(l as f32 * 64.0 + sample as f32 * 8.0 + y as f32 * 2.0 + x as f32 * 0.5)
@@ -279,7 +216,7 @@ fn depth_multisampled_array_reads_address_sample_texel_then_slice() {
         let Some((plan, m)) = module(&bc, "unk_read_depth_ms_array", &stem, &p) else {
             continue;
         };
-        let mut t = Image::new(texture(0), [w, h, 1], n, 1, s);
+        let mut t = Image::new(texture_slot(0), [w, h, 1], n, 1, s);
         for l in 0..n {
             for sample in 0..s {
                 for y in 0..h {
@@ -291,7 +228,7 @@ fn depth_multisampled_array_reads_address_sample_texel_then_slice() {
         }
         let lanes = s * w * h * n;
         let res = resources(&plan, &[vec![0; 8 * lanes as usize]]);
-        let out = words(&run_both(&plan, &m, &res, &[t], [lanes, 1, 1])[0]);
+        let out = le_words(&run_both(&plan, &m, &res, &[t], [lanes, 1, 1])[0]);
         for i in 0..lanes {
             let (sample, x, y, l) = (i % s, (i / s) % w, (i / (s * w)) % h, i / (s * w * h));
             let d = depth(l, sample, x, y);

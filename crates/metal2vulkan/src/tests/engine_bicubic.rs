@@ -15,60 +15,26 @@
 //! `f32` against the reference's exact arithmetic, so a lane may differ by the `f32` rounding of
 //! sixteen products (and one `half` ulp where a sum rounds to `half` near a tie); everything the
 //! filter selects (taps, fractions, borders, clamps) is exact.
-//!
-//! `llvm-as` assembles the kernels; without it the tests skip visibly.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::device::profile::DeviceProfile;
 use crate::error::{Error, Feature, Needs, Unsupported};
 use crate::lower::select::{LowerInputs, Plan};
 use crate::metal::bicubic::{texels, BicubicTexels};
 use crate::metal::PixelFormat;
-use crate::pipeline::interface::PushLoc;
 use crate::pipeline::sym::{PushField, ResourceKind, ResourceSlot, SlotClass, SlotRef, Stage};
 use crate::pipeline::testing::{
-    compile, compile_with, count_op, engine_dir, link_and_validate, llvm_assemble, profile,
-    typed_module, AssembleError,
+    compile, compile_with, count_op, engine_dir, link_and_validate, llvm_assemble_text, moltenvk,
+    profile, typed_module, HEADER,
 };
 use crate::pipeline::PrecisionNote;
 use crate::spirv::interp::{run_with_images, Buffer, Config, Image, Order, Resources};
 use crate::spirv::ir::{Inst, TypedModule};
 use crate::tests::identity_harness;
 
-const HEADER: &str = "target datalayout = \"e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32\"\ntarget triple = \"air64_v28-apple-macosx26.0.0\"\n\n";
-
-/// Bitcode of the module `body` (after the AIR header), or `None` without `llvm-as`.
-fn assemble(name: &str, body: &str) -> Option<Vec<u8>> {
-    assemble_module(name, &format!("{HEADER}{body}"))
-}
-
-/// Bitcode of the whole module `text`, or `None` without `llvm-as`.
-fn assemble_module(name: &str, text: &str) -> Option<Vec<u8>> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!(
-        "m2v-bicubic-{}-{}-{name}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&dir).expect("scratch");
-    let ll = dir.join("k.ll");
-    std::fs::write(&ll, text).expect("write");
-    let r = llvm_assemble(&ll);
-    let _ = std::fs::remove_dir_all(&dir);
-    match r {
-        Ok(x) => Some(x),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("{name}: {why}"),
-    }
-}
-
-fn m3() -> DeviceProfile {
-    profile("moltenvk-m3").expect("profile")
+/// Bitcode of the module `body` (after the AIR header).
+fn assemble(body: &str) -> Vec<u8> {
+    llvm_assemble_text(&format!("{HEADER}{body}"))
 }
 
 /// The words of `constexpr sampler(filter::bicubic, ...)` with every axis addressed by `address`
@@ -275,24 +241,16 @@ fn resources(plan: &Plan, init: &[Vec<u8>], class: BicubicTexels, pf: PixelForma
         TEXTURE,
         identity_harness::resource_id(0, identity_harness::word(pf)),
     )]);
-    let mut push = vec![0u8; plan.push.push_range.map_or(0, |(_, end)| end as usize)];
-    for f in &plan.push.fields {
-        let PushLoc::Push { offset } = f.loc else {
-            panic!("{f:?} past the push window");
-        };
-        let o = offset as usize;
-        match f.field {
-            PushField::BicubicTexels(TEXTURE) => {
-                push[o..o + 4].copy_from_slice(&class.0.to_le_bytes());
-            }
-            field if identity_harness::fills(field) => {
-                let bytes = identity_harness::field(field, &buffers, &ids).expect("filled");
-                push[o..o + bytes.len()].copy_from_slice(&bytes);
-            }
-            PushField::DispatchRegion => {}
-            other => panic!("unexpected push field {other:?}"),
-        }
-    }
+    let push = super::identity_harness::push_block(plan, |field| match field {
+        PushField::BicubicTexels(TEXTURE) => Some(class.0.to_le_bytes().to_vec()),
+        field if identity_harness::fills(field) => Some(
+            identity_harness::field(field, &buffers, &ids)
+                .expect("filled")
+                .to_vec(),
+        ),
+        PushField::DispatchRegion => Some(vec![0; 32]),
+        _ => None,
+    });
     Resources {
         buffers,
         push,
@@ -715,11 +673,9 @@ fn bicubic_samples_match_the_reference_filter() {
     ];
     let (w, h) = (12i64, 10i64);
     let points = coordinates(w, h);
-    let p = m3();
+    let p = moltenvk();
     for (name, words, address) in samplers {
-        let Some(bc) = assemble(name, &kernel(words, Form::Plain { offset: (0, 0) })) else {
-            return;
-        };
+        let bc = assemble(&kernel(words, Form::Plain { offset: (0, 0) }));
         let a = compile(&bc, "k", &p).expect("compile");
         assert_eq!(
             a.strategies.entries.get("sampler.bicubic").map(|u| u.uses),
@@ -806,6 +762,8 @@ fn bicubic_samples_match_the_reference_filter() {
 ///   fraction 0 whatever the coordinate (with both axes mirrored, texel `(1, 1)`), while the other
 ///   axis filters as it is addressed; a 32-bit float format's mirrored sample is the linear
 ///   filter's, its taps reflected about the mirrored position.
+/// - A constant offset on a mirrored axis moves the linear filter's taps alone: the axis that reads
+///   texel 1 reads it all the same (the conformance case `bicubic-samples-mirrored-and-held`).
 #[test]
 fn mirrored_axes() {
     let (w, h) = (12i64, 10i64);
@@ -813,15 +771,25 @@ fn mirrored_axes() {
     let scale = (w as f64, h as f64);
     let edge = bicubic_words(1, false, 0);
     let mirrors = [
-        ("mirror", bicubic_words(3, false, 0), [true, true]),
-        ("mirror s", with_axis(edge, 0, 3), [true, false]),
-        ("mirror t", with_axis(edge, 1, 3), [false, true]),
+        ("mirror", bicubic_words(3, false, 0), [true, true], (0, 0)),
+        (
+            "mirror offset",
+            bicubic_words(3, false, 0),
+            [true, true],
+            (3, -2),
+        ),
+        ("mirror s", with_axis(edge, 0, 3), [true, false], (0, 0)),
+        (
+            "mirror s offset",
+            with_axis(edge, 0, 3),
+            [true, false],
+            (1, 0),
+        ),
+        ("mirror t", with_axis(edge, 1, 3), [false, true], (0, 0)),
     ];
-    let p = m3();
-    for (name, words, pinned) in mirrors {
-        let Some(bc) = assemble(name, &kernel(words, Form::Plain { offset: (0, 0) })) else {
-            return;
-        };
+    let p = moltenvk();
+    for (name, words, pinned, offset) in mirrors {
+        let bc = assemble(&kernel(words, Form::Plain { offset }));
         let a = compile(&bc, "k", &p).expect("compile");
         link_and_validate(&a, &p).expect("L3");
         let (plan, m) = typed_module(&bc, "k", &p).expect("typed module");
@@ -852,7 +820,7 @@ fn mirrored_axes() {
                 let want = if linear {
                     let fx = seen(*x, scale.0, Address::Mirror, false);
                     let fy = seen(*y, scale.1, Address::Mirror, false);
-                    reference(&tex, class, Address::Mirror, (fx, fy), (0, 0), 1.0)
+                    reference(&tex, class, Address::Mirror, (fx, fy), offset, 1.0)
                 } else {
                     // The pinned axis at texel 1's centre, the other clamped to the edge.
                     let at = |pin: bool, c: f64, n: f64| {
@@ -902,11 +870,12 @@ fn refused(e: &Error) -> bool {
 /// What no Metal reading establishes is refused `NotImplemented(SamplerBicubicFilter)`, never
 /// lowered through the binding's nearest-filtered immutable sampler:
 /// - `min_lod_clamp` (Apple's device compiler fails to build the pipeline) and a dynamic offset;
-/// - `mirrored_repeat` on a 1D texture, with pixel coordinates, or beside a constant offset on
-///   the mirrored axis (a 2D sample's mirrored axis is in `mirrored_axes`);
+/// - `mirrored_repeat` with pixel coordinates (its other forms are in `mirrored_axes` and
+///   `the_emulation_validates_on_every_committed_profile`);
 /// - a depth comparison (refused by `check`'s depth term: AIR compares only depth textures) and
 ///   an LOD query;
-/// - a 3D, cube, depth, or integer texture;
+/// - a 3D, cube or integer texture (a depth texture's sample is in
+///   `the_emulation_validates_on_every_committed_profile`);
 /// - anisotropy (a min/max reduction reads the weighted average);
 /// - a bicubic filter beside a linear one, or with a mip filter (Metal's front end admits
 ///   neither, so no reading exists).
@@ -921,16 +890,8 @@ fn bicubic_forms_without_a_metal_reference_are_refused() {
     let mut cases: Vec<(&str, String)> = vec![
         ("min_lod_clamp", kernel(edge, Form::MinLodClamp)),
         (
-            "mirrored 1d",
-            kernel(bicubic_words(3, false, 0), Form::OneD),
-        ),
-        (
             "mirrored pixel",
             kernel(bicubic_words(3, true, 0), Form::Plain { offset: (0, 0) }),
-        ),
-        (
-            "mirrored offset",
-            kernel(bicubic_words(3, false, 0), Form::Plain { offset: (0, 1) }),
         ),
         ("dynamic offset", kernel(edge, Form::DynamicOffset)),
         (
@@ -952,7 +913,7 @@ fn bicubic_forms_without_a_metal_reference_are_refused() {
     ];
     // A comparison sampler (`compare_func::less`) on a depth texture.
     let compare = edge & !(0xf << 16) | 1 << 16;
-    let probes: [(&str, u64, &str, &str, &str, &str); 5] = [
+    let probes: [(&str, u64, &str, &str, &str, &str); 4] = [
         (
             "compare",
             compare,
@@ -978,14 +939,6 @@ fn bicubic_forms_without_a_metal_reference_are_refused() {
             "<4 x float>",
         ),
         (
-            "depth",
-            edge,
-            "depth2d<float, sample>",
-            "%r = call { float, i8 } @air.sample_depth_2d.f32(ptr addrspace(1) %t, ptr addrspace(2) @__air_sampler_state, i32 1, <2 x float> %uv, i1 true, <2 x i32> zeroinitializer, i1 false, float 0.0, float 0.0, i32 0)\n  %v = extractvalue { float, i8 } %r, 0",
-            "{ float, i8 } @air.sample_depth_2d.f32(ptr addrspace(1), ptr addrspace(2), i32, <2 x float>, i1, <2 x i32>, i1, float, float, i32)",
-            "float",
-        ),
-        (
             "integer",
             edge,
             "texture2d<int, sample>",
@@ -1001,9 +954,7 @@ fn bicubic_forms_without_a_metal_reference_are_refused() {
     // Every committed profile: a capability one device lacks must not be what refuses the form.
     let profiles = crate::spirv::testing::committed_profiles().expect("profiles");
     for (name, text) in &cases {
-        let Some(bc) = assemble(name, text) else {
-            return;
-        };
+        let bc = assemble(text);
         for (stem, p) in &profiles {
             match compile(&bc, "k", p) {
                 Err(e) if refused(&e) => {}
@@ -1065,12 +1016,7 @@ fn a_heap_texture_through_a_bicubic_sampler_is_refused() {
         ("sample", &text, &bicubic_sample),
         ("gather", &gather, &bicubic_gather),
     ] {
-        let (Some(plain), Some(bc)) = (
-            assemble_module(&format!("heap {name} plain"), plain),
-            assemble_module(&format!("heap {name} bicubic"), bicubic),
-        ) else {
-            return;
-        };
+        let (plain, bc) = (llvm_assemble_text(plain), llvm_assemble_text(bicubic));
         let mut refused_on = 0;
         for (stem, p) in &profiles {
             if compile(&plain, "argument_buffer_sample", p).is_err() {
@@ -1090,31 +1036,64 @@ fn a_heap_texture_through_a_bicubic_sampler_is_refused() {
 
 /// The emulation is fetches, integer and float arithmetic, and specialization constants, which
 /// every Vulkan 1.2 device runs: a 2D bicubic sample compiles and passes L3 on every committed
-/// profile. (A 1D one is refused under the identity domains, a known gap of the runtime's:
-/// `engine_identity`'s `a_bicubic_kernel_reads_each_slots_format_treatment_from_its_pushed_field`
-/// asserts its text.)
+/// profile, and so does each form through a mirroring sampler: a 1D texture's sample, a sample at a
+/// constant offset, and a gather, which is an ordinary one. A depth texture's sample is the first
+/// component of the same emulation. A sample at an offset on an axis that
+/// repeats or mirrors records `ViewBaseTexelOffset`, and no other does.
 #[test]
 fn the_emulation_validates_on_every_committed_profile() {
-    let edge = bicubic_words(0, false, 2);
-    let Some(bc) = assemble("2d", &kernel(edge, Form::Plain { offset: (1, -1) })) else {
-        return;
-    };
-    for (stem, p) in crate::spirv::testing::committed_profiles().expect("profiles") {
-        let a = compile(&bc, "k", &p).unwrap_or_else(|e| panic!("2d on {stem}: {e}"));
-        link_and_validate(&a, &p).unwrap_or_else(|e| panic!("2d on {stem}: {e}"));
+    let (border, repeat, mirror) = (
+        bicubic_words(0, false, 2),
+        bicubic_words(2, false, 0),
+        bicubic_words(3, false, 0),
+    );
+    let gather = probe_kernel(
+        mirror,
+        "texture2d<float, sample>",
+        "%r = call { <4 x float>, i8 } @air.gather_texture_2d.v4f32(ptr addrspace(1) %t, ptr addrspace(2) @__air_sampler_state, <2 x float> %uv, i1 true, <2 x i32> zeroinitializer, i32 0, i32 0)\n  %v = extractvalue { <4 x float>, i8 } %r, 0",
+        "{ <4 x float>, i8 } @air.gather_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x float>, i1, <2 x i32>, i32, i32)",
+        "<4 x float>",
+    );
+    let depth = probe_kernel(
+        border,
+        "depth2d<float, sample>",
+        "%r = call { float, i8 } @air.sample_depth_2d.f32(ptr addrspace(1) %t, ptr addrspace(2) @__air_sampler_state, i32 1, <2 x float> %uv, i1 true, <2 x i32> zeroinitializer, i1 false, float 0.0, float 0.0, i32 0)\n  %v = extractvalue { float, i8 } %r, 0",
+        "{ float, i8 } @air.sample_depth_2d.f32(ptr addrspace(1), ptr addrspace(2), i32, <2 x float>, i1, <2 x i32>, i1, float, float, i32)",
+        "float",
+    );
+    let shifted = Form::Plain { offset: (1, -1) };
+    for (name, text, wrapped, emulated) in [
+        ("2d", kernel(border, shifted), false, true),
+        ("repeat offset", kernel(repeat, shifted), true, true),
+        ("mirrored offset", kernel(mirror, shifted), true, true),
+        ("mirrored 1d", kernel(mirror, Form::OneD), false, true),
+        ("mirrored gather", gather, false, false),
+        ("depth", depth, false, true),
+    ] {
+        let bc = assemble(&text);
+        for (stem, p) in crate::spirv::testing::committed_profiles().expect("profiles") {
+            let a = compile(&bc, "k", &p).unwrap_or_else(|e| panic!("{name} on {stem}: {e}"));
+            link_and_validate(&a, &p).unwrap_or_else(|e| panic!("{name} on {stem}: {e}"));
+            assert_eq!(
+                [
+                    PrecisionNote::ViewBaseTexelOffset,
+                    PrecisionNote::BicubicFilterArithmetic
+                ]
+                .map(|note| a.precision.contains(&note)),
+                [wrapped, emulated],
+                "{name} on {stem}"
+            );
+        }
     }
 }
 
 /// A bicubic sample of the texture at a slot `LoweringInputs::two_plane_slots` names, a texture of
-/// a format Metal holds in two planes, is refused `NotImplemented(TwoPlaneBicubic)` on every
-/// committed profile; with another slot named, the kernel lowers to the module it lowers to without
-/// one, word for word.
+/// a format Metal holds in two planes, reads the second plane on every committed profile; with
+/// another slot named, the kernel lowers to the module it lowers to without one, word for word.
 #[test]
-fn a_bicubic_sample_of_a_two_plane_texture_is_refused() {
+fn a_bicubic_sample_of_a_two_plane_texture_reads_both_planes() {
     let edge = bicubic_words(0, false, 2);
-    let Some(bc) = assemble("two plane", &kernel(edge, Form::Plain { offset: (0, 0) })) else {
-        return;
-    };
+    let bc = assemble(&kernel(edge, Form::Plain { offset: (0, 0) }));
     let mut named = LowerInputs::new();
     named.two_plane_slots.insert(TEXTURE);
     let mut elsewhere = LowerInputs::new();
@@ -1122,16 +1101,25 @@ fn a_bicubic_sample_of_a_two_plane_texture_is_refused() {
         index: 5,
         ..TEXTURE
     });
+    let fetches = |words: &[u32]| {
+        let (mut n, mut i) = (0, 5);
+        while i < words.len() {
+            n += usize::from(words[i] & 0xFFFF == crate::spv::Op::ImageFetch as u32);
+            i += (words[i] >> 16) as usize;
+        }
+        n
+    };
     for (stem, p) in crate::spirv::testing::committed_profiles().expect("profiles") {
         let plain = compile(&bc, "k", &p).unwrap_or_else(|e| panic!("{stem}: {e}"));
-        match compile_with(&bc, "k", &p, &named) {
-            Err(Error::Unsupported(Unsupported {
-                feature: Feature::TwoPlaneBicubic,
-                needs: Needs::NotImplemented,
-                ..
-            })) => {}
-            other => panic!("{stem}: {:?}", other.map(|a| a.strategies.clone())),
+        let both = compile_with(&bc, "k", &p, &named).unwrap_or_else(|e| panic!("{stem}: {e}"));
+        if p.second_planes() {
+            link_and_validate(&both, &p).unwrap_or_else(|e| panic!("{stem}: {e}"));
         }
+        // The sixteen taps of the image; then of a texture held as its planes sixteen of its luma
+        // plane, each with four of its chroma plane, and of `RGB10A8_2P_XR10` sixteen of its alpha
+        // plane.
+        assert_eq!(fetches(&plain.module.words), 16, "{stem}");
+        assert_eq!(fetches(&both.module.words), 16 + 16 * 5 + 16, "{stem}");
         let unnamed =
             compile_with(&bc, "k", &p, &elsewhere).unwrap_or_else(|e| panic!("{stem}: {e}"));
         assert_eq!(plain.module.words, unnamed.module.words, "{stem}");
@@ -1238,9 +1226,7 @@ fn the_footprint_arithmetic_is_no_contraction() {
         ("pixel", bicubic_words(1, true, 0), 0),
     ];
     for (name, words, products) in samplers {
-        let Some(bc) = assemble(name, &kernel(words, Form::Plain { offset: (0, 0) })) else {
-            return;
-        };
+        let bc = assemble(&kernel(words, Form::Plain { offset: (0, 0) }));
         for (stem, p) in crate::spirv::testing::committed_profiles().expect("profiles") {
             let a = compile(&bc, "k", &p).unwrap_or_else(|e| panic!("{name} on {stem}: {e}"));
             let (_, spv) =
@@ -1268,9 +1254,7 @@ fn the_footprint_arithmetic_is_no_contraction() {
 #[test]
 fn a_bicubic_sample_is_one_call_of_the_planes_sum() {
     let edge = bicubic_words(0, false, 2);
-    let Some(bc) = assemble("2d", &kernel(edge, Form::Plain { offset: (1, -1) })) else {
-        return;
-    };
+    let bc = assemble(&kernel(edge, Form::Plain { offset: (1, -1) }));
     let p = profile("intel-irisxe-rplp-anv").expect("profile");
     let (_, m) = typed_module(&bc, "k", &p).expect("typed module");
     let functions = m.functions();

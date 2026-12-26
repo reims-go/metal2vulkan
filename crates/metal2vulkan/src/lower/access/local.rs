@@ -46,18 +46,28 @@
 //! per lane, at the word index `off / 4` and the words after it (the offset clamped as below): no
 //! branch and no bitcast. Every other kernel's arena keeps its `u32` words.
 //!
-//! **Bounds.** A private or payload arena's access is checked ([`contained`]): with `inb` the
+//! **Pointer bits.** `ptrtoint` of a pointer into the private or the threadgroup arena is its offset, zero-extended or
+//! truncated to the integer's width, and `inttoptr` to one is the integer's low 32 bits: the round
+//! trip, equality, distances inside an object, an object's alignment (its offset is a multiple of
+//! it) and null's 0 are Metal's, the number itself is not (`PrecisionNote::ThreadPointerBits`).
+//! Whatever the integer, the pointer is an arena offset, whose every access is checked as below. An
+//! `inttoptr` in a function that lets no such pointer's bits out is refused, as is either in a
+//! function with a call stack.
+//!
+//! **Bounds.** A private or payload arena's access is checked ([`LocalAccess::checked`]): with `inb` the
 //! normative check against the arena's exact byte size, a load reads at `select(inb, off, 0)` and
 //! yields `select(inb, v, 0)`, and a store sits in a builder-closed `if_(inb)`. A threadgroup
 //! arena's access, its atomics', memory intrinsics', pointer cells' and imageblock's alike, stays
 //! inside the arena's array by its **sink** (`memory::arena`): an access the IR does not prove in
 //! range takes the offset `umin(off, sink)`, so a store past the arena's end meets the sink, and a
-//! load, or an atomic's result, takes `select(inb, v, 0)` with `inb` the normative check against
-//! the end, so it reads 0 past it, as Metal on Apple silicon does ([`sunk`]); no branch. The proof
-//! is structural: a constant offset whose bytes end within an end that is a plain constant (an arena
-//! without `[[threadgroup(n)]]` regions or an imageblock); there the access is the bare one. With
-//! regions the end is a specialization constant, and a constant offset's clamp and select fold
-//! when the pipeline is made. A load, store or atomic at a constant offset outside the arena,
+//! load or an atomic past it reads the sink, 0 or what the threadgroup's own accesses past the end
+//! left there, an unspecified value, as Metal leaves such an access undefined ([`sunk`]); no
+//! compare, select or branch. The proof
+//! is the most the offset is in any run, which the IR's own operations bound (`access::extent`):
+//! where its bytes end within an end that is a plain constant (an arena without
+//! `[[threadgroup(n)]]` regions or an imageblock) the access is the bare one. With regions the end
+//! is a specialization constant, and a `bool` one says whether they do, which picks the bare
+//! access over the clamp when the pipeline is made. A load, store or atomic at a constant offset outside the arena,
 //! which lies outside every object in it and may lie past its words, where no access chain may
 //! index with a constant, is a zero load, no store, or an atomic that writes nothing and yields
 //! zero (the atomic in `atomic`). A dereference of a null private pointer (undefined in Metal)
@@ -71,27 +81,25 @@
 //! leaf (Metal's flat memory inside the object: an index past an inner level reaches the next
 //! row's leaf): the defining GEP's one dynamic operand plus a constant leaf where it is one, the
 //! constant-stride sum of its operands where it has several, and the pointer's offset over the
-//! leaf's size only where no GEP's operands give it ([`FlatIndex`]); it takes `umin(leaf, leaves)`, a
-//! load's as a store's, with no compare, select or branch ([`TypedAccess::sunk`]): a load past the
+//! leaf's size only where no GEP's operands give it ([`FlatIndex`]); it takes `umin(leaf, leaves)`
+//! where `access::extent` does not bound it below them, a load's as a store's, with no compare, select or branch ([`TypedAccess::sunk`]): a load past the
 //! object reads the sink leaf, whose value is unspecified. A constant index
 //! is in range by construction. Each other dynamic index is the defining `getelementptr`'s own
 //! operand where the GEP's dynamic indices line up one to one with the path's dynamic levels
 //! (`lined_up`), and is recovered from the pointer's offset otherwise.
 //!
-//! The offset shape of a typed access is read from its pointer's definitions: an alloca or a global
-//! address is `Exact(0)`, a GEP adds its constant and a dynamic multiple of each of its strides
-//! (one stride per nested array level, `alloca::MAX_DYNAMIC` at most), and casts, `freeze`, and
-//! joins of equal shapes keep it. A pointer cycle (a loop-carried pointer phi) is not implemented.
-//! Each definition's shape is read once per function, and every definition the walk reaches is a
-//! unit of work.
+//! The offset shape of a typed access is the memory plan's (`MemoryPlan::shape`), by which it typed
+//! the object: an alloca or a global address is `Exact(0)`, a GEP adds its constant and a dynamic
+//! multiple of each of its strides (one stride per nested array level, `alloca::MAX_DYNAMIC` at
+//! most), and casts, `freeze`, joins of equal shapes, a loop's among them, and a member read back
+//! from the struct it was put in keep it.
 //!
 //! Selecting a threadgroup access or parameter fixes the arena's shape once per function: the
-//! static part is checked against `maxComputeSharedMemorySize` there (`TgShape::check`), and the
-//! function depends on `ThreadgroupMemoryLength` of every region (the arena's layout does).
-//! A fragment function's threadgroup memory is its tile's, which persists across the render pass
-//! (`access::tile_memory`): its arena is that memory in the pass's buffer, no workgroup array, and
-//! a function's arguments make a tile function's and a fragment function's arena alike depend on
-//! `TileThreadgroupMemory` of each. No other stage has threadgroup memory.
+//! static part is checked against `maxComputeSharedMemorySize` there (`TgShape::check`), and every
+//! region's length is its specialization constant (`SpecKey::TgLength`). A fragment function's
+//! threadgroup memory is its tile's, which persists across the render pass: it is not implemented
+//! (`Unsupported{TileShading, NotImplemented}`), nor are a tile function's arguments, the same
+//! memory. No other stage has threadgroup memory.
 //!
 //! Atomics on the threadgroup arena and memory intrinsics on either arena are `access::atomic`'s
 //! and `access::copy`'s, which reach the arenas through this module.
@@ -99,7 +107,7 @@
 //! A pointer stored into or loaded from a forwarding private cell is `access::cell`'s.
 //!
 //! Not lowered here (`Unsupported{Lowering(Access), NotImplemented}`): pointers into these homes
-//! stored anywhere else or converted to integers, a compare of pointers into different homes or
+//! stored anywhere else, threadgroup pointers converted to or from integers, a compare of pointers into different homes or
 //! of a threadgroup or typed pointer that may be null, a signed compare with null, a phi with a
 //! constant pointer operand other than a private pointer's null or a threadgroup arena global,
 //! a `select` on a constant condition, and aggregate accesses.
@@ -115,35 +123,37 @@
 use std::collections::BTreeMap;
 
 use crate::air::abi::{ParamBinding, ParamRole};
+use crate::air::ir::gep::Over;
 use crate::air::ir::{
     AddrSpace, CastOp, Const, ConstExpr, ConstId, GlobalId as AirGlobalId, Inst, InstId, InstKind,
     IntPredicate, Type, TypeId, Value, ValueId,
 };
 use crate::budget::{tree_bytes, Meter, PRIVATE_ARENA_BYTES};
 use crate::device::requirements::VkFeature;
-use crate::error::{AccessCause, Capability, Error, Feature, Limit, LowerFamily, Unsupported};
+use crate::error::{AccessCause, Capability, Error, Feature, Limit, Unsupported};
 use crate::lower::emit::EmitCx;
 use crate::lower::select::{Plan, SelectCx};
-use crate::memory::alloca::{self, DynLevel, Init, Shape, Step, Strides, TypedPath, TypedTy};
+use crate::memory::alloca::{self, DynLevel, Init, Shape, Step, TypedPath, TypedTy};
 use crate::memory::arena::{self, Arena, ArenaDecl, ArenaMem, TgDecl, TgShape, TgWords};
 use crate::memory::contain;
 use crate::memory::fragment;
-use crate::memory::leaf::{self, k32, Leaf, WordOps};
+use crate::memory::leaf::{self, Leaf, WordOps};
 use crate::memory::plan::{ArenaObject, FlatShared};
 use crate::memory::provenance::{map_entry_bytes, ConstForm, OffsetRange, PrivForm, Repr, Root};
+use crate::pipeline::artifact::PrecisionNote;
 use crate::pipeline::facts::RuntimeFact;
 use crate::pipeline::sym::Stage;
 use crate::spirv::builder::constructs::{ArmEnd, ArmFn};
 use crate::spirv::builder::{FunctionBuilder, ModuleBuilder};
 use crate::spirv::error::BResult;
-use crate::spirv::ids::{DemoteTy, GlobalId, Value as SValue};
+use crate::spirv::ids::{ConstId as SpirvConst, DemoteTy, GlobalId, Value as SValue};
 use crate::spirv::ir::{
-    BinOp, ConstBits, Constant, GlslOp, MemAccess, StorageClass, Type as SType,
+    BinOp, ConstBits, Constant, ConvOp, GlslOp, MemAccess, StorageClass, Type as SType,
 };
 
-use super::emit::index_u32;
-use super::tile::{KeptCells, KeptMem};
-use super::{is_ptr_ty, not_lowered, operand, refuse, GepTerms, IndexForm, Indexed};
+use super::emit::{gep_offset, index_u32};
+use super::extent::{self, swapped, Extent, Inside};
+use super::{is_ptr_ty, operand, refuse, GepTerms, IndexForm, IndexedTerm};
 
 /// Where a pointer points: an arena, or a typed object (by its index in the memory plan's
 /// `typed_allocas`, `const_globals` or `typed_shared`).
@@ -171,17 +181,21 @@ pub struct LocalAccess {
     /// The stored value (stores only).
     pub value: Option<ValueId>,
     pub leaf: Leaf,
-    /// The in-shader containment check ([`contained`]).
-    pub contained: bool,
     /// A volatile access: every word it loads or stores carries `Volatile`.
     pub volatile: bool,
 }
 
 impl LocalAccess {
+    /// Whether the access is bounds-checked (the module docs): unless its arena is threadgroup
+    /// memory, whose accesses its sink keeps in range instead ([`sunk`]).
+    pub(super) fn checked(&self) -> bool {
+        self.arena != Arena::Threadgroup
+    }
+
     pub(super) fn words(&self) -> u32 {
         self.leaf
             .cost()
-            .saturating_add(if self.contained { 64 } else { 0 })
+            .saturating_add(if self.checked() { 64 } else { 0 })
             .saturating_add(16)
     }
 }
@@ -212,10 +226,6 @@ pub struct TypedAccess {
     /// A flat threadgroup object's leaf index from the defining `getelementptr`'s own operands
     /// ([`FlatIndex`], `flat_lined_up`); `None` recovers it from the pointer's offset.
     pub flat_index: Option<FlatIndex>,
-    /// Each dynamic index is bounded: checked against its level's length where the access is
-    /// [`checked`](Self::checked), sunk past a flat threadgroup object's leaves where it is
-    /// [`sunk`](Self::sunk), clamped to its level's last element otherwise.
-    pub clamped: bool,
     /// A volatile access: its load or store carries `Volatile`.
     pub volatile: bool,
     /// A simdgroup matrix held as its fragment (`memory::fragment`): the held form of the whole
@@ -228,13 +238,21 @@ pub struct TypedAccess {
 }
 
 impl TypedAccess {
+    /// Whether the path has a dynamic index. Each is bounded, so the access never leaves its
+    /// object: checked against its level's length where the access is [`checked`](Self::checked),
+    /// sunk past a flat threadgroup object's leaves where it is [`sunk`](Self::sunk), clamped to
+    /// its level's last element otherwise.
+    pub fn clamped(&self) -> bool {
+        self.path.dynamic().next().is_some()
+    }
+
     /// A contained access of a thread's own typed object (an alloca) is checked: a load past a
     /// level reads zero and a store past one is dropped, so a store never changes an element it
     /// does not address, as Metal's store past the array changes none of the array's. A
     /// threadgroup object's is [`sunk`](Self::sunk). A constant object's contained access, and a
     /// thread-local global's, clamps each index to its level's last element (`memory::alloca`).
     pub fn checked(&self) -> bool {
-        self.clamped && matches!(self.home, Home::Alloca(_))
+        self.clamped() && matches!(self.home, Home::Alloca(_))
     }
 
     /// A contained access of a typed threadgroup object, which is flat (`memory::plan::FlatShared`)
@@ -244,19 +262,15 @@ impl TypedAccess {
     /// load past it reads the sink leaf, a value MSL leaves unspecified (what a store past the
     /// object left there, else the zero of the variable's null initializer, [`zero_threadgroup`]).
     pub fn sunk(&self) -> bool {
-        self.clamped && matches!(self.home, Home::Shared(_))
+        self.clamped() && matches!(self.home, Home::Shared(_))
     }
 
     fn words(&self) -> u32 {
         let chain = 8u32.saturating_add(self.path.steps.len() as u32);
         let levels = self.path.dynamic().count() as u32;
         let dynamic = 24 * levels;
-        // A checked access's value select or store guard, beside its per-level checks.
-        let clamp = match (self.clamped, self.checked()) {
-            (false, _) => 0,
-            (true, false) => 32 * levels,
-            (true, true) => (32 * levels).saturating_add(32),
-        };
+        // Each level's bound, and a checked access's value select or store guard.
+        let clamp = 32 * levels + if self.checked() { 32 } else { 0 };
         // A fragment's shuffle, and the rebuilt value's chunks.
         let fragment = match &self.fragment {
             Some(DemoteTy::Composite(chunks)) => 12u32.saturating_add(chunks.len() as u32),
@@ -311,6 +325,16 @@ pub enum LocalStrategy {
     NullCompare {
         home: Home,
         result: bool,
+    },
+    /// `ptrtoint` of a private-arena pointer to `i<bits>`.
+    ToInt {
+        of: LocalPtr,
+        bits: u8,
+    },
+    /// `inttoptr` of an `i64` (`wide`) or `i32` to a private-arena pointer.
+    FromInt {
+        of: ValueId,
+        wide: bool,
     },
     Load(LocalAccess),
     Store(LocalAccess),
@@ -414,23 +438,17 @@ impl LocalStrategy {
                     "access.payload.pointer_select",
                 ],
             ),
-            L::Load(a) => match (a.arena, a.contained) {
-                (Arena::Threadgroup, false) if floats => "access.threadgroup.load.floats",
-                (Arena::Threadgroup, true) => "access.threadgroup.load.checked",
-                (Arena::Threadgroup, false) => "access.threadgroup.load",
-                (Arena::Private, true) => "access.private.load.checked",
-                (Arena::Private, false) => "access.private.load",
-                (Arena::Payload, true) => "access.payload.load.checked",
-                (Arena::Payload, false) => "access.payload.load",
+            L::Load(a) => match a.arena {
+                Arena::Threadgroup if floats => "access.threadgroup.load.floats",
+                Arena::Threadgroup => "access.threadgroup.load",
+                Arena::Private => "access.private.load.checked",
+                Arena::Payload => "access.payload.load.checked",
             },
-            L::Store(a) => match (a.arena, a.contained) {
-                (Arena::Threadgroup, false) if floats => "access.threadgroup.store.floats",
-                (Arena::Threadgroup, true) => "access.threadgroup.store.checked",
-                (Arena::Threadgroup, false) => "access.threadgroup.store",
-                (Arena::Private, true) => "access.private.store.checked",
-                (Arena::Private, false) => "access.private.store",
-                (Arena::Payload, true) => "access.payload.store.checked",
-                (Arena::Payload, false) => "access.payload.store",
+            L::Store(a) => match a.arena {
+                Arena::Threadgroup if floats => "access.threadgroup.store.floats",
+                Arena::Threadgroup => "access.threadgroup.store",
+                Arena::Private => "access.private.store.checked",
+                Arena::Payload => "access.payload.store.checked",
             },
             L::Compare { home, .. } => by_home(
                 *home,
@@ -452,7 +470,9 @@ impl LocalStrategy {
                     "access.payload.null_compare",
                 ],
             ),
-            L::TypedLoad(a) => match (a.home, a.clamped) {
+            L::ToInt { .. } => "access.private.ptrtoint",
+            L::FromInt { .. } => "access.private.inttoptr",
+            L::TypedLoad(a) => match (a.home, a.clamped()) {
                 (Home::Constant(_), true) => "access.constant.load.clamped",
                 (Home::Constant(_), false) => "access.constant.load",
                 (Home::Shared(_), true) => "access.threadgroup.typed_load.sunk",
@@ -460,7 +480,7 @@ impl LocalStrategy {
                 (_, true) => "access.typed.load.clamped",
                 (_, false) => "access.typed.load",
             },
-            L::TypedStore(a) => match (a.home, a.clamped) {
+            L::TypedStore(a) => match (a.home, a.clamped()) {
                 (Home::Shared(_), true) => "access.threadgroup.typed_store.sunk",
                 (Home::Shared(_), false) => "access.threadgroup.typed_store",
                 (_, true) => "access.typed.store.clamped",
@@ -484,6 +504,7 @@ impl LocalStrategy {
             }
             LocalStrategy::Select { .. } | LocalStrategy::Compare { .. } => 6,
             LocalStrategy::NullCompare { .. } => 2,
+            LocalStrategy::ToInt { .. } | LocalStrategy::FromInt { .. } => 12,
             LocalStrategy::Load(a) | LocalStrategy::Store(a) => a.words(),
             LocalStrategy::TypedLoad(a) | LocalStrategy::TypedStore(a) => a.words(),
         }
@@ -498,6 +519,8 @@ pub struct TypedObject {
     pub ty: TypedTy,
     pub count: u32,
     pub init: Option<Init>,
+    /// A thread-local global (`Global::thread_local`), which the thread writes.
+    pub thread: bool,
 }
 
 /// The arenas and typed objects a function uses, fixed while selecting.
@@ -550,6 +573,10 @@ pub struct LocalDecl {
     pub payload: Option<ArenaDecl>,
     /// Each typed object's variable: `Private`, or a typed threadgroup object's `Workgroup`.
     pub typed: Vec<(Home, GlobalId)>,
+    /// The variables a threadgroup after the first of its workgroup starts with again, each with
+    /// the constant it holds then: the typed threadgroup objects, which are zero, and the
+    /// thread-local globals ([`start_again`]).
+    starts: Vec<(StorageClass, GlobalId, SpirvConst)>,
 }
 
 /// The home of pointer value `v`, if it points into an arena or a typed object.
@@ -561,6 +588,15 @@ pub(super) fn home_of(cx: &SelectCx<'_>, v: Value) -> Option<Home> {
         Repr::PrivPtr(PrivForm::Arena) => Some(Home::Arena(Arena::Private)),
         Repr::PrivPtr(PrivForm::Typed(i)) => Some(Home::Alloca(i)),
         Repr::ConstPtr(ConstForm::Private(i)) => Some(Home::Constant(i)),
+        _ => None,
+    }
+}
+
+/// The arena `v` points into, where an integer may hold the pointer as its offset: the private or
+/// the threadgroup one.
+fn word_arena(cx: &SelectCx<'_>, v: Value) -> Option<Arena> {
+    match home_of(cx, v)? {
+        Home::Arena(a @ (Arena::Private | Arena::Threadgroup)) => Some(a),
         _ => None,
     }
 }
@@ -694,6 +730,10 @@ fn use_home(cx: &mut SelectCx<'_>, home: Home, m: &mut Meter) -> Result<(), Erro
         Some(f) => (f.leaf, u64::from(f.leaves) + 1),
         None => object(cx, home)?,
     };
+    let thread = match home {
+        Home::Constant(i) => const_global(cx, i)?.thread_local,
+        _ => false,
+    };
     let tt = alloca::typed_ty(cx.entry, cx.profile, ty, fragments(cx, home), m)??;
     // A refusal past the shape releases it.
     let (count, init) = match count_and_init(cx, home, count, &tt, m) {
@@ -723,6 +763,7 @@ fn use_home(cx: &mut SelectCx<'_>, home: Home, m: &mut Meter) -> Result<(), Erro
         ty: tt,
         count,
         init,
+        thread,
     });
     local.positions.insert(home, at);
     Ok(())
@@ -787,6 +828,9 @@ fn device_arena(cx: &mut SelectCx<'_>, size: u64) -> Result<(), Error> {
         u32::try_from(slot).map_err(|_| Error::LimitExceeded(Limit::PrivateArenaBytes))?;
     cx.push
         .insert(crate::pipeline::sym::PushField::PrivateArenaAddress);
+    // An indirect dispatch's counts, which its rounds run (`lower::dispatch`).
+    cx.push
+        .insert(crate::pipeline::sym::PushField::GroupCountsAddress);
     cx.facts.insert(RuntimeFact::PrivateArena { slot_bytes });
     Ok(())
 }
@@ -803,8 +847,8 @@ pub(super) fn use_arena(cx: &mut SelectCx<'_>, arena: Arena) -> Result<(), Error
             }
             // A fragment function's threadgroup memory is its tile's: one allocation per tile,
             // shared by every fragment of the tile and kept across the render pass's draws and
-            // tile dispatches (MSL §4.4), as a tile function's is (`tile_memory`). An object or
-            // mesh function's is its workgroup's, as a kernel's.
+            // tile dispatches (MSL §4.4), as a tile function's is. An object or mesh function's is
+            // its workgroup's, as a kernel's.
             let fragment = match cx.stage {
                 Stage::Kernel | Stage::Object | Stage::Mesh => false,
                 Stage::Fragment => true,
@@ -817,45 +861,27 @@ pub(super) fn use_arena(cx: &mut SelectCx<'_>, arena: Arena) -> Result<(), Error
                 return Err(super::tile::threadgroup_variable());
             }
             let mut shape = TgShape::of(&cx.memory.tg_arena);
-            // A fragment function's arena is its tile's memory in the pass's buffer, no
-            // `Workgroup` variable.
-            if !fragment {
-                zero_threadgroup(cx)?;
+            if (fragment || super::tile::is_tile(cx)) && !shape.regions.is_empty() {
+                return Err(super::tile::not_implemented());
             }
             if fragment {
-                // Its arguments are its tile's memory in the pass's buffer, no workgroup array.
-                if shape.regions.is_empty() {
-                    return Err(refuse(AccessCause::StageMemory));
-                }
-                shape.fragment = Some(super::tile_memory::plan(cx));
-            } else {
-                shape.check(crate::lower::mesh::workgroup_limit(cx))?;
-                // An object function's arguments, whose lengths the render encoder sets: the
-                // binder checks them beside its arena's static part and its payload.
-                if cx.stage == Stage::Object && !shape.regions.is_empty() {
-                    let word = |bytes: u64| u32::try_from(bytes).unwrap_or(u32::MAX);
-                    cx.facts.insert(RuntimeFact::ObjectThreadgroupArena {
-                        static_bytes: word(shape.static_bytes().unwrap_or(u64::MAX)),
-                        payload: crate::lower::mesh::payload_extent(cx).map(word),
-                    });
-                }
+                return Err(refuse(AccessCause::StageMemory));
             }
-            // A tile function's arguments are its tile's threadgroup memory, which the render
-            // pass keeps across its tile dispatches (`tile::wrap_entry`), and so are a fragment
-            // function's.
-            shape.tile = (fragment || super::tile::is_tile(cx)) && !shape.regions.is_empty();
+            zero_threadgroup(cx)?;
+            shape.check(crate::lower::mesh::workgroup_limit(cx))?;
+            // An object function's arguments, whose lengths the render encoder sets: the consumer
+            // is to check them beside its arena's static part and its payload.
+            if cx.stage == Stage::Object && !shape.regions.is_empty() {
+                let word = |bytes: u64| u32::try_from(bytes).unwrap_or(u32::MAX);
+                cx.facts.insert(RuntimeFact::ObjectThreadgroupArena {
+                    static_bytes: word(shape.static_bytes().unwrap_or(u64::MAX)),
+                    payload: crate::lower::mesh::payload_extent(cx).map(word),
+                });
+            }
             // Only a kernel's own workgroup arena may be of `float` words.
             let floats = cx.stage == Stage::Kernel && !super::tile::is_tile(cx);
             if !floats {
                 shape.words = TgWords::Composed;
-            }
-            for &(_, index) in &shape.regions {
-                if shape.tile {
-                    cx.facts
-                        .insert(RuntimeFact::TileThreadgroupMemory { index });
-                } else {
-                    crate::lower::dispatch::note_threadgroup_length(cx, index);
-                }
             }
             cx.families.access.local.tg = Some(shape);
         }
@@ -902,13 +928,15 @@ pub(super) fn composed(cx: &mut SelectCx<'_>, arena: Arena) {
 }
 
 /// The form of the threadgroup arena, once every instruction is selected under `tier`: of `float`
-/// words where every access was a whole, aligned `float` word and the simdgroups are not emulated
-/// (the module docs); else composed. And the room its array may take (`TgShape::room`): the
+/// words where every access was a whole, aligned `float` word, the simdgroups are not emulated and
+/// a predicated walk does not vote in the arena, whose word takes atomics (the module docs); else
+/// composed. And the room its array may take (`TgShape::room`): the
 /// entry's workgroup limit less its wrapper's words and the payload sharing that limit, the typed
 /// threadgroup objects and a predicated walk's vote word, and less the emulated tier's scratch,
 /// whose size the threadgroup's specialization gives (`TgShape::scratch`).
 pub(crate) fn choose_words(cx: &mut SelectCx<'_>, tier: crate::device::subgroup::Tier) {
     use crate::device::subgroup::Tier;
+    use crate::lower::simd::divergent::Vote;
     let w = crate::lower::mesh::workgroup_limit(cx);
     let mut room = w.available.saturating_sub(w.wrapper);
     if let Some(s) = w.shared {
@@ -919,17 +947,17 @@ pub(crate) fn choose_words(cx: &mut SelectCx<'_>, tier: crate::device::subgroup:
         );
     }
     let simd = &cx.families.simd;
-    let vote = simd.predication.as_ref().is_some_and(|p| p.vote_word);
-    if vote && tier != Tier::Emulated {
+    let vote = (simd.predication.as_ref()).map_or(Vote::None, |p| p.vote);
+    if vote == Vote::Own && tier != Tier::Emulated {
         room = room.saturating_sub(u64::from(crate::lower::simd::divergent::VOTE_BYTES));
     }
-    let scratch = (tier == Tier::Emulated && simd.exchange_words > 0)
+    let scratch = (tier == Tier::Emulated && simd.exchange_words > 0 && !simd.borrow_arena)
         .then_some((cx.stage, simd.exchange_words));
     room = room.saturating_sub(cx.memory.typed_shared_bytes());
     let Some(tg) = cx.families.access.local.tg.as_mut() else {
         return;
     };
-    if tg.words != TgWords::Floats || tier == Tier::Emulated {
+    if tg.words != TgWords::Floats || tier == Tier::Emulated || vote == Vote::Arena {
         tg.words = TgWords::Composed;
     }
     // Whole words, so the sink and the array's end are.
@@ -997,10 +1025,7 @@ fn literal_address(cx: &SelectCx<'_>, mut c: ConstId) -> Option<u64> {
                 op: CastOp::IntToPtr,
                 ops: [o],
             }) => {
-                return match consts.get(*o)?.value {
-                    Const::Int(k) => Some(k),
-                    _ => None,
-                };
+                return cx.entry.module.int(Value::Const(*o));
             }
             _ => return None,
         }
@@ -1016,13 +1041,13 @@ fn literal_address(cx: &SelectCx<'_>, mut c: ConstId) -> Option<u64> {
 /// last references, each aligned, from 0, and an integer address reaches that byte (measured on
 /// an M3 Max and an M4: an atomic subtract at byte 1024 and a store at bytes 16, 1024 and 2064,
 /// each the byte of the object the layout puts there); the threadgroup arena is that layout
-/// (`memory::plan`), so the byte is the arena's own. Where the planner could not fix Metal's
-/// order (an instruction naming two objects, `ArenaLayout::metal_layout`) the address is
-/// refused. Past the static objects Metal pads its allocation to 16 bytes where a regionless
-/// arena ends, and past the allocation its answer was measured only for one threadgroup, so
-/// such an address stays refused, as does one a `getelementptr` displaces. So does every one in
-/// a module that declares function constants: Metal lays out the specialized function, whose
-/// references a constant may remove (`Entry::function_constants`).
+/// (`memory::plan`), so the byte is the arena's own. Where the memory planner could not fix Metal's
+/// order (an instruction naming two objects, `ArenaLayout::metal_layout`) the address is refused.
+/// Past the static objects Metal pads its allocation to 16 bytes where a regionless arena ends, and
+/// past the allocation its answer was measured only for one threadgroup, so such an address stays
+/// refused, as does one a `getelementptr` displaces. So does every one in a module that declares
+/// function constants: Metal lays out the specialized function, whose references a constant may
+/// remove (`Entry::function_constants`).
 pub(super) fn access_ptr(
     cx: &SelectCx<'_>,
     v: Value,
@@ -1053,12 +1078,11 @@ pub(super) fn access_ptr(
 /// or a `getelementptr` of it, can reach any byte, Metal's answer for which is measured only inside
 /// its allocation.
 fn threadgroup_constant_refusal(cx: &SelectCx<'_>, c: ConstId) -> Error {
-    let consts = cx.entry.module.consts();
     let literal = match constant_base(cx, c) {
         Some(Const::Expr(ConstExpr::Cast {
             op: CastOp::IntToPtr,
             ops: [o],
-        })) => matches!(consts.get(*o).map(|k| &k.value), Some(Const::Int(_))),
+        })) => cx.entry.module.int(Value::Const(*o)).is_some(),
         _ => false,
     };
     if literal {
@@ -1083,67 +1107,19 @@ pub(super) fn local_ptr(cx: &SelectCx<'_>, v: Value, home: Home) -> Result<Local
         .get(c)
         .ok_or_else(|| refuse(AccessCause::ConstantOperand))?;
     match (&k.value, home) {
-        (Const::GlobalAddr(g), Home::Constant(i))
-            if cx
-                .memory
-                .const_globals
-                .get(i as usize)
-                .is_some_and(|c| c.global == *g) =>
+        (Const::GlobalAddr(_) | Const::Expr(_), Home::Constant(_) | Home::Shared(_))
+            if addressed_global(cx, c).is_some_and(|g| home_global(cx, home) == Some(g)) =>
         {
-            Ok(LocalPtr::Offset(0))
-        }
-        // A constant `getelementptr` or cast of the global: its exact displacement.
-        (Const::Expr(_), Home::Constant(i))
-            if addressed_global(cx, c).is_some_and(|g| {
-                cx.memory
-                    .const_globals
-                    .get(i as usize)
-                    .is_some_and(|c| c.global == g)
-            }) =>
-        {
-            let displacement = cx
-                .memory
-                .offset(v)
-                .and_then(OffsetRange::exact)
-                .ok_or_else(|| refuse(AccessCause::DynamicOffset))?;
-            Ok(LocalPtr::Offset(offset32(
-                u64::try_from(displacement).map_err(|_| refuse(AccessCause::OffsetWidth))?,
-            )?))
-        }
-        (Const::GlobalAddr(g), Home::Shared(i))
-            if cx
-                .memory
-                .typed_shared
-                .get(i as usize)
-                .is_some_and(|s| s.global == *g) =>
-        {
-            Ok(LocalPtr::Offset(0))
-        }
-        // A constant `getelementptr` or cast of the object: its exact displacement.
-        (Const::Expr(_), Home::Shared(i))
-            if addressed_global(cx, c).is_some_and(|g| {
-                cx.memory
-                    .typed_shared
-                    .get(i as usize)
-                    .is_some_and(|s| s.global == g)
-            }) =>
-        {
-            let displacement = cx
-                .memory
-                .offset(v)
-                .and_then(OffsetRange::exact)
-                .ok_or_else(|| refuse(AccessCause::DynamicOffset))?;
-            Ok(LocalPtr::Offset(offset32(
-                u64::try_from(displacement).map_err(|_| refuse(AccessCause::OffsetWidth))?,
-            )?))
+            if matches!(k.value, Const::GlobalAddr(_)) {
+                return Ok(LocalPtr::Offset(0));
+            }
+            let displacement = u64::try_from(displacement(cx, v)?);
+            let displacement = displacement.map_err(|_| refuse(AccessCause::OffsetWidth))?;
+            Ok(LocalPtr::Offset(offset32(displacement)?))
         }
         (Const::GlobalAddr(_) | Const::Expr(_), Home::Arena(Arena::Threadgroup)) => {
             let g = addressed_global(cx, c).ok_or_else(|| threadgroup_constant_refusal(cx, c))?;
-            let displacement = cx
-                .memory
-                .offset(v)
-                .and_then(OffsetRange::exact)
-                .ok_or_else(|| refuse(AccessCause::DynamicOffset))?;
+            let displacement = displacement(cx, v)?;
             let e = cx
                 .memory
                 .tg_arena
@@ -1164,6 +1140,41 @@ pub(super) fn local_ptr(cx: &SelectCx<'_>, v: Value, home: Home) -> Result<Local
     }
 }
 
+/// Where constant pointer `c`, a constant's or threadgroup global's address or a place in one, points
+/// in its own representation (`DemoteTy::ArenaOffset`): its offset in the one object or the
+/// threadgroup arena that holds it, or in the constant blob. `None` for a constant that names no
+/// such place (a null or undefined pointer, a global of another space).
+pub(crate) fn constant_place(cx: &SelectCx<'_>, c: ConstId) -> Result<Option<u32>, Error> {
+    if addressed_global(cx, c).is_none() {
+        return Ok(None);
+    }
+    let v = Value::Const(c);
+    let Some(home) = home_of(cx, v) else {
+        return Ok(super::blob::constant_offset(cx, c));
+    };
+    match local_ptr(cx, v, home)? {
+        LocalPtr::Offset(at) => Ok(Some(at)),
+        LocalPtr::Value(_) => Err(cx.invariant("a constant pointer with a value")),
+    }
+}
+
+/// The one global whose bytes `home` is: a constant's or a typed threadgroup object's.
+fn home_global(cx: &SelectCx<'_>, home: Home) -> Option<AirGlobalId> {
+    match home {
+        Home::Constant(i) => cx.memory.const_globals.get(i as usize).map(|c| c.global),
+        Home::Shared(i) => cx.memory.typed_shared.get(i as usize).map(|s| s.global),
+        _ => None,
+    }
+}
+
+/// The exact displacement the memory plan gives constant pointer `v` from its global.
+fn displacement(cx: &SelectCx<'_>, v: Value) -> Result<i64, Error> {
+    cx.memory
+        .offset(v)
+        .and_then(OffsetRange::exact)
+        .ok_or_else(|| refuse(AccessCause::DynamicOffset))
+}
+
 /// Whether `arena` keeps its first word for the null pointer, so a pointer into it that may be
 /// null is null at offset 0 (`memory::plan::ArenaLayout::null_word`): the private arena, where
 /// some pointer into it may be null.
@@ -1171,26 +1182,28 @@ fn arena_null(cx: &SelectCx<'_>, arena: Arena) -> bool {
     arena == Arena::Private && cx.memory.priv_arena.null_word
 }
 
-/// Whether a pointer phi's incoming constant names a global in the threadgroup arena. Keep
-/// each such global's offset for the incoming edge's copy, which runs after selection.
+/// Whether a pointer phi's incoming constant names a global in the threadgroup arena or a place in
+/// the constant blob. Keep each such place's offset for the incoming edge's copy, which runs after
+/// selection.
 pub(super) fn plan_phi_offset(
     cx: &mut SelectCx<'_>,
     c: ConstId,
     m: &mut Meter,
 ) -> Result<bool, Error> {
-    let Some(Const::GlobalAddr(g)) = cx.entry.module.consts().get(c).map(|k| &k.value) else {
-        return Ok(false);
-    };
-    if let std::collections::btree_map::Entry::Vacant(slot) =
-        cx.families.access.local.phi_offsets.entry(c)
-    {
-        let Some(e) = cx.memory.tg_arena.entry(ArenaObject::Global(*g)) else {
-            return Ok(false);
-        };
-        let offset = offset32(e.offset)?;
-        m.charge(tree_bytes(1, std::mem::size_of::<(ConstId, u32)>()))?;
-        slot.insert(offset);
+    if cx.families.access.local.phi_offsets.contains_key(&c) {
+        return Ok(true);
     }
+    let shared = match cx.entry.module.consts().get(c).map(|k| &k.value) {
+        Some(Const::GlobalAddr(g)) => cx.memory.tg_arena.entry(ArenaObject::Global(*g)),
+        _ => None,
+    };
+    let offset = match (shared, super::blob::constant_offset(cx, c)) {
+        (Some(e), _) => offset32(e.offset)?,
+        (None, Some(offset)) => offset,
+        (None, None) => return Ok(false),
+    };
+    m.charge(tree_bytes(1, std::mem::size_of::<(ConstId, u32)>()))?;
+    cx.families.access.local.phi_offsets.insert(c, offset);
     Ok(true)
 }
 
@@ -1203,7 +1216,7 @@ pub fn lowered_pointer(cx: &SelectCx<'_>, v: Value) -> Result<Option<DemoteTy>, 
     };
     if let Some(i) = super::phis::incoming(cx, v)? {
         let accepted = match home {
-            Home::Arena(Arena::Threadgroup) => i.tg_globals_only,
+            Home::Arena(Arena::Threadgroup) => i.placed_only,
             Home::Arena(arena) => arena_null(cx, arena) && !i.not_null,
             _ => false,
         };
@@ -1241,7 +1254,7 @@ pub fn param_value(
     b: &ParamBinding,
 ) -> BResult<SValue> {
     if let ParamRole::Payload { .. } = b.role {
-        return k32(fb, 0);
+        return fb.u32_value(0);
     }
     let off = cx
         .decl
@@ -1260,25 +1273,29 @@ pub fn param_value(
 
 /// Declare a typed object's variable: an array of `count` elements, `Private` with a constant
 /// global's initializer, or a typed threadgroup object's `Workgroup` one, with a null initializer
-/// where the plan's threadgroup memory is `zeroed`.
-fn declare_typed(mb: &mut ModuleBuilder, o: &TypedObject, zeroed: bool) -> BResult<GlobalId> {
+/// where the plan's threadgroup memory is `zeroed`. Its storage class and its initializer.
+fn declare_typed(
+    mb: &mut ModuleBuilder,
+    o: &TypedObject,
+    zeroed: bool,
+) -> BResult<(GlobalId, StorageClass, Option<SpirvConst>)> {
     let (elem, types) = alloca::spirv_types(mb, &o.ty)?;
-    let u32_ = mb.ty(SType::Int {
-        width: 32,
-        signed: false,
-    })?;
-    let len = mb.constant(Constant::Scalar {
-        ty: u32_,
-        bits: ConstBits(u64::from(o.count)),
-    })?;
+    let (elem, table) = match &o.init {
+        Some(i) => {
+            let (ty, init) = alloca::declare_table(mb, &o.ty, &types, i)?;
+            (ty, Some(init))
+        }
+        None => (elem, None),
+    };
+    let u32_ = mb.uint_ty(32)?;
+    let len = mb.scalar_const(u32_, u64::from(o.count))?;
     let ty = mb.ty(SType::Array {
         elem,
         len,
         stride: None,
     })?;
-    let init = match &o.init {
-        Some(i) => {
-            let one = alloca::declare_init(mb, &o.ty, &types, i)?;
+    let init = match table {
+        Some(one) => {
             let parts = vec![one; o.count as usize];
             Some(mb.constant(Constant::Composite {
                 ty,
@@ -1294,15 +1311,86 @@ fn declare_typed(mb: &mut ModuleBuilder, o: &TypedObject, zeroed: bool) -> BResu
         Home::Shared(_) => StorageClass::Workgroup,
         _ => StorageClass::Private,
     };
-    mb.plain_global(class, ty, init)
+    Ok((mb.plain_global(class, ty, init)?, class, init))
+}
+
+/// Starts the function's memory again as its declarations do, for the threadgroup a workgroup
+/// runs after another (`lower::dispatch::wrap_entry`): past a workgroup barrier, the
+/// threadgroup arena and each typed threadgroup object at zero, shared out among the
+/// invocations, and past another each invocation's thread-local globals at their initializers.
+/// A function without threadgroup memory needs neither barrier. Memory Metal leaves undefined, a
+/// thread's arrays, keeps what the last threadgroup left.
+pub(crate) fn start_again(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> BResult<()> {
+    let decl: &crate::lower::emit::Declared = cx.decl;
+    let local = &decl.families.access.local;
+    let shared = |class: StorageClass| class == StorageClass::Workgroup;
+    let arena = local.tg.as_ref().map(|tg| &tg.decl);
+    if arena.is_some() || local.starts.iter().any(|&(class, ..)| shared(class)) {
+        let Some(kernel) = decl.families.dispatch.kernel.as_ref() else {
+            return Err(cx.fail("threadgroup memory started again outside a kernel"));
+        };
+        let coherence = crate::lower::sync::memory_model::coherence(cx.plan);
+        crate::lower::mesh::barrier(cx, fb)?;
+        let (index, threads) = kernel.invocation(fb)?;
+        if let Some((global, bytes)) = arena.and_then(|a| Some((a.global?, a.array?))) {
+            let floats = arena.is_some_and(|a| a.floats);
+            let word = if floats {
+                fb.f32_ty()?
+            } else {
+                fb.uint_ty(32)?
+            };
+            let zero = fb.scalar_value(word, 0)?;
+            let bytes = fb.module().const_value(bytes)?;
+            let two = fb.u32_value(2)?;
+            let words = fb.binary(BinOp::ShiftRightLogical, bytes, two)?;
+            fb.strided(&mut (), (index, threads), words, move |fb, _, at| {
+                let base = fb.module().global_value(global)?;
+                let place = fb.access_chain(base, &[at])?;
+                let access = coherence.access(fb, MemAccess::default(), true)?;
+                fb.store(place, zero, access)
+            })?;
+        }
+        let zero = fb.u32_value(0)?;
+        let first = fb.binary(BinOp::IEqual, index, zero)?;
+        let objects: Vec<_> = (local.starts.iter())
+            .filter(|&&(class, ..)| shared(class))
+            .map(|&(_, global, value)| (global, value))
+            .collect();
+        if !objects.is_empty() {
+            let store: ArmFn<'_, ()> = Box::new(move |fb, _| {
+                for (global, value) in objects {
+                    let place = fb.module().global_value(global)?;
+                    let value = fb.module().const_value(value)?;
+                    let access = coherence.access(fb, MemAccess::default(), true)?;
+                    fb.store(place, value, access)?;
+                }
+                Ok(ArmEnd::FallThrough(Vec::new()))
+            });
+            fb.if_(&mut (), first, store, None)?;
+        }
+        crate::lower::mesh::barrier(cx, fb)?;
+    }
+    for &(class, global, value) in &local.starts {
+        if !shared(class) {
+            let place = fb.module().global_value(global)?;
+            let value = fb.module().const_value(value)?;
+            fb.store(place, value, MemAccess::default())?;
+        }
+    }
+    Ok(())
 }
 
 /// Declare the arenas and typed objects the plan uses.
 pub fn declare(mb: &mut ModuleBuilder, plan: &Plan) -> BResult<LocalDecl> {
     let p = &plan.families.access.local;
     let mut typed = Vec::with_capacity(p.typed.len());
+    let mut starts = Vec::new();
     for o in &p.typed {
-        typed.push((o.home, declare_typed(mb, o, p.zeroed)?));
+        let (global, class, init) = declare_typed(mb, o, p.zeroed)?;
+        typed.push((o.home, global));
+        if let (Some(init), true) = (init, o.thread || class == StorageClass::Workgroup) {
+            starts.push((class, global, init));
+        }
     }
     Ok(LocalDecl {
         tg: match &p.tg {
@@ -1318,24 +1406,7 @@ pub fn declare(mb: &mut ModuleBuilder, plan: &Plan) -> BResult<LocalDecl> {
             None => None,
         },
         typed,
-    })
-}
-
-/// The value id of a stored value: a constant must be one the arith family materializes.
-fn stored_value(cx: &SelectCx<'_>, value: Option<Value>) -> Result<Option<ValueId>, Error> {
-    Ok(match value {
-        None => None,
-        Some(v) if matches!(v, Value::Const(_)) => {
-            if cx.constant(v).is_none() {
-                return Err(not_lowered(LowerFamily::Arith));
-            }
-            Some(
-                cx.values
-                    .id(v)
-                    .ok_or_else(|| cx.invariant("a stored value out of range"))?,
-            )
-        }
-        Some(v) => Some(operand(cx, v)?),
+        starts,
     })
 }
 
@@ -1352,11 +1423,8 @@ pub(crate) fn access(
     if value.is_some() {
         writable(cx, arena)?;
     }
-    if value.is_some() && arena == Arena::Threadgroup {
-        super::tile_memory::written(cx)?;
-    }
     let align = align.map_or(1, |a| a.bytes());
-    let proven = cx.memory.proven_align(cx.entry, ptr);
+    let proven = cx.proven_align(ptr);
     let leaf = leaf::leaf_of(cx.entry, cx.profile, &cx.memory.layouts, ty, align, proven)?;
     let ptr = access_ptr(cx, ptr, arena, u64::from(leaf.bytes))?;
     if arena == Arena::Threadgroup {
@@ -1367,247 +1435,14 @@ pub(crate) fn access(
             };
         }
     }
-    let value = stored_value(cx, value)?;
+    let value = value.map(|v| cx.value_operand(v)).transpose()?;
     Ok(LocalAccess {
         arena,
         ptr,
         value,
         leaf,
-        contained: contained(cx, arena),
         volatile: false,
     })
-}
-
-/// Whether an access of `arena` is bounds-checked (the module docs): unless the arena is
-/// threadgroup memory, whose accesses its sink keeps in range instead ([`sunk`]).
-pub(crate) fn contained(_: &SelectCx<'_>, arena: Arena) -> bool {
-    arena != Arena::Threadgroup
-}
-
-/// A pointer's offset shape while reading its definitions: `Empty` is a join's identity.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Sh {
-    Empty,
-    Is(Shape),
-}
-
-fn join(a: Sh, b: Sh) -> Result<Sh, Error> {
-    match (a, b) {
-        (Sh::Empty, x) | (x, Sh::Empty) => Ok(x),
-        (x, y) if x == y => Ok(x),
-        _ => Err(refuse(AccessCause::PointerJoin)),
-    }
-}
-
-/// The most definitions a shape walk holds open at once (the walk's bound, kept though the walk no
-/// longer recurses, so no access's outcome changed with it).
-const SHAPE_WALK: usize = 256;
-
-/// A definition's offset shape as [`shape_of`] read it, and its height: the most definitions on
-/// one path of operands from it, itself included (a constant's is 0).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Read {
-    sh: Sh,
-    height: usize,
-}
-
-/// The offset shapes [`shape_of`] has read in the function being selected, by definition. A read
-/// shape is a function of its definition alone, never of the walk that reached it: a definition is
-/// recorded only once its own walk returns a shape, and no definition an enclosing walk holds open
-/// can be below it (with that one it would form a pointer cycle, which is refused); what the walk
-/// reads besides (types, constants, the memory plan, the index extensions and words) is fixed
-/// before the first instruction is selected. So each definition is read once per function: a walk
-/// visits each definition it reaches once (a DAG of selects, phis, or GEPs sharing operands cost a
-/// walk per path before, exponential in its depth), and a later access through a read pointer costs
-/// one lookup. A read's height keeps [`SHAPE_WALK`] exact: reaching a read definition with `n`
-/// definitions open refuses, as reading it again would, when `n` plus its height passes the bound.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct Shapes {
-    read: BTreeMap<InstId, Read>,
-    /// The ledger bytes `read` holds.
-    charged: usize,
-}
-
-impl Shapes {
-    /// Forget every read shape and release its ledger bytes: selection is over.
-    pub(crate) fn release(&mut self, m: &mut Meter) {
-        self.read.clear();
-        m.release(self.charged);
-        self.charged = 0;
-    }
-}
-
-/// A definition [`shape_of`] holds open: the join of the shapes of its operands read so far
-/// (for a GEP, its base's), the most height among them, and its next operand.
-struct Open<'b> {
-    at: InstId,
-    inst: &'b Inst,
-    next: usize,
-    joined: Sh,
-    below: usize,
-}
-
-/// Operand `k` of a definition the shape walk reads: a GEP's base, a cast's or `freeze`'s
-/// operand, a select's arms, a phi's incoming values.
-fn shape_operand(kind: &InstKind, k: usize) -> Option<Value> {
-    match kind {
-        InstKind::Gep { base, .. } => (k == 0).then_some(*base),
-        InstKind::Cast { v, .. } | InstKind::Freeze(v) => (k == 0).then_some(*v),
-        InstKind::Select { t, f, .. } => [*t, *f].get(k).copied(),
-        InstKind::Phi { incoming, .. } => incoming.get(k).map(|(x, _)| *x),
-        _ => None,
-    }
-}
-
-/// The offset shape of constant pointer `c` (`v`): a global's address is `Exact(0)`, a constant
-/// `getelementptr` or cast of a global its exact displacement.
-fn constant_shape(cx: &SelectCx<'_>, c: ConstId, v: Value) -> Result<Sh, Error> {
-    match cx.entry.module.consts().get(c).map(|k| &k.value) {
-        Some(Const::GlobalAddr(_)) => Ok(Sh::Is(Shape::Exact(0))),
-        Some(Const::Expr(_)) if addressed_global(cx, c).is_some() => cx
-            .memory
-            .offset(v)
-            .and_then(OffsetRange::exact)
-            .map(|d| Sh::Is(Shape::Exact(d)))
-            .ok_or_else(|| refuse(AccessCause::DynamicOffset)),
-        _ => Err(refuse(AccessCause::ConstantOperand)),
-    }
-}
-
-/// The offset shape of `getelementptr src_ty, base, indices` from its base's shape `base`: its
-/// constant added, and a dynamic multiple of each of its strides (one per nested array level).
-fn gep_shape(
-    cx: &mut SelectCx<'_>,
-    base: Sh,
-    src_ty: TypeId,
-    indices: &[Value],
-) -> Result<Sh, Error> {
-    let (konst, terms) = super::gep_offset(cx, src_ty, indices)?;
-    // A typed object is below 2³¹ bytes: the wrapped constant is its signed value.
-    let k = i64::from(konst as i32);
-    let mut added: Option<Strides> = None;
-    for (_, s, _) in &terms {
-        added = Some(
-            match added {
-                None => Strides::one(u64::from(*s)),
-                Some(acc) => acc.with(u64::from(*s)),
-            }
-            .ok_or_else(|| refuse(AccessCause::PointerShape))?,
-        );
-    }
-    Ok(match (base, added) {
-        (Sh::Empty, _) => Sh::Empty,
-        (Sh::Is(Shape::Exact(c)), None) => Sh::Is(Shape::Exact(c.saturating_add(k))),
-        (Sh::Is(Shape::Exact(c)), Some(strides)) => Sh::Is(Shape::Strided {
-            base: c.saturating_add(k),
-            strides,
-        }),
-        (Sh::Is(Shape::Strided { base, strides }), more) => Sh::Is(Shape::Strided {
-            base: base.saturating_add(k),
-            strides: match more {
-                None => strides,
-                Some(more) => strides
-                    .union(more)
-                    .ok_or_else(|| refuse(AccessCause::PointerShape))?,
-            },
-        }),
-    })
-}
-
-/// The offset shape of pointer `v` into a typed object (module doc). The walk reads `v`'s
-/// definitions depth first without recursing, holding at most [`SHAPE_WALK`] open; each value
-/// it reads is a unit of work, and each definition is read once per function ([`Shapes`]). A
-/// definition is joined from its operands in order, so the first refusal is the one a recursive
-/// walk meets.
-fn shape_of(cx: &mut SelectCx<'_>, v: Value, m: &mut Meter) -> Result<Sh, Error> {
-    let body = cx.body;
-    let mut open: Vec<Open<'_>> = Vec::new();
-    let mut next = v;
-    loop {
-        m.tick(1)?;
-        // `next`'s shape when it is known at once: a constant, or a definition read before.
-        let mut read = match next {
-            Value::Const(c) => Some(Read {
-                sh: constant_shape(cx, c, next)?,
-                height: 0,
-            }),
-            Value::Inst(i) => match cx.shapes.read.get(&i) {
-                Some(r) => {
-                    // Reading it again would open `height` more definitions on its deepest path.
-                    if open.len().saturating_add(r.height) > SHAPE_WALK {
-                        return Err(refuse(AccessCause::PointerShape));
-                    }
-                    Some(*r)
-                }
-                None => {
-                    // A pointer cycle is not implemented: its shape needs a fixpoint.
-                    if open.iter().any(|o| o.at == i) || open.len() >= SHAPE_WALK {
-                        return Err(refuse(AccessCause::PointerShape));
-                    }
-                    let inst = body
-                        .insts
-                        .get(i)
-                        .ok_or_else(|| cx.invariant("a pointer without a definition"))?;
-                    match &inst.kind {
-                        InstKind::Alloca { .. }
-                        | InstKind::Gep { .. }
-                        | InstKind::Cast {
-                            op: CastOp::Bitcast | CastOp::AddrSpaceCast,
-                            ..
-                        }
-                        | InstKind::Freeze(_)
-                        | InstKind::Select { .. }
-                        | InstKind::Phi { .. } => {}
-                        _ => return Err(refuse(AccessCause::PointerSource)),
-                    }
-                    open.push(Open {
-                        at: i,
-                        inst,
-                        next: 0,
-                        joined: Sh::Empty,
-                        below: 0,
-                    });
-                    None
-                }
-            },
-            _ => return Err(refuse(AccessCause::PointerSource)),
-        };
-        // Give the read shape to the definition that asked for it, and finish each definition
-        // whose operands are all read, until one has an operand left to read.
-        loop {
-            let Some(mut done) = open.pop() else {
-                return read
-                    .map(|r| r.sh)
-                    .ok_or_else(|| cx.invariant("a shape walk that read nothing"));
-            };
-            if let Some(r) = read {
-                done.joined = join(done.joined, r.sh)?;
-                done.below = done.below.max(r.height);
-                done.next += 1;
-            }
-            if let Some(x) = shape_operand(&done.inst.kind, done.next) {
-                open.push(done);
-                next = x;
-                break;
-            }
-            let sh = match &done.inst.kind {
-                InstKind::Alloca { .. } => Sh::Is(Shape::Exact(0)),
-                InstKind::Gep {
-                    src_ty, indices, ..
-                } => gep_shape(cx, done.joined, *src_ty, indices)?,
-                _ => done.joined,
-            };
-            let r = Read {
-                sh,
-                height: done.below.saturating_add(1),
-            };
-            let bytes = tree_bytes(1, std::mem::size_of::<(InstId, Read)>());
-            m.charge(bytes)?;
-            cx.shapes.charged = cx.shapes.charged.saturating_add(bytes);
-            cx.shapes.read.insert(done.at, r);
-            read = Some(r);
-        }
-    }
 }
 
 /// The last element of the array each run-time index of a GEP into an array field steps over, in
@@ -1621,10 +1456,42 @@ fn array_limits(
     terms
         .iter()
         .map(|t| match t.over {
-            Indexed::Array(len) => Ok(u32::try_from(len.saturating_sub(1)).unwrap_or(u32::MAX)),
+            Over::Array(len) => Ok(u32::try_from(len.saturating_sub(1)).unwrap_or(u32::MAX)),
             _ => Err(cx.invariant("a GEP into an array field steps over no array")),
         })
         .collect()
+}
+
+/// Of the `getelementptr` that defines `ptr`: its base's constant offset into the object, its
+/// constant bytes, and its dynamic terms in index order. `None` where `ptr` is no
+/// `getelementptr`, or one whose base has a dynamic part. Only `ptr`'s own definition is read.
+fn based_gep(
+    cx: &mut SelectCx<'_>,
+    ptr: Value,
+    m: &mut Meter,
+) -> Result<Option<(i64, u64, Vec<IndexedTerm>)>, Error> {
+    m.tick(1)?;
+    let Value::Inst(i) = ptr else {
+        return Ok(None);
+    };
+    let Some(inst) = cx.body.insts.get(i) else {
+        return Err(cx.invariant("a pointer without a definition"));
+    };
+    let InstKind::Gep {
+        base,
+        src_ty,
+        indices,
+        ..
+    } = &inst.kind
+    else {
+        return Ok(None);
+    };
+    let (base, src_ty) = (*base, *src_ty);
+    let Some(Shape::Exact(start)) = cx.memory.shape(base) else {
+        return Ok(None);
+    };
+    let (konst, terms) = super::gep_offset_indexed(cx, src_ty, indices)?;
+    Ok(Some((start, konst, terms)))
 }
 
 /// The dynamic indices of the `getelementptr` that defines typed access pointer `ptr`, one per
@@ -1656,27 +1523,9 @@ fn lined_up(
     if levels.is_empty() {
         return Ok(None);
     }
-    m.tick(1)?;
-    let Value::Inst(i) = ptr else {
+    let Some((start, _, terms)) = based_gep(cx, ptr, m)? else {
         return Ok(None);
     };
-    let Some(inst) = cx.body.insts.get(i) else {
-        return Err(cx.invariant("a pointer without a definition"));
-    };
-    let InstKind::Gep {
-        base,
-        src_ty,
-        indices,
-        ..
-    } = &inst.kind
-    else {
-        return Ok(None);
-    };
-    let (base, src_ty) = (*base, *src_ty);
-    let Sh::Is(Shape::Exact(start)) = shape_of(cx, base, m)? else {
-        return Ok(None);
-    };
-    let (_, terms) = super::gep_offset_indexed(cx, src_ty, indices)?;
     if terms.len() != levels.len() {
         return Ok(None);
     }
@@ -1688,14 +1537,14 @@ fn lined_up(
     let mut out = Vec::with_capacity(terms.len());
     for (j, (t, d)) in terms.iter().zip(&levels).enumerate() {
         let steps_over = match t.over {
-            Indexed::Array(len) => len == u64::from(d.len),
-            Indexed::Pointer => {
+            Over::Array(len) => len == u64::from(d.len),
+            Over::Pointer => {
                 j == 0
                     && start == 0
                     && d.start == 0
                     && whole == Some(u64::from(d.stride) * u64::from(d.len))
             }
-            Indexed::Vector => false,
+            Over::Vector(_) => false,
         };
         if t.stride != u64::from(d.stride) || !steps_over {
             return Ok(None);
@@ -1722,27 +1571,9 @@ fn flat_lined_up(
     f: FlatShared,
     m: &mut Meter,
 ) -> Result<Option<FlatIndex>, Error> {
-    m.tick(1)?;
-    let Value::Inst(i) = ptr else {
+    let Some((start, konst, terms)) = based_gep(cx, ptr, m)? else {
         return Ok(None);
     };
-    let Some(inst) = cx.body.insts.get(i) else {
-        return Err(cx.invariant("a pointer without a definition"));
-    };
-    let InstKind::Gep {
-        base,
-        src_ty,
-        indices,
-        ..
-    } = &inst.kind
-    else {
-        return Ok(None);
-    };
-    let (base, src_ty) = (*base, *src_ty);
-    let Sh::Is(Shape::Exact(start)) = shape_of(cx, base, m)? else {
-        return Ok(None);
-    };
-    let (konst, terms) = super::gep_offset_indexed(cx, src_ty, indices)?;
     let leaf = u64::from(f.leaf_bytes);
     let Some(bytes) = u64::try_from(start).ok().and_then(|s| s.checked_add(konst)) else {
         return Ok(None);
@@ -1755,7 +1586,7 @@ fn flat_lined_up(
     }
     let mut out = Vec::with_capacity(terms.len());
     for t in &terms {
-        let whole = matches!(t.over, Indexed::Array(_) | Indexed::Pointer) && t.stride % leaf == 0;
+        let whole = matches!(t.over, Over::Array(_) | Over::Pointer) && t.stride % leaf == 0;
         let Some(per) = u32::try_from(t.stride / leaf)
             .ok()
             .filter(|p| whole && *p > 0)
@@ -1800,10 +1631,8 @@ fn typed_access(
     }
     let held = crate::lower::arith::lowered_type(cx.entry, cx.profile, ty)?;
     let (obj, count) = object(cx, home)?;
-    let shape = match shape_of(cx, ptr, m)? {
-        Sh::Is(s) => s,
-        Sh::Empty => return Err(refuse(AccessCause::PointerSource)),
-    };
+    let shape = (cx.memory.shape(ptr))
+        .ok_or_else(|| cx.invariant("a pointer into a typed object without a shape"))?;
     // An access of a held matrix's elements 0 and 1, or of one of them, is the fragment's, or one
     // lane of it: its held form must be the fragment's, or the lane's.
     let part = match fragments(cx, home) {
@@ -1849,17 +1678,17 @@ fn typed_access(
         Some(f) => flat_path(path, f, shape, ty)?,
         None => path,
     };
-    // Every dynamic index stays inside its object (`TypedAccess::clamped`).
-    let clamped = path.dynamic().next().is_some();
     // A flat object's leaf is the GEP's own operands where it has them, and is recovered from the
     // pointer's byte offset only where it does not.
     let (indices, flat_index) = match (reader, flat) {
         (Some(at), None) => (lined_up(cx, at, ptr, &path, (obj, count), m)?, None),
-        (Some(at), Some(f)) if clamped => (None, flat_lined_up(cx, at, ptr, f, m)?),
+        (Some(at), Some(f)) if path.dynamic().next().is_some() => {
+            (None, flat_lined_up(cx, at, ptr, f, m)?)
+        }
         _ => (None, None),
     };
     let ptr = local_ptr(cx, ptr, home)?;
-    let value = stored_value(cx, value)?;
+    let value = value.map(|v| cx.value_operand(v)).transpose()?;
     Ok(TypedAccess {
         home,
         ptr,
@@ -1867,7 +1696,6 @@ fn typed_access(
         path,
         indices,
         flat_index,
-        clamped,
         volatile: false,
         fragment,
         part,
@@ -2045,6 +1873,44 @@ pub fn select(
             }
         }
         InstKind::ICmp { pred, a, b } => return compare(cx, *pred, *a, *b, m),
+        InstKind::Cast {
+            op: CastOp::PtrToInt,
+            v,
+        } if word_arena(cx, *v).is_some() => {
+            let Some(arena) = word_arena(cx, *v) else {
+                return Ok(None);
+            };
+            let bits = int_width(cx, inst.ty)?;
+            use_arena(cx, arena)?;
+            cx.precision.insert(PrecisionNote::ThreadPointerBits);
+            LocalStrategy::ToInt {
+                of: local_ptr(cx, *v, Home::Arena(arena))?,
+                bits,
+            }
+        }
+        InstKind::Cast {
+            op: CastOp::IntToPtr,
+            v,
+        } if word_arena(cx, here).is_some()
+            && (cx.memory.roots_of(here)).is_some_and(|r| !r.contains(&Root::Dynamic)) =>
+        {
+            let Some(arena) = word_arena(cx, here) else {
+                return Ok(None);
+            };
+            let ty = cx
+                .value_ty(*v)
+                .ok_or_else(|| cx.invariant("an integer operand without a type"))?;
+            let wide = match int_width(cx, ty)? {
+                64 => true,
+                32 => false,
+                _ => return Err(refuse(AccessCause::PointerInteger)),
+            };
+            use_arena(cx, arena)?;
+            LocalStrategy::FromInt {
+                of: operand(cx, *v)?,
+                wide,
+            }
+        }
         InstKind::Load {
             ptr,
             align,
@@ -2097,6 +1963,15 @@ pub fn select(
         }
         _ => return Ok(None),
     }))
+}
+
+/// The width of integer type `ty`, at most 64, that a private-arena pointer is converted to or from;
+/// refused in a function with a call stack, whose frames hold its variables.
+fn int_width(cx: &SelectCx<'_>, ty: TypeId) -> Result<u8, Error> {
+    match cx.entry.module.types().get(ty) {
+        Some(Type::Int(b @ 1..=64)) if cx.entry.call_stack.is_none() => Ok(*b),
+        _ => Err(refuse(AccessCause::PointerInteger)),
+    }
 }
 
 /// Select `icmp pred a, b` of two thread or threadgroup pointers: two pointers into one arena, or
@@ -2189,61 +2064,22 @@ fn compare(
     Ok(Some(LocalStrategy::NullCompare { home, result }))
 }
 
-/// `pred` with its operands exchanged.
-fn swapped(pred: IntPredicate) -> IntPredicate {
-    use IntPredicate as P;
-    match pred {
-        P::Eq => P::Eq,
-        P::Ne => P::Ne,
-        P::Ugt => P::Ult,
-        P::Uge => P::Ule,
-        P::Ult => P::Ugt,
-        P::Ule => P::Uge,
-        P::Sgt => P::Slt,
-        P::Sge => P::Sle,
-        P::Slt => P::Sgt,
-        P::Sle => P::Sge,
-    }
-}
-
-/// The SPIR-V comparison of an LLVM integer predicate.
-fn int_compare(pred: IntPredicate) -> BinOp {
-    match pred {
-        IntPredicate::Eq => BinOp::IEqual,
-        IntPredicate::Ne => BinOp::INotEqual,
-        IntPredicate::Ugt => BinOp::UGreaterThan,
-        IntPredicate::Uge => BinOp::UGreaterThanEqual,
-        IntPredicate::Ult => BinOp::ULessThan,
-        IntPredicate::Ule => BinOp::ULessThanEqual,
-        IntPredicate::Sgt => BinOp::SGreaterThan,
-        IntPredicate::Sge => BinOp::SGreaterThanEqual,
-        IntPredicate::Slt => BinOp::SLessThan,
-        IntPredicate::Sle => BinOp::SLessThanEqual,
-    }
-}
-
-/// The declaration of `arena` as the open function reaches it: for a fragment function's tile
-/// memory, with the fragment's tile's first word in the pass's buffer.
+/// The declaration of `arena` as the open function reaches it: for a private arena in device
+/// memory, with the invocation's slot.
 pub(super) fn decl_of(
     cx: &mut EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,
     arena: Arena,
 ) -> BResult<ArenaDecl> {
     let d = &cx.decl.families.access.local;
-    let (found, fragment) = match arena {
-        Arena::Threadgroup => (
-            d.tg.as_ref().map(|t| t.decl),
-            d.tg.as_ref().and_then(|t| t.fragment),
-        ),
-        Arena::Private => (d.private, None),
-        Arena::Payload => (d.payload, None),
+    let found = match arena {
+        Arena::Threadgroup => d.tg.as_ref().map(|t| t.decl),
+        Arena::Private => d.private,
+        Arena::Payload => d.payload,
     };
     let Some(mut decl) = found else {
         return Err(cx.fail(format!("the {arena:?} arena is not declared")));
     };
-    if let Some(tile) = fragment {
-        decl.tile_base = Some(cx.tile_base(fb, tile)?);
-    }
     if arena == Arena::Private && cx.plan.families.access.local.private_device {
         decl.slot = Some(cx.arena_slot(fb)?);
     }
@@ -2260,10 +2096,15 @@ pub(super) fn words_decl(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> B
     Ok(decl)
 }
 
-fn ptr_value(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, p: LocalPtr) -> BResult<SValue> {
+/// The offset value of arena, typed-object or blob pointer operand `p`.
+pub(super) fn ptr_value(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    p: LocalPtr,
+) -> BResult<SValue> {
     match p {
         LocalPtr::Value(v) => cx.operand(fb, v),
-        LocalPtr::Offset(o) => k32(fb, o),
+        LocalPtr::Offset(o) => fb.u32_value(o),
     }
 }
 
@@ -2275,16 +2116,32 @@ pub(crate) fn emit_access(
     stored: Option<SValue>,
 ) -> BResult<Option<SValue>> {
     let off = ptr_value(cx, fb, a.ptr)?;
-    emit_access_at(cx, fb, a, off, stored)
+    let most = match a.arena {
+        Arena::Threadgroup => extent::pointer(cx, fb.module(), a.ptr)?,
+        Arena::Private | Arena::Payload => None,
+    };
+    emit_bounded(cx, fb, a, (off, most), stored)
 }
 
-/// Load or store (`stored`) `a`'s leaf at arena byte offset `off` (`a.ptr`'s value, or that
-/// pointer displaced by a memory intrinsic), contained.
+/// Load or store (`stored`) `a`'s leaf at arena byte offset `off`, which is not `a.ptr`'s own (a
+/// memory intrinsic's, a tile's cell's), contained.
 pub(super) fn emit_access_at(
     cx: &mut EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,
     a: &LocalAccess,
     off: SValue,
+    stored: Option<SValue>,
+) -> BResult<Option<SValue>> {
+    emit_bounded(cx, fb, a, (off, None), stored)
+}
+
+/// Load or store (`stored`) `a`'s leaf at arena byte offset `off`, contained; `most` bounds `off`
+/// where the IR does.
+fn emit_bounded(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    a: &LocalAccess,
+    (off, most): (SValue, Option<Extent>),
     stored: Option<SValue>,
 ) -> BResult<Option<SValue>> {
     let decl = decl_of(cx, fb, a.arena)?;
@@ -2293,51 +2150,26 @@ pub(super) fn emit_access_at(
         coherence: crate::lower::sync::memory_model::coherence(cx.plan),
         volatile: a.volatile,
     };
-    // A tile function's cells the pass keeps in part read their other words as zero and drop
-    // their writes (`access::tile::KeptCells`).
-    let kept = match a.arena {
-        Arena::Threadgroup => KeptCells::of(cx, fb)?,
-        Arena::Private | Arena::Payload => None,
-    };
-    let mut mem = KeptMem {
-        mem: ArenaMem(decl, ops),
-        kept,
-    };
-    // An unchecked access at a constant offset outside the arena lies outside every object in it,
-    // where Metal leaves the access undefined, and no access chain may index the arena's words
-    // with a constant past them: it is a zero load or no store, as a contained one is.
-    if !a.contained && outside_arena(fb, off, &decl, u64::from(leaf.bytes))? {
+    let mut mem = ArenaMem(decl, ops);
+    if !a.checked() {
+        // An access at a constant offset outside the threadgroup arena lies outside every object
+        // in it, where Metal leaves the access undefined, and no access chain may index the
+        // arena's words with a constant past them: it is a zero load or no store, as a checked
+        // one is.
+        if outside_arena(fb, off, &decl, u64::from(leaf.bytes))? {
+            return match stored {
+                None => leaf::zero(fb, &leaf).map(Some),
+                Some(_) => Ok(None),
+            };
+        }
+        // One the IR does not prove in range meets the arena's sink ([`sunk`]).
+        let off = sunk(cx, fb, (off, most), &decl, u64::from(leaf.bytes))?;
+        if decl.floats {
+            return float_words(cx, fb, (a, decl, ops), off, stored);
+        }
         return match stored {
-            None => leaf::zero(fb, &leaf).map(Some),
-            Some(_) => Ok(None),
-        };
-    }
-    // The threadgroup arena's access the IR does not prove in range meets its sink, and a load
-    // of it reads 0 past the end ([`sunk`]).
-    let (off, past) = match a.contained {
-        false => match sunk(fb, off, &decl, u64::from(leaf.bytes))? {
-            Some((at, inb)) => (at, Some(inb)),
-            None => (off, None),
-        },
-        true => (off, None),
-    };
-    if decl.floats {
-        let v = float_words(cx, fb, (a, decl, ops), off, stored)?;
-        return match (v, past) {
-            (Some(v), Some(inb)) => leaf::contained(fb, &leaf, inb, v).map(Some),
-            (v, _) => Ok(v),
-        };
-    }
-    if !a.contained {
-        return match (stored, past) {
-            (None, past) => {
-                let v = leaf::load(fb, &mut mem, &leaf, off)?;
-                match past {
-                    Some(inb) => leaf::contained(fb, &leaf, inb, v).map(Some),
-                    None => Ok(Some(v)),
-                }
-            }
-            (Some(v), _) => leaf::store(fb, &mut mem, &leaf, off, v).map(|_| None),
+            None => leaf::load(fb, &mut mem, &leaf, off).map(Some),
+            Some(v) => leaf::store(fb, &mut mem, &leaf, off, v).map(|_| None),
         };
     }
     let size = fb.module().const_value(decl.size)?;
@@ -2354,17 +2186,14 @@ pub(super) fn emit_access_at(
     }
     match stored {
         None => {
-            let zero = k32(fb, 0)?;
+            let zero = fb.u32_value(0)?;
             let at = fb.select(inb, off, zero)?;
             let v = leaf::load(fb, &mut mem, &leaf, at)?;
             leaf::contained(fb, &leaf, inb, v).map(Some)
         }
         Some(v) => {
             let then: ArmFn<'_, ()> = Box::new(move |fb, _| {
-                let mut mem = KeptMem {
-                    mem: ArenaMem(decl, ops),
-                    kept,
-                };
+                let mut mem = ArenaMem(decl, ops);
                 leaf::store(fb, &mut mem, &leaf, off, v)?;
                 Ok(ArmEnd::FallThrough(Vec::new()))
             });
@@ -2392,36 +2221,37 @@ pub(super) fn outside_arena(
     Ok(size < bytes || off > size - bytes)
 }
 
-/// The threadgroup arena's clamp of a `bytes`-byte access at `off` (`memory::arena`'s sink): `None`
-/// where the IR proves the access in range, a constant offset whose bytes end within the arena's
-/// end where that end is a plain constant (an arena without regions); else `umin(off, bound)`
-/// (`arena::clamp_bound`: the end, or at the device's limit the array's last `bytes` bytes), the
-/// offset the access takes, and the normative check of `off` against the end
-/// (`contain::in_bounds`), the condition under which a load keeps its value (it reads 0 past the
-/// end). Every other arena has no sink: `None`.
+/// The offset a `bytes`-byte access at `off` of the threadgroup arena takes: `off` itself where the
+/// IR proves the access in range, its offset at most `most` (`access::extent`) and the arena's end
+/// a plain constant past it; else `umin(off, bound)` (`arena::clamp_bound`: the end, where the
+/// arena's sink lies, or at the device's limit the array's last `bytes` bytes). A store clamped
+/// there changes nothing the program reads as data, and a load reads what lies there, 0 or what
+/// this threadgroup stored past its memory. Where `most` or the end is a specialization constant,
+/// a `bool` one says whether the access is in range, and picks `off` itself over the clamp when
+/// the pipeline is made. Every other arena has no sink: `off`.
 pub(super) fn sunk(
+    cx: &EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,
-    off: SValue,
+    (off, most): (SValue, Option<Extent>),
     decl: &ArenaDecl,
     bytes: u64,
-) -> BResult<Option<(SValue, SValue)>> {
+) -> BResult<SValue> {
     let Some(array) = decl.array else {
-        return Ok(None);
+        return Ok(off);
     };
-    if let (Some(o), Some(ConstBits(end))) = (
-        fb.const_scalar(off)?,
-        fb.module().consts().scalar_bits(decl.size),
-    ) {
-        if end >= bytes && o <= end - bytes {
-            return Ok(None);
-        }
-    }
+    let room = (cx.plan.families.access.local.tg.as_ref()).map_or(0, |t| t.room);
+    let bare = match extent::inside(fb.module(), most, bytes, decl.size, room)? {
+        Inside::Always => return Ok(off),
+        Inside::Where(c) => Some(fb.module().const_value(c)?),
+        Inside::Unknown => None,
+    };
     let bound = arena::clamp_bound(fb.module(), decl.size, array, bytes)?;
     let bound = fb.module().const_value(bound)?;
     let at = fb.glsl(GlslOp::UMin, &[off, bound])?;
-    let end = fb.module().const_value(decl.size)?;
-    let inb = contain::in_bounds(fb, off, end, bytes)?;
-    Ok(Some((at, inb)))
+    match bare {
+        Some(bare) => fb.select(bare, off, at),
+        None => Ok(at),
+    }
 }
 
 /// Load or store (`stored`) `a`'s leaf, whole `float` words, at byte offset `off` of an arena of
@@ -2436,10 +2266,10 @@ fn float_words(
 ) -> BResult<Option<SValue>> {
     let leaf = a.leaf;
     let lanes = u32::from(leaf.form.lanes);
-    if !leaf.float_words() || a.contained {
-        return Err(cx.fail("an access of another shape, or contained, in an arena of float words"));
+    if !leaf.float_words() {
+        return Err(cx.fail("an access of another shape in an arena of float words"));
     }
-    let two = k32(fb, 2)?;
+    let two = fb.u32_value(2)?;
     let first = fb.binary(BinOp::ShiftRightLogical, off, two)?;
     let Some(global) = decl.global else {
         return Err(cx.fail("an arena of float words without its array"));
@@ -2451,7 +2281,7 @@ fn float_words(
         let at = match j {
             0 => first,
             _ => {
-                let j = k32(fb, j)?;
+                let j = fb.u32_value(j)?;
                 fb.binary(BinOp::IAdd, first, j)?
             }
         };
@@ -2485,7 +2315,7 @@ fn flat_leaf(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, fi: &FlatIndex) 
         let x = match per {
             1 => x,
             p => {
-                let k = k32(fb, p)?;
+                let k = fb.u32_value(p)?;
                 fb.binary(BinOp::IMul, x, k)?
             }
         };
@@ -2500,9 +2330,26 @@ fn flat_leaf(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, fi: &FlatIndex) 
     match fi.leaf {
         0 => Ok(sum),
         c => {
-            let k = k32(fb, c)?;
+            let k = fb.u32_value(c)?;
             fb.binary(BinOp::IAdd, sum, k)
         }
+    }
+}
+
+/// The bound of the leaf a sunk access indexes (`access::extent`): its operands' where the
+/// defining GEP gives them, else its pointer's over the leaf's `stride` bytes.
+fn flat_extent(
+    cx: &mut EmitCx<'_>,
+    mb: &mut ModuleBuilder,
+    a: &TypedAccess,
+    stride: u32,
+) -> BResult<Option<Extent>> {
+    match &a.flat_index {
+        Some(fi) => extent::leaf(cx, mb, a.ptr, fi),
+        None => match extent::pointer(cx, mb, a.ptr)? {
+            Some(e) => e.div(mb, u64::from(stride)),
+            None => Ok(None),
+        },
     }
 }
 
@@ -2510,7 +2357,7 @@ fn flat_leaf(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, fi: &FlatIndex) 
 /// ([`TypedAccess::checked`]). Each dynamic index is the defining GEP's operand where they line up
 /// (`TypedAccess::indices`), or is recovered from the pointer's offset level by level (`(rem -
 /// start) / stride`, the next level's `rem` being `(rem - start) % stride`, `memory::alloca`).
-/// When `a.clamped`, a checked access's condition is every level's `idx < len`, a load reading
+/// A checked access's condition is every level's `idx < len`, a load reading
 /// each level at `select(idx < len, idx, 0)` (a store's chain is built under the condition); a
 /// sunk access ([`TypedAccess::sunk`]) takes `umin(idx, len)`, the flat object's sink leaf past
 /// its leaves, with no condition; any other access clamps each index to its level's last element,
@@ -2533,7 +2380,7 @@ fn chain_indices(
     for step in &a.path.steps {
         let d = match step {
             Step::Const(i) => {
-                out.push(k32(fb, *i)?);
+                out.push(fb.u32_value(*i)?);
                 continue;
             }
             Step::Dyn(d) => *d,
@@ -2559,17 +2406,17 @@ fn chain_indices(
                 let rel = if d.start == 0 {
                     off
                 } else {
-                    let s = k32(fb, d.start)?;
+                    let s = fb.u32_value(d.start)?;
                     fb.binary(BinOp::ISub, off, s)?
                 };
                 let idx = match (d.stride.is_power_of_two(), d.stride.trailing_zeros()) {
                     (true, 0) => rel,
                     (true, sh) => {
-                        let sh = k32(fb, sh)?;
+                        let sh = fb.u32_value(sh)?;
                         fb.binary(BinOp::ShiftRightLogical, rel, sh)?
                     }
                     (false, _) => {
-                        let s = k32(fb, d.stride)?;
+                        let s = fb.u32_value(d.stride)?;
                         fb.binary(BinOp::UDiv, rel, s)?
                     }
                 };
@@ -2577,38 +2424,46 @@ fn chain_indices(
                 rem = if seen == levels {
                     None
                 } else if d.stride.is_power_of_two() {
-                    let m = k32(fb, d.stride - 1)?;
+                    let m = fb.u32_value(d.stride - 1)?;
                     Some(fb.binary(BinOp::BitwiseAnd, rel, m)?)
                 } else {
-                    let s = k32(fb, d.stride)?;
+                    let s = fb.u32_value(d.stride)?;
                     Some(fb.binary(BinOp::UMod, rel, s)?)
                 };
                 idx
             }
         };
-        if !a.clamped {
-            out.push(idx);
-            continue;
-        }
         if a.sunk() {
-            // The flat object's leaf, or the sink leaf past them, for a load as for a store.
-            let len = k32(fb, d.len)?;
-            out.push(fb.glsl(GlslOp::UMin, &[idx, len])?);
+            // The flat object's leaf, or the sink leaf past them, for a load as for a store; the
+            // leaf itself where the IR bounds it below them.
+            let len = fb.u32_value(d.len)?;
+            let most = flat_extent(cx, fb.module(), a, d.stride)?;
+            let leaves = arena::konst(fb.module(), u64::from(d.len))?;
+            let leaf = match extent::inside(fb.module(), most, 1, leaves, u64::from(d.len))? {
+                Inside::Always => idx,
+                Inside::Where(bare) => {
+                    let bare = fb.module().const_value(bare)?;
+                    let at = fb.glsl(GlslOp::UMin, &[idx, len])?;
+                    fb.select(bare, idx, at)?
+                }
+                Inside::Unknown => fb.glsl(GlslOp::UMin, &[idx, len])?,
+            };
+            out.push(leaf);
             continue;
         }
         if !checked {
-            let last = k32(fb, d.len.saturating_sub(1))?;
+            let last = fb.u32_value(d.len.saturating_sub(1))?;
             out.push(fb.glsl(GlslOp::UMin, &[idx, last])?);
             continue;
         }
-        let len = k32(fb, d.len)?;
+        let len = fb.u32_value(d.len)?;
         let in_range = fb.binary(BinOp::ULessThan, idx, len)?;
         ok = Some(match ok {
             None => in_range,
             Some(all) => fb.binary(BinOp::LogicalAnd, all, in_range)?,
         });
         out.push(if load {
-            let zero = k32(fb, 0)?;
+            let zero = fb.u32_value(0)?;
             fb.select(in_range, idx, zero)?
         } else {
             idx
@@ -2617,8 +2472,8 @@ fn chain_indices(
     Ok((out, ok))
 }
 
-/// Load or store (`stored`) typed access `a` through an access chain of its path, contained when
-/// `a.clamped` ([`chain_indices`]): a checked load past a level yields zero and a checked store
+/// Load or store (`stored`) typed access `a` through an access chain of its path, contained
+/// ([`chain_indices`]): a checked load past a level yields zero and a checked store
 /// past one is dropped.
 fn emit_typed(
     cx: &mut EmitCx<'_>,
@@ -2641,7 +2496,7 @@ fn emit_typed(
     let (mut idx, ok) = chain_indices(cx, fb, a, stored.is_none())?;
     // One held element of a matrix's fragment is that lane of it.
     if let Some(alloca::FragmentPart::Lane(i)) = a.part {
-        idx.push(k32(fb, i)?);
+        idx.push(fb.u32_value(i)?);
     }
     let base = fb.module().global_value(g)?;
     let plain = MemAccess {
@@ -2753,7 +2608,7 @@ pub fn emit(
     s: &LocalStrategy,
 ) -> BResult<()> {
     let r = match s {
-        LocalStrategy::Alloca { offset, .. } => k32(fb, *offset)?,
+        LocalStrategy::Alloca { offset, .. } => fb.u32_value(*offset)?,
         LocalStrategy::Gep {
             base,
             konst,
@@ -2761,38 +2616,8 @@ pub fn emit(
             limits,
             ..
         } => {
-            let mut off = ptr_value(cx, fb, *base)?;
-            if *konst != 0 {
-                let c = k32(fb, *konst)?;
-                off = fb.binary(BinOp::IAdd, off, c)?;
-            }
-            let mut inside = None;
-            for (k, (v, stride, form)) in terms.iter().enumerate() {
-                let x = cx.operand(fb, *v)?;
-                let mut x = index_u32(fb, x, *form)?;
-                if let Some(limit) = limits.as_ref().and_then(|l| l.get(k)) {
-                    let l = k32(fb, *limit)?;
-                    let fits = fb.binary(BinOp::ULessThanEqual, x, l)?;
-                    inside = Some(match inside {
-                        None => fits,
-                        Some(all) => fb.binary(BinOp::LogicalAnd, all, fits)?,
-                    });
-                }
-                if *stride != 1 {
-                    let s = k32(fb, *stride)?;
-                    x = fb.binary(BinOp::IMul, x, s)?;
-                }
-                off = fb.binary(BinOp::IAdd, off, x)?;
-            }
-            // An index past its array: the sink's offset, which no arena holds, so the access's
-            // containment check makes it a zero load or no store.
-            match inside {
-                Some(inside) => {
-                    let sink = k32(fb, u32::MAX)?;
-                    fb.select(inside, off, sink)?
-                }
-                None => off,
-            }
+            let base = ptr_value(cx, fb, *base)?;
+            gep_offset(cx, fb, base, (*konst, terms), limits.as_deref())?
         }
         LocalStrategy::Copy { of, .. } => ptr_value(cx, fb, *of)?,
         LocalStrategy::Select { c, t, f, .. } => {
@@ -2804,15 +2629,25 @@ pub fn emit(
         LocalStrategy::Compare { pred, a, b, .. } => {
             let a = ptr_value(cx, fb, *a)?;
             let b = ptr_value(cx, fb, *b)?;
-            fb.binary(int_compare(*pred), a, b)?
+            fb.binary(super::pointer::predicate_op(*pred), a, b)?
         }
         LocalStrategy::NullCompare { result, .. } => {
             let ty = fb.module().ty(SType::Bool)?;
-            let c = fb.module().constant(Constant::Scalar {
-                ty,
-                bits: ConstBits(u64::from(*result)),
-            })?;
-            fb.module().const_value(c)?
+            fb.scalar_value(ty, u64::from(*result))?
+        }
+        LocalStrategy::ToInt { of, bits } => {
+            let offset = ptr_value(cx, fb, *of)?;
+            let u64_ = fb.uint_ty(64)?;
+            let whole = fb.convert(ConvOp::UConvert, offset, u64_)?;
+            super::pointer::truncated(fb, whole, *bits)?
+        }
+        LocalStrategy::FromInt { of, wide } => {
+            let x = cx.operand(fb, *of)?;
+            let u32_ = fb.uint_ty(32)?;
+            match wide {
+                true => fb.convert(ConvOp::UConvert, x, u32_)?,
+                false => x,
+            }
         }
         LocalStrategy::Load(a) => match emit_access(cx, fb, a, None)? {
             Some(v) => v,

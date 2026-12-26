@@ -26,11 +26,11 @@
 //! output adds at most one `GuardPending` and one `Seq` per `Seq` position and one `ClearPending`
 //! per label.
 
-use super::cfg::{at, at_mut, invariant, with_scratch, Scratch};
+use super::cfg::{at, at_mut, with_scratch, Charged};
 use super::loops::NONE;
 use super::tree::{Stmt, StmtId, StructTree};
 use crate::budget::Meter;
-use crate::error::Error;
+use crate::error::{invariant, Error};
 
 /// P7's result.
 #[derive(Debug)]
@@ -92,7 +92,7 @@ fn lower(
     labels: usize,
     out: &mut StructTree,
     meter: &mut Meter,
-    scratch: &mut Scratch,
+    scratch: &mut Charged,
 ) -> Result<bool, Error> {
     let n = src.len();
     let mut down = Down {

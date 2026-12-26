@@ -32,8 +32,7 @@
 //!   whole number of threadgroups: for a kernel that observes its partition, on emulated
 //!   simdgroups where the case's threadgroup ends in a partial simdgroup of the variant, as the
 //!   runtime chooses; for one that does not, or a case whose own grid is ragged, the module its
-//!   case row compiles, compiled again (two compiles of one module, one outcome and digest on both
-//!   rows). Its outcome is a row of its own ([`Form::PartialThreadgroups`]), so a variant the
+//!   case row compiles, compiled again (two compiles of one module, one outcome on both rows). Its outcome is a row of its own ([`Form::PartialThreadgroups`]), so a variant the
 //!   translator refuses as `PartialThreadgroups` never changes the cell of a case whose own grid
 //!   is whole.
 //!   Each compile runs in a compile worker (the 20-s and 500-MiB per-attempt ceilings, a
@@ -51,14 +50,14 @@
 //!   what the executor enables, which is the same set.
 //! - **The baseline.** The committed expectation file ([`EXPECTATIONS`] under the corpus root):
 //!   one line per case, and one more per kernel case for its partial-threadgroups variant
-//!   ([`Row`]), each with its cell on each profile ([`Cell`]): `compiled` or the executor's
+//!   ([`Row`]), each with its cell on each profile ([`CellOutcome`]): `compiled` or the executor's
 //!   stable refusal label (`NotSupported::outcome`). A run fails on any failure (an internal
 //!   error, a worker stop, a case that does not check or map) and on any difference from the
 //!   file: a compiled row refused, a refusal label changed, a refused row compiled, a new row, a
 //!   removed row. `--bless` rewrites the file and prints the same differences; it never writes a
 //!   failure. `--bless-additions` ([`Mode::BlessAdditions`], what each train's gate runs) fails as
 //!   a check does on any failure and on any changed cell of a row and profile the file already
-//!   holds, and otherwise writes the file with new rows and every C3 venue's missing profiles
+//!   holds, and otherwise writes the file with new rows and every census profile the file lacks
 //!   added and removed rows dropped: a new row has no baseline to flip from, and a removed row
 //!   cannot regress.
 //! - **The layoutless trace.** The census checks the case checker's layoutless trace
@@ -78,14 +77,12 @@
 //! - **The cache.** A table of the index holds each case's cell on each profile, with its
 //!   partial-threadgroups variant's, under the census key ([`profile_key`]): the plain census's
 //!   per-profile key (the product sources, `SEMANTICS_VERSION`, the profile's stem and
-//!   fingerprint, the tools), the executor's ABI (which covers how it builds requests), the
-//!   checker that admits a case to be compiled (this crate's sources), and
-//!   [`AUTHORED_COMPILE_CENSUS_VERSION`]. A case's id is content-addressed over its manifest (its
-//!   AIR, linked modules, and templates by hash), so selection reads only the committed case
-//!   shards and the table: a warm rerun admits, reads, and compiles nothing. Failures are never
-//!   cached.
+//!   fingerprint, the tools), the executor's ABI (which covers how it builds requests), and this
+//!   crate's sources (the checker that admits a case to be compiled among them). A case's id is
+//!   content-addressed over its manifest (its AIR, linked modules, and templates by hash), so
+//!   selection reads only the committed case shards and the table: a warm rerun admits, reads, and
+//!   compiles nothing. Failures are never cached.
 
-use crate::candidate::engine::artifact::CaseArtifact;
 use crate::candidate::engine::{
     case_compile, prepare_compile, CompileFailure, PreparedCase, ENGINE_EXECUTOR_ABI,
 };
@@ -112,64 +109,6 @@ use std::time::{Duration, Instant};
 
 #[cfg(test)]
 mod tests;
-
-/// The census's own version. It stands for everything under `validation/` that can change a
-/// recorded cell and that neither the product's census key nor the executor's ABI covers: which
-/// compiles a cell is made of and in which order, how their results are classified into an outcome,
-/// and which outcomes are recorded. Bump it with any change to one of those.
-///
-/// 1: the first census. 2: each recorded cell holds its uncovered count (pipelines the census does
-///    not compile), which the expectation file records and a run compares.
-/// 3: each recorded cell holds the digest of what a run of its case executes there,
-///    which the expectation file records on the C3 venues' profiles, at the build its
-///    `artifacts_at` line names.
-/// 4: a case the runtime runs compiles its own pipeline although the executor's context does not
-///    replay its templates, each executed command buffer uncovered (`engine::case_compiles`).
-/// 5: an object or mesh case compiles its mesh render pipeline, where it was refused
-///    (`engine::mesh::mesh_request`).
-/// 6: an object or mesh case whose only stop is that the executor draws no mesh render pipeline
-///    (`mesh_render_pipeline`) compiles it, where the run's preparation refuses it
-///    (`engine::prepare_compile`).
-/// 7: a cell holds no uncovered count: a run compiles only its case's own pipeline
-///    (`engine::case_compile`).
-/// 8: a case's pipeline compiles as the runtime compiles it (`engine::case_compile`): a kernel
-///    under the module its dispatch's threadgroup size chooses (`variants::compile_kernel`), a
-///    draw or mesh draw with no binding plan's variant.
-/// 9: a kernel case with an explicit imageblock compiles at the size its run sets
-///    (`ComputeCommandEncoder::set_imageblock_size`), where it was refused as `KernelImageblock`.
-/// 10: a kernel case with stage inputs of a fixed stride compiles under its stage-input descriptor
-///    (`PipelineRequest::Kernel::stage_input`), where it was refused as `kernel_stage_input`; one
-///    of a dynamic stride is refused as `dynamic_stage_in_stride`.
-/// 11: a case that binds a texture of a format with no bicubic treatment at a slot its function
-///    samples through a bicubic constexpr sampler is refused as `bicubic_texels`, where it
-///    compiled.
-/// 12: a kernel case also compiles its partial-threadgroups variant
-///    (`CaseCompile::compile_partial_threadgroups`), recorded on a row of its own
-///    ([`Form::PartialThreadgroups`]), and a recorded cell holds the variant's outcome and digest.
-/// 13: a kernel's pipeline descriptor carries its stage-input descriptor, so a stage-input kernel
-///    case compiles where it was refused as `needs_input:StageInputDescriptor`; a kernel that does
-///    not observe its threadgroup partition compiles its partial-threadgroups variant, which the
-///    runtime runs alone, on its case row too (`variants::compile_kernel`), where that row
-///    compiled the plain module the runtime never makes for it.
-/// 14: a kernel lowers under the inputs the runtime's state lowers it under
-///    (`variants::compile_kernel`): its constant-space arguments read through uniform buffers on a
-///    profile that binds them so (`LoweringInputs::uniform_constant_buffers`), where it read them
-///    through storage buffers, and its stage-input descriptor narrowed to the attributes it reads
-///    (`Device::kernel_inputs_read`), where it lowered under the whole descriptor.
-/// 15: a kernel case's own row compiles the module the runtime runs for the case's own dispatch:
-///    for a kernel that observes its threadgroup partition and a `dispatchThreads` grid that is
-///    not a whole number of threadgroups (`metal2vulkan_runtime::Dispatch::partial_threadgroups`),
-///    its partial-threadgroups variant, the module its variant row compiles, where the case row
-///    compiled the plain module the case's run never executes (`engine::kernel_request`).
-/// 16: the case checker raises `layoutless_buffer_handle`'s thread-memory reason per alloca, and
-///    only where a value read out of a plain buffer reaches that alloca (the buffer's own address
-///    stored there is none), and follows a defined callee's result into its returns, so a case
-///    whose thread struct holds its constant buffers' addresses beside its texture parameters is
-///    admitted and compiles, where it failed the check.
-/// 17: a row of a case in the layoutless trace's family that the translator refuses for a cause
-///    the trace exists to predict fails as an under-raise, where it was a refused cell; a case
-///    whose only stop is `layoutless_buffer_handle` records its probe beside that refusal.
-pub const AUTHORED_COMPILE_CENSUS_VERSION: u32 = 17;
 
 /// The expectation file's name under the corpus root (`validation/corpus`).
 pub const EXPECTATIONS: &str = "authored-compile.tsv";
@@ -237,18 +176,16 @@ impl CensusProfile {
 
 /// The key a profile's cells are recorded under: SHA-256 over a domain tag, the plain census's key
 /// for the profile (`census`), the executor's ABI, the checker that admits a case (this build of
-/// this crate, `METAL2VULKAN_VALIDATION_FINGERPRINT`), and [`AUTHORED_COMPILE_CENSUS_VERSION`],
-/// each length-prefixed.
+/// this crate, `built!(validation)`), each length-prefixed.
 pub fn profile_key(census: &CensusKey) -> String {
     profile_key_under(census, CHECKER)
 }
 
-/// The code that checks a case before the census compiles it: this crate, every source of it, as
-/// for the facts a case's check derives (`c3::reference::CASE_FACTS_ABI`), since the check reaches
-/// through most of this crate. Only a case that checks is compiled, and a cached cell is not
+/// The code that checks a case before the census compiles it: this crate, every source of it,
+/// since the check reaches through most of this crate. Only a case that checks is compiled, and a cached cell is not
 /// checked again, so a cell one checker recorded is not read under another, which may refuse the
 /// case.
-const CHECKER: &str = env!("METAL2VULKAN_VALIDATION_FINGERPRINT");
+const CHECKER: &str = built!(validation);
 
 /// [`profile_key`] with the checker `checker` in place of this build's ([`CHECKER`]).
 fn profile_key_under(census: &CensusKey, checker: &str) -> String {
@@ -258,7 +195,6 @@ fn profile_key_under(census: &CensusKey, checker: &str) -> String {
         census.fingerprint().as_bytes(),
         ENGINE_EXECUTOR_ABI.as_bytes(),
         checker.as_bytes(),
-        &AUTHORED_COMPILE_CENSUS_VERSION.to_le_bytes(),
     ] {
         bytes.extend_from_slice(&(field.len() as u64).to_le_bytes());
         bytes.extend_from_slice(field);
@@ -266,7 +202,8 @@ fn profile_key_under(census: &CensusKey, checker: &str) -> String {
     crate::hash::sha256_bytes(&bytes)
 }
 
-/// A case's outcome on one profile, as the expectation file writes it.
+/// A case's outcome on one profile: its cell, as the expectation file writes it. A cell whose
+/// outcome changed is a [`Difference::Changed`].
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum CellOutcome {
     /// Every pipeline the census compiles for the case compiled.
@@ -291,16 +228,13 @@ impl CellOutcome {
     }
 
     /// The refusal `label`, when a cell of the expectation file (a tab-separated line) and the
-    /// cache can hold it and read it back as itself: not empty, not `compiled`, no control
-    /// character (a tab, a line break), no space at either end, and no last word that starts
-    /// with `artifact=` (a cell's artifact digest, [`Cell`]).
+    /// cache can hold it and read it back as itself: not empty, no first word `compiled`, no
+    /// control character (a tab, a line break) and no space at either end.
     pub fn refused(label: String) -> Result<CellOutcome, String> {
-        let last_word = label.rsplit(' ').next().unwrap_or_default();
         if label.is_empty()
-            || label == Self::COMPILED
+            || label.split(' ').next() == Some(Self::COMPILED)
             || label.contains(char::is_control)
             || label.trim() != label
-            || last_word.starts_with(Cell::ARTIFACT)
         {
             return Err(format!("{label:?} is not a refusal label a cell can hold"));
         }
@@ -314,82 +248,6 @@ impl CellOutcome {
             Ok(CellOutcome::Compiled)
         } else {
             CellOutcome::refused(cell.into()).map_err(|_| format!("{cell:?} is not an outcome"))
-        }
-    }
-}
-
-/// A case's cell on one profile, as the expectation file records it: its outcome, and, on a C3
-/// venue's profile, the digest of what a run of the case executes there
-/// ([`CellResult::artifact`]): for a compiled case. A cell whose outcome changed is a
-/// [`Difference::Changed`], and so is one whose digest changed at the build the file's digests
-/// were computed at ([`ArtifactBuild`]).
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Cell {
-    pub outcome: CellOutcome,
-    pub artifact: Option<String>,
-}
-
-impl Cell {
-    /// The start of the word after `compiled` that states the artifact digest.
-    const ARTIFACT: &'static str = "artifact=";
-
-    /// A cell with no artifact digest.
-    pub fn bare(outcome: CellOutcome) -> Cell {
-        Cell {
-            outcome,
-            artifact: None,
-        }
-    }
-
-    /// The cell's text: its outcome, then ` artifact=SHA256` when it has a digest.
-    pub fn text(&self) -> String {
-        match &self.artifact {
-            None => self.outcome.as_str().to_string(),
-            Some(artifact) => format!("{} {}{artifact}", self.outcome.as_str(), Self::ARTIFACT),
-        }
-    }
-
-    /// The cell a cell's text states: an outcome ([`CellOutcome::parse`]), and, after `compiled`,
-    /// a last word `artifact=SHA256` for a lowercase SHA-256, or none.
-    pub fn parse(cell: &str) -> Result<Cell, String> {
-        let Some((outcome, word)) = cell.rsplit_once(' ') else {
-            return Ok(Cell::bare(CellOutcome::parse(cell)?));
-        };
-        let Some(artifact) = word.strip_prefix(Self::ARTIFACT) else {
-            return Ok(Cell::bare(CellOutcome::parse(cell)?));
-        };
-        crate::observation::validate_hash("the artifact digest", artifact)
-            .map_err(|why| format!("{cell:?}: {why}"))?;
-        if outcome != CellOutcome::COMPILED {
-            return Err(format!("{cell:?} states a digest of no compiled case"));
-        }
-        Ok(Cell {
-            outcome: CellOutcome::Compiled,
-            artifact: Some(artifact.into()),
-        })
-    }
-
-    /// The cell of `outcome`, keeping `artifact` only where a cell holds one: on a profile that
-    /// records digests (`digested`), for a compiled case.
-    fn of(outcome: CellOutcome, artifact: Option<String>, digested: bool) -> Cell {
-        let holds = digested && outcome == CellOutcome::Compiled;
-        Cell {
-            outcome,
-            artifact: artifact.filter(|_| holds),
-        }
-    }
-
-    /// Whether `self` and `other` state the same outcome, whatever their artifact digests.
-    fn same_outcome(&self, other: &Cell) -> bool {
-        self.outcome == other.outcome
-    }
-
-    /// This cell, when [`Cell::parse`] reads its text back as itself.
-    fn holdable(&self) -> Result<&Cell, String> {
-        match Cell::parse(&self.text()) {
-            Ok(read) if read == *self => Ok(self),
-            Ok(_) => Err(format!("{:?} reads back as another cell", self.text())),
-            Err(error) => Err(error),
         }
     }
 }
@@ -544,14 +402,9 @@ pub struct CellResult {
     /// The compiles run (a failure stops the cell at its compile, as it stops the executor).
     pub compiles: usize,
     pub cost: Cost,
-    /// The digest of what a run of the case executes on the profile, as the executor records
-    /// it (`candidate::engine::artifact`): for a case that compiled, `None` otherwise.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub artifact: Option<String>,
     /// The kernel case's partial-threadgroups variant on the profile, its own result
-    /// ([`Form::PartialThreadgroups`], holding no variant of its own), with its own compiles,
-    /// cost and digest (the variant's, computed as the case's is); `None` for a case with none: a
-    /// draw, or a case decided before its compile.
+    /// ([`Form::PartialThreadgroups`], holding no variant of its own), with its own compiles
+    /// and cost; `None` for a case with none: a draw, or a case decided before its compile.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub variant: Option<Box<CellResult>>,
     /// The cause of the row's refusal, by name, where it is one the case checker's layoutless
@@ -572,7 +425,6 @@ impl CellResult {
             outcome,
             compiles: 0,
             cost: Cost::default(),
-            artifact: None,
             variant: None,
             handle_cause: None,
             probe: None,
@@ -659,8 +511,8 @@ pub fn compile_case(
 /// (`PreparedCase::layoutless_raised`), on `devices`: each the requirement's refusal, as a run's
 /// preparation refuses it, with the probe ([`CellResult::probe`]): the case's own row compiled on
 /// each device in order with the requirement set aside, up to the first where it does not compile.
-/// No partial-threadgroups variant is compiled and no digest kept: the probe asks only whether
-/// the translator lowers what the trace raised.
+/// No partial-threadgroups variant is compiled: the probe asks only whether the translator lowers
+/// what the trace raised.
 fn probe_raised(
     prepared: &PreparedCase,
     worker: &CompileWorker,
@@ -678,8 +530,7 @@ fn probe_raised(
         .map(|device| {
             let mut cell = CellResult::decided(refused.clone());
             if let (true, Some(planned)) = (compiling, &planned) {
-                let mut artifact = CaseArtifact::default();
-                let (result, measured) = planned.compile(worker, device, &mut artifact);
+                let (result, measured) = planned.compile(worker, device);
                 cell.compiles = 1;
                 cell.cost.add(measured.as_ref());
                 compiling = result.is_ok();
@@ -866,10 +717,9 @@ pub fn serve_if_requested() {
     ))
 }
 
-/// `prepared` compiled on `device`: the pipeline of [`case_compile`], and the digest of what a run
-/// there executes when it compiled, as the executor's run records it; then, for a kernel, its
-/// partial-threadgroups variant (`CaseCompile::compile_partial_threadgroups`) and its digest,
-/// whatever the case's own compile came to, as the runtime makes the variant with the state.
+/// `prepared` compiled on `device`: the pipeline of [`case_compile`]; then, for a kernel, its
+/// partial-threadgroups variant (`CaseCompile::compile_partial_threadgroups`), whatever the
+/// case's own compile came to, as the runtime makes the variant with the state.
 pub fn compile_prepared(
     prepared: &PreparedCase,
     worker: &CompileWorker,
@@ -879,36 +729,28 @@ pub fn compile_prepared(
         Ok(planned) => planned,
         Err(error) => return CellResult::decided(executor_outcome(error, FailureClass::Case)),
     };
-    let compiled = |(result, measured): (Result<(), CompileFailure>, Option<Measured>),
-                    artifact: CaseArtifact| {
+    let compiled = |(result, measured): (Result<(), CompileFailure>, Option<Measured>)| {
         let mut cell = CellResult {
             outcome: Ok(CellOutcome::Compiled),
             compiles: 1,
             cost: Cost::default(),
-            artifact: None,
             variant: None,
             handle_cause: None,
             probe: None,
         };
         cell.cost.add(measured.as_ref());
-        match result {
-            Ok(()) => cell.artifact = artifact.sha256(),
-            Err(failure) => {
-                if let CompileFailure::NotCompiled(NotCompiled::Product { handle_cause, .. }) =
-                    &failure
-                {
-                    cell.handle_cause = handle_cause.clone();
-                }
-                cell.outcome = compile_outcome(failure);
+        if let Err(failure) = result {
+            if let CompileFailure::NotCompiled(NotCompiled::Product { handle_cause, .. }) = &failure
+            {
+                cell.handle_cause = handle_cause.clone();
             }
+            cell.outcome = compile_outcome(failure);
         }
         cell
     };
-    let mut artifact = CaseArtifact::default();
-    let mut cell = compiled(planned.compile(worker, device, &mut artifact), artifact);
-    let mut artifact = CaseArtifact::default();
-    cell.variant = (planned.compile_partial_threadgroups(worker, device, &mut artifact))
-        .map(|attempt| Box::new(compiled(attempt, artifact)));
+    let mut cell = compiled(planned.compile(worker, device));
+    cell.variant = (planned.compile_partial_threadgroups(worker, device))
+        .map(|attempt| Box::new(compiled(attempt)));
     cell
 }
 
@@ -965,7 +807,6 @@ fn compile_outcome(failure: CompileFailure) -> Result<CellOutcome, CellFailure> 
             key: "unmodelled".into(),
             detail: bounded_detail(&format!("the compile worker built no inputs: {why:?}")),
         }),
-        CompileFailure::Artifact(error) => executor_outcome(error, FailureClass::Tool),
     }
 }
 
@@ -980,116 +821,30 @@ fn refusal(label: String) -> Result<CellOutcome, CellFailure> {
     })
 }
 
-/// The build an expectation file's artifact digests were computed at: the product's source
-/// fingerprint (`TRANSLATOR_FINGERPRINT`) and the executor's ABI, which covers how it builds its
-/// requests. The digests are a cache of the census at that build: C3's currency trusts them only at
-/// it.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ArtifactBuild {
-    pub product: String,
-    pub executor: String,
-}
-
-impl ArtifactBuild {
-    /// The line's first field.
-    const LINE: &'static str = "artifacts_at";
-
-    /// This build.
-    pub fn this() -> ArtifactBuild {
-        ArtifactBuild {
-            product: crate::observation::TRANSLATOR_FINGERPRINT.into(),
-            executor: ENGINE_EXECUTOR_ABI.into(),
-        }
-    }
-
-    /// The file's line: `artifacts_at`, `product=FINGERPRINT`, `executor=ABI`, tab-separated.
-    fn line(&self) -> String {
-        format!(
-            "{}\tproduct={}\texecutor={}",
-            Self::LINE,
-            self.product,
-            self.executor
-        )
-    }
-
-    /// The build a line states, or `None` for a line that is not an `artifacts_at` line.
-    fn parse(line: &str) -> Option<Result<ArtifactBuild, String>> {
-        let mut fields = line.split('\t');
-        if fields.next() != Some(Self::LINE) {
-            return None;
-        }
-        let (Some(product), Some(executor), None) = (
-            fields.next().and_then(|f| f.strip_prefix("product=")),
-            fields.next().and_then(|f| f.strip_prefix("executor=")),
-            fields.next(),
-        ) else {
-            return Some(Err(format!(
-                "{line:?} is not `{}\tproduct=FINGERPRINT\texecutor=ABI`",
-                Self::LINE
-            )));
-        };
-        Some(
-            crate::observation::validate_hash("the artifacts' product", product)
-                .and_then(|()| {
-                    if executor.is_empty() {
-                        Err("the artifacts' executor is empty".into())
-                    } else {
-                        Ok(())
-                    }
-                })
-                .map(|()| ArtifactBuild {
-                    product: product.into(),
-                    executor: executor.into(),
-                }),
-        )
-    }
-}
-
-/// The committed expectations: the build their artifact digests were computed at, the
-/// profiles of the header, and each row's cell on each: a case's own, and a kernel case's
-/// partial-threadgroups variant's.
+/// The committed expectations: the profiles of the header, and each row's cell on each: a case's
+/// own, and a kernel case's partial-threadgroups variant's.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Expectations {
-    /// `None` for a file that records no artifact digest.
-    pub build: Option<ArtifactBuild>,
     pub profiles: Vec<ProfileStem>,
-    pub cases: BTreeMap<Row, Vec<Cell>>,
+    pub cases: BTreeMap<Row, Vec<CellOutcome>>,
 }
 
 impl Expectations {
     const HEADER: &'static str = "case_id";
 
-    /// The file's text: its comment, the build line when it has one, the header, and one line per
-    /// row in row order. Every cell is one [`Expectations::parse`] reads back as itself, and a
-    /// file with a digest has a build, or this is an error naming it.
+    /// The file's text: its comment, the header, and one line per row in row order. Every cell is
+    /// one [`Expectations::parse`] reads back as itself, or this is an error naming it.
     pub fn render(&self) -> Result<String, String> {
         let mut out = String::from(
             "# The authored compile census's expectations: one line per committed authored\n\
              # case, its id, and one per kernel case's partial-threadgroups variant, its id and\n\
              # `/partial_threadgroups`; then the row's cell on each profile of the header: \
              `compiled`,\n\
-             # or the executor's stable refusal label. On a C3 venue's profile, a compiled cell is\n\
-             # followed by ` artifact=SHA256`, the digest of what the row compiles there (on a \
-             case's own\n\
-             # row, what a run of the case executes), computed at the build the `artifacts_at` \
-             line\n\
-             # names. Written only by `corpus-triage --audit authored-compile --bless` or\n\
+             # or the executor's stable refusal label. Written only by\n\
+             # `corpus-triage --audit authored-compile --bless` or\n\
              # `--bless-additions`; a merge conflict here is resolved by blessing again at the\n\
              # merged tree, never by taking a side.\n",
         );
-        let digests = self
-            .cases
-            .values()
-            .flatten()
-            .any(|cell| cell.artifact.is_some());
-        match &self.build {
-            Some(build) => {
-                out.push_str(&build.line());
-                out.push('\n');
-            }
-            None if digests => return Err("artifact digests need the build they are at".into()),
-            None => {}
-        }
         out.push_str(Self::HEADER);
         for profile in &self.profiles {
             let _ = write!(out, "\t{}", profile.label());
@@ -1105,36 +860,27 @@ impl Expectations {
             }
             let _ = write!(out, "{row}");
             for (cell, profile) in cells.iter().zip(&self.profiles) {
-                let cell = cell
-                    .holdable()
-                    .map_err(|why| format!("row {row} on {}: {why}", profile.label()))?;
-                let _ = write!(out, "\t{}", cell.text());
+                if CellOutcome::parse(cell.as_str()).as_ref() != Ok(cell) {
+                    return Err(format!(
+                        "row {row} on {}: {:?} is no outcome a cell can hold",
+                        profile.label(),
+                        cell.as_str()
+                    ));
+                }
+                let _ = write!(out, "\t{}", cell.as_str());
             }
             out.push('\n');
         }
         Ok(out)
     }
 
-    /// The expectations `text` states: comment lines, the build of its artifact digests (an
-    /// `artifacts_at` line, before the header; needed when a cell has a digest), a header naming
-    /// each profile once, and one line per row ([`Row::parse`], once) with one cell
-    /// ([`Cell::parse`]) per profile.
+    /// The expectations `text` states: comment lines, a header naming each profile once, and one
+    /// line per row ([`Row::parse`], once) with one cell ([`CellOutcome::parse`]) per profile.
     pub fn parse(text: &str) -> Result<Expectations, String> {
         let mut lines = text
             .lines()
             .enumerate()
-            .filter(|(_, line)| !line.starts_with('#') && !line.is_empty())
-            .peekable();
-        let build = match lines
-            .peek()
-            .and_then(|(_, line)| ArtifactBuild::parse(line))
-        {
-            Some(build) => {
-                lines.next();
-                Some(build?)
-            }
-            None => None,
-        };
+            .filter(|(_, line)| !line.starts_with('#') && !line.is_empty());
         let (_, header) = lines.next().ok_or("no header line")?;
         let mut columns = header.split('\t');
         if columns.next() != Some(Self::HEADER) {
@@ -1155,7 +901,7 @@ impl Expectations {
             let mut fields = line.split('\t');
             let row = Row::parse(fields.next().unwrap_or_default()).map_err(at)?;
             let cells = fields
-                .map(Cell::parse)
+                .map(CellOutcome::parse)
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(at)?;
             if cells.len() != profiles.len() {
@@ -1165,19 +911,12 @@ impl Expectations {
                     profiles.len()
                 )));
             }
-            if build.is_none() && cells.iter().any(|cell| cell.artifact.is_some()) {
-                return Err(at("an artifact digest, but no `artifacts_at` line".into()));
-            }
             if cases.contains_key(&row) {
                 return Err(at(format!("row {row} is listed twice")));
             }
             cases.insert(row, cells);
         }
-        Ok(Expectations {
-            build,
-            profiles,
-            cases,
-        })
+        Ok(Expectations { profiles, cases })
     }
 
     /// The expectations at `path`, or `None` when there is no file.
@@ -1201,55 +940,6 @@ impl Expectations {
     }
 }
 
-/// This build's artifact digests: each case's digest on each C3 venue's profile, as an
-/// expectation file records them when its `artifacts_at` line names this build. They are what C3's
-/// currency holds a venue's record of another build to (`c3::VenueKeys`). A file at another build
-/// (a branch's copy of master's, until the gate blesses the merged tree), one without digests, and
-/// no file all hold none, and the currency then holds every record to the build that recorded it.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct CurrentArtifacts {
-    by_case: BTreeMap<String, BTreeMap<ProfileStem, String>>,
-}
-
-impl CurrentArtifacts {
-    /// The digests `expectations` records of each case's own row when its build is `build`;
-    /// none otherwise. A kernel's partial-threadgroups variant is no run's record.
-    pub fn of(expectations: &Expectations, build: &ArtifactBuild) -> CurrentArtifacts {
-        if expectations.build.as_ref() != Some(build) {
-            return CurrentArtifacts::default();
-        }
-        let by_case = expectations
-            .cases
-            .iter()
-            .filter(|(row, _)| row.form == Form::Case)
-            .map(|(Row { case_id, .. }, cells)| {
-                let digests = expectations
-                    .profiles
-                    .iter()
-                    .zip(cells)
-                    .filter_map(|(stem, cell)| Some((stem.clone(), cell.artifact.clone()?)))
-                    .collect::<BTreeMap<_, _>>();
-                (case_id.clone(), digests)
-            })
-            .filter(|(_, digests)| !digests.is_empty())
-            .collect();
-        CurrentArtifacts { by_case }
-    }
-
-    /// The digests the expectation file of the corpus at `root` records at this build
-    /// ([`ArtifactBuild::this`]): none when there is no file; an error when it does not parse.
-    pub fn load(root: &Path) -> Result<CurrentArtifacts, String> {
-        Ok(Expectations::load(&expectations_path(root))?
-            .map(|expectations| CurrentArtifacts::of(&expectations, &ArtifactBuild::this()))
-            .unwrap_or_default())
-    }
-
-    /// This build's digest of `case_id` on `stem`, when the file records one.
-    pub fn get(&self, case_id: &str, stem: &ProfileStem) -> Option<&str> {
-        self.by_case.get(case_id)?.get(stem).map(String::as_str)
-    }
-}
-
 /// One difference between a run and the expectations.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Difference {
@@ -1262,13 +952,12 @@ pub enum Difference {
     /// A row the expectations list that the run has not: its case is no longer committed, or no
     /// longer has the row's form.
     RemovedRow { row: Row },
-    /// A row whose cell on a profile changed: its outcome, or, at the build the file's digests
-    /// were computed at, its artifact digest.
+    /// A row whose cell on a profile changed.
     Changed {
         row: Row,
         profile: String,
-        was: Cell,
-        now: Cell,
+        was: CellOutcome,
+        now: CellOutcome,
     },
 }
 
@@ -1288,8 +977,7 @@ impl Difference {
         matches!(
             self,
             Difference::Changed { was, now, .. }
-                if was.outcome == CellOutcome::Compiled
-                    && matches!(now.outcome, CellOutcome::Refused(_))
+                if *was == CellOutcome::Compiled && matches!(now, CellOutcome::Refused(_))
         )
     }
 
@@ -1306,16 +994,15 @@ impl Difference {
                 was,
                 now,
             } => {
-                let kind = match (&was.outcome, &now.outcome) {
+                let kind = match (was, now) {
                     (CellOutcome::Compiled, CellOutcome::Refused(_)) => "regressed",
                     (CellOutcome::Refused(_), CellOutcome::Compiled) => "compiles",
-                    (was_outcome, now_outcome) if was_outcome == now_outcome => "artifact-changed",
                     _ => "refusal-changed",
                 };
                 format!(
                     "{prefix}\t{kind}\t{row}\tprofile={profile}\twas={}\tnow={}",
-                    was.text(),
-                    now.text()
+                    was.as_str(),
+                    now.as_str()
                 )
             }
         }
@@ -1323,13 +1010,11 @@ impl Difference {
 }
 
 /// The differences between `expected` and the run's `cells` over `profiles` (every cell an
-/// outcome), in order. A cell's artifact digest differs only when the file's digests are at this
-/// build (`same_build`): at another, a moved digest is no difference ([`moved_artifacts`]).
+/// outcome), in order.
 pub fn differences(
     expected: &Expectations,
     profiles: &[ProfileStem],
-    cells: &BTreeMap<Row, Vec<Cell>>,
-    same_build: bool,
+    cells: &BTreeMap<Row, Vec<CellOutcome>>,
 ) -> Vec<Difference> {
     let mut out = Vec::new();
     for profile in profiles {
@@ -1357,17 +1042,12 @@ pub fn differences(
         };
         for (label, was, now) in &shared {
             let (was_cell, now_cell) = (&was_cells[*was], &now_cells[*now]);
-            let differs = if same_build {
-                was_cell != now_cell
-            } else {
-                !was_cell.same_outcome(now_cell)
-            };
-            if differs {
+            if was_cell != now_cell {
                 out.push(Difference::Changed {
                     row: row.clone(),
                     profile: label.clone(),
-                    was: was_cells[*was].clone(),
-                    now: now_cells[*now].clone(),
+                    was: was_cell.clone(),
+                    now: now_cell.clone(),
                 });
             }
         }
@@ -1378,35 +1058,6 @@ pub fn differences(
         }
     }
     out
-}
-
-/// The cells of `profiles` whose artifact digest moved from `expected`'s while their outcome did
-/// not: what a bless records.
-pub fn moved_artifacts(
-    expected: &Expectations,
-    profiles: &[ProfileStem],
-    cells: &BTreeMap<Row, Vec<Cell>>,
-) -> usize {
-    let shared = profiles
-        .iter()
-        .enumerate()
-        .filter_map(|(now, profile)| {
-            Some((expected.profiles.iter().position(|p| p == profile)?, now))
-        })
-        .collect::<Vec<_>>();
-    cells
-        .iter()
-        .filter_map(|(row, now_cells)| Some((expected.cases.get(row)?, now_cells)))
-        .map(|(was_cells, now_cells)| {
-            shared
-                .iter()
-                .filter(|&&(was, now)| {
-                    let (was, now) = (&was_cells[was], &now_cells[now]);
-                    was.same_outcome(now) && was.artifact != now.artifact
-                })
-                .count()
-        })
-        .sum()
 }
 
 /// Whether a run writes the expectation file.
@@ -1421,25 +1072,23 @@ pub enum Mode {
     /// Write the file only with additions (`--bless-additions`): the file's profiles plus
     /// [`Options::required`]'s missing ones are compiled, and the run fails, writing nothing, on any
     /// failed cell and on any difference that is not [`Difference::is_addition`]. Otherwise new
-    /// rows and profiles are added, removed rows dropped, and every artifact digest and the
-    /// `artifacts_at` line recorded at this build (digests that moved with the product are no
-    /// difference). The file is written only when that changes it.
+    /// rows and profiles are added and removed rows dropped. The file is written only when that
+    /// changes it.
     BlessAdditions,
 }
 
-/// The profiles of every C3 venue (`validation/cutover/c3-venues.json`), in list order, once each.
-/// What [`Mode::BlessAdditions`] adds to the file when it lacks one.
-pub fn venue_profiles(venues: &crate::c3::Venues) -> Vec<ProfileStem> {
-    let mut profiles = Vec::new();
-    for venue in &venues.venues {
-        let wanted = ProfileStem {
-            stem: venue.profile.clone(),
-        };
-        if !profiles.contains(&wanted) {
-            profiles.push(wanted);
-        }
-    }
-    profiles
+/// The profiles the census compiles every case on: a capture of each lavapipe the suites run on, and
+/// one device of each vendor. What [`Mode::BlessAdditions`] adds to the file when it lacks one.
+pub fn census_profiles() -> Vec<ProfileStem> {
+    [
+        "gate-lavapipe",
+        "amd-780m-radv",
+        "intel-irisxe-rplp-anv",
+        "gate-lavapipe-x86_64",
+        "nvidia-rtx5080-laptop",
+    ]
+    .map(|stem| ProfileStem { stem: stem.into() })
+    .into()
 }
 
 /// What one census run is asked to do.
@@ -1461,11 +1110,8 @@ pub struct Options<'a> {
     /// Whether and how the run writes the expectation file.
     pub mode: Mode,
     /// The profiles a [`Mode::BlessAdditions`] run adds when the file does not name them
-    /// ([`venue_profiles`] for the census; a test's own): unused by the other modes.
+    /// ([`census_profiles`] for the census; a test's own): unused by the other modes.
     pub required: Vec<ProfileStem>,
-    /// The profiles whose cells keep their artifact digest: the C3 venues' ([`venue_profiles`]) for
-    /// the census, a test's own. Every other cell is written without one.
-    pub artifacts: Vec<ProfileStem>,
 }
 
 /// One cell of a row that is a failure.
@@ -1553,10 +1199,6 @@ pub struct Report {
     /// compiled on every profile ([`CellResult::probe`]): over-raises of the layoutless trace,
     /// reported, never failing the run. In case order.
     pub over_raises: Vec<String>,
-    /// Whether the expectation file's artifact digests are at this build ([`ArtifactBuild`]), and
-    /// how many of its cells' digests this run moved while their outcome held.
-    pub artifacts_at_this_build: bool,
-    pub moved_artifacts: usize,
     /// The run's mode.
     pub mode: Mode,
     /// Whether the expectation file now holds this run's outcomes (a bless that met its mode's
@@ -1612,7 +1254,7 @@ impl Report {
             None => format!("\t{name}=none"),
         };
         let mut summary = format!(
-            "authored-compile-summary\tcases={}\tprofiles={}\tcells={}\tcached_cells={}\tselected_cases={}\tselected_cells={}\tcompiles={}\tcompiled={}\trefused={}\tvariant_rows={}\tvariant_compiles={}\tvariant_compiled={}\tvariant_refused={}\tfailed={}\tdifferences={}\tregressions={}\tover_raises={}\tartifacts_at_this_build={}\tmoved_artifacts={}\tblessed={}\twritten={}\twall_ms={}",
+            "authored-compile-summary\tcases={}\tprofiles={}\tcells={}\tcached_cells={}\tselected_cases={}\tselected_cells={}\tcompiles={}\tcompiled={}\trefused={}\tvariant_rows={}\tvariant_compiles={}\tvariant_compiled={}\tvariant_refused={}\tfailed={}\tdifferences={}\tregressions={}\tover_raises={}\tblessed={}\twritten={}\twall_ms={}",
             self.cases,
             self.profiles.len(),
             self.cases * self.profiles.len(),
@@ -1630,8 +1272,6 @@ impl Report {
             self.differences.len(),
             self.differences.iter().filter(|d| d.is_regression()).count(),
             self.over_raises.len(),
-            self.artifacts_at_this_build,
-            self.moved_artifacts,
             self.blessed,
             self.written,
             self.wall.as_millis(),
@@ -1711,17 +1351,16 @@ impl Report {
     }
 }
 
-/// One cached cell: its outcome and its artifact digest, its case's partial-threadgroups
-/// variant's where the case has one, and its probe ([`CellResult::probe`]).
+/// One cached cell: its outcome, its case's partial-threadgroups variant's where the case has one,
+/// and its probe ([`CellResult::probe`]).
 struct Cached {
     outcome: CellOutcome,
-    artifact: Option<String>,
-    variant: Option<(CellOutcome, Option<String>)>,
+    variant: Option<CellOutcome>,
     probe: Option<bool>,
 }
 
 /// Each row's cell on each profile, by row: `None` until the run reaches it.
-type Cells = BTreeMap<Row, Vec<Option<Result<Cell, CellFailure>>>>;
+type Cells = BTreeMap<Row, Vec<Option<Result<CellOutcome, CellFailure>>>>;
 
 /// The cell of `row` on the profile at `index` in `cells`, the row made with `profiles` empty
 /// cells where it is new.
@@ -1730,7 +1369,7 @@ fn slot(
     row: Row,
     index: usize,
     profiles: usize,
-) -> &mut Option<Result<Cell, CellFailure>> {
+) -> &mut Option<Result<CellOutcome, CellFailure>> {
     &mut cells.entry(row).or_insert_with(|| vec![None; profiles])[index]
 }
 
@@ -1741,46 +1380,41 @@ fn slot(
 pub fn run(options: &Options<'_>, compiler: &dyn CaseCompiler) -> Result<Report, String> {
     let started = Instant::now();
     let expected = Expectations::load(options.expectations)?;
-    let this_build = ArtifactBuild::this();
-    let same_build = expected
-        .as_ref()
-        .is_some_and(|expected| expected.build.as_ref() == Some(&this_build));
     if options.mode != Mode::Check && options.cases.is_some() {
         return Err("a bless rewrites every case's row; --case selects a probe's cases".into());
     }
-    let stems = match (&options.profiles, &expected) {
-        (Some(_), _) if options.mode == Mode::BlessAdditions => {
-            return Err(
-                "--bless-additions compiles the expectation file's profiles and adds every C3 \
-                 venue's; --profile names a full bless's"
+    let stems =
+        match (&options.profiles, &expected) {
+            (Some(_), _) if options.mode == Mode::BlessAdditions => return Err(
+                "--bless-additions compiles the expectation file's profiles and adds the census \
+                 profiles it lacks; --profile names a full bless's"
                     .into(),
-            )
-        }
-        (Some(_), _) if options.mode == Mode::Check && options.cases.is_none() => {
-            return Err(
-                "--profile names the profiles of a bless or a probe (--case); a check \
+            ),
+            (Some(_), _) if options.mode == Mode::Check && options.cases.is_none() => {
+                return Err(
+                    "--profile names the profiles of a bless or a probe (--case); a check \
                         compiles the expectation file's"
-                    .into(),
-            )
-        }
-        (Some(profiles), _) => profiles.clone(),
-        (None, Some(expected)) if options.mode == Mode::BlessAdditions => {
-            let mut stems = expected.profiles.clone();
-            for stem in &options.required {
-                if !stems.contains(stem) {
-                    stems.push(stem.clone());
-                }
+                        .into(),
+                )
             }
-            stems
-        }
-        (None, Some(expected)) => expected.profiles.clone(),
-        (None, None) => {
-            return Err(format!(
-                "{} does not exist: bless it first with --bless and a --profile per profile",
-                options.expectations.display()
-            ))
-        }
-    };
+            (Some(profiles), _) => profiles.clone(),
+            (None, Some(expected)) if options.mode == Mode::BlessAdditions => {
+                let mut stems = expected.profiles.clone();
+                for stem in &options.required {
+                    if !stems.contains(stem) {
+                        stems.push(stem.clone());
+                    }
+                }
+                stems
+            }
+            (None, Some(expected)) => expected.profiles.clone(),
+            (None, None) => {
+                return Err(format!(
+                    "{} does not exist: bless it first with --bless and a --profile per profile",
+                    options.expectations.display()
+                ))
+            }
+        };
     if stems.is_empty() || stems.iter().collect::<BTreeSet<_>>().len() != stems.len() {
         return Err("name each profile once, and at least one".into());
     }
@@ -1789,11 +1423,6 @@ pub fn run(options: &Options<'_>, compiler: &dyn CaseCompiler) -> Result<Report,
         .map(CensusProfile::load)
         .collect::<Result<Vec<_>, _>>()?;
     let labels = stems.iter().map(ProfileStem::label).collect::<Vec<_>>();
-    // A cell keeps its artifact digest on the profiles that record them.
-    let digested = stems
-        .iter()
-        .map(|stem| options.artifacts.contains(stem))
-        .collect::<Vec<_>>();
     let mut cases = CorpusStore::new(options.root).read_all_cases()?;
     // A probe compiles its committed cases and compares only their rows.
     let mut expected = expected;
@@ -1865,10 +1494,9 @@ pub fn run(options: &Options<'_>, compiler: &dyn CaseCompiler) -> Result<Report,
                 let probed = probes.entry(case.case_id.clone()).or_insert(vec![None; n]);
                 probed[index] = hit.probe;
             }
-            let variant = (hit.variant.as_ref())
-                .map(|(outcome, artifact)| (Form::PartialThreadgroups, outcome, artifact));
-            let rows = std::iter::once((Form::Case, &hit.outcome, &hit.artifact)).chain(variant);
-            for (form, outcome, artifact) in rows {
+            let variant =
+                (hit.variant.as_ref()).map(|outcome| (Form::PartialThreadgroups, outcome));
+            for (form, outcome) in std::iter::once((Form::Case, &hit.outcome)).chain(variant) {
                 let row = Row {
                     case_id: case.case_id.clone(),
                     form,
@@ -1881,8 +1509,7 @@ pub fn run(options: &Options<'_>, compiler: &dyn CaseCompiler) -> Result<Report,
                         compiled: None,
                     });
                 }
-                let cell = Cell::of(outcome.clone(), artifact.clone(), digested[index]);
-                *slot(&mut cells, row, index, n) = Some(Ok(cell));
+                *slot(&mut cells, row, index, n) = Some(Ok(outcome.clone()));
             }
             report.cached_cells += 1;
         }
@@ -1992,10 +1619,7 @@ pub fn run(options: &Options<'_>, compiler: &dyn CaseCompiler) -> Result<Report,
                             compiled: Some((compiled.compiles, compiled.cost)),
                         });
                     }
-                    let cell = (compiled.outcome.clone()).map(|outcome| {
-                        Cell::of(outcome, compiled.artifact.clone(), digested[index])
-                    });
-                    *slot(&mut cells, row, index, n) = Some(cell);
+                    *slot(&mut cells, row, index, n) = Some(compiled.outcome.clone());
                 }
                 if let Some(recorded) = Recorded::of(case_id, label, &profiles[index].key, &result)
                 {
@@ -2047,7 +1671,7 @@ pub fn run(options: &Options<'_>, compiler: &dyn CaseCompiler) -> Result<Report,
                         false => (&mut report.compiled, &mut report.refused),
                         true => (&mut report.variant_compiled, &mut report.variant_refused),
                     };
-                    match cell.outcome {
+                    match &cell {
                         CellOutcome::Compiled => *counts.0 += 1,
                         CellOutcome::Refused(_) => *counts.1 += 1,
                     }
@@ -2079,19 +1703,10 @@ pub fn run(options: &Options<'_>, compiler: &dyn CaseCompiler) -> Result<Report,
             .cmp(&(&b.row, labels.iter().position(|l| *l == b.profile)))
     });
     // A probe with no expectation file reports its cells and compares nothing.
-    report.artifacts_at_this_build = same_build;
     report.differences = match (&expected, &options.cases) {
         (None, Some(_)) => Vec::new(),
-        (expected, _) => differences(
-            &expected.clone().unwrap_or_default(),
-            &stems,
-            &outcomes,
-            same_build,
-        ),
+        (expected, _) => differences(&expected.clone().unwrap_or_default(), &stems, &outcomes),
     };
-    if let Some(expected) = &expected {
-        report.moved_artifacts = moved_artifacts(expected, &stems, &outcomes);
-    }
     report.over_raises = (probes.into_iter())
         .filter(|(_, probed)| probed.iter().all(|probe| *probe == Some(true)))
         .map(|(case_id, _)| case_id)
@@ -2113,12 +1728,7 @@ pub fn run(options: &Options<'_>, compiler: &dyn CaseCompiler) -> Result<Report,
         }
     };
     if bless {
-        let digests = outcomes
-            .values()
-            .flatten()
-            .any(|cell| cell.artifact.is_some());
         let blessed = Expectations {
-            build: digests.then_some(this_build),
             profiles: stems,
             cases: outcomes,
         };
@@ -2160,15 +1770,14 @@ fn under_raised(mut result: CellResult, family: bool) -> CellResult {
     result
 }
 
-/// A cell to record: its case's own outcome and digest, its partial-threadgroups variant's where
+/// A cell to record: its case's own outcome, its partial-threadgroups variant's where
 /// it has one, and every compile's measure.
 struct Recorded {
     case_id: String,
     profile: String,
     key: String,
     outcome: CellOutcome,
-    artifact: Option<String>,
-    variant: Option<(CellOutcome, Option<String>)>,
+    variant: Option<CellOutcome>,
     probe: Option<bool>,
     compiles: usize,
     cost: Cost,
@@ -2183,14 +1792,13 @@ impl Recorded {
             profile: profile.into(),
             key: key.into(),
             outcome: result.outcome.clone().ok()?,
-            artifact: result.artifact.clone(),
             variant: None,
             probe: result.probe,
             compiles: result.compiles,
             cost: result.cost,
         };
         if let Some(variant) = result.variant.as_deref() {
-            recorded.variant = Some((variant.outcome.clone().ok()?, variant.artifact.clone()));
+            recorded.variant = Some(variant.outcome.clone().ok()?);
             recorded.compiles += variant.compiles;
             recorded.cost.merge(&variant.cost);
         }
@@ -2202,8 +1810,9 @@ fn open(index: &Path) -> Result<Connection, String> {
     let connection = Connection::open(index)
         .map_err(|error| format!("open index {}: {error}", index.display()))?;
     // A table of census version 11 or older holds no partial-threadgroups variant's cell
-    // (`variant_outcome`), and one of version 16 or older no probe (`probe`); its cells are under
-    // older keys, so none is read, and it is made again.
+    // (`variant_outcome`), one of version 16 or older no probe (`probe`), and one of version 17 or
+    // older each cell's digest (`artifact`); its cells are under older keys, so none is read, and
+    // it is made again.
     let column = |name: &str| {
         connection
             .prepare(&format!(
@@ -2212,7 +1821,8 @@ fn open(index: &Path) -> Result<Connection, String> {
             .and_then(|mut statement| statement.exists(params![name]))
             .map_err(|error| format!("read the authored compile census table's columns: {error}"))
     };
-    let old = column("case_id")? && !(column("variant_outcome")? && column("probe")?);
+    let old = column("case_id")?
+        && (column("artifact")? || !(column("variant_outcome")? && column("probe")?));
     if old {
         connection
             .execute_batch(&format!("DROP TABLE {TABLE};"))
@@ -2229,9 +1839,7 @@ fn open(index: &Path) -> Result<Connection, String> {
                elapsed_ms INTEGER NOT NULL,
                peak_resident_bytes INTEGER,
                allocator_peak_bytes INTEGER,
-               artifact TEXT,
                variant_outcome TEXT,
-               variant_artifact TEXT,
                probe INTEGER,
                PRIMARY KEY(case_id, profile)
              );"
@@ -2248,8 +1856,8 @@ fn read_cached(
 ) -> Result<BTreeMap<String, Cached>, String> {
     let mut statement = connection
         .prepare(&format!(
-            "SELECT case_id, outcome, artifact, variant_outcome, variant_artifact, probe FROM \
-             {TABLE} WHERE profile=?1 AND key=?2"
+            "SELECT case_id, outcome, variant_outcome, probe FROM {TABLE} \
+             WHERE profile=?1 AND key=?2"
         ))
         .map_err(|error| format!("prepare the authored compile census selection: {error}"))?;
     let rows = statement
@@ -2258,26 +1866,19 @@ fn read_cached(
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, Option<String>>(2)?,
-                row.get::<_, Option<String>>(3)?,
-                row.get::<_, Option<String>>(4)?,
-                row.get::<_, Option<bool>>(5)?,
+                row.get::<_, Option<bool>>(3)?,
             ))
         })
         .map_err(|error| format!("select authored compile census cells: {error}"))?;
     let mut out = BTreeMap::new();
     for row in rows {
-        let (case_id, outcome, artifact, variant_outcome, variant_artifact, probe) =
+        let (case_id, outcome, variant, probe) =
             row.map_err(|error| format!("read an authored compile census cell: {error}"))?;
-        let variant = match variant_outcome {
-            Some(outcome) => Some((CellOutcome::parse(&outcome)?, variant_artifact)),
-            None => None,
-        };
         out.insert(
             case_id,
             Cached {
                 outcome: CellOutcome::parse(&outcome)?,
-                artifact,
-                variant,
+                variant: variant.as_deref().map(CellOutcome::parse).transpose()?,
                 probe,
             },
         );
@@ -2298,17 +1899,13 @@ fn write_cached(connection: &Connection, cells: &[Recorded]) -> Result<(), Strin
         let mut statement = transaction
             .prepare(&format!(
                 "INSERT OR REPLACE INTO {TABLE} (case_id, profile, key, outcome, compiles, \
-                 elapsed_ms, peak_resident_bytes, allocator_peak_bytes, artifact, \
-                 variant_outcome, variant_artifact, probe) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)"
+                 elapsed_ms, peak_resident_bytes, allocator_peak_bytes, \
+                 variant_outcome, probe) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)"
             ))
             .map_err(|error| format!("prepare an authored compile census write: {error}"))?;
         for cell in cells {
             let to_i64 = |value: u64| i64::try_from(value).unwrap_or(i64::MAX);
-            let (variant_outcome, variant_artifact) = match &cell.variant {
-                Some((outcome, artifact)) => (Some(outcome.as_str()), artifact.as_deref()),
-                None => (None, None),
-            };
             statement
                 .execute(params![
                     cell.case_id,
@@ -2319,9 +1916,7 @@ fn write_cached(connection: &Connection, cells: &[Recorded]) -> Result<(), Strin
                     to_i64(cell.cost.elapsed.as_millis() as u64),
                     cell.cost.peak_resident_bytes.map(to_i64),
                     cell.cost.allocator_peak_bytes.map(to_i64),
-                    cell.artifact,
-                    variant_outcome,
-                    variant_artifact,
+                    cell.variant.as_ref().map(CellOutcome::as_str),
                     cell.probe,
                 ])
                 .map_err(|error| format!("record an authored compile census cell: {error}"))?;

@@ -1,35 +1,25 @@
 //! `[[primitive_id]]` on a device that cannot declare a fragment `PrimitiveId` (neither
 //! `geometryShader` nor `tessellationShader`): the fragment function reads a flat varying
-//! (`IoRole::PrimitiveId`) that its pipeline's vertex function writes from its vertex index, base
-//! vertex and `PushField::VerticesPerPrimitive` (`LoweringInputs::primitive_id_varying`). The
-//! owned fixture `engine/primitive_ids` on `lavapipe` with both features withheld, on
-//! `runtime-floor` without `tessellationShader` (below the runtime's floor), and on `lavapipe` as
-//! it is, where the fragment stage declares the builtin.
-//! `llvm-as` assembles the fixture; a missing tool skips visibly.
+//! (`IoRole::PrimitiveId`), which no plain vertex function writes. The owned fixture
+//! `engine/primitive_ids` on `lavapipe` with both features withheld, on `runtime-floor` without
+//! `tessellationShader` (below the runtime's floor), and on `lavapipe` as it is, where the fragment
+//! stage declares the builtin.
 
 use crate::budget::Budget;
 use crate::device::requirements::VkFeature;
 use crate::device::Device;
-use crate::error::{Error, RuntimeInput};
+use crate::error::{Error, Feature, Needs, RuntimeInput};
 use crate::library::{CompiledFunction, Library};
 use crate::metal::PixelFormat;
 use crate::pipeline::descriptor::{
     ColorAttachmentDescriptor, FunctionDescriptor, RenderPipelineDescriptor, StageSource,
 };
 use crate::pipeline::stage_io::{IoRole, StageBuiltin, StageIo};
-use crate::pipeline::sym::PushField;
-use crate::pipeline::testing::{description, engine_dir, llvm_assemble, AssembleError};
+use crate::pipeline::testing::{description, engine_dir, llvm_assemble};
 use crate::pipeline::{LoweringInputs, RenderPipeline};
 
-fn fixture() -> Option<Vec<u8>> {
-    match llvm_assemble(&engine_dir().join("primitive_ids.ll")) {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected primitive_ids.ll: {why}"),
-    }
+fn fixture() -> Vec<u8> {
+    llvm_assemble(&engine_dir().join("primitive_ids.ll"))
 }
 
 /// `lavapipe` without `geometryShader` and `tessellationShader` (and the features that need
@@ -45,7 +35,6 @@ fn withholding(colors: u32, more: &[VkFeature]) -> Device {
         VkFeature::GeometryShader,
         VkFeature::TessellationShader,
         VkFeature::ShaderTessellationAndGeometryPointSize,
-        VkFeature::MultiviewGeometryShader,
         VkFeature::MultiviewTessellationShader,
     ]
     .iter()
@@ -95,20 +84,6 @@ fn reads_varying(io: &StageIo) -> bool {
     io.inputs.iter().any(|v| v.role == IoRole::PrimitiveId)
 }
 
-/// Whether the pipeline reads push field `field`.
-fn reads_field(p: &RenderPipeline, field: PushField) -> bool {
-    p.interface
-        .push
-        .iter()
-        .flat_map(|pl| &pl.fields)
-        .any(|f| f.field == field)
-}
-
-/// Whether the pipeline's vertex stage reads `PushField::VerticesPerPrimitive`.
-fn reads_layout(p: &RenderPipeline) -> bool {
-    reads_field(p, PushField::VerticesPerPrimitive)
-}
-
 fn standalone(dev: &Device, bc: &[u8], name: &str) -> CompiledFunction {
     dev.compile_function(
         &function(bc, name),
@@ -124,7 +99,7 @@ fn standalone(dev: &Device, bc: &[u8], name: &str) -> CompiledFunction {
 /// needs either feature.
 #[test]
 fn without_either_feature_the_id_is_a_flat_varying() {
-    let Some(bc) = fixture() else { return };
+    let bc = fixture();
     let mut floor = description("runtime-floor").expect("runtime-floor");
     for f in [
         VkFeature::TessellationShader,
@@ -157,18 +132,20 @@ fn without_either_feature_the_id_is_a_flat_varying() {
     assert!(!reads_varying(io));
 }
 
-/// A pipeline whose fragment function reads no primitive ID, or that has none, pays nothing: its
-/// vertex function writes no varying and reads no layout.
+/// A pipeline whose fragment function reads the primitive ID is refused there, its vertex function
+/// writing none, and one without a fragment function is not.
 #[test]
-fn a_pipeline_that_reads_no_id_writes_none() {
-    let Some(bc) = fixture() else { return };
+fn a_plain_vertex_function_writes_no_id() {
+    let bc = fixture();
     let dev = withheld(8);
-    let p = compile(&dev, &pipeline(&bc, "pi_place", None, 0)).expect("no fragment");
-    assert!(!reads_layout(&p));
-    let keys = dev
-        .render_pipeline_key(&pipeline(&bc, "pi_place", None, 0), &Budget::standard())
-        .expect("keys");
-    assert!(!keys.vertex_inputs.expect("inputs").primitive_id_varying);
+    compile(&dev, &pipeline(&bc, "pi_place", None, 0)).expect("no fragment");
+    match compile(&dev, &pipeline(&bc, "pi_place", Some("pi_ids"), 1)) {
+        Err(Error::Unsupported(u)) => {
+            assert_eq!(u.feature, Feature::PrimitiveId);
+            assert_eq!(u.needs, Needs::NotImplemented);
+        }
+        other => panic!("{:?}", other.map(|_| ())),
+    }
 }
 
 /// Link refuses a vertex function compiled without the input behind a fragment function that
@@ -176,7 +153,7 @@ fn a_pipeline_that_reads_no_id_writes_none() {
 /// flat at a location no stage writes otherwise.
 #[test]
 fn a_vertex_function_compiled_without_the_input_needs_it() {
-    let Some(bc) = fixture() else { return };
+    let bc = fixture();
     let dev = withheld(8);
     let mut d = pipeline(&bc, "pi_place", Some("pi_ids"), 1);
     d.vertex = StageSource::Compiled(standalone(&dev, &bc, "pi_place"));
@@ -185,5 +162,3 @@ fn a_vertex_function_compiled_without_the_input_needs_it() {
         other => panic!("{:?}", other.map(|_| ())),
     }
 }
-
-// ---- Indexed draws: the de-indexed form (VariantKey::primitive_id_indices) -------------------

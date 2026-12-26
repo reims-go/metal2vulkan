@@ -18,8 +18,8 @@ use metal2vulkan::pipeline::{
 use metal2vulkan::repro::ReproDevice;
 use metal2vulkan::Budget;
 
-fn repo() -> &'static Path {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
+fn repo() -> PathBuf {
+    metal2vulkan_devtools::workspace_dir().join("crates/metal2vulkan")
 }
 
 fn fixture(name: &str) -> PathBuf {
@@ -68,10 +68,19 @@ impl Drop for Scratch {
     }
 }
 
+/// The command under test, found when the test runs: where cargo-nextest names it, which for a
+/// reused archive is the directory the archive was extracted to, else where Cargo built it.
+fn binary() -> PathBuf {
+    std::env::var_os("NEXTEST_BIN_EXE_metal2vulkan").map_or_else(
+        || PathBuf::from(env!("CARGO_BIN_EXE_metal2vulkan")),
+        PathBuf::from,
+    )
+}
+
 /// The binary with `args`, its repro bundles under `scratch/repros`, and its tools from the
 /// environment unless `env` overrides them.
 fn cli(scratch: &Scratch, args: &[&OsStr], env: &[(&str, &Path)]) -> Output {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_metal2vulkan"));
+    let mut command = Command::new(binary());
     command
         .args(args)
         .env("METAL2VULKAN_REPRO_DIR", scratch.join("repros"));
@@ -93,18 +102,6 @@ fn text(bytes: &[u8]) -> String {
 fn spirv_val_found() -> bool {
     let program = std::env::var_os("METAL2VULKAN_SPIRV_VAL").unwrap_or_else(|| "spirv-val".into());
     Command::new(program).arg("--version").output().is_ok()
-}
-
-/// The `llvm-as` the binary would run, when there is one.
-fn llvm_as() -> Option<PathBuf> {
-    let program: PathBuf = std::env::var_os("METAL2VULKAN_LLVM_AS")
-        .unwrap_or_else(|| "llvm-as".into())
-        .into();
-    Command::new(&program)
-        .arg("--version")
-        .output()
-        .ok()
-        .map(|_| program)
 }
 
 /// A vertex descriptor file in `scratch` giving attribute 0 a `uint` from buffer 0.
@@ -180,7 +177,8 @@ fn a_kernel_writes_the_pipeline_the_library_compiles() {
     let meta: serde_json::Value = serde_json::from_slice(&std::fs::read(&meta).unwrap()).unwrap();
     assert_eq!(meta["kind"], "compute");
     assert_eq!(meta["stages"][0]["stage"], "comp");
-    assert_eq!(meta["stages"][0]["entry_point"], pipeline.stage.entry_point);
+    assert_eq!(meta["stages"][0]["entry_point"], "main");
+    assert_eq!(pipeline.stage.entry_point, c"main");
     assert_eq!(
         meta["layout"],
         serde_json::to_value(&pipeline.layout).unwrap()
@@ -273,8 +271,8 @@ fn a_refusal_is_a_fallback_with_a_repro_bundle_and_no_output() {
     assert_eq!(scratch.names(), ["repros"]);
 }
 
-/// The built binary runs and prints its help: the usage line, and the `METAL2VULKAN_*` registry
-/// it reads.
+/// The built binary runs and prints its help: the usage line, and the `METAL2VULKAN_*`
+/// variables it reads.
 #[test]
 fn the_binary_prints_its_help() {
     let scratch = Scratch::new();
@@ -401,19 +399,15 @@ fn llvm_text_is_assembled_by_llvm_as() {
     assert_eq!(result.status.code(), Some(2), "{stderr}");
     assert!(stderr.contains("needs llvm-as"), "{stderr}");
 
-    let Some(llvm_as) = llvm_as() else {
-        eprintln!("SKIPPED: llvm-as not on PATH and METAL2VULKAN_LLVM_AS unset");
-        return;
-    };
     // The kernel reads a function constant: it compiles with the constant undefined, as Metal's
     // does, and with its value.
-    let result = cli(&scratch, &args, &[("METAL2VULKAN_LLVM_AS", &llvm_as)]);
+    let result = cli(&scratch, &args, &[]);
     assert!(result.status.success(), "{}", text(&result.stderr));
     assert!(output.exists());
     std::fs::remove_file(&output).unwrap();
     let mut supplied = args.to_vec();
     supplied.extend([os("--constant"), os("0:uint4:1,2,3,4")]);
-    let result = cli(&scratch, &supplied, &[("METAL2VULKAN_LLVM_AS", &llvm_as)]);
+    let result = cli(&scratch, &supplied, &[]);
     assert!(result.status.success(), "{}", text(&result.stderr));
     assert!(output.exists());
 }
@@ -458,7 +452,7 @@ fn a_bundle_carries_its_descriptor_files_and_replays_the_failure() {
     );
 
     // The bundle's script replays the failure from the bundle alone.
-    let binary = Path::new(env!("CARGO_BIN_EXE_metal2vulkan"));
+    let binary = binary();
     let path = std::env::join_paths(
         std::iter::once(binary.parent().unwrap().to_path_buf()).chain(std::env::split_paths(
             &std::env::var_os("PATH").unwrap_or_default(),

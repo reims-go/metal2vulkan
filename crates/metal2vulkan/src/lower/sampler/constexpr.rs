@@ -22,7 +22,7 @@ use crate::air::abi::{
 use crate::bind::state::SamplerDescriptor;
 use crate::device::requirements::{VkFeature, VkLimit};
 use crate::device::DeviceProfile;
-use crate::error::{Capability, Error, Feature, InternalError, InternalKind, Unsupported};
+use crate::error::{invariant, Capability, Error, Feature, Unsupported};
 use crate::metal::sampler::SamplerUse;
 use crate::metal::{
     SamplerAddressMode, SamplerBorderColor, SamplerMinMagFilter, SamplerMipFilter,
@@ -94,10 +94,6 @@ pub fn state_words(s: &SamplerState) -> [u64; 2] {
     [w0, u64::from(s.lod_bias.0)]
 }
 
-fn invariant(detail: &str) -> Error {
-    Error::Internal(InternalError::new(InternalKind::Invariant, detail))
-}
-
 /// The state the translation lowers constexpr sampler `state` as, or its refusal:
 ///
 /// - with pixel coordinates and a compare function (any but `never`, the word's default), it is
@@ -130,12 +126,10 @@ pub fn state_of(words: [u64; 2]) -> Result<SamplerState, Error> {
 /// The level, in sixty-fourths, a clamped LOD query outside a fragment function answers through
 /// constexpr sampler `s` before the texture's last level bounds it:
 /// `metal::sampler::query_min_level` of its descriptor, its `lod_clamp` minimum a `half`'s value
-/// as Metal reads it (`lod_clamp(0.3, 4)` answered 19/64). A level bias of its
-/// own is not measured.
+/// as Metal reads it (`lod_clamp(0.3, 4)` answered 19/64). A level bias of its own changes
+/// nothing: the level it is added to is that of a coordinate that does not change, below every
+/// clamp.
 pub fn query_min_level(s: &SamplerState) -> Result<u32, Error> {
-    if s.lod_bias.to_f32() != 0.0 {
-        return Err(Unsupported::not_implemented(Feature::ImplicitLodOutsideFragment).into());
-    }
     Ok(crate::metal::sampler::query_min_level(&descriptor(s)?))
 }
 
@@ -157,18 +151,6 @@ fn address(m: AddressMode) -> SamplerAddressMode {
         AddressMode::MirroredRepeat => SamplerAddressMode::MirrorRepeat,
         AddressMode::ClampToBorder => SamplerAddressMode::ClampToBorderColor,
     }
-}
-
-/// The address modes on the `s`, `t` and `r` coordinates that constexpr sampler words `words`
-/// state, as Metal names them (`address::clamp_to_zero` is `ClampToZero`, a border color's code 0
-/// `ClampToBorderColor`); `None` for words that state no sampler.
-pub fn address_modes(words: [u64; 2]) -> Option<[SamplerAddressMode; 3]> {
-    let s = SamplerState::from_words(words)?;
-    Some([
-        address(s.address_s),
-        address(s.address_t),
-        address(s.address_r),
-    ])
 }
 
 /// The runtime sampler word (`metal::sampler::SamplerWord`) of constexpr sampler words `words`:
@@ -255,15 +237,8 @@ pub fn constexpr_desc(
         let limit = f32::from_bits(profile.fields().limits.max_sampler_lod_bias_bits);
         if bias.abs() > limit {
             // Float limits are compared in whole units, as the profile check reports them.
-            return Err(Unsupported::needs(
-                Feature::SamplerLodBias,
-                Capability::Limit {
-                    limit: VkLimit::MaxSamplerLodBias,
-                    required: bias.abs().ceil() as u64,
-                    available: if limit > 0.0 { limit.floor() as u64 } else { 0 },
-                },
-            )
-            .into());
+            let whole = bias.abs().ceil() as u64;
+            profile.within(Feature::SamplerLodBias, VkLimit::MaxSamplerLodBias, whole)?;
         }
         desc.mip_lod_bias = bias;
     }
@@ -323,13 +298,11 @@ mod tests {
         assert!(decoded > 30, "only {decoded} states decoded");
     }
 
-    /// A constexpr sampler's address modes read back per axis as Metal names them (the runtime's
-    /// address-mode map compares them): code 0 is `ClampToZero` under a transparent-black border
-    /// and `ClampToBorderColor` under an opaque one. A runtime sampler's slot and undecodable words
-    /// state none.
+    /// A constexpr sampler's descriptor names its address modes per axis as Metal does: code 0 is
+    /// `ClampToZero` under a transparent-black border and `ClampToBorderColor` under an opaque one.
+    /// Words of an unknown code state no sampler.
     #[test]
     fn a_constexpr_samplers_modes_read_as_metal_names_them() {
-        use crate::pipeline::SamplerRef;
         let base = FIXTURE_WORDS[0] & !(0x1ff | 0x3 << 56);
         for border in 0..3u64 {
             let metal = |code: u64| match code {
@@ -340,19 +313,20 @@ mod tests {
                 _ => SamplerAddressMode::MirrorRepeat,
             };
             for (s, t, r) in [(0, 1, 2), (1, 1, 1), (2, 3, 0), (3, 0, 1), (1, 2, 3)] {
-                let words = [base | s | t << 3 | r << 6 | border << 56, 0];
+                let words = base | s | t << 3 | r << 6 | border << 56;
+                let named = descriptor(&state(words)).expect("a descriptor");
                 assert_eq!(
-                    SamplerRef::Constexpr(words).constexpr_address_modes(),
-                    Some([metal(s), metal(t), metal(r)]),
+                    [
+                        named.s_address_mode,
+                        named.t_address_mode,
+                        named.r_address_mode
+                    ],
+                    [metal(s), metal(t), metal(r)],
                     "{words:x?}"
                 );
             }
         }
-        assert_eq!(SamplerRef::Slot(0).constexpr_address_modes(), None);
-        assert_eq!(
-            SamplerRef::Constexpr([base | 7, 0]).constexpr_address_modes(),
-            None
-        );
+        assert_eq!(SamplerState::from_words([base | 7, 0]), None);
     }
 
     fn state(words: u64) -> SamplerState {

@@ -18,6 +18,10 @@
 //! are of its own format as a texture buffer, its one level and slice. The texture buffers made
 //! with a swizzle are made to be read and viewed alone, as Metal refuses a swizzle beside writes.
 //!
+//! [`TexelFormatViews`] reads views of a texture buffer in **another** format of its texel's bytes: a
+//! 32-bit one viewed as two 16-bit channels and as four 8-bit ones, and a four-channel one viewed
+//! as one 32-bit channel. Each reads the texel's bytes in the view's own channels.
+//!
 //! The kernel is the owned fixture `tbv_read_int`: thread `t` reads texel `t` of its
 //! `[[texture(0)]]` texture buffer whole, an `int4`, into `out[t]`. The texture buffers hold
 //! [`TEXELS`] texels and the grid [`GRID`] threads, so half the reads lie past them, where Metal
@@ -29,10 +33,10 @@
 //! results MSL 4.1 defines.
 
 use crate::case::{call, made, Abort, Bindings, Case, Failure, Handle, Input, MetalSource, Side};
-use crate::fixture::{Fixture, METAL_TEXT, RUNTIME_TEXT};
+use crate::fixture::Fixture;
 use crate::recording::ShaderRef;
 use crate::texture::TextureRequest;
-use crate::transcript::{ByteLayout, Digest, Element, Node, Observed, Sites, Value};
+use crate::transcript::{ByteLayout, Element, Node, Observed, Sites, Value};
 use metal2vulkan::metal::{PixelFormat, TextureSwizzle, TextureSwizzleChannels, TextureUsage};
 
 /// The texels of each texture buffer.
@@ -181,10 +185,76 @@ impl Source {
 
     /// A view of `parent`: its own format as a texture buffer, through `swizzle`.
     fn view(&self, parent: Handle, swizzle: TextureSwizzleChannels) -> TextureRequest<'static> {
-        TextureRequest::texel_buffer(self.format.as_raw(), TEXELS, Handle(0), 0, 0)
-            .used(PARENT_USAGE)
-            .swizzled(swizzle)
-            .viewing(parent)
+        view_in(self.format, parent).swizzled(swizzle)
+    }
+}
+
+/// A view of the texture buffer `parent` in `format`, a texture buffer too.
+fn view_in(format: PixelFormat, parent: Handle) -> TextureRequest<'static> {
+    TextureRequest::texel_buffer(format.as_raw(), TEXELS, Handle(0), 0, 0)
+        .used(PARENT_USAGE)
+        .viewing(parent)
+}
+
+/// The formats [`TexelFormatViews`] views each of [`sources`]' texture buffers in, by its name.
+const OTHER_FORMATS: [&[(&str, PixelFormat)]; 2] = [
+    &[
+        ("r32sint-as-rg16sint", PixelFormat::RG16Sint),
+        ("r32sint-as-rgba8sint", PixelFormat::RGBA8Sint),
+    ],
+    &[("rgba8sint-as-r32sint", PixelFormat::R32Sint)],
+];
+
+/// The views in another format.
+pub struct TexelFormatViews;
+
+impl Case for TexelFormatViews {
+    fn name(&self) -> &'static str {
+        "texel-views-other-formats"
+    }
+
+    fn metal_source(&self) -> MetalSource {
+        MetalSource::Run
+    }
+
+    fn shaders(&self) -> Result<Vec<ShaderRef>, String> {
+        FIXTURE.shaders(&[FIXTURE.entry])
+    }
+
+    fn inputs(&self) -> Result<Vec<Input>, String> {
+        let mut inputs = FIXTURE.inputs()?;
+        inputs.push(Input::bytes("buffer:out", &[BLANK; OUT_BYTES]));
+        for (source, formats) in sources().iter().zip(OTHER_FORMATS) {
+            let parent = source.parent(Handle(0)).words();
+            inputs.push(Input::bytes(format!("texture:{}", source.name), &parent));
+            inputs.push(Input::bytes(
+                format!("buffer:{}", source.name),
+                &source.bytes,
+            ));
+            for (name, format) in formats {
+                let view = view_in(*format, Handle(0)).words();
+                inputs.push(Input::bytes(format!("texture:{name}"), &view));
+            }
+        }
+        Ok(inputs)
+    }
+
+    fn run(&self, side: &mut dyn Side, sites: &mut Sites) -> Result<(), Abort> {
+        let library = FIXTURE.library(side, sites, "library")?;
+        let pipeline = side.compute_pipeline(library, FIXTURE.entry);
+        let pipeline = made(sites, "pipeline", pipeline)?;
+        for (source, formats) in sources().iter().zip(OTHER_FORMATS) {
+            let at = |site: &str| format!("{}/{site}", source.name);
+            let bytes = made(sites, &at("buffer"), side.buffer(&source.bytes))?;
+            let parent = side.texture(&source.parent(bytes));
+            let parent = made(sites, &at("texture"), parent)?;
+            for (name, format) in formats {
+                let view = side.texture(&view_in(*format, parent));
+                let view = made(sites, &format!("{name}/texture"), view)?;
+                read(name, (view, pipeline), side, sites)?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -207,6 +277,7 @@ pub struct TexelViews {
 pub fn all() -> Vec<Box<dyn Case>> {
     (0..sources().len())
         .map(|at| Box::new(TexelViews { at }) as Box<dyn Case>)
+        .chain([Box::new(TexelFormatViews) as Box<dyn Case>])
         .collect()
 }
 
@@ -263,33 +334,17 @@ impl Case for TexelViews {
     }
 
     fn shaders(&self) -> Result<Vec<ShaderRef>, String> {
-        [RUNTIME_TEXT, METAL_TEXT]
-            .into_iter()
-            .map(|extension| {
-                Ok(ShaderRef {
-                    fixture: format!("{}{extension}", FIXTURE.name),
-                    entry: FIXTURE.entry.to_owned(),
-                    source_sha256: crate::sha256_hex(FIXTURE.text(extension)?.as_bytes()),
-                })
-            })
-            .collect()
+        FIXTURE.shaders(&[FIXTURE.entry])
     }
 
     fn inputs(&self) -> Result<Vec<Input>, String> {
         let source = self.source();
-        let mut inputs = vec![
-            Input {
-                name: "air".to_owned(),
-                digest: Digest::sha256(FIXTURE.text(RUNTIME_TEXT)?.as_bytes()),
-            },
-            Input {
-                name: "air-typed".to_owned(),
-                digest: Digest::sha256(FIXTURE.text(METAL_TEXT)?.as_bytes()),
-            },
+        let mut inputs = FIXTURE.inputs()?;
+        inputs.extend([
             Input::bytes("buffer:source", &source.bytes),
             Input::bytes("buffer:out", &[BLANK; OUT_BYTES]),
             Input::bytes("texture:parent", &source.parent(Handle(0)).words()),
-        ];
+        ]);
         let changed = std::iter::once((source.changed.0.to_owned(), source.changed.1));
         for (name, swizzle) in source.unchanged.iter().cloned().chain(changed) {
             let view = source.view(Handle(0), swizzle).words();

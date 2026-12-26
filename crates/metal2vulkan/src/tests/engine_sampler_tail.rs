@@ -13,11 +13,9 @@
 //! - A bicubic constexpr sampler's sample is Metal's measured filter emulated by fetches on every
 //!   profile (the filter itself is checked in `src/tests/engine_bicubic.rs`).
 //!
-//! `llvm-as`, `spirv-cross`, and the Metal compiler are external; without them the tests skip
-//! visibly.
+//! `llvm-as`, `spirv-cross`, and the Metal compiler are external.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use crate::device::profile::DeviceProfile;
@@ -25,29 +23,15 @@ use crate::error::{Error, Feature, LowerFamily, Needs};
 use crate::library::FunctionArtifact;
 use crate::lower::select::Plan;
 use crate::metal::PixelFormat;
-use crate::pipeline::interface::PushLoc;
-use crate::pipeline::sym::{PushField, ResourceKind, ResourceSlot, SlotClass, SlotRef, Stage};
+use crate::pipeline::sym::{ResourceKind, ResourceSlot, SlotClass, SlotRef, Stage};
 use crate::pipeline::testing::{
-    compile, engine_dir, link_and_validate, llvm_assemble, metal_assemble, moltenvk_msl_compile,
-    profile, typed_module, AssembleError,
+    compile, engine_dir, le_words, link_and_validate, llvm_assemble_text, metal_assemble, moltenvk,
+    moltenvk_msl_compile, skip_missing, spirv_insts, try_llvm_assemble, typed_module, uses, HEADER,
 };
 use crate::spirv::interp::{run_with_images, Buffer, Config, Image, Order, Resources};
 use crate::spirv::ir::TypedModule;
 use crate::spirv::testing::committed_profiles;
 use crate::tests::identity_harness;
-
-const HEADER: &str = "target datalayout = \"e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32\"\ntarget triple = \"air64_v28-apple-macosx26.0.0\"\n\n";
-
-fn skip_missing<T>(r: Result<T, AssembleError>, what: &str) -> Option<T> {
-    match r {
-        Ok(x) => Some(x),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("{what}: {why}"),
-    }
-}
 
 /// The bitcode of fixture `engine/<name>` (`.ll` through `llvm-as`, `.air.ll` through
 /// `metal-as`).
@@ -56,33 +40,14 @@ fn fixture(name: &str) -> Option<Vec<u8>> {
     let r = if name.ends_with(".air.ll") {
         metal_assemble(&path)
     } else {
-        llvm_assemble(&path)
+        try_llvm_assemble(&path)
     };
     skip_missing(r, name)
 }
 
-/// Bitcode of the module `body` (after the AIR header), or `None` without `llvm-as`.
-fn assemble(name: &str, body: &str) -> Option<Vec<u8>> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!(
-        "m2v-sampler-tail-{}-{}-{name}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&dir).expect("scratch");
-    let ll = dir.join("k.ll");
-    std::fs::write(&ll, format!("{HEADER}{body}")).expect("write");
-    let r = llvm_assemble(&ll);
-    let _ = std::fs::remove_dir_all(&dir);
-    skip_missing(r, name)
-}
-
-fn m3() -> DeviceProfile {
-    profile("moltenvk-m3").expect("profile")
-}
-
-fn uses(a: &FunctionArtifact, name: &str) -> u32 {
-    a.strategies.entries.get(name).map_or(0, |u| u.uses)
+/// Bitcode of the module `body` (after the AIR header).
+fn assemble(body: &str) -> Vec<u8> {
+    llvm_assemble_text(&format!("{HEADER}{body}"))
 }
 
 /// The compiled, linked, relocated, L3-validated words of `entry` on `p`, and its artifact.
@@ -164,10 +129,8 @@ const READ_THEN_STORE: &str = "%r = call { <4 x float>, i8 } @air.read_texture_2
 /// sampler samples nothing and has no handle index).
 #[test]
 fn other_uses_of_the_read_sampler_stay_refused_in_any_block() {
-    let p = m3();
-    let Some(bc) = assemble("read", &other_block_kernel(READ_THEN_STORE, "")) else {
-        return;
-    };
+    let p = moltenvk();
+    let bc = assemble(&other_block_kernel(READ_THEN_STORE, ""));
     let (_, a) = final_words(&bc, "k", &p);
     assert_eq!(
         uses(&a, "texture.read") + uses(&a, "texture.read_clamped"),
@@ -190,9 +153,7 @@ fn other_uses_of_the_read_sampler_stay_refused_in_any_block() {
         ("select", select, ""),
         ("phi", "", phi),
     ] {
-        let Some(bc) = assemble(name, &other_block_kernel(use_, merge)) else {
-            return;
-        };
+        let bc = assemble(&other_block_kernel(use_, merge));
         match compile(&bc, "k", &p) {
             Err(Error::Unsupported(u)) => assert_eq!(
                 (u.feature, u.needs),
@@ -211,28 +172,11 @@ fn fl(x: f32) -> u32 {
     x.to_bits()
 }
 
-fn words(bytes: &[u8]) -> Vec<u32> {
-    bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect()
-}
-
 /// Resources of a dispatch of one-thread threadgroups: `[[buffer(i)]]` holding `init[i]`.
 fn resources(plan: &Plan, init: &[Vec<u8>]) -> Resources {
     let mut spec = BTreeMap::new();
     spec.extend(crate::pipeline::threadgroup_constants([1, 1, 1]));
-    let push = vec![0u8; plan.push.push_range.map_or(0, |(_, end)| end as usize)];
-    for f in &plan.push.fields {
-        match (f.field, f.loc) {
-            (PushField::SlotBindOffset(_) | PushField::DispatchRegion, PushLoc::Push { .. }) => {}
-            // Filled for the images placed (`identity_harness::bind`).
-            (field, _) if identity_harness::fills(field) => {}
-            other => panic!("unexpected push field {other:?}"),
-        }
-    }
+    let push = super::identity_harness::push_block(plan, super::identity_harness::no_region);
     let buffers: Vec<Buffer> = init
         .iter()
         .enumerate()
@@ -295,7 +239,7 @@ fn reads_across_blocks_compute_their_texels_on_the_interpreter() {
             outs.push(o.buffers);
         }
         assert_eq!(outs[0], outs[1], "{stem}: scheduling orders disagree");
-        let out = words(&outs[0][0]);
+        let out = le_words(&outs[0][0]);
         for y in 0..2u32 {
             for x in 0..4u32 {
                 let a = texel(x, y).map(f32::from_bits);
@@ -317,22 +261,16 @@ fn reads_across_blocks_compute_their_texels_on_the_interpreter() {
 /// The instructions of a SPIR-V module: (opcode, words).
 fn insts(words: &[u32]) -> Vec<(u16, &[u32])> {
     let mut out = Vec::new();
-    let mut at = 5;
-    while let Some(w) = words.get(at) {
-        let n = ((w >> 16) as usize).max(1);
-        let Some(inst) = words.get(at..at + n) else {
-            break;
-        };
-        out.push(((w & 0xffff) as u16, inst));
-        at += n;
+    for inst in spirv_insts(words) {
+        out.push(((inst[0] & 0xffff) as u16, inst));
     }
     out
 }
 
-const OP_TYPE_INT: u16 = 21;
-const OP_TYPE_VECTOR: u16 = 23;
-const OP_IMAGE_SAMPLE_EXPLICIT_LOD: u16 = 88;
-const OP_IMAGE_GATHER: u16 = 96;
+const OP_TYPE_INT: u16 = crate::spv::Op::TypeInt as u16;
+const OP_TYPE_VECTOR: u16 = crate::spv::Op::TypeVector as u16;
+const OP_IMAGE_SAMPLE_EXPLICIT_LOD: u16 = crate::spv::Op::ImageSampleExplicitLod as u16;
+const OP_IMAGE_GATHER: u16 = crate::spv::Op::ImageGather as u16;
 
 /// The `Offset` operand of every instruction `op` whose image-operand mask is word `mask_at`: the
 /// operands follow the mask in bit order (`Bias`, `Lod` one id each, `Grad` two, `ConstOffset`
@@ -390,7 +328,7 @@ fn int_components(words: &[u32], id: u32) -> Option<(u32, u32)> {
 /// reject).
 #[test]
 fn dynamic_offsets_are_signed_and_compile_as_moltenvk_msl() {
-    let p = m3();
+    let p = moltenvk();
     for (file, entry, op, mask_at) in [
         (
             "sampling_tail.ll",
@@ -442,9 +380,7 @@ declare { <4 x float>, i8 } @air.sample_texture_cube.v4f32(ptr addrspace(1), ptr
 !4 = !{i32 1, !"air.sampler", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"sampler", !"air.arg_name", !"s"}
 !5 = !{i32 2, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_size", i32 16, !"air.arg_type_align_size", i32 16, !"air.arg_type_name", !"float4", !"air.arg_name", !"out"}
 "#;
-    let Some(bc) = assemble("cube_offset", body) else {
-        return;
-    };
+    let bc = assemble(body);
     for (stem, p) in committed_profiles().expect("profiles") {
         match compile(&bc, "k", &p) {
             Err(Error::InvalidInput(_)) => {}

@@ -5,41 +5,16 @@
 //! every reference, the refusals of what is missing or not loaded.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
+use super::tests::{abi, buffer, request, store};
 use super::*;
-use crate::abi::{
-    AbiInt, Access, AirAbi, ArgTypeInfo, BufferArg, CompileOptions, EntryPoint, ModuleLimits,
-    ParamBinding, ParamRole, Slot, Stage,
-};
-use crate::budget::{Budget, Meter};
+use crate::abi::AirAbi;
+use crate::bitcode::Decoded;
+use crate::budget::tests::meter;
 use crate::ir::build::{FunctionBuilder, ModuleBuilder};
 use crate::ir::print::print;
-use crate::ir::{
-    Align, BinOp, Call, Const, ConstId, FastMath, Global, Linkage, TailKind, Visibility,
-};
-
-fn meter() -> Meter {
-    Meter::new(&Budget::default())
-}
-
-fn abi() -> AirAbi {
-    AirAbi {
-        air_version: None,
-        language: None,
-        compile: CompileOptions::default(),
-        limits: ModuleLimits::default(),
-        entries: Vec::new(),
-        function_constants: Vec::new(),
-        static_samplers: Vec::new(),
-        global_bindings: Vec::new(),
-        visible_function_refs: Vec::new(),
-        visible_functions: Vec::new(),
-        core_image_kernels: Vec::new(),
-        linkage_signature: None,
-        structs: Vec::new(),
-        producer: None,
-    }
-}
+use crate::ir::{Align, BinOp, Const, ConstId, FastMath, Global, Linkage, Visibility};
 
 /// One `i32 (i32 x)` function of a test module: `x * mul`, plus each of `calls` applied to `x`,
 /// plus each variable of `reads` (an `i32` in the constant space).
@@ -118,17 +93,7 @@ fn variable(m: &mut ModuleBuilder, name: &str, ty: TypeId, init: Option<ConstId>
 }
 
 fn call(f: &mut FunctionBuilder<'_>, ty: TypeId, callee: FuncId, args: &[Value]) -> Value {
-    f.push(
-        ty,
-        InstKind::Call(Box::new(Call {
-            callee: Callee::Direct(callee),
-            args: args.into(),
-            fmf: FastMath::NONE,
-            tail: TailKind::None,
-            attrs: None,
-            range: None,
-        })),
-    )
+    f.push(ty, InstKind::call(Callee::Direct(callee), args))
 }
 
 /// `x * mul + Σ calls(x) + Σ reads` in `f`, whose argument `x` is `x`.
@@ -144,17 +109,7 @@ fn compute(f: &mut FunctionBuilder<'_>, names: &mut Names, x: Value, d: &Def<'_>
     for r in d.reads {
         let g = names.var(f.module(), r);
         let at = f.module().global_addr(g);
-        let word = f.push(
-            i32t,
-            InstKind::Load {
-                ptr: at,
-                align: Align::from_bytes(4),
-                volatile: false,
-                atomic: None,
-                range: None,
-                speculative: false,
-            },
-        );
+        let word = f.push(i32t, InstKind::load(at, Align::from_bytes(4)));
         v = f.bin(BinOp::Add, v, word);
     }
     v
@@ -231,10 +186,10 @@ fn library(name: &str, defs: &[Def<'_>], vars: &[(&str, u64)]) -> DynamicModule 
     flat_table(&mut m, &names.imports);
     DynamicModule {
         install_name: name.as_bytes().into(),
-        code: Ok(LinkedCode {
-            module: m.finish().unwrap(),
-            abi: abi(),
-        }),
+        code: Ok(Arc::new(Decoded::of(
+            m.finish().unwrap(),
+            abi(Vec::new(), Vec::new()),
+        ))),
     }
 }
 
@@ -242,6 +197,15 @@ fn library(name: &str, defs: &[Def<'_>], vars: &[(&str, u64)]) -> DynamicModule 
 /// and variables imports (or among `defs`, the module's own). With `dead`, the store sits behind
 /// `br false`.
 fn client(kernel: Def<'_>, defs: &[Def<'_>], dead: bool) -> (Module, AirAbi) {
+    client_of(defs, dead, |k, names, tid| compute(k, names, tid, &kernel))
+}
+
+/// [`client`], its kernel storing what `value` computes from `tid`.
+fn client_of(
+    defs: &[Def<'_>],
+    dead: bool,
+    value: impl FnOnce(&mut FunctionBuilder<'_>, &mut Names, Value) -> Value,
+) -> (Module, AirAbi) {
     let mut m = ModuleBuilder::new();
     let mut names = module_of(&mut m, defs, &[]);
     let void = m.void();
@@ -257,68 +221,21 @@ fn client(kernel: Def<'_>, defs: &[Def<'_>], dead: bool) -> (Module, AirAbi) {
         let done = k.block();
         k.cond_br(no, then, done);
         k.switch_to(then);
-        let v = compute(&mut k, &mut names, tid, &kernel);
+        let v = value(&mut k, &mut names, tid);
         store(&mut k, v, out);
         k.br(done);
         k.switch_to(done);
     } else {
-        let v = compute(&mut k, &mut names, tid, &kernel);
+        let v = value(&mut k, &mut names, tid);
         store(&mut k, v, out);
     }
     k.ret(None);
     let k = k.finish();
     flat_table(&mut m, &names.imports);
     let module = m.finish().unwrap();
-    let mut abi = abi();
-    abi.entries = vec![EntryPoint {
-        func: k,
-        stage: Stage::Kernel {
-            max_total_threads: None,
-            work_group_size: None,
-        },
-        params: vec![ParamBinding {
-            param: 0,
-            role: ParamRole::Buffer(BufferArg {
-                location: Slot {
-                    index: AbiInt::Const(0),
-                    count: AbiInt::Const(1),
-                },
-                access: Access::ReadWrite,
-                space: AddrSpace::Device,
-                buffer_size: None,
-                layout: None,
-                raster_order_group: None,
-            }),
-            unused: false,
-            predicate: None,
-            ty: ArgTypeInfo::default(),
-            name: None,
-        }],
-        outputs: Vec::new(),
-        name: DiagName::new("k"),
-        user_annotation: None,
-        mismatched_component_counts: false,
-    }];
+    let mut abi = abi(Vec::new(), Vec::new());
+    abi.entries = vec![super::tests::kernel(k, vec![buffer(0, 0)])];
     (module, abi)
-}
-
-fn store(f: &mut FunctionBuilder<'_>, val: Value, ptr: Value) {
-    f.push_void(InstKind::Store {
-        val,
-        ptr,
-        align: Align::from_bytes(4),
-        volatile: false,
-        atomic: None,
-    });
-}
-
-fn request() -> SpecRequest {
-    SpecRequest {
-        call_stack_depth: 1,
-        open_cl_mode: false,
-        entry: "k".into(),
-        constants: BTreeMap::new(),
-    }
 }
 
 /// The kernel calling (and reading) what `kernel` names, specialized against `libraries`.
@@ -331,7 +248,7 @@ fn specialize_with(
         libraries,
         unloaded,
     };
-    specialize_dynamic(module, &abi, &request(), (&[], &links), &mut meter())
+    specialize_dynamic(module, &abi, &request(&[]), (&[], &links), &mut meter())
 }
 
 fn kernel<'a>(calls: &'a [&'a str], reads: &'a [&'a str]) -> Def<'a> {
@@ -530,7 +447,7 @@ fn an_imported_variable_is_one_object() {
         libraries: vec![library("libV", &[get], &[("v", 4242)])],
         unloaded: None,
     };
-    let (parts, stubs, _, _) = link::link(
+    let (parts, stubs, _, _, _) = link::link(
         module.into_parts(),
         &abi,
         (&[], &links),
@@ -595,7 +512,7 @@ fn what_the_search_cannot_answer_is_refused() {
     );
     linking(refused(vec![library("libA", &[], &[("f", 1)])]), "type");
     let mut constants = library("libA", &[def("f", 3)], &[]);
-    if let Ok(code) = constants.code.as_mut() {
+    if let Ok(code) = constants.code.as_mut().map(Arc::make_mut) {
         let i32t = code.module.types().lookup(&Type::Int(32)).unwrap();
         code.abi.function_constants = vec![crate::abi::FunctionConstantDecl {
             index: 0,
@@ -608,31 +525,6 @@ fn what_the_search_cannot_answer_is_refused() {
         }];
     }
     linking(refused(vec![constants]), "air.function_constants");
-    // A library whose module carries program-scope bindings: what they read is the calling
-    // stage's argument table, which the import does not reach.
-    let mut bound = library("libA", &[def("f", 3)], &[]);
-    if let Ok(code) = bound.code.as_mut() {
-        code.abi.global_bindings = vec![crate::abi::GlobalBinding {
-            global: GlobalId::new(0),
-            role: ParamRole::Sampler {
-                location: Slot {
-                    index: AbiInt::Const(0),
-                    count: AbiInt::Const(1),
-                },
-            },
-            ty: ArgTypeInfo::default(),
-            name: None,
-        }];
-    }
-    match refused(vec![bound]) {
-        Error::Unsupported(u) => {
-            assert_eq!(u.feature, Feature::ProgramScopeLinked, "{u}");
-            let at =
-                Location::metadata(Some(DiagName::new("f")), None, Some("air.global_bindings"));
-            assert_eq!(u.location, Some(at), "{u}");
-        }
-        other => panic!("{other}"),
-    }
 }
 
 /// A declaration no flat table names is no import: a call to it is still `Linking`, whatever
@@ -659,4 +551,50 @@ fn a_declaration_the_flat_table_does_not_name_is_still_linking() {
         }
         other => panic!("{other:?}"),
     }
+}
+
+/// `callee(x)` for a function pointer `callee` of type `i32 (i32)`.
+fn call_through(f: &mut FunctionBuilder<'_>, callee: Value, x: Value) -> Value {
+    let i32t = f.module().int(32);
+    let fn_ty = f.module().fn_ty(i32t, &[i32t]);
+    f.push(
+        i32t,
+        InstKind::call(Callee::Indirect { callee, fn_ty }, [x]),
+    )
+}
+
+/// The address of the import `name`.
+fn address(f: &mut FunctionBuilder<'_>, names: &mut Names, name: &str) -> Value {
+    let func = names.func(f.module(), name);
+    let ptr = f.module().ptr(AddrSpace::Thread);
+    Value::Const(f.module().constant(ptr, Const::FuncAddr(func)))
+}
+
+/// A call through an imported function's address calls the library's definition, as a direct call
+/// does: the address of one, and one of two the thread chooses (Metal makes both pipelines: an M3
+/// Max under macOS 27.0.1).
+#[test]
+fn a_call_through_an_import_s_address_calls_the_library_s_definition() {
+    let libraries = || vec![library("libA", &[def("f", 1007), def("g", 2003)], &[])];
+    let one = client_of(&[], false, |k, names, tid| {
+        let f = address(k, names, "f");
+        call_through(k, f, tid)
+    });
+    let e = specialize_with(one, libraries(), None).unwrap_or_else(|e| panic!("{e}"));
+    let t = inlined(&e);
+    assert!(t.contains("1007") && !t.contains("2003"), "{t}");
+    let chosen = client_of(&[], false, |k, names, tid| {
+        let (i1, i32t) = (k.module().int(1), k.module().int(32));
+        let ptr = k.module().ptr(AddrSpace::Thread);
+        let (f, g) = (address(k, names, "f"), address(k, names, "g"));
+        let (zero, one) = (k.module().const_int(i32t, 0), k.module().const_int(i32t, 1));
+        let odd = k.bin(BinOp::And, tid, one);
+        let c = k.push(i1, InstKind::icmp(crate::ir::IntPredicate::Ne, odd, zero));
+        let fmf = FastMath::NONE;
+        let callee = k.push(ptr, InstKind::Select { c, t: f, f: g, fmf });
+        call_through(k, callee, tid)
+    });
+    let e = specialize_with(chosen, libraries(), None).unwrap_or_else(|e| panic!("{e}"));
+    let t = inlined(&e);
+    assert!(t.contains("1007") && t.contains("2003"), "{t}");
 }

@@ -28,9 +28,8 @@
 use crate::budget::Meter;
 use crate::error::Error;
 use crate::ir::{
-    Arena, ArgIdx, Block, BlockId, Body, Call, CallConv, Callee, CastOp, Const, ConstTable,
-    Constant, FastMath, FuncId, Function, Inst, InstId, InstKind, Linkage, Param, Sym, TailKind,
-    Type, TypeId, TypeTable, Value,
+    Arena, ArgIdx, Block, BlockId, Body, Callee, CastOp, Const, ConstTable, Constant, FuncId,
+    Function, Inst, InstId, InstKind, Sym, Type, TypeId, TypeTable, Value,
 };
 
 use super::rewrite::invariant;
@@ -137,7 +136,7 @@ fn plan(
         },
     };
     let mut params = Vec::new();
-    m.reserve(&mut params, got_params.len())?;
+    m.reserve_exact(&mut params, got_params.len())?;
     for (i, &to) in got_params.iter().enumerate() {
         m.tick(1)?;
         let arg = match want_params.get(i) {
@@ -177,7 +176,7 @@ pub(super) fn adapter(
         consts,
     };
     let mut args = Vec::new();
-    m.reserve(&mut args, plan.params.len())?;
+    m.reserve_exact(&mut args, plan.params.len())?;
     for (i, &(to, arg)) in plan.params.iter().enumerate() {
         let value = match arg {
             Some((from, p)) => {
@@ -188,15 +187,8 @@ pub(super) fn adapter(
         };
         args.push(value);
     }
-    let call = Call {
-        callee: Callee::Direct(def),
-        args: args.into_boxed_slice(),
-        fmf: FastMath::NONE,
-        tail: TailKind::None,
-        attrs: None,
-        range: None,
-    };
-    let result = body.push(plan.got_ret, InstKind::Call(Box::new(call)), m)?;
+    let call = InstKind::call(Callee::Direct(def), args);
+    let result = body.push(plan.got_ret, call, m)?;
     let ret = match plan.returned {
         Returned::Dropped => None,
         Returned::Zero => Some(body.zero(plan.want_ret, m)?),
@@ -215,23 +207,8 @@ pub(super) fn adapter(
         },
         m,
     )?;
-    let mut params = Vec::new();
-    m.reserve(&mut params, plan.arity)?;
-    params.resize(plan.arity, Param::default());
-    Ok(Some(Function {
-        name,
-        ty: want,
-        linkage: Linkage::Internal,
-        visibility: Default::default(),
-        unnamed_addr: Default::default(),
-        cconv: CallConv::C,
-        attrs: Default::default(),
-        ret_attrs: Default::default(),
-        params: params.into_boxed_slice(),
-        body: Some(Body { blocks, insts }),
-        section: None,
-        align: None,
-    }))
+    let body = Body { blocks, insts };
+    Function::plain((name, want), plan.arity, Some(body), m).map(Some)
 }
 
 /// The adapter's instructions as they are written, with the tables its casts and constants are
@@ -249,7 +226,7 @@ impl Emit<'_> {
     }
 
     fn cast(&mut self, op: CastOp, v: Value, to: TypeId, m: &mut Meter) -> Result<Value, Error> {
-        self.push(to, InstKind::Cast { op, v }, m)
+        self.push(to, InstKind::cast(op, v), m)
     }
 
     /// The zero of `ty`.

@@ -21,8 +21,7 @@
 //!   `needsCustomBorderColorSamplers` (render and compute) change nothing Metal draws, at any
 //!   value tried: they are kept and read by nothing. A sampler's private custom border color
 //!   (`borderColorSPI` 3 with its four values) samples transparent black, the values ignored,
-//!   with the flag or without: the raw border color 3 the runtime already
-//!   samples so (`sampler_border_color`).
+//!   with the flag or without: the raw border color 3 the runtime already samples so.
 //! - `alphaTestEnabled` tests each fragment after its function runs (probes on an Apple M3 Max,
 //!   macOS 27.0.1): color 0's alpha and the encoder's reference (`setAlphaTestReferenceValue:`, 1
 //!   until set in each encoder) are each clamped to `[0, 1]`, a NaN taken as 0, and converted to an
@@ -109,11 +108,9 @@
 //!   measured. The compile reads the mode nowhere else.
 //! - `pointSmoothEnabled` changes what Metal draws; until the translation builds it, on is
 //!   refused `NotImplemented` naming it.
-//! - `textureWriteRoundingMode` 2 rounds a fragment function's texture writes to half-float and
-//!   `RG11B10Float` textures to nearest even, which the translation has not built: such a write is
-//!   refused naming it (`PrivateRenderField::TextureWriteRounding`), where the function's slot
-//!   declares such a format, and at the draw where one is bound (`lower::texture`'s
-//!   `mode_rounded_write`). Its color writes are built.
+//! - `textureWriteRoundingMode` 2 rounds a fragment function's writes to half-float and packed
+//!   small-float textures to nearest (`lower::texture`'s `mode_rounded_write`), and its color
+//!   writes (`color_writes`).
 //!
 //! [`GraphicsState::sample_mask`]: crate::pipeline::GraphicsState::sample_mask
 
@@ -127,6 +124,7 @@ use crate::error::{
     Unsupported,
 };
 use crate::library::FunctionArtifact;
+use crate::lower::insert_sorted;
 use crate::metal::format::{write_conversion, WriteConversion};
 use crate::metal::{ColorWriteMask, CompareFunction, PixelFormat};
 use crate::pipeline::artifact::{PrecisionNote, StageModule};
@@ -532,10 +530,7 @@ pub(crate) fn note_vulkan_codes(
         .iter_mut()
         .filter(|m| m.stage == vk::ShaderStage::FRAGMENT)
     {
-        if !m.precision_notes.contains(&note) {
-            m.precision_notes.push(note);
-            m.precision_notes.sort_unstable();
-        }
+        insert_sorted(&mut m.precision_notes, note);
     }
 }
 
@@ -573,26 +568,18 @@ pub(crate) fn note_tile_store(d: &RenderPipelineDescriptor, modules: &mut [Stage
             .iter_mut()
             .filter(|m| !fragment || m.stage == vk::ShaderStage::FRAGMENT)
         {
-            if !m.precision_notes.contains(&note) {
-                m.precision_notes.push(note);
-                m.precision_notes.sort_unstable();
-            }
+            insert_sorted(&mut m.precision_notes, note);
         }
     }
 }
 
 /// The text the key of the render pipeline `d` appends for its private state: empty at Metal's
-/// defaults and wherever only properties that change nothing differ, so every other pipeline
-/// keeps its key. A logic operation's attachments are already in `d` as it draws them
+/// defaults and wherever only properties that change nothing differ. A logic operation's attachments are already in `d` as it draws them
 /// ([`logic_operation`]), so only Vulkan's operation is added: copy and no-op key as the pipeline
 /// of those attachments.
 pub(crate) fn render_key_fields(d: &RenderPipelineDescriptor) -> String {
     let mut fields = match applied_masks(d) {
-        Some(m) if uniform(&m) => format!(" sample_mask {:#x}", m[0]),
-        Some(m) => format!(
-            " sample_masks {:#x} {:#x} {:#x} {:#x}",
-            m[0], m[1], m[2], m[3]
-        ),
+        Some(m) => format!(" sample_masks {m:?}"),
         None => String::new(),
     };
     if let Ok(Some(function)) = alpha_test(&d.private) {

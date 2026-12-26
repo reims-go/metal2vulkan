@@ -3,6 +3,7 @@
 
 use super::build::{FunctionBuilder, ModuleBuilder};
 use super::*;
+use crate::budget::tests::meter;
 use crate::budget::{Budget, Meter};
 use crate::error::Error;
 use crate::error::{InputErrorKind, VerifyError};
@@ -48,38 +49,15 @@ fn kernel(body: impl FnOnce(&mut FunctionBuilder<'_>, Tys)) -> Result<Module, Er
 }
 
 fn load(f: &mut FunctionBuilder<'_>, ty: TypeId, ptr: Value) -> Value {
-    f.push(
-        ty,
-        InstKind::Load {
-            ptr,
-            align: Align::from_bytes(4),
-            volatile: false,
-            atomic: None,
-            range: None,
-            speculative: false,
-        },
-    )
+    f.push(ty, InstKind::load(ptr, Align::from_bytes(4)))
 }
 
 fn store(f: &mut FunctionBuilder<'_>, val: Value, ptr: Value) {
-    f.push_void(InstKind::Store {
-        val,
-        ptr,
-        align: None,
-        volatile: false,
-        atomic: None,
-    });
+    f.push_void(InstKind::store(val, ptr, None));
 }
 
 fn icmp(f: &mut FunctionBuilder<'_>, t: Tys, a: Value, b: Value) -> Value {
-    f.push(
-        t.i1,
-        InstKind::ICmp {
-            pred: IntPredicate::Ult,
-            a,
-            b,
-        },
-    )
+    f.push(t.i1, InstKind::icmp(IntPredicate::Ult, a, b))
 }
 
 #[test]
@@ -157,17 +135,7 @@ fn a_well_formed_loop_kernel_verifies() {
             indices: Box::new([0]),
         },
     );
-    f.push(
-        t.i32,
-        InstKind::Call(Box::new(Call {
-            callee: Callee::Direct(helper),
-            args: Box::new([next]),
-            fmf: FastMath::NONE,
-            tail: TailKind::None,
-            attrs: None,
-            range: None,
-        })),
-    );
+    f.push(t.i32, InstKind::call(Callee::Direct(helper), [next]));
     f.br(header);
     f.switch_to(exit);
     f.ret(None);
@@ -435,14 +403,7 @@ fn instruction_typing_is_enforced() {
         (
             "icmp to i32",
             |f, t| {
-                f.push(
-                    t.i32,
-                    InstKind::ICmp {
-                        pred: IntPredicate::Eq,
-                        a: f.arg(1),
-                        b: f.arg(1),
-                    },
-                );
+                f.push(t.i32, InstKind::icmp(IntPredicate::Eq, f.arg(1), f.arg(1)));
             },
             VerifyError::ResultType,
         ),
@@ -450,13 +411,7 @@ fn instruction_typing_is_enforced() {
             "widening trunc",
             |f, _| {
                 let i64t = f.module().int(64);
-                f.push(
-                    i64t,
-                    InstKind::Cast {
-                        op: CastOp::Trunc,
-                        v: f.arg(1),
-                    },
-                );
+                f.push(i64t, InstKind::cast(CastOp::Trunc, f.arg(1)));
             },
             VerifyError::OperandType,
         ),
@@ -464,26 +419,14 @@ fn instruction_typing_is_enforced() {
             "bitcast of different size",
             |f, _| {
                 let h = f.module().ty(Type::Half);
-                f.push(
-                    h,
-                    InstKind::Cast {
-                        op: CastOp::Bitcast,
-                        v: f.arg(1),
-                    },
-                );
+                f.push(h, InstKind::cast(CastOp::Bitcast, f.arg(1)));
             },
             VerifyError::OperandType,
         ),
         (
             "same-space addrspacecast",
             |f, t| {
-                f.push(
-                    t.dev,
-                    InstKind::Cast {
-                        op: CastOp::AddrSpaceCast,
-                        v: f.arg(0),
-                    },
-                );
+                f.push(t.dev, InstKind::cast(CastOp::AddrSpaceCast, f.arg(0)));
             },
             VerifyError::OperandType,
         ),
@@ -653,14 +596,7 @@ fn returns_and_calls_match_signatures() {
         let args: Box<[Value]> = args.iter().map(|a| a(&f)).collect();
         f.push(
             if ret_i32 { t.i32 } else { t.f32 },
-            InstKind::Call(Box::new(Call {
-                callee: Callee::UnknownIntrinsic(callee),
-                args,
-                fmf: FastMath::NONE,
-                tail: TailKind::None,
-                attrs: None,
-                range: None,
-            })),
+            InstKind::call(Callee::UnknownIntrinsic(callee), args),
         );
         f.ret(None);
         f.finish();
@@ -764,10 +700,6 @@ fn constants_globals_functions_and_metadata_are_checked() {
     assert_eq!(verify_kind(m.finish()), VerifyError::MalformedMetadata);
 }
 
-fn meter() -> Meter {
-    Meter::new(&Budget::default())
-}
-
 #[test]
 fn errors_locate_function_block_and_instruction() {
     let r = kernel(|f, t| {
@@ -814,13 +746,7 @@ fn arg(i: u32) -> Value {
 }
 
 fn add(a: Value, b: Value) -> InstKind {
-    InstKind::BinOp {
-        op: BinOp::Add,
-        flags: IntFlags::NONE,
-        fmf: FastMath::NONE,
-        a,
-        b,
-    }
+    InstKind::bin(BinOp::Add, a, b)
 }
 
 fn phi_of(f: &mut FunctionBuilder<'_>, ty: TypeId, incoming: &[(Value, BlockId)]) -> Value {
@@ -1081,22 +1007,19 @@ fn a_memory_intrinsic_call_one_short_only_of_the_legacy_declaration() {
         };
         f.push(
             t.void,
-            InstKind::Call(Box::new(Call {
-                callee: Callee::Llvm {
+            InstKind::call(
+                Callee::Llvm {
                     decl,
                     op: crate::intrinsics::LlvmIntrinsic::Memcpy {
                         dst: AddrSpace::Device,
                         src: AddrSpace::Device,
                         len: crate::intrinsics::Elem::I64,
                         volatile: false,
+                        overlaps: false,
                     },
                 },
                 args,
-                fmf: FastMath::NONE,
-                tail: TailKind::None,
-                attrs: None,
-                range: None,
-            })),
+            ),
         );
         f.ret(None);
         f.finish();

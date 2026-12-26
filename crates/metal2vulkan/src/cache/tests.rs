@@ -1,11 +1,9 @@
 //! Tests of the artifact encoding: round trips of compiled functions and pipelines over the owned
 //! fixtures, and refusal of stale, corrupted, foreign, other-profile, and other-key bytes,
 //! including bodies that pass the checksum but fail decoding or the sanity scan.
-//!
-//! `llvm-as` assembles the owned fixtures; a missing tool skips a test visibly.
 
 use crate::budget::Budget;
-use crate::device::{Device, DeviceDescription};
+use crate::device::Device;
 use crate::library::{CompiledFunction, FunctionStage, Library};
 use crate::metal;
 use crate::pipeline::artifact::{ComputePipeline, RenderPipeline};
@@ -15,8 +13,8 @@ use crate::pipeline::descriptor::{
 };
 use crate::pipeline::lower_inputs::LoweringInputs;
 use crate::pipeline::sym::{SlotClass, SlotRef, Stage};
-use crate::pipeline::testing::{engine_dir, llvm_assemble, AssembleError};
-use std::path::Path;
+use crate::pipeline::testing::{device, engine_dir, engine_fixture};
+use std::ffi::CStr;
 
 use super::codec::{decode, encode, encode_chunked, Codec, Malformed, CHUNK};
 use super::envelope::{seal, seal_to, Kind};
@@ -25,31 +23,9 @@ use super::{
     ArtifactError, PipelineArtifact, PipelineKey, ARTIFACT_FORMAT_VERSION, SEMANTICS_VERSION,
 };
 
-/// Owned fixture `stem` as bitcode, or `None` (skipped visibly) without `llvm-as`.
-fn fixture(stem: &str) -> Option<Vec<u8>> {
-    match llvm_assemble(&engine_dir().join(format!("{stem}.ll"))) {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected {stem}.ll: {why}"),
-    }
-}
-
-/// Committed profile `stem` as a device.
-fn device(stem: &str) -> Device {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../metal2vulkan-validation/profiles")
-        .join(format!("{stem}.json"));
-    let text = std::fs::read_to_string(&path).expect("profile");
-    let desc = DeviceDescription::from_khronos_json(&text, None).expect("description");
-    Device::from_queries(desc).expect("device")
-}
-
 /// `store_const` compiled on `dev`, with its compute pipeline.
-fn store_const(dev: &Device) -> Option<(CompiledFunction, ComputePipeline)> {
-    let bc = fixture("store_const")?;
+fn store_const(dev: &Device) -> (CompiledFunction, ComputePipeline) {
+    let bc = engine_fixture("store_const");
     let f = Library::from_air(&bc)
         .expect("library")
         .function("store_const")
@@ -67,7 +43,7 @@ fn store_const(dev: &Device) -> Option<(CompiledFunction, ComputePipeline)> {
             &Budget::standard(),
         )
         .expect("pipeline");
-    Some((compiled, pipe))
+    (compiled, pipe)
 }
 
 /// `c` with its artifact changed by `edit`, sealed with a valid frame and checksum.
@@ -103,16 +79,12 @@ fn every_compiled_fixture_round_trips() {
     let mut functions = 0usize;
     let mut pipelines = 0usize;
     let mut two_stage = 0usize;
-    let fragment_vertex = fixture("stage_io").map(|bc| {
-        Library::from_air(&bc)
-            .expect("library")
-            .function("stage_io_vertex_position")
-            .expect("vertex")
-    });
+    let fragment_vertex = Library::from_air(&engine_fixture("stage_io"))
+        .expect("library")
+        .function("stage_io_vertex_position")
+        .expect("vertex");
     for stem in &stems {
-        let Some(bc) = fixture(stem) else {
-            return;
-        };
+        let bc = engine_fixture(stem);
         let lib = Library::from_air(&bc).expect("library");
         for info in lib.functions().collect::<Vec<_>>() {
             let f = lib.function(info.name).expect("function");
@@ -142,7 +114,7 @@ fn every_compiled_fixture_round_trips() {
                         d.rasterization_enabled = false;
                         d
                     } else {
-                        let Some(v) = &fragment_vertex else { continue };
+                        let v = &fragment_vertex;
                         let mut d = RenderPipelineDescriptor::new(StageSource::Function(
                             FunctionDescriptor::new(v.clone()),
                         ));
@@ -181,9 +153,7 @@ fn every_compiled_fixture_round_trips() {
 #[test]
 fn a_decoded_function_links_like_the_original() {
     let dev = device("moltenvk-m3");
-    let Some((compiled, pipe)) = store_const(&dev) else {
-        return;
-    };
+    let (compiled, pipe) = store_const(&dev);
     let back = CompiledFunction::from_bytes(&compiled.to_bytes(), &dev).expect("decode");
     assert_eq!(back.artifact().profile, dev.profile().fingerprint());
     assert_eq!(back.artifact().kernel, compiled.artifact().kernel);
@@ -198,59 +168,12 @@ fn a_decoded_function_links_like_the_original() {
     );
 }
 
-/// A function decoded from cache bytes answers what each of its slots may be stored through, the
-/// same as the function it was compiled from: the question a consumer asks of a state it took from
-/// a cache, in a process that never saw the AIR. The encoding carries `slot_writes`, and a compile
-/// keeps it whatever the reflection of the same entry could describe, so the decoded answer is a
-/// determined one and not an empty list (which would read as a state that binds no slot).
-#[test]
-fn a_decoded_function_answers_its_slot_writes() {
-    let dev = device("moltenvk-m3");
-    let Some(bc) = fixture("store_const") else {
-        return;
-    };
-    let f = Library::from_air(&bc)
-        .expect("library")
-        .function("store_const")
-        .expect("function");
-    let fd = FunctionDescriptor::new(f);
-    let compiled = dev
-        .compile_function(&fd, &LoweringInputs::new(), &Budget::standard())
-        .expect("compile");
-    let back = CompiledFunction::from_bytes(&compiled.to_bytes(), &dev).expect("decode");
-
-    let from_function = ComputePipelineDescriptor::new(StageSource::Function(fd))
-        .slot_writes(&Budget::standard())
-        .expect("the function path answers");
-    let from_decoded = ComputePipelineDescriptor::new(StageSource::Compiled(back))
-        .slot_writes(&Budget::standard())
-        .expect("a decoded function answers");
-    assert_eq!(from_decoded, from_function);
-
-    // `device uint *out [[buffer(0)]]`: one slot, read-write, as Metal answers a device buffer.
-    let slots = from_decoded.kernel_slots();
-    assert_eq!(slots.len(), 1, "{slots:?}");
-    assert_eq!(slots[0].index, Some(0));
-    assert_eq!(
-        crate::reflection::SlotWrite::may_write(slots, metal::BindingType::Buffer, 0),
-        crate::reflection::SlotWritability::Maybe
-    );
-    // Nothing binds buffer 1, so no store of the state can land there: the answer a consumer
-    // needs before it binds a read-only buffer.
-    assert_eq!(
-        crate::reflection::SlotWrite::may_write(slots, metal::BindingType::Buffer, 1),
-        crate::reflection::SlotWritability::Never
-    );
-}
-
 /// Bytes of another profile are `WrongDevice`, bytes of another key too when the caller names
 /// the key, and bytes of another artifact kind are `Corrupt`.
 #[test]
 fn foreign_bytes_are_refused() {
     let dev = device("moltenvk-m3");
-    let Some((compiled, pipe)) = store_const(&dev) else {
-        return;
-    };
+    let (compiled, pipe) = store_const(&dev);
     let other = device("runtime-floor");
     assert_ne!(other.profile().fingerprint(), dev.profile().fingerprint());
     assert_eq!(
@@ -297,9 +220,7 @@ fn foreign_bytes_are_refused() {
 #[test]
 fn corrupted_bytes_are_refused() {
     let dev = device("moltenvk-m3");
-    let Some((compiled, _)) = store_const(&dev) else {
-        return;
-    };
+    let (compiled, _) = store_const(&dev);
     let good = compiled.to_bytes();
     for (at, expect) in [
         (0, ArtifactError::Stale),
@@ -335,14 +256,11 @@ fn corrupted_bytes_are_refused() {
 }
 
 /// An artifact framed by any earlier format version is `Stale`, even with a valid checksum: it is
-/// refused, never decoded under this version's layout (version 4 added
-/// `RuntimeFact::HeapNumericType`).
+/// refused, never decoded under this version's layout.
 #[test]
 fn earlier_format_versions_are_stale() {
     let dev = device("moltenvk-m3");
-    let Some((compiled, pipe)) = store_const(&dev) else {
-        return;
-    };
+    let (compiled, pipe) = store_const(&dev);
     const { assert!(ARTIFACT_FORMAT_VERSION >= 4) };
     for good in [compiled.to_bytes(), pipe.to_bytes()] {
         for version in 1..ARTIFACT_FORMAT_VERSION {
@@ -365,38 +283,22 @@ fn earlier_format_versions_are_stale() {
     }
 }
 
-/// The members format version 178 appends encode and decode, and each decodes as itself:
-/// `VkFeature::Maintenance5` and the three framebuffer `VkLimit`s.
+/// The member format version 178 appends encodes and decodes as itself:
+/// `VkFeature::Maintenance5`.
 #[test]
 fn the_version_178_members_round_trip() {
-    use crate::device::requirements::{VkFeature, VkLimit};
+    use crate::device::requirements::VkFeature;
     let feature = VkFeature::Maintenance5;
     assert_eq!(decode::<VkFeature>(&encode(&feature)), Ok(feature));
-    for limit in [
-        VkLimit::MaxFramebufferWidth,
-        VkLimit::MaxFramebufferHeight,
-        VkLimit::MaxFramebufferLayers,
-    ] {
-        assert_eq!(decode::<VkLimit>(&encode(&limit)), Ok(limit));
-    }
 }
 
-/// The members format version 179 appends encode and decode, and each decodes as itself:
-/// `VkFeature::{OcclusionQueryPrecise, DepthBiasControl, FloatRepresentation, DepthBiasExact}`,
-/// and `VkExtension::ExtDepthBiasControl`.
+/// The member format version 179 appends encodes and decodes as itself:
+/// `VkFeature::OcclusionQueryPrecise`.
 #[test]
 fn the_version_179_members_round_trip() {
-    use crate::device::requirements::{VkExtension, VkFeature};
-    for feature in [
-        VkFeature::OcclusionQueryPrecise,
-        VkFeature::DepthBiasControl,
-        VkFeature::FloatRepresentation,
-        VkFeature::DepthBiasExact,
-    ] {
-        assert_eq!(decode::<VkFeature>(&encode(&feature)), Ok(feature));
-    }
-    let extension = VkExtension::ExtDepthBiasControl;
-    assert_eq!(decode::<VkExtension>(&encode(&extension)), Ok(extension));
+    use crate::device::requirements::VkFeature;
+    let feature = VkFeature::OcclusionQueryPrecise;
+    assert_eq!(decode::<VkFeature>(&encode(&feature)), Ok(feature));
 }
 
 /// The member format version 197 appends encodes and decodes as itself:
@@ -426,38 +328,14 @@ fn the_version_219_members_round_trip() {
     assert_eq!(decode::<PrecisionNote>(&encode(&note)), Ok(note));
 }
 
-/// The member format version 216 appends encodes and decodes as itself:
-/// `RuntimeFact::TileImageblock`.
-#[test]
-fn the_version_216_members_round_trip() {
-    use crate::pipeline::facts::RuntimeFact;
-    let fact = RuntimeFact::TileImageblock {
-        data_size: 8,
-        alignment: 4,
-    };
-    assert_eq!(decode::<RuntimeFact>(&encode(&fact)), Ok(fact));
-}
-
-/// The member format version 190 appends encodes and decodes as itself:
-/// `RuntimeFact::AliasedImageblock`.
-#[test]
-fn the_version_190_members_round_trip() {
-    use crate::pipeline::facts::RuntimeFact;
-    let fact = RuntimeFact::AliasedImageblock { data_size: 24 };
-    assert_eq!(decode::<RuntimeFact>(&encode(&fact)), Ok(fact));
-}
-
 /// The members format version 187 appends encode and decode, and each decodes as itself:
-/// `PushField::ViewportCount`, `RuntimeFact::ViewportCount`, and `IoRole::ViewportIndex`.
+/// `PushField::ViewportCount` and `IoRole::ViewportIndex`.
 #[test]
 fn the_version_187_members_round_trip() {
-    use crate::pipeline::facts::RuntimeFact;
     use crate::pipeline::stage_io::IoRole;
     use crate::pipeline::sym::PushField;
     let field = PushField::ViewportCount;
     assert_eq!(decode::<PushField>(&encode(&field)), Ok(field));
-    let fact = RuntimeFact::ViewportCount;
-    assert_eq!(decode::<RuntimeFact>(&encode(&fact)), Ok(fact));
     let role = IoRole::ViewportIndex;
     assert_eq!(decode::<IoRole>(&encode(&role)), Ok(role));
 }
@@ -500,57 +378,32 @@ fn the_version_191_member_round_trips() {
     }
 }
 
-/// The members format version 180 appends encode and decode, and each decodes as itself: the eight
-/// `VkFeature`s, the four `VkExtension`s, the six `VkProperty`s with every `ResolveMode`, and the
-/// two `VkLimit`s; and `VkFeature::ImageViewFormatSwizzle`, which version 204 appends after them.
+/// The members format version 180 appends encode and decode, and each decodes as itself: four
+/// `VkFeature`s and a `VkExtension`; and `VkFeature::ImageViewFormatSwizzle` and the mesh stage's
+/// `VkLimit`s, which later versions append.
 #[test]
 fn the_version_180_members_round_trip() {
-    use crate::device::requirements::{ResolveMode, VkExtension, VkFeature, VkLimit, VkProperty};
+    use crate::device::requirements::{VkExtension, VkFeature, VkLimit};
     for feature in [
         VkFeature::MultisampleArrayImage,
         VkFeature::ImageView2DOn3DImage,
         VkFeature::SeparateStencilMaskRef,
         VkFeature::FullDrawIndexUint32,
-        VkFeature::DepthClipEnable,
-        VkFeature::DepthClampControl,
-        VkFeature::PrimitiveTopologyListRestart,
-        VkFeature::PrimitiveTopologyPatchListRestart,
         VkFeature::ImageViewFormatSwizzle,
     ] {
         assert_eq!(decode::<VkFeature>(&encode(&feature)), Ok(feature));
     }
-    for extension in [
-        VkExtension::ExtDepthClipEnable,
-        VkExtension::ExtDepthClampControl,
-        VkExtension::ExtSampleLocations,
-        VkExtension::ExtPrimitiveTopologyListRestart,
-    ] {
-        assert_eq!(decode::<VkExtension>(&encode(&extension)), Ok(extension));
-    }
-    let mut properties = vec![
-        VkProperty::IndependentResolveNone,
-        VkProperty::IndependentResolve,
-    ];
-    for mode in ResolveMode::ALL {
-        properties.push(VkProperty::DepthResolveMode(mode));
-        properties.push(VkProperty::StencilResolveMode(mode));
-    }
-    for property in properties {
-        assert_eq!(decode::<VkProperty>(&encode(&property)), Ok(property));
-    }
+    let extension = VkExtension::ExtSampleLocations;
+    assert_eq!(decode::<VkExtension>(&encode(&extension)), Ok(extension));
     for limit in [
-        VkLimit::MaxDrawIndexedIndexValue,
-        VkLimit::MaxTessellationPatchSize,
         VkLimit::MaxMeshOutputVertices,
         VkLimit::MaxMeshOutputPrimitives,
         VkLimit::MaxMeshOutputComponents,
         VkLimit::MaxTaskSharedMemorySize,
         VkLimit::MaxMeshSharedMemorySize,
-        VkLimit::MaxMeshWorkGroupCount(2),
-        VkLimit::MaxMeshWorkGroupTotalCount,
-        VkLimit::MaxMeshWorkGroupSize(1),
-        VkLimit::MaxMeshWorkGroupInvocations,
         VkLimit::MaxMeshOutputLayers,
+        VkLimit::MaxMeshOutputMemorySize,
+        VkLimit::MaxMeshPayloadAndOutputMemorySize,
     ] {
         assert_eq!(decode::<VkLimit>(&encode(&limit)), Ok(limit));
     }
@@ -592,10 +445,6 @@ fn the_version_234_members_round_trip() {
         assert_eq!(decode::<SpecKey>(&encode(&key)), Ok(key));
     }
     for limit in [
-        VkLimit::MaxTaskWorkGroupCount(1),
-        VkLimit::MaxTaskWorkGroupTotalCount,
-        VkLimit::MaxTaskWorkGroupSize(2),
-        VkLimit::MaxTaskWorkGroupInvocations,
         VkLimit::MaxTaskPayloadSize,
         VkLimit::MaxTaskPayloadAndSharedMemorySize,
         VkLimit::MaxMeshPayloadAndSharedMemorySize,
@@ -604,17 +453,13 @@ fn the_version_234_members_round_trip() {
     }
 }
 
-/// The member format version 253 appends encodes and decodes as itself: the minimum level a clamped
-/// LOD query outside a fragment function reads of a sampler slot.
+/// A fragment function's sample positions, `PushField::SamplePositions`, encode and decode as
+/// themselves.
 #[test]
-fn the_version_253_members_round_trip() {
-    use crate::pipeline::sym::SpecKey;
-    let key = SpecKey::SamplerMinLevel(SlotRef {
-        stage: Stage::Vertex,
-        class: SlotClass::Sampler,
-        index: 5,
-    });
-    assert_eq!(decode::<SpecKey>(&encode(&key)), Ok(key));
+fn the_sample_positions_round_trip() {
+    use crate::pipeline::sym::PushField;
+    let field = PushField::SamplePositions;
+    assert_eq!(decode::<PushField>(&encode(&field)), Ok(field));
 }
 
 /// The member format version 535 appends encodes and decodes as itself: a kernel's image-only
@@ -628,6 +473,35 @@ fn the_version_535_member_round_trips() {
     };
     assert_eq!(decode::<KernelFacts>(&encode(&facts)), Ok(facts));
     assert_ne!(encode(&facts), encode(&KernelFacts::default()));
+}
+
+/// The members format version 658 appends encode and decode as themselves: how a kernel uses its
+/// buffers, in a compiled function's facts and in a pipeline, whose content digest leaves it out.
+#[test]
+fn the_version_658_members_round_trip() {
+    use crate::library::KernelFacts;
+    use crate::pipeline::KernelBuffers;
+    let buffers = KernelBuffers {
+        read_only: 4,
+        written: 3,
+        reloaded: 1,
+        loaded_pointers: true,
+    };
+    let facts = KernelFacts {
+        buffers,
+        ..KernelFacts::default()
+    };
+    assert_eq!(decode::<KernelFacts>(&encode(&facts)), Ok(facts));
+    assert_ne!(encode(&facts), encode(&KernelFacts::default()));
+
+    let dev = device("moltenvk-m3");
+    let (_, mut pipe) = store_const(&dev);
+    let digest = pipe.content_digest();
+    assert_ne!(pipe.buffers, buffers);
+    pipe.buffers = buffers;
+    let decoded = ComputePipeline::from_bytes(&pipe.to_bytes(), &dev).expect("decode");
+    assert_eq!(decoded.buffers, buffers);
+    assert_eq!(decoded.content_digest(), digest);
 }
 
 /// The members format version 596 appends encode and decode as themselves: a stencil output drawn
@@ -701,9 +575,7 @@ fn the_merged_members_round_trip_in_one_render_pipeline() {
         PrecisionNote::SrgbTexelDecode,
     ];
     let dev = device("moltenvk-m3");
-    let Some(bc) = fixture("stage_io") else {
-        return;
-    };
+    let bc = engine_fixture("stage_io");
     let f = Library::from_air(&bc)
         .expect("library")
         .function("stage_io_vertex_position")
@@ -731,9 +603,7 @@ fn the_merged_members_round_trip_in_one_render_pipeline() {
 #[test]
 fn checksummed_bodies_are_still_scanned() {
     let dev = device("moltenvk-m3");
-    let Some((compiled, _)) = store_const(&dev) else {
-        return;
-    };
+    let (compiled, _) = store_const(&dev);
     assert!(!compiled.artifact().module.relocs.is_empty());
     assert_eq!(
         CompiledFunction::from_bytes(&resealed(&compiled, |_| {}), &dev),
@@ -825,6 +695,11 @@ fn the_codec_is_strict() {
     assert_eq!(decode::<Vec<u64>>(&huge), Err(Malformed));
     assert_eq!(decode::<String>(&huge), Err(Malformed));
     assert_eq!(decode::<bool>(&[2]), Err(Malformed));
+    // An entry point's name is a string's encoding, and one name alone.
+    let name = |name: &str| encode(&name.to_owned());
+    assert_eq!(encode(&c"main"), name("main"));
+    assert_eq!(decode::<&'static CStr>(&name("main")), Ok(c"main"));
+    assert_eq!(decode::<&'static CStr>(&name("mains")), Err(Malformed));
 
     let slot = |index| SlotRef {
         stage: Stage::Kernel,
@@ -943,9 +818,7 @@ fn the_scan_bounds_the_header() {
         Ok(())
     );
     let dev = device("moltenvk-m3");
-    let Some((compiled, pipe)) = store_const(&dev) else {
-        return;
-    };
+    let (compiled, pipe) = store_const(&dev);
     assert_eq!(scan_relocatable(&compiled.artifact().module), Ok(()));
     assert_eq!(scan_words(&pipe.stage.spirv), Ok(()));
 }
@@ -957,9 +830,7 @@ fn the_scan_bounds_the_header() {
 fn a_content_digest_is_the_content_not_the_key() {
     use crate::pipeline::artifact::PrecisionNote;
     let dev = device("moltenvk-m3");
-    let Some((_, pipe)) = store_const(&dev) else {
-        return;
-    };
+    let (_, pipe) = store_const(&dev);
     let digest = pipe.content_digest();
     let decoded = ComputePipeline::from_bytes(&pipe.to_bytes(), &dev).expect("decode");
     assert_eq!(decoded.content_digest(), digest);
@@ -985,9 +856,7 @@ fn a_content_digest_is_the_content_not_the_key() {
         .push(PrecisionNote::ReductionOrder);
     assert_ne!(edited.content_digest(), digest);
 
-    let Some(bc) = fixture("stage_io") else {
-        return;
-    };
+    let bc = engine_fixture("stage_io");
     let f = Library::from_air(&bc)
         .expect("library")
         .function("stage_io_vertex_position")
@@ -1007,89 +876,4 @@ fn a_content_digest_is_the_content_not_the_key() {
     let mut edited = render.clone();
     edited.graphics.alpha_to_one = !edited.graphics.alpha_to_one;
     assert_ne!(edited.content_digest(), digest);
-}
-
-/// A render descriptor's linked-use answers and reflection decode as they were encoded, under
-/// their descriptor key on the device they were encoded for; another key or profile is
-/// `WrongDevice`, another kind of frame `Corrupt`, a changed byte `Corrupt`.
-#[test]
-fn a_descriptors_answers_and_reflection_round_trip_under_its_key() {
-    use crate::reflection::{
-        DirectArgumentUse, LinkedUseAnswers, LinkedUseGap, UnwrittenFragmentInputs,
-    };
-    let dev = device("moltenvk-m3");
-    let other = device("runtime-floor");
-    let key = PipelineKey::new([3; 32]);
-    let wrong_key = PipelineKey::new([4; 32]);
-    let mut answers = LinkedUseAnswers::default();
-    let back = |bytes: &[u8]| LinkedUseAnswers::from_bytes_for_key(bytes, &key, &dev);
-    assert_eq!(back(&answers.to_bytes(&key, &dev)), Ok(answers.clone()));
-    answers.vertex_returns_value = Some(false);
-    answers.fragment_writes_depth_unattached = Some(true);
-    answers.stages_using_direct_arguments = Some(vec![
-        DirectArgumentUse {
-            stage: Stage::Vertex,
-            gap: None,
-        },
-        DirectArgumentUse {
-            stage: Stage::Fragment,
-            gap: Some(LinkedUseGap::UnmeasuredColorWrite),
-        },
-    ]);
-    answers.unwritten_fragment_inputs = Some(Some(UnwrittenFragmentInputs {
-        names: vec!["color".into(), "uv".into()],
-        gap: Some(LinkedUseGap::StackMemory),
-    }));
-    let bytes = answers.to_bytes(&key, &dev);
-    assert_eq!(back(&bytes), Ok(answers.clone()));
-    answers.unwritten_fragment_inputs = Some(None);
-    assert_eq!(back(&answers.to_bytes(&key, &dev)), Ok(answers.clone()));
-    assert_eq!(
-        LinkedUseAnswers::from_bytes_for_key(&bytes, &wrong_key, &dev),
-        Err(ArtifactError::WrongDevice)
-    );
-    assert_eq!(
-        LinkedUseAnswers::from_bytes_for_key(&bytes, &key, &other),
-        Err(ArtifactError::WrongDevice)
-    );
-    let mut changed = bytes.clone();
-    let at = changed.len() / 2;
-    changed[at] ^= 1;
-    assert_eq!(back(&changed), Err(ArtifactError::Corrupt));
-    assert_eq!(
-        crate::reflection::RenderPipelineReflection::from_bytes_for_key(&bytes, &key, &dev),
-        Err(ArtifactError::Corrupt),
-        "answers are not a reflection"
-    );
-
-    let Some(bc) = fixture("stage_io") else {
-        return;
-    };
-    let lib = Library::from_air(&bc).expect("library");
-    let mut d = RenderPipelineDescriptor::new(StageSource::Function(FunctionDescriptor::new(
-        lib.function("stage_io_vertex_position").expect("vertex"),
-    )));
-    d.fragment = Some(StageSource::Function(FunctionDescriptor::new(
-        lib.function("stage_io_fragment_primitive")
-            .expect("fragment"),
-    )));
-    d.color_attachments[0] = Some(ColorAttachmentDescriptor::new(
-        metal::PixelFormat::RGBA8Unorm,
-    ));
-    let reflection = d.reflection(&Budget::standard()).expect("reflection");
-    let key = dev.queried_render_descriptor_key(&d);
-    let bytes = reflection.to_bytes(&key, &dev);
-    assert_eq!(
-        crate::reflection::RenderPipelineReflection::from_bytes_for_key(&bytes, &key, &dev),
-        Ok(reflection.clone())
-    );
-    assert_eq!(
-        crate::reflection::RenderPipelineReflection::from_bytes_for_key(&bytes, &wrong_key, &dev),
-        Err(ArtifactError::WrongDevice)
-    );
-    assert_eq!(
-        LinkedUseAnswers::from_bytes_for_key(&bytes, &key, &dev),
-        Err(ArtifactError::Corrupt),
-        "a reflection is not answers"
-    );
 }

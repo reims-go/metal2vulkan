@@ -9,9 +9,11 @@
 //!   `OpIsHelperInvocationEXT` where a discard demotes, which a demoted invocation answers too;
 //!   else the `HelperInvocation` input, or'd with a predicated discard's `discarded`, on
 //!   `moltenvk-m3` with and without `shaderDemoteToHelperInvocation`. Where the toolchain is
-//!   present, MoltenVK's MSL conversion of each module compiles.
+//!   present, MoltenVK's MSL conversion of each module compiles;
+//! - in `engine/fragment_float_atomics`' fragment functions a helper skips every loop a float
+//!   atomic is, asked the same way.
 //!
-//! No GPU is used. `llvm-as` assembles the fixtures; a missing tool skips visibly.
+//! No GPU is used.
 
 use std::collections::BTreeMap;
 
@@ -21,35 +23,18 @@ use crate::device::DeviceProfile;
 use crate::lower::fragment::DiscardForm;
 use crate::pipeline::sym::{ResourceKind, ResourceSlot, Stage};
 use crate::pipeline::testing::{
-    compile, engine_dir, link_and_validate, llvm_assemble, moltenvk_msl_compile, profile,
-    typed_module, AssembleError,
+    compile, description, engine_fixture, link_and_validate, moltenvk_msl_compile, profile,
+    spirv_insts, typed_module, wave64, AssembleError,
 };
 use crate::spirv::interp::{run, Buffer, Config, Order, Resources, SubgroupSize};
-
-fn fixture(name: &str) -> Option<Vec<u8>> {
-    match llvm_assemble(&engine_dir().join(format!("{name}.ll"))) {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected {name}: {why}"),
-    }
-}
 
 /// The operands of every instruction of opcode `op` in `words` (after the header).
 fn instructions(words: &[u32], op: crate::spv::Op) -> Vec<Vec<u32>> {
     let mut out = Vec::new();
-    let mut at = 5;
-    while at < words.len() {
-        let count = (words[at] >> 16) as usize;
-        if count == 0 {
-            break;
+    for inst in spirv_insts(words) {
+        if inst[0] & 0xffff == op as u32 {
+            out.push(inst[1..].to_vec());
         }
-        if words[at] & 0xffff == op as u32 {
-            out.push(words[at + 1..at + count].to_vec());
-        }
-        at += count;
     }
     out
 }
@@ -100,16 +85,14 @@ fn asked(bc: &[u8], entry: &str, stem: &str, p: &DeviceProfile) -> Asked {
 /// (`quad_` and `simd_`).
 #[test]
 fn fragment_helper_queries_take_the_form_of_their_discards() {
-    let (Some(msl4), Some(msl22)) = (
-        fixture("gsm2_helper_threads"),
-        fixture("gsm2_helper_threads_msl22"),
-    ) else {
-        return;
-    };
+    let (msl4, msl22) = (
+        engine_fixture("gsm2_helper_threads"),
+        engine_fixture("gsm2_helper_threads_msl22"),
+    );
     let stem = "intel-arl-anv";
     let with = profile(stem).expect("profile");
     let without = {
-        let mut desc = crate::pipeline::testing::description(stem).expect("description");
+        let mut desc = description(stem).expect("description");
         let demote = VkFeature::ShaderDemoteToHelperInvocation;
         assert!(desc.features.remove(&demote), "{stem} has {demote:?}");
         crate::device::Device::from_queries(desc)
@@ -184,12 +167,10 @@ fn fragment_helper_queries_take_the_form_of_their_discards() {
 fn a_discarding_function_s_helper_ballots_record_the_grouping() {
     use crate::pipeline::artifact::PrecisionNote;
     use crate::spirv::testing::committed_profiles;
-    let (Some(msl4), Some(msl22)) = (
-        fixture("gsm2_helper_threads"),
-        fixture("gsm2_helper_threads_msl22"),
-    ) else {
-        return;
-    };
+    let (msl4, msl22) = (
+        engine_fixture("gsm2_helper_threads"),
+        engine_fixture("gsm2_helper_threads_msl22"),
+    );
     let note = PrecisionNote::FragmentSimdgroupGrouping;
     let discarding: [(&[u8], &str); 3] = [
         (&msl4, "fragment_helper_threads_after_a_discard"),
@@ -229,9 +210,7 @@ fn a_discarding_function_s_helper_ballots_record_the_grouping() {
 /// A vertex function asks nothing: no vertex is a helper.
 #[test]
 fn a_vertex_function_s_helper_query_is_false() {
-    let Some(bc) = fixture("gsm2_helper_threads") else {
-        return;
-    };
+    let bc = engine_fixture("gsm2_helper_threads");
     let entry = "helper_threads_in_a_vertex_function";
     for stem in ["moltenvk-m3", "lavapipe"] {
         let p = profile(stem).expect("profile");
@@ -248,9 +227,7 @@ fn a_vertex_function_s_helper_query_is_false() {
 /// The kernel's words after one threadgroup of `local` threads at `lanes`, in both scheduling
 /// orders: each thread's answers and its quad's and simdgroup's votes on them, with 0x100 set.
 fn kernel_words(p: &DeviceProfile, tier: Tier, lanes: SubgroupSize, local: u32) -> Vec<u8> {
-    let Some(bc) = fixture("gsm2_helper_threads") else {
-        return Vec::new();
-    };
+    let bc = engine_fixture("gsm2_helper_threads");
     let entry = "helper_threads_in_a_kernel";
     let (plan, m) = typed_module(&bc, entry, p).unwrap_or_else(|e| panic!("{entry}: {e}"));
     assert_eq!(plan.simd.1, tier, "{entry}");
@@ -308,11 +285,7 @@ fn kernel_threads_are_no_helpers_direct() {
 
 #[test]
 fn kernel_threads_are_no_helpers_cluster32() {
-    kernel_threads_are_no_helpers(
-        &super::engine_simd::wave64(),
-        Tier::Cluster32,
-        &[SubgroupSize::W64],
-    );
+    kernel_threads_are_no_helpers(&wave64(), Tier::Cluster32, &[SubgroupSize::W64]);
 }
 
 #[test]
@@ -328,4 +301,78 @@ fn kernel_threads_are_no_helpers_emulated() {
             SubgroupSize::W64,
         ],
     );
+}
+
+/// The compare-and-swap loops of `words` (its loop merges), and how many of them lie in a selection
+/// taken where the invocation is no helper: the last conditional branch before the loop asks for
+/// the opposite of the `HelperInvocation` input or of `OpIsHelperInvocationEXT`.
+fn loops_and_skipped(words: &[u32]) -> (usize, usize) {
+    use crate::spv::{BuiltIn, Decoration, Op};
+    let input = (instructions(words, Op::Decorate).iter())
+        .find(|d| {
+            d[1] == Decoration::BuiltIn as u32
+                && d.get(2) == Some(&(BuiltIn::HelperInvocation as u32))
+        })
+        .map(|d| d[0]);
+    let mut helper = Vec::new();
+    let mut live = Vec::new();
+    let (mut loops, mut skipped) = (0, 0);
+    let mut asked = false;
+    let mut at = 5;
+    while at < words.len() {
+        let count = (words[at] >> 16) as usize;
+        let of = &words[at + 1..at + count.max(1)];
+        match words[at] & 0xffff {
+            op if op == Op::IsHelperInvocationEXT as u32 => helper.push(of[1]),
+            op if op == Op::Load as u32 && Some(of[2]) == input => helper.push(of[1]),
+            op if op == Op::LogicalNot as u32 && helper.contains(&of[2]) => live.push(of[1]),
+            op if op == Op::BranchConditional as u32 => asked = live.contains(&of[0]),
+            op if op == Op::LoopMerge as u32 => {
+                loops += 1;
+                skipped += usize::from(asked);
+            }
+            _ => {}
+        }
+        at += count.max(1);
+    }
+    (loops, skipped)
+}
+
+/// A float atomic is a compare-and-swap loop, whose only exit asks what the exchange answered, and
+/// Vulkan leaves what an atomic answers a helper undefined: in a fragment function every such loop
+/// is skipped by the helpers, a demoted invocation among them. A kernel's has no helper to ask for.
+#[test]
+fn a_fragment_function_s_helpers_skip_its_exchange_loops() {
+    let bc = engine_fixture("fragment_float_atomics");
+    let mut demoting = 0;
+    for stem in ["moltenvk-m3", "runtime-floor", "lavapipe", "intel-arl-anv"] {
+        let p = profile(stem).expect("profile");
+        for (entry, loops, skipped) in [
+            ("ffa_both", 2, 2),
+            ("ffa_after_discard", 2, 2),
+            ("ffa_kernel", 1, 0),
+        ] {
+            let of = asked(&bc, entry, stem, &p);
+            let a = compile(&bc, entry, &p).unwrap_or_else(|e| panic!("{entry} on {stem}: {e}"));
+            let (_, words) =
+                link_and_validate(&a, &p).unwrap_or_else(|e| panic!("{entry} on {stem}: L3: {e}"));
+            assert_eq!(
+                loops_and_skipped(&words),
+                (loops, skipped),
+                "{entry} on {stem}: the loops, and those a helper skips"
+            );
+            let demotes = of.form == Some(DiscardForm::Demote);
+            demoting += usize::from(demotes);
+            assert_eq!(
+                (of.queries, of.input),
+                match (skipped, demotes) {
+                    (0, _) => (0, false),
+                    (_, true) => (skipped, false),
+                    (_, false) => (0, true),
+                },
+                "{entry} on {stem}: how it tells a helper"
+            );
+        }
+    }
+    assert!(demoting > 0, "no profile demotes");
 }

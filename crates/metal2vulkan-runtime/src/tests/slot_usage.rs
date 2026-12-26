@@ -2,12 +2,12 @@
 //! there asks: `ShaderRead` to sample, read or ask the size, `ShaderWrite` to write.
 //!
 //! Under a device cfg, on every device of the cfg's kind. Metal binds such a texture, plain Metal
-//! reads and writes its texels, and Metal's validation stops the dispatch or the draw (measured on
-//! an Apple M3 Max, macOS 27.0.1, jobs m3-max-78392 and m3-max-78422). Without the usage a slot
-//! reaches no element of the texture's, so it would read nil's null descriptor, element 0 of set
-//! 1, as zeros and drop its writes. Element 0 holds no texture (index 0 is nil's,
-//! `docs/RESOURCE-ID.md`), so every texture here takes an index of its own where it has one, and
-//! a read of element 0 answers zero where the bound texture's texels are not.
+//! reads its texels, and Metal's validation stops the dispatch or the draw (measured on an Apple M3
+//! Max, macOS 27.0.1). But for a colour render target's reads (`crate::tests::usage_reads`),
+//! without the usage a slot reaches no element of the texture's, so it would read nil's null
+//! descriptor, element 0 of set 1, as zeros and drop its writes. Element 0 holds no texture (index
+//! 0 is nil's, `docs/RESOURCE-ID.md`), so every texture here takes an index of its own where it has
+//! one, and a read of element 0 answers zero where the bound texture's texels are not.
 //!
 //! - The harness's `sample_down` samples slot 0 and writes slot 1, whose size it also asks: a
 //!   4 x 4 texture of texel `(64, 128, 192, 255)` into a 2 x 2 one. The texel is written where the
@@ -19,11 +19,11 @@
 //!   usage as `ShaderRead` and `PixelFormatView` alone and its validation stops the write). A
 //!   destination of `ShaderRead | RenderTarget | BlockWritesOnly` (`0x10005`) is written too:
 //!   Metal's validation takes the private bit `0x10000` as granting a kernel's write, and plain
-//!   Metal's write lands (an Apple M3 Max, macOS 27.0.1, job m3-max-83917). A
-//!   source made for render-target use alone (a colour target, which has an index and null
-//!   elements) and a destination made for shader reads alone (which has no storage element) each
-//!   refuse the dispatch, `Refusal::TextureUsageAtSlot` with the kernel's stage, the slot and the
-//!   usage, and the texture the write would reach keeps its bytes.
+//!   Metal's write lands (an Apple M3 Max, macOS 27.0.1). So is one from a source made for
+//!   render-target use alone, a colour target, whose element reads it all the same (`crate::away`).
+//!   A destination made for shader reads alone (which has no storage element) refuses the dispatch,
+//!   `Refusal::TextureUsageAtSlot` with the kernel's stage, the slot and the usage, and keeps its
+//!   bytes.
 //! - The engine's `depth_fill_read` reads a `Depth32Float` texture made for render-target use
 //!   alone, which has no index, its depths filled by a blit: the dispatch is refused, and its
 //!   output keeps its bytes.
@@ -31,22 +31,26 @@
 //!   texel, and one made for `PixelFormatView` alone, which has no index, refuses the draw, the
 //!   pass's clear standing.
 //!
-//! Each bind takes its texture, as Metal's does. `llvm-as` assembles the fixtures; without it the
-//! test skips visibly.
+//! A declaration of a read of such a texture (`use_resource`) is not refused: the read its functions
+//! may make through a handle finds a null element, and the declaration counts in
+//! `Metrics::unread_texture_declarations`.
+//!
+//! Each bind takes its texture, as Metal's does.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 pub(crate) mod on_device {
-    use crate::tests::command::on_device::{each_device, finished};
+    use crate::tests::bind_without_index::on_device::answer;
+    use crate::tests::command::on_device::{each_device, ran};
     use crate::tests::draw::on_device::{
-        descriptor, examples, floats, library, pass, read, run, state, target, Buffers, SIDE,
+        descriptor, examples, floats, library, pass, put, read, state, target, texels_of, Buffers,
+        SIDE,
     };
-    use crate::tests::labels::Label;
     use crate::tests::no_constexpr_samplers;
     use crate::{
         BufferLayout, ComputePipelineDescriptor, Device, DispatchType, Error, FunctionDescriptor,
-        HostBytes, IndexClass, PixelFormat, PrimitiveType, Refusal, Region, SamplerDescriptor,
-        Stage, StageSource, StorageMode, Texture, TextureDescriptor, TexturePlace, TextureSwizzle,
-        TextureSwizzleChannels, TextureType, TextureUsage,
+        IndexClass, PixelFormat, PrimitiveType, Refusal, Resource, ResourceUsage,
+        SamplerDescriptor, Stage, StageSource, StorageMode, Texture, TextureDescriptor,
+        TexturePlace, TextureSwizzle, TextureSwizzleChannels, TextureType, TextureUsage,
     };
     use metal2vulkan_devtools::{engine_dir, fixtures_dir};
 
@@ -54,15 +58,6 @@ pub(crate) mod on_device {
     pub(crate) const TEXEL: [u8; 4] = [64, 128, 192, 255];
     /// Every byte a write's destination and an output hold before the work.
     pub(crate) const FILL: u8 = 0xee;
-
-    /// What a dispatch or a draw answered: `None` where it ran, the refusal where it refused.
-    fn answer(result: Result<(), Error>) -> Option<Refusal> {
-        match result {
-            Ok(()) => None,
-            Err(Error::Refused(refusal)) => Some(refusal),
-            Err(error) => panic!("not a refusal: {error}"),
-        }
-    }
 
     /// The refusal of a slot of `stage` at `index` whose texture's usage is `usage`.
     fn refused(stage: Stage, index: u32, usage: TextureUsage) -> Option<Refusal> {
@@ -89,41 +84,14 @@ pub(crate) mod on_device {
         let texture =
             (device.new_texture(&d, index)).unwrap_or_else(|error| panic!("{usage:?}: {error}"));
         let bytes: Vec<u8> = (0..side * side).flat_map(|_| texel).collect();
-        let whole = Region {
-            origin: [0; 3],
-            size: [side, side, 1],
-        };
-        let row = u64::from(4 * side);
-        (texture.replace_region(
-            whole,
-            0,
-            0,
-            HostBytes::from(&bytes[..]),
-            row,
-            row * u64::from(side),
-        ))
-        .unwrap_or_else(|error| panic!("{usage:?}: {error}"));
+        put(&texture, 0, 0, &bytes);
         texture
     }
 
     /// The texels of `texture`'s first level, `side` texels a side.
     pub(crate) fn texels(texture: &Texture, side: u32) -> Vec<u8> {
         let row = 4 * side as usize;
-        let mut bytes = vec![0; row * side as usize];
-        let whole = Region {
-            origin: [0; 3],
-            size: [side, side, 1],
-        };
-        (texture.get_bytes(
-            &mut bytes,
-            row as u64,
-            (row * side as usize) as u64,
-            whole,
-            0,
-            0,
-        ))
-        .expect("get_bytes");
-        bytes
+        texels_of(texture, 0, 0, row * side as usize)
     }
 
     /// A Shared buffer's bytes, as the host reads them.
@@ -141,19 +109,13 @@ pub(crate) mod on_device {
 
     #[test]
     fn a_dispatch_or_draw_refuses_a_slot_whose_texture_lacks_the_usage_its_access_asks() {
-        let Some(workloads) = library(&fixtures_dir().join("harness/workloads.ll")) else {
-            return;
-        };
-        let Some(depths) = library(&engine_dir().join("depth_fill.ll")) else {
-            return;
-        };
-        let Some(examples) = examples() else {
-            return;
-        };
+        let workloads = library(&fixtures_dir().join("harness/workloads.ll"));
+        let depths = library(&engine_dir().join("depth_fill.ll"));
+        let examples = examples();
         let sample_down = kernel(&workloads, "sample_down");
         let depth_read = kernel(&depths, "depth_fill_read");
         let first_texel = descriptor(&examples, "first_texel_fragment", PixelFormat::RGBA8Unorm);
-        each_device(Label::SlotUsage, |name, _, device| {
+        each_device(|name, _, device| {
             let _textures = (device.grant_indices(IndexClass::Texture, 1, 16))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             let _samplers = (device.grant_indices(IndexClass::Sampler, 1, 1))
@@ -227,7 +189,7 @@ pub(crate) mod on_device {
                     "a render-target source",
                     source(target_usage, Some(8)),
                     plain(shader_write, Some(9)),
-                    refused(Stage::Kernel, 0, target_usage),
+                    None,
                 ),
                 (
                     "a read-only destination",
@@ -312,9 +274,7 @@ pub(crate) mod on_device {
                 answers.push(answer(encoder.dispatch_threads([16, 1, 1], [16, 1, 1])));
             }
             encoder.end_encoding();
-            command_buffer.commit().expect("a commit");
-            finished(name, &command_buffer);
-            assert_eq!(command_buffer.error(), None, "{name}");
+            ran(name, &command_buffer);
 
             let mut wrong = Vec::new();
             let mut check = |what: &&str,
@@ -383,7 +343,7 @@ pub(crate) mod on_device {
                 encoder.end_encoding();
                 drawn.push((color, got));
             }
-            run(name, &command_buffer);
+            ran(name, &command_buffer);
             for ((what, _, want, texel), (color, got)) in draw_cases.iter().zip(&drawn) {
                 let wanted: Vec<u8> = (0..SIDE * SIDE).flat_map(|_| *texel).collect();
                 let seen = read(color, 4);
@@ -405,6 +365,86 @@ pub(crate) mod on_device {
                  access asks refused, the bytes they would reach kept; the rest ran with their \
                  texels"
             );
+        });
+    }
+
+    #[test]
+    fn every_device_counts_a_declared_read_of_a_texture_made_without_shader_reads() {
+        each_device(|name, _, device| {
+            let _textures = (device.grant_indices(IndexClass::Texture, 1, 8))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let (read, write) = (TextureUsage::SHADER_READ, TextureUsage::SHADER_WRITE);
+            let target_usage = TextureUsage::RENDER_TARGET;
+            let made = |usage, index| texture(&device, 4, usage, index, TEXEL);
+            let depth = {
+                let mut d =
+                    TextureDescriptor::new(TextureType::Type2D, PixelFormat::Depth32Float, 4, 4);
+                d.usage = target_usage;
+                d.storage_mode = StorageMode::Private;
+                (device.new_texture(&d, None))
+                    .unwrap_or_else(|error| panic!("{name}: the depth: {error}"))
+            };
+            let both = ResourceUsage::READ | ResourceUsage::WRITE;
+            // What, the texture, the declared usage and whether it counts.
+            let cases = [
+                ("a colour target", made(target_usage, Some(1)), both, 0),
+                (
+                    "a colour target's read",
+                    made(target_usage, Some(2)),
+                    ResourceUsage::READ,
+                    0,
+                ),
+                ("a depth target's sample", depth, ResourceUsage::SAMPLE, 1),
+                (
+                    "a write texture's read",
+                    made(write, Some(3)),
+                    ResourceUsage::READ,
+                    1,
+                ),
+                (
+                    "a write texture's read and write",
+                    made(write, Some(4)),
+                    both,
+                    0,
+                ),
+                (
+                    "a target's write",
+                    made(target_usage, Some(5)),
+                    ResourceUsage::WRITE,
+                    0,
+                ),
+                (
+                    "a read texture",
+                    made(read, Some(6)),
+                    ResourceUsage::READ,
+                    0,
+                ),
+                (
+                    "a texture of unknown usage",
+                    made(TextureUsage::UNKNOWN, Some(7)),
+                    ResourceUsage::READ,
+                    0,
+                ),
+            ];
+            let color = target(&device, PixelFormat::RGBA8Unorm, target_usage);
+            let queue = device.new_command_queue(1).expect("a queue");
+            for (what, texture, usage, counted) in &cases {
+                let before = device.counters().metrics().unread_texture_declarations;
+                let command_buffer = queue.command_buffer().expect("a command buffer");
+                let mut compute = (command_buffer.compute_command_encoder(DispatchType::Serial))
+                    .unwrap_or_else(|error| panic!("{name}: {error}"));
+                (compute.use_resource(Resource::Texture(texture), *usage))
+                    .unwrap_or_else(|error| panic!("{name}: {what}: {error}"));
+                compute.end_encoding();
+                let mut render = (command_buffer.render_command_encoder(&pass(&color, None)))
+                    .unwrap_or_else(|error| panic!("{name}: {error}"));
+                (render.use_resource(Resource::Texture(texture), *usage))
+                    .unwrap_or_else(|error| panic!("{name}: {what}: {error}"));
+                render.end_encoding();
+                ran(name, &command_buffer);
+                let got = device.counters().metrics().unread_texture_declarations - before;
+                assert_eq!(got, 2 * counted, "{name}: {what}");
+            }
         });
     }
 }

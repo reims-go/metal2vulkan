@@ -2,7 +2,9 @@
 //! (`PrecisionNote::DevicePackConversion`).
 //!
 //! A format `GLSL.std.450` names is its instruction: `unorm4x8`, `snorm4x8`, `unorm2x16` and
-//! `snorm2x16` are `Pack`/`Unpack` `Unorm4x8`, `Snorm4x8`, `Unorm2x16` and `Snorm2x16`. The others
+//! `snorm2x16` are `Pack`/`Unpack` `Unorm4x8`, `Snorm4x8`, `Unorm2x16` and `Snorm2x16`. Fewer
+//! channels of 8 or 16 bits are that instruction's first ones: a pack gives it 0 for the others,
+//! whose fields are then 0, and an unpack drops them. Four of 16 bits are two words of `2x16`. The others
 //! take the instruction's definition on their own fields: a pack clamps each channel by the
 //! device's `NClamp` to `[0, 1]` (`[-1, 1]` signed), multiplies it by `2^N - 1` (`2^(N-1) - 1`),
 //! rounds it by `RoundEven` and converts it (`unorm.rgb10a2`, `snorm.rgb10a2`, `unorm.rgb565`), and
@@ -12,14 +14,16 @@
 //! `1.055 c^(1/2.4) - 0.055` above, a decode `c / 12.92` up to `0.04045` and
 //! `((c + 0.055) / 1.055)^2.4` above; alpha is the plain 8-bit channel. A NaN channel is the
 //! device's instruction's answer. The packed float formats' unpack moves the fields' bits
-//! (`math::unpack_float`, exact: every field is a `half` value).
+//! (`math::unpack_float`, exact: every field is a `half` value), and their pack computes the word a
+//! texel write stores on the channels' bits ([`pack_float`], exact too).
 
 use crate::air::intrinsics::{PackDir, PackFormat};
 use crate::lower::arith::exact_division::per_lane;
 use crate::lower::arith::legal::{FloatFmt, Form, Held};
 use crate::lower::arith::math;
 use crate::lower::arith::narrow;
-use crate::lower::arith::ops::{fsplat, ones, ty};
+use crate::lower::arith::ops::{fsplat, lane, low_word, ones, splat, ty, unpack_words};
+use crate::lower::texture;
 use crate::spirv::builder::FunctionBuilder;
 use crate::spirv::error::{BResult, BuildError, OperandRule};
 use crate::spirv::ids::Value;
@@ -40,8 +44,93 @@ pub fn instruction(format: PackFormat, dir: PackDir) -> Option<GlslOp> {
     })
 }
 
-/// The error of a conversion whose format or lanes the emission cannot take (a packed float
-/// format to pack to, a lane count not the format's): selection rules both out.
+/// The format `GLSL.std.450` names whose words hold `format`'s channels at their places, and its
+/// channel count, where `format` is a part of one such word or several of them.
+pub(super) fn named_words(format: PackFormat) -> Option<(PackFormat, usize)> {
+    Some(match format {
+        PackFormat::Unorm1x8 | PackFormat::Unorm2x8 => (PackFormat::Unorm4x8, 4),
+        PackFormat::Snorm1x8 | PackFormat::Snorm2x8 => (PackFormat::Snorm4x8, 4),
+        PackFormat::Unorm1x16 | PackFormat::Unorm4x16 => (PackFormat::Unorm2x16, 2),
+        PackFormat::Snorm1x16 | PackFormat::Snorm4x16 => (PackFormat::Snorm2x16, 2),
+        _ => return None,
+    })
+}
+
+/// Lanes `x` (`float` lanes of form `s`) packed as `format` through `n`-channel words of
+/// `named`: one word, or the two of a `ulong`.
+fn pack_named(
+    fb: &mut FunctionBuilder<'_>,
+    (named, n): (PackFormat, usize),
+    s: Form,
+    x: Value,
+) -> BResult<Value> {
+    let op = instruction(named, PackDir::Pack).ok_or_else(unpackable)?;
+    let zero = fsplat(fb, s.scalar_form(), 0.0)?;
+    let t = ty(
+        fb,
+        Form {
+            lanes: n as u8,
+            ..s
+        },
+    )?;
+    let mut lanes = Vec::with_capacity(4);
+    for i in 0..s.lanes {
+        lanes.push(lane(fb, s, x, i)?);
+    }
+    let mut words = Vec::with_capacity(2);
+    for part in lanes.chunks(n) {
+        let mut part = part.to_vec();
+        part.resize(n, zero);
+        let v = fb.composite_construct(t, &part)?;
+        words.push(fb.glsl(op, &[v])?);
+    }
+    match words[..] {
+        [w] => Ok(w),
+        _ => unpack_words(fb, packed_word(64), &words),
+    }
+}
+
+/// [`pack_named`]'s inverse: the packed integer `w` to `float` lanes of form `s`.
+fn unpack_named(
+    fb: &mut FunctionBuilder<'_>,
+    (named, n): (PackFormat, usize),
+    s: Form,
+    w: Value,
+) -> BResult<Value> {
+    let op = instruction(named, PackDir::Unpack).ok_or_else(unpackable)?;
+    if usize::from(s.lanes) > n {
+        let by = splat(fb, packed_word(64), 32)?;
+        let high = fb.binary(BinOp::ShiftRightLogical, w, by)?;
+        let mut halves = [w, high];
+        for h in &mut halves {
+            let word = low_word(fb, *h)?;
+            *h = fb.glsl(op, &[word])?;
+        }
+        return fb.vector_shuffle(halves[0], halves[1], &[0, 1, 2, 3]);
+    }
+    let v = fb.glsl(op, &[w])?;
+    match s.lanes {
+        1 => fb.composite_extract(v, &[0]),
+        lanes => {
+            let first: Vec<u32> = (0..u32::from(lanes)).collect();
+            fb.vector_shuffle(v, v, &first)
+        }
+    }
+}
+
+/// The form of a packed integer of `bits` bits.
+pub fn packed_word(bits: u8) -> Form {
+    Form {
+        held: Held::Int {
+            bits,
+            container: if bits > 32 { 64 } else { 32 },
+        },
+        lanes: 1,
+    }
+}
+
+/// The error of a conversion whose format or lanes the emission cannot take (a lane count not the
+/// format's): selection rules it out.
 fn unpackable() -> BuildError {
     BuildError::Operand {
         op: crate::spv::Op::ExtInst,
@@ -54,9 +143,12 @@ fn container(f: Form) -> Form {
     f.with(Held::Float(FloatFmt::F32))
 }
 
-/// `air.pack.<format>`: float lanes `x` (form `f`, held in `float`) to the packed integer (a `u32`;
-/// a `ushort` for `rgb565`, zero-extended).
+/// `air.pack.<format>`: float lanes `x` (form `f`, held in `float`) to the packed integer, of
+/// `math::packed_bits` bits, a narrower one than a `u32` zero-extended.
 pub fn pack(fb: &mut FunctionBuilder<'_>, format: PackFormat, f: Form, x: Value) -> BResult<Value> {
+    if math::packed_float_lanes(format).is_some() {
+        return pack_float(fb, format, f, x);
+    }
     let Some((widths, snorm)) = math::pack_layout(format) else {
         return Err(unpackable());
     };
@@ -70,6 +162,9 @@ pub fn pack(fb: &mut FunctionBuilder<'_>, format: PackFormat, f: Form, x: Value)
     }
     if let Some(op) = instruction(format, PackDir::Pack) {
         return fb.glsl(op, &[x]);
+    }
+    if let Some(words) = named_words(format) {
+        return pack_named(fb, words, s, x);
     }
     // Each field: the clamped channel times its scale, rounded to nearest even, converted, and
     // (signed) masked to its width, then placed at its offset.
@@ -109,15 +204,38 @@ pub fn pack(fb: &mut FunctionBuilder<'_>, format: PackFormat, f: Form, x: Value)
     Ok(acc)
 }
 
-/// `air.unpack.<format>`: the packed integer `w` (a `u32`; a `ushort` for `rgb565`) to float
-/// lanes of form `f`, a narrow form rounding each lane once.
+/// `air.pack` of a packed float format, a store to a buffer's `rg11b10f<T>` or `rgb9e5<T>`: the
+/// word of the three `float` lanes `x`, computed on their bits. `rg11b10f`'s channels round to the
+/// nearest 11-bit or 10-bit float, ties to even, a finite value past the largest held there, an
+/// infinity the infinity, a negative value 0 and a NaN a NaN (`texture::rg11b10f_word`). `rgb9e5`
+/// takes MSL 8.7.5's rule: each channel clamped to `[0, 65408]`, a NaN 0, under the exponent the
+/// largest takes, each mantissa rounded half up (`texture::rgb9e5_word`). Both are Metal's words
+/// (the conformance crate's probe `packed_float_stores`, an Apple M3 Max under macOS 27.0.1).
+fn pack_float(
+    fb: &mut FunctionBuilder<'_>,
+    format: PackFormat,
+    f: Form,
+    x: Value,
+) -> BResult<Value> {
+    match format {
+        PackFormat::UnormRg11b10f if f.lanes == 3 => {
+            let v = fb.vector_shuffle(x, x, &[0, 1, 2, 2])?;
+            texture::rg11b10f_word(fb, v, true)
+        }
+        PackFormat::UnormRgb9e5 if f.lanes == 3 => texture::rgb9e5_word(fb, x, true),
+        _ => Err(unpackable()),
+    }
+}
+
+/// `air.unpack.<format>`: the packed integer `w` (as [`pack`] answers it) to float lanes of form
+/// `f`, a narrow form rounding each lane once.
 pub fn unpack(
     fb: &mut FunctionBuilder<'_>,
     format: PackFormat,
     f: Form,
     w: Value,
 ) -> BResult<Value> {
-    if math::float_unpack_lanes(format).is_some() {
+    if math::packed_float_lanes(format).is_some() {
         return math::unpack_float(fb, format, f, w);
     }
     let Some((widths, snorm)) = math::pack_layout(format) else {
@@ -132,6 +250,8 @@ pub fn unpack(
         srgb_colour(fb, s, v, srgb_decode)?
     } else if let Some(op) = instruction(format, PackDir::Unpack) {
         fb.glsl(op, &[w])?
+    } else if let Some(words) = named_words(format) {
+        unpack_named(fb, words, s, w)?
     } else {
         fields(fb, s, widths, snorm, w)?
     };
@@ -246,10 +366,20 @@ fn srgb_colour(
 /// `0.0031308`, `1.055 c^(1/2.4) - 0.055` elsewhere, by the device's `Pow`. A lane outside
 /// `[0, 1]` is the 8-bit instruction's clamp's.
 pub(crate) fn srgb_encode(fb: &mut FunctionBuilder<'_>, s: Form, c: Value) -> BResult<Value> {
+    srgb_encode_by(fb, s, c, 1.0 / 2.4)
+}
+
+/// [`srgb_encode`] with `exponent` for the transfer's power.
+pub(crate) fn srgb_encode_by(
+    fb: &mut FunctionBuilder<'_>,
+    s: Form,
+    c: Value,
+    exponent: f64,
+) -> BResult<Value> {
     let k = |fb: &mut FunctionBuilder<'_>, v: f64| fsplat(fb, s, v);
     let slope = k(fb, 12.92)?;
     let low = fb.binary(BinOp::FMul, c, slope)?;
-    let exponent = k(fb, 1.0 / 2.4)?;
+    let exponent = k(fb, exponent)?;
     let p = fb.glsl(GlslOp::Pow, &[c, exponent])?;
     let gain = k(fb, 1.055)?;
     let p = fb.binary(BinOp::FMul, p, gain)?;
@@ -282,11 +412,18 @@ pub(crate) fn srgb_decode(fb: &mut FunctionBuilder<'_>, s: Form, c: Value) -> BR
 /// conversion and division), the sRGB transfer's steps, and a narrow form's rounding.
 pub fn words(format: PackFormat, dir: PackDir, floats: Form) -> u32 {
     let lanes = u32::from(floats.lanes);
-    let body = if math::float_unpack_lanes(format).is_some() {
-        // The packed float formats' bit moves (`math::unpack_float`).
-        400
+    let body = if math::packed_float_lanes(format).is_some() {
+        match dir {
+            // The channels' rounding on their bits and their placement (`pack_float`).
+            PackDir::Pack => 1200,
+            // The fields' bit moves (`math::unpack_float`).
+            PackDir::Unpack => 400,
+        }
     } else if instruction(format, dir).is_some() {
         16
+    } else if named_words(format).is_some() {
+        // Each lane's extract, two words' vectors, instructions and halves, and their join.
+        48 + 4 * lanes
     } else if format == PackFormat::Unorm4x8Srgb {
         // The 8-bit instruction, the transfer's nine steps and their constants, the shuffle.
         16 + 9 * 6 + 5 * 8 + 12

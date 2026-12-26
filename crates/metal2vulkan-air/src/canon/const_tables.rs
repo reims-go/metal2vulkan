@@ -1,72 +1,320 @@
-//! Pointers loaded from a constant table at an index only the run knows.
+//! Values loaded from a constant table that holds pointers.
 //!
 //! A program-scope `constant constexpr array<sampler, N>` is a constant global whose initializer
 //! holds each element's sampler state address, and a sampling through `table[i]` loads the
 //! element's pointer field through a `getelementptr` whose indices are constants but `i`.
-//! [`super::const_loads`] reads such a load at constant indices only; at an index only the run
+//! SCCP reads such a load at constant indices only ([`super::const_loads`]); at an index only the run
 //! knows, the load stayed, and the memory plan models no pointer read back from memory, so the
 //! module was refused (`Lowering(Access)`).
 //!
-//! This pass reads such a load as the choice among the table's constants it is: a non-volatile,
-//! non-atomic load of a pointer whose address is a `getelementptr` instruction over a field of a
-//! constant global (the global itself, or a field of it at constant indices, as `const_loads`
-//! reads one), its first index 0 and every later index a constant but one, which indexes an array
-//! of at most [`ELEMENTS`] elements. Each element's field must be a constant of the load's type,
-//! or the load stays. The load becomes the `select` chain over that index: element `k` where the
-//! index is `k`, for each `k` below the last, and the last element for every other index. Metal
-//! leaves an index outside the array undefined; the last element keeps the load on one of the
-//! table's, as a handle array's index is clamped to its elements (`memory::handles`). The sampler
-//! family reads a `select` of sampler addresses as a sampler of several candidates, sampled by a
-//! switch at its use. SCCP runs again over a body this pass changed, so a chain whose index it
-//! then finds constant folds to that element.
+//! [`fold`] reads such a load as the choice among the table's constants it is: a non-volatile,
+//! non-atomic load whose address lies in a constant global, at bytes the `getelementptr`s on the way to
+//! it name, every index of them a constant but those into an array. The bytes decide, not the types
+//! the addresses step over: Apple's compiler gives the initializer of a struct with padding at its end
+//! another struct type than the one it reads the global through. For each value of the dynamic
+//! indices, [`ELEMENTS`] in all, the initializer must hold a constant of the load's type there, or
+//! the load stays. The load becomes the `select` chain over each index, the last array's first:
+//! element `k` where the index is `k`, for each `k` below the last, and the last element for every
+//! other index. Metal leaves an index outside the array undefined; the last element keeps the load on
+//! one of the table's, as a handle array's index is clamped to its elements (`memory::handles`). The
+//! sampler family reads a `select` of sampler addresses as a sampler of several candidates, sampled by a
+//! switch at its use. SCCP runs again over a body this pass changed, so a chain whose index it then
+//! finds constant folds to that element.
+//!
+//! A table's elements may hold numbers beside a pointer (a filter's weights and their count). A
+//! load of such a number is read the same way: it would keep the table, whose pointers have no
+//! bytes to put in memory. A number of a table that holds no pointer is left to memory.
+//!
+//! **Tables of samplers.** A sampler's address never has bytes, so where a table's initializer holds one
+//! every load of the table is read here, at constant and at several dynamic indices too. A library
+//! built without optimization copies an element into thread memory with `llvm.memcpy` before it reads
+//! it: [`copied`] makes each such copy the loads and stores of the element's members
+//! ([`super::pieces`]), whose loads are then loads of the table.
 
 use std::collections::BTreeSet;
 
 use crate::budget::Meter;
 use crate::error::Error;
-use crate::ir::{Block, Body, Const, ConstId, Constant, FastMath, FuncId, Idx, Inst, InstId};
-use crate::ir::{InstKind, IntPredicate, ModuleParts, Type, TypeId, Value};
+use crate::intrinsics::LlvmIntrinsic;
+use crate::ir::gep::{self, Step};
+use crate::ir::{AddrSpace, Body, Callee, CastOp, Const, ConstExpr, ConstId, ConstTable, Constant};
+use crate::ir::{FastMath, FuncId, GlobalId, Inst, InstId, InstKind, IntPredicate, ModuleParts};
+use crate::ir::{Type, TypeId, TypeLayouts, TypeTable, Value};
 
-use super::const_loads::{field_address, field_value, index, member_type};
-use super::rewrite::invariant;
+use super::const_loads::numbers_only;
+use super::forward::layout_bytes;
+use super::pieces::{int, split, Copied, Piece, Replacement};
+use super::rewrite::{expand, invariant, scoped, Becomes};
 
 /// The most elements of a table this pass reads a load of: a longer table's load stays, refused
 /// by the memory plan as before. Each element costs the load a compare and a `select`.
 pub(super) const ELEMENTS: u64 = 64;
 
-/// A table load's replacement: its address, the index it chooses by, and each element's constant
-/// in order.
+/// The most `getelementptr`s, and the most constant expressions, one address is followed through.
+const STEPS: usize = 8;
+
+/// The most members of an element [`copied`] copies.
+const MEMBERS: usize = 64;
+
+/// The constant globals whose initializers hold the address of one of `samplers`.
+pub(super) fn of_samplers(
+    parts: &ModuleParts,
+    samplers: &BTreeSet<GlobalId>,
+    m: &mut Meter,
+) -> Result<BTreeSet<GlobalId>, Error> {
+    let mut found = BTreeSet::new();
+    if samplers.is_empty() {
+        return Ok(found);
+    }
+    for (id, global) in parts.globals.iter() {
+        m.tick(1)?;
+        let Some(init) =
+            readable(parts, id).filter(|_| !numbers_only(&parts.types, global.value_ty))
+        else {
+            continue;
+        };
+        let (mut left, mut seen) = (vec![init], BTreeSet::new());
+        while let Some(c) = left.pop() {
+            m.tick(1)?;
+            if !seen.insert(c) {
+                continue;
+            }
+            match parts.consts.get(c).map(|k| &k.value) {
+                Some(Const::Aggregate(elems)) => left.extend(elems.iter().copied()),
+                Some(Const::Expr(ConstExpr::Cast { ops: [k], .. })) => left.push(*k),
+                Some(Const::GlobalAddr(g)) if samplers.contains(g) => {
+                    found.insert(id);
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// The initializer of constant global `g`: `None` for a global that may be written or is initialized
+/// from outside (a function constant left unsupplied).
+fn readable(parts: &ModuleParts, g: GlobalId) -> Option<ConstId> {
+    let global = parts.globals.get(g)?;
+    (global.constant && !global.externally_initialized)
+        .then_some(global.init)
+        .flatten()
+}
+
+/// An index only the run knows, into an array.
+#[derive(Clone, Copy)]
+struct Index {
+    value: Value,
+    /// The array's element type, its size, and how many it holds.
+    elem: TypeId,
+    stride: u64,
+    len: u64,
+}
+
+/// Where in a constant global an address lies.
+struct Place {
+    /// The bytes from the global's start, where every index of `by` is 0.
+    at: i64,
+    by: Vec<Index>,
+    /// Those of `at` that the steps after the last index of `by` add.
+    past: i64,
+}
+
+/// The constant global address `v` is of, through `getelementptr`s and casts, by whatever indices.
+fn global_of(body: &Body, parts: &ModuleParts, mut v: Value) -> Option<GlobalId> {
+    for _ in 0..=STEPS {
+        match v {
+            Value::Const(c) => return constant_place(parts, None, c).map(|(g, _)| g),
+            Value::Inst(i) => match &body.insts.get(i)?.kind {
+                InstKind::Gep { base, .. } => v = *base,
+                _ => return None,
+            },
+            Value::Arg(_) => return None,
+        }
+    }
+    None
+}
+
+/// The global constant address `c` points into and its byte offset, 0 without `layouts`: `@g`, a no-op
+/// pointer cast of such an address, or a `getelementptr` constant expression over one.
+fn constant_place(
+    parts: &ModuleParts,
+    layouts: Option<&TypeLayouts>,
+    mut c: ConstId,
+) -> Option<(GlobalId, i64)> {
+    let mut at = 0i64;
+    for _ in 0..=STEPS {
+        match &parts.consts.get(c)?.value {
+            Const::GlobalAddr(g) => return Some((*g, at)),
+            Const::Expr(ConstExpr::Cast {
+                op: CastOp::Bitcast | CastOp::AddrSpaceCast,
+                ops: [k],
+            }) => c = *k,
+            Const::Expr(ConstExpr::Gep { src_ty, ops, .. }) => {
+                let (base, indices) = ops.split_first()?;
+                if let Some(layouts) = layouts {
+                    let indices: Vec<Value> = indices.iter().map(|&k| Value::Const(k)).collect();
+                    let tables = (&parts.types, &parts.consts);
+                    at = at.checked_add(gep::displacement(tables, layouts, *src_ty, &indices)?)?;
+                }
+                c = *base;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Where `v` lies in a constant global: a constant address of one, or `getelementptr`s over it whose
+/// every index is a constant but those into arrays. `None` for any other address.
+fn place(body: &Body, parts: &ModuleParts, layouts: &TypeLayouts, mut v: Value) -> Option<Place> {
+    // The `getelementptr`s from `v` down to the constant they start at.
+    let mut steps: Vec<(TypeId, &[Value])> = Vec::new();
+    let constant = loop {
+        match v {
+            Value::Const(c) => break c,
+            Value::Inst(i) => match &body.insts.get(i)?.kind {
+                InstKind::Gep {
+                    src_ty,
+                    base,
+                    indices,
+                    ..
+                } if steps.len() < STEPS => {
+                    steps.push((*src_ty, indices));
+                    v = *base;
+                }
+                _ => return None,
+            },
+            Value::Arg(_) => return None,
+        }
+    };
+    let (_, at) = constant_place(parts, Some(layouts), constant)?;
+    let mut p = Place {
+        at,
+        by: Vec::new(),
+        past: 0,
+    };
+    for &(src_ty, indices) in steps.iter().rev() {
+        for step in gep::steps((&parts.types, &parts.consts), layouts, src_ty, indices) {
+            let by = match step? {
+                Step::Field(offset) => i64::try_from(offset).ok()?,
+                Step::Elements {
+                    index,
+                    konst,
+                    elem,
+                    over,
+                } => {
+                    let stride = layouts.alloc_size(elem)?;
+                    if let Some(k) = konst {
+                        k.checked_mul(i64::try_from(stride).ok()?)?
+                    } else {
+                        p.by.push(Index {
+                            value: index,
+                            elem,
+                            stride,
+                            len: over.count()?,
+                        });
+                        p.past = 0;
+                        0
+                    }
+                }
+            };
+            p.at = p.at.checked_add(by)?;
+            p.past = p.past.checked_add(by)?;
+        }
+    }
+    Some(p)
+}
+
+/// The constant of type `want` that constant `c` of type `t` holds `at` bytes in: itself, or a member's.
+/// `None` where it holds none, or leaves the part `undef` or `poison`.
+fn held(
+    (types, consts, layouts): (&TypeTable, &mut ConstTable, &TypeLayouts),
+    (mut c, mut t): (ConstId, TypeId),
+    mut at: u64,
+    want: TypeId,
+    m: &mut Meter,
+) -> Result<Option<ConstId>, Error> {
+    while at != 0 || t != want {
+        m.tick(1)?;
+        let Some((k, next, from)) = member(types, layouts, t, at) else {
+            return Ok(None);
+        };
+        c = match consts.get(c).map(|k| &k.value) {
+            Some(Const::Aggregate(elems)) => match elems.get(k) {
+                Some(&e) => e,
+                None => return Ok(None),
+            },
+            Some(Const::Null) => {
+                let null = Constant {
+                    ty: next,
+                    value: Const::Null,
+                };
+                consts.intern(null, m)?
+            }
+            _ => return Ok(None),
+        };
+        (t, at) = (next, at - from);
+    }
+    Ok(match consts.get(c).map(|k| &k.value) {
+        Some(Const::Undef | Const::Poison) | None => None,
+        Some(_) => Some(c),
+    })
+}
+
+/// The member of a struct or an array of type `t` that holds its byte `at`: which it is, its type, and
+/// the byte it starts at.
+fn member(
+    types: &TypeTable,
+    layouts: &TypeLayouts,
+    t: TypeId,
+    at: u64,
+) -> Option<(usize, TypeId, u64)> {
+    let (k, ty, from) = match types.get(t)? {
+        Type::Struct { fields, .. } => {
+            let offsets = layouts.field_offsets(t)?;
+            let k = offsets.partition_point(|&from| from <= at).checked_sub(1)?;
+            (k, *fields.get(k)?, *offsets.get(k)?)
+        }
+        Type::Array { elem, len } => {
+            let stride = layouts.alloc_size(*elem).filter(|&size| size != 0)?;
+            let k = at / stride;
+            if k >= *len {
+                return None;
+            }
+            (usize::try_from(k).ok()?, *elem, k * stride)
+        }
+        _ => return None,
+    };
+    (at - from < layouts.alloc_size(ty)?).then_some((k, ty, from))
+}
+
+/// A table load's replacement: the indices it chooses by, each with the count of its elements, and the
+/// constants in the order the indices count, the last fastest.
 struct Chain {
-    gep: InstId,
-    index: Value,
+    by: Vec<(Value, u64)>,
     elems: Vec<ConstId>,
 }
 
-impl Chain {
-    /// The instructions the chain emits: a compare and a `select` per element below the last.
-    fn emitted(&self) -> usize {
-        2 * self.elems.len().saturating_sub(1)
-    }
-}
-
-/// Read every load of a pointer from a constant table at an index only the run knows (module
-/// docs) as its `select` chain, and say whether there was one. Returns `body` itself when there
-/// is none.
+/// Read every load from a constant table that holds pointers (module docs) as the constant it is or
+/// its `select` chain, and say whether there was one. `tables` are those of samplers
+/// ([`of_samplers`]). Returns `body` itself when there is none.
 pub(super) fn fold(
     body: Body,
     parts: &mut ModuleParts,
     func: FuncId,
+    tables: &BTreeSet<GlobalId>,
     m: &mut Meter,
 ) -> Result<(Body, bool), Error> {
     let mut found: Vec<(InstId, Chain)> = Vec::new();
-    let r = find(&body, parts, func, &mut found, m).and_then(|()| {
+    let r = find(&body, parts, func, tables, &mut found, m).and_then(|()| {
         if found.is_empty() {
             return Ok(None);
         }
         rebuild(&body, parts, func, &found, m).map(Some)
     });
-    let held = found
-        .iter()
+    let held = (found.iter())
         .map(|(_, c)| c.elems.capacity() * std::mem::size_of::<ConstId>())
         .sum::<usize>()
         + found.capacity() * std::mem::size_of::<(InstId, Chain)>();
@@ -80,151 +328,137 @@ pub(super) fn fold(
     }
 }
 
-/// Each load of `body` that reads a pointer from a constant table at a dynamic index, with its
-/// chain, in instruction order.
+/// Each load of `body` that reads a constant table holding pointers (module docs), with its chain, in
+/// instruction order.
 fn find(
     body: &Body,
     parts: &mut ModuleParts,
     func: FuncId,
+    tables: &BTreeSet<GlobalId>,
     found: &mut Vec<(InstId, Chain)>,
     m: &mut Meter,
 ) -> Result<(), Error> {
-    for (id, inst) in body.insts.iter() {
-        m.tick(1)?;
-        if !matches!(parts.types.get(inst.ty), Some(Type::Ptr { .. })) {
-            continue;
-        }
-        let InstKind::Load {
-            ptr: Value::Inst(p),
-            volatile: false,
-            atomic: None,
-            ..
-        } = inst.kind
-        else {
-            continue;
-        };
-        let Some(InstKind::Gep {
-            src_ty,
-            base,
-            indices,
-            ..
-        }) = body.insts.get(p).map(|g| &g.kind)
-        else {
-            continue;
-        };
-        let Some((g, path)) = field_address(body, parts, *base) else {
-            continue;
-        };
-        let Some(global) = parts.globals.get(g) else {
-            continue;
-        };
-        if member_type(&parts.types, global.value_ty, &path) != Some(*src_ty) {
-            continue;
-        }
-        let Some((first, rest)) = indices.split_first() else {
-            continue;
-        };
-        if !matches!(first, Value::Const(k) if index(&parts.types, &parts.consts, *k) == Some(0)) {
-            continue;
-        }
-        let Some((at, len, dynamic)) = dynamic_index(parts, *src_ty, rest) else {
-            continue;
-        };
-        if len > ELEMENTS
-            || value_ty(body, parts, func, dynamic)
-                .and_then(|t| parts.types.int_bits(t))
-                .is_none()
-        {
-            continue;
-        }
-        let mut elems = Vec::new();
-        m.reserve(&mut elems, len as usize)?;
-        for k in 0..len {
+    let mut layouts: Option<TypeLayouts> = None;
+    let r = (|| {
+        for (id, inst) in body.insts.iter() {
             m.tick(1)?;
-            let mut field = path.clone();
-            for (j, x) in rest.iter().enumerate() {
-                field.push(match (j == at, *x) {
-                    (true, _) => k,
-                    (false, Value::Const(c)) => {
-                        index(&parts.types, &parts.consts, c).ok_or_else(|| invariant("index"))?
-                    }
-                    (false, _) => return Err(invariant("a second dynamic index")),
-                });
+            let InstKind::Load {
+                ptr,
+                volatile: false,
+                atomic: None,
+                ..
+            } = inst.kind
+            else {
+                continue;
+            };
+            let Some(global) = global_of(body, parts, ptr) else {
+                continue;
+            };
+            let (table, value_ty) = match parts.globals.get(global) {
+                Some(g) => (tables.contains(&global), g.value_ty),
+                None => continue,
+            };
+            let (Some(init), true) = (
+                readable(parts, global),
+                table || matches!(ptr, Value::Inst(_)),
+            ) else {
+                continue;
+            };
+            if !table && numbers_only(&parts.types, value_ty) {
+                continue;
             }
-            let (types, consts, globals) = (&parts.types, &mut parts.consts, &parts.globals);
-            match field_value((types, consts, globals), g, &field, inst.ty, m)? {
-                Some(c) => elems.push(c),
-                None => break,
+            let layouts = match &mut layouts {
+                Some(layouts) => layouts,
+                None => layouts.insert(TypeLayouts::new(&parts.data_layout, &parts.types, m)?),
+            };
+            let Some(place) = place(body, parts, layouts, ptr) else {
+                continue;
+            };
+            let pointer = matches!(parts.types.get(inst.ty), Some(Type::Ptr { .. }));
+            let reads = match place.by.as_slice() {
+                _ if table => true,
+                [one] => pointer || !numbers_only(&parts.types, one.elem),
+                _ => false,
+            };
+            if let (true, Some(chain)) = (
+                reads,
+                chain(
+                    body,
+                    parts,
+                    func,
+                    (&*layouts, (init, value_ty)),
+                    &place,
+                    inst.ty,
+                    m,
+                )?,
+            ) {
+                m.reserve(found, 1)?;
+                found.push((id, chain));
             }
         }
-        if elems.len() as u64 != len {
+        Ok(())
+    })();
+    if layouts.is_some() {
+        m.release(layout_bytes(parts));
+    }
+    r
+}
+
+/// The chain of a load of type `ty` at `place` of the table of type and initializer `table`, or `None`
+/// where an element is no constant of that type or there are too many.
+fn chain(
+    body: &Body,
+    parts: &mut ModuleParts,
+    func: FuncId,
+    (layouts, (init, value_ty)): (&TypeLayouts, (ConstId, TypeId)),
+    place: &Place,
+    ty: TypeId,
+    m: &mut Meter,
+) -> Result<Option<Chain>, Error> {
+    let count = (place.by.iter()).try_fold(1u64, |n, index| n.checked_mul(index.len));
+    let Some(count) = count.filter(|n| (1..=ELEMENTS).contains(n)) else {
+        return Ok(None);
+    };
+    let params = parts.params(func).unwrap_or_default();
+    let integer = |v: Value| {
+        let ty = body.value_ty(&parts.consts, params, v)?;
+        parts.types.int_bits(ty)
+    };
+    if !place.by.iter().all(|index| integer(index.value).is_some()) {
+        return Ok(None);
+    }
+    let mut elems = Vec::new();
+    m.reserve_exact(&mut elems, count as usize)?;
+    for n in 0..count {
+        let (mut left, mut at) = (n, place.at);
+        for index in place.by.iter().rev() {
+            let k = i64::try_from((left % index.len).saturating_mul(index.stride));
+            at = at.saturating_add(k.unwrap_or(i64::MAX));
+            left /= index.len;
+        }
+        let tables = (&parts.types, &mut parts.consts, layouts);
+        let elem = match u64::try_from(at) {
+            Ok(at) => held(tables, (init, value_ty), at, ty, m)?,
+            Err(_) => None,
+        };
+        let Some(elem) = elem else {
             m.release(elems.capacity() * std::mem::size_of::<ConstId>());
-            continue;
-        }
-        m.reserve(found, 1)?;
-        found.push((
-            id,
-            Chain {
-                gep: p,
-                index: dynamic,
-                elems,
-            },
-        ));
+            return Ok(None);
+        };
+        elems.push(elem);
     }
-    Ok(())
-}
-
-/// The one index of `indices` (a `getelementptr`'s after its first, stepping from `src_ty`) that
-/// is no constant, with its position and the length of the array it indexes, when every other
-/// index is a constant that stays inside its aggregate. `None` otherwise.
-fn dynamic_index(
-    parts: &ModuleParts,
-    src_ty: TypeId,
-    indices: &[Value],
-) -> Option<(usize, u64, Value)> {
-    let mut t = src_ty;
-    let mut found = None;
-    for (j, x) in indices.iter().enumerate() {
-        match *x {
-            Value::Const(c) => {
-                let i = index(&parts.types, &parts.consts, c)?;
-                t = member_type(&parts.types, t, &[i])?;
-            }
-            v => {
-                let Some(Type::Array { elem, len }) = parts.types.get(t) else {
-                    return None;
-                };
-                if found.is_some() || *len == 0 {
-                    return None;
-                }
-                found = Some((j, *len, v));
-                t = *elem;
-            }
-        }
-    }
-    found
-}
-
-/// The type of `v` in the entry `func`'s `body`.
-fn value_ty(body: &Body, parts: &ModuleParts, func: FuncId, v: Value) -> Option<TypeId> {
-    match v {
-        Value::Inst(i) => body.insts.get(i).map(|i| i.ty),
-        Value::Const(c) => parts.consts.ty(c),
-        Value::Arg(a) => {
-            let f = parts.funcs.get(func)?;
-            match parts.types.get(f.ty)? {
-                Type::Function { params, .. } => params.get(a.index()).copied(),
-                _ => None,
-            }
-        }
-    }
+    let by = (place.by.iter())
+        .map(|index| (index.value, index.len))
+        .collect();
+    Ok(Some(Chain { by, elems }))
 }
 
 /// `body` with each load of `found` (in instruction order) replaced, in its place, by its chain:
-/// the compares of its index with each element's position below the last, then the `select`s
-/// from the last element back, the first of them the load's value. A table of one element is
-/// that element's constant. A load's `getelementptr` that nothing else uses is dropped: the
-/// address of a table element at a dynamic index is what the memory plan refuses.
+/// the compares of each index with each element's position below the last, then for each array, the
+/// last first, the `select`s from the last element back, the first of them the load's value. A table
+/// of one element is that element's constant. A `getelementptr` of a load's address that nothing reads
+/// any more goes with the unobserved code (`interface::unobserved_code`), before the memory plan, which
+/// refuses the address of a table element at a dynamic index.
 fn rebuild(
     body: &Body,
     parts: &mut ModuleParts,
@@ -233,155 +467,186 @@ fn rebuild(
     m: &mut Meter,
 ) -> Result<Body, Error> {
     let chain = |i: InstId| {
-        found
-            .binary_search_by_key(&i, |(c, _)| *c)
-            .ok()
-            .and_then(|k| found.get(k))
-            .map(|(_, c)| c)
+        let k = found.binary_search_by_key(&i, |(c, _)| *c).ok()?;
+        found.get(k).map(|(_, c)| c)
     };
     let i1 = parts.types.intern(Type::Int(1), m)?;
-    // The addresses only the chains' loads use.
-    let mut dropped: BTreeSet<InstId> = found.iter().map(|(_, c)| c.gep).collect();
-    m.charge(dropped.len().saturating_mul(SET_ENTRY))?;
-    let held = dropped.len().saturating_mul(SET_ENTRY);
-    for (i, inst) in body.insts.iter() {
-        m.tick(1)?;
-        if chain(i).is_some() {
-            continue;
-        }
-        inst.kind.for_each_value(|v| {
-            if let Value::Inst(u) = v {
-                dropped.remove(&u);
-            }
-        });
-    }
-    // Each old instruction's value in the output: a chain's is its last `select`, or the
-    // element's constant for a table of one; a dropped address has none.
-    let mut result: Vec<Option<Value>> = Vec::new();
-    m.reserve(&mut result, body.insts.len())?;
-    let mut next = 0usize;
-    for (i, _) in body.insts.iter() {
-        m.tick(1)?;
-        match chain(i) {
-            Some(c) => match c.elems.as_slice() {
-                [only] => result.push(Some(Value::Const(*only))),
-                _ => {
-                    next += c.emitted();
-                    result.push(Some(Value::Inst(id(next - 1)?)));
-                }
-            },
-            None if dropped.contains(&i) => result.push(None),
-            None => {
-                next += 1;
-                result.push(Some(Value::Inst(id(next - 1)?)));
-            }
-        }
-    }
-    let map = |val: Value| -> Result<Value, Error> {
-        match val {
-            Value::Inst(i) => result
-                .get(i.index())
-                .copied()
-                .flatten()
-                .ok_or_else(|| invariant("an operand out of range")),
-            other => Ok(other),
-        }
-    };
-    let mut out = Body::default();
-    for (_, block) in body.blocks.iter() {
-        m.tick(1)?;
-        let start = id(out.insts.len())?;
-        for i in block.inst_ids() {
-            let inst = body
-                .insts
-                .get(i)
-                .ok_or_else(|| invariant("instruction out of range"))?;
-            match chain(i) {
-                Some(c) if c.elems.len() == 1 => {}
-                None if dropped.contains(&i) => {}
-                Some(c) => {
-                    let index = map(c.index)?;
-                    let ty = value_ty(body, parts, func, c.index)
+    expand(
+        body,
+        parts,
+        |parts, out, (i, inst), renamed, m| {
+            let Some(c) = chain(i) else {
+                return Ok(Becomes::Itself);
+            };
+            scoped(m, |m, held| {
+                let mut compares: Vec<Vec<InstId>> = Vec::new();
+                for &(index, len) in &c.by {
+                    let params = parts.params(func).unwrap_or_default();
+                    let ty = body
+                        .value_ty(&parts.consts, params, index)
                         .ok_or_else(|| invariant("a table index without a type"))?;
-                    let Some((&last, rest)) = c.elems.split_last() else {
-                        return Err(invariant("a table without elements"));
-                    };
-                    let mut compares = Vec::new();
-                    m.reserve(&mut compares, rest.len())?;
-                    for k in 0..rest.len() {
-                        let at = parts.consts.intern(
-                            Constant {
-                                ty,
-                                value: Const::Int(k as u64),
-                            },
-                            m,
-                        )?;
-                        let cmp = out.push_inst(
-                            Inst {
-                                ty: i1,
-                                kind: InstKind::ICmp {
-                                    pred: IntPredicate::Eq,
-                                    a: index,
-                                    b: Value::Const(at),
-                                },
-                            },
-                            m,
-                        )?;
-                        compares.push(cmp);
+                    let index = renamed.value(index);
+                    let mut of = Vec::new();
+                    m.hold::<InstId>(held, len as usize)?;
+                    for k in 0..len - 1 {
+                        let value = Const::Int(k);
+                        let at = parts.consts.intern(Constant { ty, value }, m)?;
+                        let kind = InstKind::icmp(IntPredicate::Eq, index, Value::Const(at));
+                        of.push(out.push_inst(Inst { ty: i1, kind }, m)?);
                     }
-                    let mut chosen = Value::Const(last);
-                    for (&cmp, &elem) in compares.iter().zip(rest).rev() {
-                        let s = out.push_inst(
-                            Inst {
-                                ty: inst.ty,
-                                kind: InstKind::Select {
-                                    c: Value::Inst(cmp),
-                                    t: Value::Const(elem),
-                                    f: chosen,
-                                    fmf: FastMath::default(),
-                                },
-                            },
-                            m,
-                        )?;
-                        chosen = Value::Inst(s);
-                    }
-                    m.release(compares.capacity() * std::mem::size_of::<InstId>());
+                    compares.push(of);
                 }
-                None => {
-                    let mut kind = inst.kind.clone();
-                    let mut failed = None;
-                    kind.for_each_value_mut(|val| match map(*val) {
-                        Ok(n) => *val = n,
-                        Err(e) => {
-                            failed.get_or_insert(e);
+                m.hold::<Value>(held, c.elems.len())?;
+                let mut values: Vec<Value> = c.elems.iter().map(|&e| Value::Const(e)).collect();
+                for of in compares.iter().rev() {
+                    let mut chosen = Vec::new();
+                    m.hold::<Value>(held, values.len() / (of.len() + 1))?;
+                    for elems in values.chunks_exact(of.len() + 1) {
+                        let Some((&last, rest)) = elems.split_last() else {
+                            return Err(invariant("a table without elements"));
+                        };
+                        let mut value = last;
+                        for (&cmp, &elem) in of.iter().zip(rest).rev() {
+                            let kind = InstKind::Select {
+                                c: Value::Inst(cmp),
+                                t: elem,
+                                f: value,
+                                fmf: FastMath::default(),
+                            };
+                            value = Value::Inst(out.push_inst(Inst { ty: inst.ty, kind }, m)?);
                         }
-                    });
-                    if let Some(e) = failed {
-                        return Err(e);
+                        chosen.push(value);
                     }
-                    out.push_inst(Inst { ty: inst.ty, kind }, m)?;
+                    values = chosen;
                 }
-            }
-        }
-        let end = id(out.insts.len())?;
-        out.blocks.push(
-            Block {
-                start,
-                end,
-                name: block.name,
-            },
-            m,
-        )?;
-    }
-    m.release(result.capacity() * std::mem::size_of::<Option<Value>>() + held);
-    Ok(out)
+                match values.as_slice() {
+                    [value] => Ok(Becomes::Value(*value)),
+                    _ => Err(invariant("a table load of several values")),
+                }
+            })
+        },
+        m,
+    )
 }
 
-/// The bytes the ledger holds for each entry of a set of instruction ids.
-const SET_ENTRY: usize = 4 * std::mem::size_of::<InstId>();
+/// Make each `llvm.memcpy` of `body` from one of `tables` ([`of_samplers`]) into thread memory the
+/// loads and stores of the members it copies, in its place: one of whole members, all of them in one
+/// element of the array the last dynamic index goes into; and say whether there was one. Any other
+/// copy stays.
+pub(super) fn copied(
+    body: Body,
+    parts: &mut ModuleParts,
+    tables: &BTreeSet<GlobalId>,
+    m: &mut Meter,
+) -> Result<(Body, bool), Error> {
+    if tables.is_empty() {
+        return Ok((body, false));
+    }
+    let layouts = TypeLayouts::new(&parts.data_layout, &parts.types, m)?;
+    let mut copies = Vec::new();
+    for (id, inst) in body.insts.iter() {
+        m.tick(1)?;
+        if let Some(copy) = table_copy(&body, parts, &layouts, tables, &inst.kind) {
+            m.reserve(&mut copies, 1)?;
+            copies.push((id, copy));
+        }
+    }
+    m.release(layout_bytes(parts));
+    let r = match copies.is_empty() {
+        true => Ok(None),
+        false => Copied::new(&mut parts.types, AddrSpace::Constant, m)
+            .and_then(|types| split(&body, &mut parts.consts, types, &copies, m))
+            .map(Some),
+    };
+    m.release(copies.capacity() * std::mem::size_of::<(InstId, Replacement)>());
+    Ok(match r? {
+        Some(rebuilt) => {
+            body.release(m);
+            (rebuilt, true)
+        }
+        None => (body, false),
+    })
+}
 
-fn id(n: usize) -> Result<InstId, Error> {
-    u32::try_from(n)
-        .map(InstId::new)
-        .map_err(|_| invariant("instruction ids"))
+/// The members `kind` copies from one of `tables` into thread memory, if it does ([`copied`]).
+fn table_copy(
+    body: &Body,
+    parts: &ModuleParts,
+    layouts: &TypeLayouts,
+    tables: &BTreeSet<GlobalId>,
+    kind: &InstKind,
+) -> Option<Replacement> {
+    let InstKind::Call(call) = kind else {
+        return None;
+    };
+    let Callee::Llvm {
+        op:
+            LlvmIntrinsic::Memcpy {
+                dst: AddrSpace::Thread,
+                src: AddrSpace::Constant,
+                ..
+            },
+        ..
+    } = call.callee
+    else {
+        return None;
+    };
+    let [dst, src, len, volatile] = *call.args else {
+        return None;
+    };
+    let global = global_of(body, parts, src).filter(|g| tables.contains(g))?;
+    if int(parts, volatile)? != 0 {
+        return None;
+    }
+    let place = place(body, parts, layouts, src)?;
+    let (from, len) = (u64::try_from(place.at).ok()?, int(parts, len)?);
+    if let Some(index) = place.by.last() {
+        let end = u64::try_from(place.past).ok()?.checked_add(len)?;
+        if end > index.stride {
+            return None;
+        }
+    }
+    let pieces = members(
+        parts,
+        layouts,
+        parts.globals.get(global)?.value_ty,
+        from,
+        len,
+    )?;
+    Some(Replacement { src, dst, pieces })
+}
+
+/// The members of a global of type `ty` in its `len` bytes from `from` on, each at its distance from
+/// `from`: `None` where they hold a part of one, or more than [`MEMBERS`].
+fn members(
+    parts: &ModuleParts,
+    layouts: &TypeLayouts,
+    ty: TypeId,
+    from: u64,
+    len: u64,
+) -> Option<Vec<Piece>> {
+    let end = from.checked_add(len)?;
+    let mut pieces = Vec::new();
+    let mut at = from;
+    while at < end {
+        // The member that starts at `at`, or padding up to the next one.
+        let (mut t, mut start) = (ty, 0u64);
+        while let Some((_, next, by)) = member(&parts.types, layouts, t, at - start) {
+            (t, start) = (next, start + by);
+        }
+        let size = layouts.store_size(t)?;
+        if parts.types.get(t)?.is_aggregate() || start != at || size == 0 {
+            at += 1;
+            continue;
+        }
+        if at + size > end || pieces.len() == MEMBERS {
+            return None;
+        }
+        pieces.push(Piece {
+            at: at - from,
+            ty: t,
+        });
+        at += size;
+    }
+    Some(pieces)
 }

@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
 
 use super::*;
 use crate::bitstream::writer::{DefOp, Enc, Field, Writer, XorShift};
+pub(super) use crate::budget::tests::meter;
 use crate::budget::Budget;
 use crate::container;
 use crate::error::{BitcodeError, InputErrorKind};
@@ -16,10 +17,6 @@ use crate::ir::{
     Const, FuncId, Linkage, Md, MemoryEffects, ModRef, Module, ParamAttrs, Section, Type,
     UnnamedAddr, Visibility,
 };
-
-pub(super) fn meter() -> Meter {
-    Meter::new(&Budget::default())
-}
 
 pub(super) fn chars(s: &str) -> Vec<u64> {
     s.bytes().map(u64::from).collect()
@@ -214,28 +211,12 @@ pub(super) fn decode(bytes: &[u8]) -> Result<ModuleTables, Error> {
     decode_module(bytes, DecodeOptions::default(), &mut meter())
 }
 
-/// Every option on: what a decode keeps for the writer and for comparisons across LLVM majors.
-pub(super) const KEEP_ALL: DecodeOptions = DecodeOptions {
-    enum_attrs: true,
-    drop_unused_markers: true,
-};
+/// What a decode keeps for the writer: the uninterpreted enum attributes.
+const KEEP_ENUMS: DecodeOptions = DecodeOptions { enum_attrs: true };
 
 /// Decode keeping the uninterpreted enum attributes.
 fn decode_keeping_enums(bytes: &[u8]) -> Result<ModuleTables, Error> {
-    let opts = DecodeOptions {
-        enum_attrs: true,
-        ..DecodeOptions::default()
-    };
-    decode_module(bytes, opts, &mut meter())
-}
-
-/// Decode for a comparison across LLVM majors: unused marker declarations removed.
-pub(super) fn decode_compared(bytes: &[u8]) -> Result<ModuleTables, Error> {
-    let opts = DecodeOptions {
-        drop_unused_markers: true,
-        ..DecodeOptions::default()
-    };
-    decode_module(bytes, opts, &mut meter())
+    decode_module(bytes, KEEP_ENUMS, &mut meter())
 }
 
 /// Verify the decoded tables and bodies through the IR verifier.
@@ -850,7 +831,7 @@ fn attribute_lists_decode_in_linear_work() {
     });
     let cap = 16 * (ops + groups.len() as u64) + 4096;
     let mut m = Meter::with_caps(&Budget::default(), cap, 256 << 20);
-    let t = decode_module(&bytes, KEEP_ALL, &mut m).unwrap();
+    let t = decode_module(&bytes, KEEP_ENUMS, &mut m).unwrap();
     assert!(m.work() <= cap);
     let n = usize::try_from(N).unwrap();
     let r = t.attr_lists[0]
@@ -865,6 +846,32 @@ fn attribute_lists_decode_in_linear_work() {
     assert_eq!(r.params[1], ParamAttrs::default());
     assert_eq!(r.enums.param(1), nofree);
     assert_eq!(r.enums.params.len(), n);
+}
+
+/// A version-2 name is hashed whole at each record that names it, and records may name one stretch
+/// of the string table again and again: the meter counts a unit for each eight bytes hashed, so a
+/// small module of a long name reaches the work cap rather than the deadline.
+#[test]
+fn a_name_s_bytes_are_counted_at_each_record_that_names_it() {
+    const RECORDS: u64 = 64;
+    const NAME: usize = 256 << 10;
+    let bytes = stream(2, 0, &vec![b'n'; NAME], |w| {
+        block(w, codes::TYPE_BLOCK, &good_types());
+        for _ in 0..RECORDS {
+            // An external `i32` in the constant space, with no initializer.
+            w.unabbrev(7, &[0, NAME as u64, 0, 1 | 2 | (2 << 2), 0, 0, 3, 0]);
+        }
+    });
+    let hashed = RECORDS * NAME as u64 / 8;
+    let mut m = meter();
+    let t = decode_module(&bytes, DecodeOptions::default(), &mut m).unwrap();
+    assert_eq!(t.parts.globals.len() as u64, RECORDS);
+    assert!(m.work() >= hashed, "{} units", m.work());
+    let mut tight = Meter::with_caps(&Budget::default(), hashed / 2, crate::budget::LEDGER_BYTES);
+    assert_eq!(
+        decode_module(&bytes, DecodeOptions::default(), &mut tight).unwrap_err(),
+        Error::LimitExceeded(Limit::WorkUnits)
+    );
 }
 
 /// The kinds LLVM 23 adds are known: `denormal_fpenv` (106, its value checked) and
@@ -1160,16 +1167,21 @@ fn constant_errors_are_typed() {
         bitcode_kind(&e),
         Some(BitcodeError::MalformedRecord { .. })
     ));
-    // Every constant record LLVM defines outside the typed model is refused by its name: the
-    // constant expressions the IR has no form for, block addresses, signed pointers, and LLVM 23's
-    // byte constants.
+    // Every constant record LLVM defines outside the typed model is a constant of its name, which
+    // refuses the entries that read it: the constant expressions the IR has no form for, block
+    // addresses, signed pointers, and LLVM 23's byte constants.
     use crate::error::ConstantRecord as R;
+    let unmodeled = |t: &ModuleTables, i: u64| {
+        let c = t.parts.consts.get(t.value(i).unwrap()).unwrap();
+        match c.value {
+            Const::Unmodeled(record, n) => (record, n),
+            ref other => panic!("{other:?}"),
+        }
+    };
     for (code, record) in [
-        (13u32, R::Select),
-        (14, R::ExtractElement),
+        (14u32, R::ExtractElement),
         (15, R::InsertElement),
         (16, R::ShuffleVector),
-        (17, R::Compare),
         (19, R::ShuffleVector),
         (21, R::BlockAddress),
         (25, R::UnaryOp),
@@ -1181,22 +1193,16 @@ fn constant_errors_are_typed() {
         (35, R::Byte),
         (36, R::Byte),
     ] {
-        let e = constants(&[(1, vec![0]), (u64::from(code), vec![0, 0, 0])]).unwrap_err();
-        assert_eq!(
-            unsupported_feature(&e),
-            Some(&Feature::Constant { record }),
-            "{code}"
-        );
+        let twice = [(1, vec![0]), (u64::from(code), vec![0, 0, 0])];
+        let t = constants(&[&twice[..], &twice[1..]].concat()).unwrap();
+        assert_eq!(unmodeled(&t, 0).0, record, "{code}");
+        // Two of one record are two constants: their values may differ.
+        assert_ne!(unmodeled(&t, 0), unmodeled(&t, 1), "{code}");
     }
     // A `ptrtoaddr` cast expression (CE_CAST with cast opcode 13) too; an opcode past it is no
     // LLVM cast.
-    let e = constants(&[(1, vec![0]), (11, vec![13, 0, 0])]).unwrap_err();
-    assert_eq!(
-        unsupported_feature(&e),
-        Some(&Feature::Constant {
-            record: R::PtrToAddr
-        })
-    );
+    let t = constants(&[(1, vec![0]), (11, vec![13, 0, 0])]).unwrap();
+    assert_eq!(unmodeled(&t, 0).0, R::PtrToAddr);
     let e = constants(&[(1, vec![0]), (11, vec![14, 0, 0])]).unwrap_err();
     assert!(matches!(
         bitcode_kind(&e),
@@ -1217,6 +1223,55 @@ fn constant_errors_are_typed() {
             code: 60
         })
     );
+}
+
+/// Comparisons of addresses the module decides are their answers, and a `select` on one is what it
+/// picks. Values: 0 `@g`, 1 `@h`, 2 their initializer, 3 `i32 7`, 4 `i32 1`, 5 a null pointer.
+#[test]
+fn compared_addresses_decode_as_their_answers() {
+    let t = decode(&stream(2, 0, b"gh", |w| {
+        block(w, codes::TYPE_BLOCK, &good_types());
+        w.unabbrev(3, &chars("e-p:64:64:64-i32:32:32"));
+        for name in [0, 1] {
+            w.unabbrev(7, &[name, 1, 5, 1 | 2 | (2 << 2), 3, 3, 3, 0]);
+        }
+        let (equal, not_equal, above) = (32, 33, 34);
+        block(
+            w,
+            codes::CONSTANTS_BLOCK,
+            &[
+                (1, vec![5]),
+                (7, vec![3, 4]),
+                (1, vec![0]),
+                (4, vec![14]),
+                (4, vec![2]),
+                (1, vec![1]),
+                (2, vec![]),
+                (1, vec![0]),
+                (17, vec![1, 0, 5, equal]),
+                (17, vec![1, 0, 5, not_equal]),
+                (17, vec![1, 0, 1, equal]),
+                (17, vec![1, 0, 0, equal]),
+                (13, vec![7, 3, 4]),
+                (17, vec![0, 3, 4, above]),
+                (13, vec![11, 3, 4]),
+            ],
+        );
+    }))
+    .unwrap();
+    let value = |i: u64| {
+        let c = t.parts.consts.get(t.value(i).unwrap()).unwrap();
+        match c.value {
+            Const::Int(v) => Ok(v),
+            Const::Unmodeled(record, _) => Err(record),
+            ref other => panic!("{other:?}"),
+        }
+    };
+    use crate::error::ConstantRecord as R;
+    let decided: Vec<_> = (6..=10).map(value).collect();
+    assert_eq!(decided, [Ok(0), Ok(1), Ok(0), Ok(1), Ok(7)]);
+    // An ordering of integers, and a `select` on it.
+    assert_eq!([value(11), value(12)], [Err(R::Compare), Err(R::Select)]);
 }
 
 /// `records` in a module-level constants block over [`good_types`] and three more: 6 `void ()`,
@@ -1379,6 +1434,12 @@ fn global_attachments_are_checked_and_dropped() {
     let t = attach(vec![0, 0, 3, 1, 3]).unwrap();
     assert_eq!(t.parts.metadata.len(), 4);
     assert!(attach(vec![1, 7, 3]).is_ok());
+    // Debug info describes a global by a record (metadata 4, a location of code 7 here).
+    let described = with_body(|w| {
+        let records = [(7, vec![0, 1, 1, 3, 0]), (ATTACH, vec![0, 0, 4, 1, 4])];
+        block(w, codes::METADATA_BLOCK, &records);
+    });
+    assert_eq!(described.unwrap().parts.metadata.len(), 5);
     // A module constant (value 3) or a missing value is not a global object.
     for v in [3, 40] {
         let e = attach(vec![v, 0, 3]).unwrap_err();
@@ -1492,7 +1553,7 @@ pub(super) fn mutate(bytes: &[u8]) {
     let words = bytes.len() / 4;
     for cut in 0..words {
         let mut m = Meter::with_caps(&Budget::default(), 1 << 24, 64 << 20);
-        let _ = decode_module(&bytes[..cut * 4], KEEP_ALL, &mut m);
+        let _ = decode_module(&bytes[..cut * 4], KEEP_ENUMS, &mut m);
         assert!(m.work() <= 1 << 24);
     }
     let mut rng = XorShift(0x9E37_79B9_7F4A_7C15);
@@ -1503,7 +1564,7 @@ pub(super) fn mutate(bytes: &[u8]) {
             b[bit / 8] ^= 1 << (bit % 8);
         }
         let mut m = Meter::with_caps(&Budget::default(), 1 << 24, 64 << 20);
-        let _ = decode_module(&b, KEEP_ALL, &mut m);
+        let _ = decode_module(&b, KEEP_ENUMS, &mut m);
     }
 }
 
@@ -1534,22 +1595,6 @@ impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
-}
-
-/// `llvm-as`: the `METAL2VULKAN_LLVM_AS` override, else `PATH`, else the Homebrew LLVM prefixes.
-fn llvm_as() -> Option<PathBuf> {
-    if let Some(p) = metal2vulkan_devtools::tools::tool_path_override("llvm-as") {
-        return Some(PathBuf::from(p));
-    }
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    std::env::split_paths(&path)
-        .chain(
-            ["/opt/homebrew/opt/llvm/bin", "/usr/local/opt/llvm/bin"]
-                .iter()
-                .map(PathBuf::from),
-        )
-        .map(|d| d.join("llvm-as"))
-        .find(|p| p.is_file())
 }
 
 fn fixtures_dir() -> PathBuf {
@@ -1650,16 +1695,14 @@ fn check_fixture(t: &ModuleTables, text: &str, what: &Path) {
     named.sort();
     expected.sort();
     assert_eq!(named, expected, "{what:?}: named metadata");
-    // Value numbering: every global, then every function (a marker declaration decode removed
-    // without a constant), then the module constants.
-    let removed = t.values.iter().filter(|v| v.id.is_none()).count();
-    let (g, f) = (p.globals.len(), p.funcs.len() + removed);
+    // Value numbering: every global, then every function, then the module constants.
+    let (g, f) = (p.globals.len(), p.funcs.len());
     for (i, v) in t.values.iter().enumerate() {
-        let c = v.id.map(|c| &p.consts.get(c).unwrap().value);
+        let c = &p.consts.get(v.id).unwrap().value;
         let ok = match c {
-            Some(Const::GlobalAddr(_)) => i < g,
-            None | Some(Const::FuncAddr(_)) => (g..g + f).contains(&i),
-            Some(_) => i >= g + f,
+            Const::GlobalAddr(_) => i < g,
+            Const::FuncAddr(_) => (g..g + f).contains(&i),
+            _ => i >= g + f,
         };
         assert!(ok, "{what:?}: value {i} is {c:?}");
     }
@@ -1679,17 +1722,11 @@ fn check_fixture(t: &ModuleTables, text: &str, what: &Path) {
 
 #[test]
 fn public_fixtures_decode_and_verify() {
-    let Some(tool) = llvm_as() else {
-        eprintln!(
-            "SKIP public_fixtures_decode_and_verify: llvm-as not found (set METAL2VULKAN_LLVM_AS)"
-        );
-        return;
-    };
-    let scratch = Scratch::new();
-    let out = scratch.0.join("fixture.bc");
     let (mut decoded, mut skipped) = (0, Vec::new());
     for ll in opaque_fixtures() {
-        let Some(bytes) = assemble(&tool, &[ll.as_os_str()], &out) else {
+        let Ok(bytes) = metal2vulkan_devtools::try_llvm_assemble(&ll)
+            .map_err(metal2vulkan_devtools::AssembleError::rejection)
+        else {
             // The fixture is not valid for this llvm-as; its text is not our input.
             skipped.push(ll);
             continue;
@@ -1708,14 +1745,8 @@ fn public_fixtures_decode_and_verify() {
 
 #[test]
 fn a_public_fixture_survives_mutation() {
-    let Some(tool) = llvm_as() else {
-        eprintln!("SKIP a_public_fixture_survives_mutation: llvm-as not found");
-        return;
-    };
-    let scratch = Scratch::new();
-    let out = scratch.0.join("store_const.bc");
     let ll = fixtures_dir().join("engine/store_const.ll");
-    let bytes = assemble(&tool, &[ll.as_os_str()], &out).expect("llvm-as store_const.ll");
+    let bytes = metal2vulkan_devtools::llvm_assemble(&ll);
     mutate(stream_of(&bytes));
 }
 
@@ -1724,18 +1755,9 @@ fn a_public_fixture_survives_mutation() {
 /// family's `frexp`, and one that defines a function of that name calls its own definition.
 #[test]
 fn a_defined_function_named_as_a_runtime_routine_is_the_modules_own() {
-    let Some(tool) = llvm_as() else {
-        eprintln!("SKIP a_defined_function_named_as_a_runtime_routine_is_the_modules_own: llvm-as not found");
-        return;
-    };
-    let scratch = Scratch::new();
     let kernel = "define void @k(ptr addrspace(1) %out) {\n  %e = alloca i32\n  %r = call float @___metal_frexp_float_pthreadint32(float 1.0, ptr %e)\n  store float %r, ptr addrspace(1) %out\n  ret void\n}\n";
     let decoded = |routine: &str, stem: &str| -> ModuleTables {
-        let ll = scratch.0.join(format!("{stem}.ll"));
-        std::fs::write(&ll, format!("{routine}\n{kernel}")).unwrap();
-        let out = scratch.0.join(format!("{stem}.bc"));
-        let bytes = assemble(&tool, &[ll.as_os_str()], &out)
-            .unwrap_or_else(|| panic!("llvm-as rejected the {stem} module"));
+        let bytes = metal2vulkan_devtools::llvm_assemble_text(&format!("{routine}\n{kernel}"));
         decode(stream_of(&bytes)).unwrap_or_else(|e| panic!("{stem}: {e}"))
     };
     let callee = |t: &ModuleTables| -> crate::ir::Callee {
@@ -1763,9 +1785,12 @@ fn a_defined_function_named_as_a_runtime_routine_is_the_modules_own() {
         matches!(
             &c,
             crate::ir::Callee::Air {
-                op: crate::intrinsics::AirIntrinsic::Math(m),
+                op: crate::intrinsics::AirIntrinsic::Math(crate::intrinsics::Math {
+                    f: crate::intrinsics::MathFn::Frexp { denormals: false },
+                    ..
+                }),
                 ..
-            } if m.f == crate::intrinsics::MathFn::Frexp
+            }
         ),
         "{c:?}"
     );
@@ -1807,10 +1832,6 @@ fn have_metal_as() -> bool {
 /// the field is demonstrably what decides it.
 #[test]
 fn an_argument_buffer_member_takes_its_space_from_the_holding_struct() {
-    let Some(tool) = llvm_as() else {
-        eprintln!("SKIP an_argument_buffer_member_takes_its_space_from_the_holding_struct: llvm-as not found");
-        return;
-    };
     if !have_metal_as() {
         eprintln!(
             "SKIP an_argument_buffer_member_takes_its_space_from_the_holding_struct: xcrun metal-as not found"
@@ -1855,8 +1876,7 @@ fn an_argument_buffer_member_takes_its_space_from_the_holding_struct() {
         "typed-pointer bitcode reads each member's own field"
     );
     let ll = dir.join("air_2_4_front_end.ll");
-    let opaque =
-        assemble(&tool, &[ll.as_os_str()], &scratch.0.join("o.bc")).expect("llvm-as the .ll form");
+    let opaque = metal2vulkan_devtools::llvm_assemble(&ll);
     assert_eq!(
         spaces(&opaque),
         [crate::ir::AddrSpace::Device, crate::ir::AddrSpace::Device],
@@ -1896,7 +1916,7 @@ fn typed_pointer_fixtures_keep_their_pointees() {
             let params = t.types.params(u64::from(fn_idx)).unwrap();
             for &p in params {
                 let bc = t.types.get(u64::from(p)).unwrap();
-                if matches!(t.parts.types.get(bc.ty.unwrap()), Some(Type::Ptr { .. })) {
+                if matches!(t.parts.types.get(bc.ty), Some(Type::Ptr { .. })) {
                     assert!(
                         bc.pointee.is_some(),
                         "{air_ll:?}: untyped parameter pointer"
@@ -1913,7 +1933,7 @@ fn typed_pointer_fixtures_keep_their_pointees() {
 fn function_bc_types(t: &ModuleTables) -> Vec<(crate::ir::FuncId, u32)> {
     t.values
         .iter()
-        .filter_map(|v| match t.parts.consts.get(v.id?)?.value {
+        .filter_map(|v| match t.parts.consts.get(v.id)?.value {
             Const::FuncAddr(f) => Some((f, v.object_bc_type.expect("function type recorded"))),
             _ => None,
         })
@@ -2031,7 +2051,9 @@ fn opaque_intrinsic_name(name: &str) -> String {
 /// `captures(none)`). Definitions are compared in order and declarations as a set: the opaque text
 /// is `llvm-dis` of the typed module, and LLVM's reader re-mangles a typed-pointer intrinsic
 /// (`llvm.memcpy.p0i8.p0i8.i64` to `llvm.memcpy.p0.p0.i64`) into a new declaration after the
-/// module's others, so a declaration's position is the reader's.
+/// module's others, so a declaration's position is the reader's. The declarations of
+/// `llvm.lifetime.*`, whose calls decode drops, are left out: LLVM 22 took the size operand the
+/// typed spelling has.
 fn pointee_free_summary(t: &ModuleTables) -> Vec<String> {
     let p = &t.parts;
     let name = |s| opaque_intrinsic_name(&String::from_utf8_lossy(p.symbols.get(s).unwrap()));
@@ -2056,7 +2078,7 @@ fn pointee_free_summary(t: &ModuleTables) -> Vec<String> {
         );
         if f.body.is_some() {
             out.push(line);
-        } else {
+        } else if !name(f.name).starts_with("llvm.lifetime.") {
             declared.push(line);
         }
     }
@@ -2080,16 +2102,12 @@ fn pointee_free_summary(t: &ModuleTables) -> Vec<String> {
 
 #[test]
 fn typed_and_opaque_fixtures_agree_modulo_pointees() {
-    let Some(tool) = llvm_as() else {
-        eprintln!("SKIP typed_and_opaque_fixtures_agree_modulo_pointees: llvm-as not found");
-        return;
-    };
     if !have_metal_as() {
         eprintln!("SKIP typed_and_opaque_fixtures_agree_modulo_pointees: xcrun metal-as not found");
         return;
     }
     let scratch = Scratch::new();
-    let (bc, air) = (scratch.0.join("o.bc"), scratch.0.join("t.air"));
+    let air = scratch.0.join("t.air");
     let dir = fixtures_dir().join("engine");
     let mut compared = 0;
     for ll in opaque_fixtures()
@@ -2097,12 +2115,12 @@ fn typed_and_opaque_fixtures_agree_modulo_pointees() {
         .filter(|p| p.starts_with(&dir))
     {
         let air_ll = ll.with_extension("air.ll");
-        let opaque = assemble(&tool, &[ll.as_os_str()], &bc).expect("llvm-as");
+        let opaque = metal2vulkan_devtools::llvm_assemble(&ll);
         let args = [std::ffi::OsStr::new("metal-as"), air_ll.as_os_str()];
         let typed = assemble(Path::new("xcrun"), &args, &air)
             .unwrap_or_else(|| panic!("xcrun metal-as rejected {air_ll:?}"));
-        let o = decode_compared(stream_of(&opaque)).unwrap();
-        let t = decode_compared(stream_of(&typed)).unwrap();
+        let o = decode(stream_of(&opaque)).unwrap();
+        let t = decode(stream_of(&typed)).unwrap();
         assert_eq!(pointee_free_summary(&o), pointee_free_summary(&t), "{ll:?}");
         assert!(o.types.iter().all(|b| b.pointee.is_none()), "{ll:?}");
         assert!(t.types.iter().any(|b| b.pointee.is_some()), "{ll:?}");

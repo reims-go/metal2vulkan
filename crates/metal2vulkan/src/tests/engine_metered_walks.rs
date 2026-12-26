@@ -4,10 +4,6 @@
 //! Each kernel is generated at a size where the code previously walked a table per use or re-walked
 //! a pointer's roots per access, unmetered; the tests check the work units and ledger bytes the
 //! meter charges now, which are deterministic, and that the outputs pass L3.
-//!
-//! `llvm-as` assembles the kernels; without it the tests skip visibly.
-
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::budget::{Budget, Meter, LEDGER_BYTES, SPIRV_WORDS, WORK_UNITS};
 use crate::device::profile::DeviceProfile;
@@ -15,43 +11,21 @@ use crate::error::Error;
 use crate::library::FunctionConstantValues;
 use crate::lower::select::LowerInputs;
 use crate::pipeline::compile::{compile_bitcode, EntryRef};
-use crate::pipeline::testing::{link_and_validate, llvm_assemble, profile, AssembleError};
+use crate::pipeline::testing::{
+    link_and_validate, llvm_assemble_text, profile, spirv_insts, DATALAYOUT,
+};
 
-const DATALAYOUT: &str = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32";
-
-fn p(stem: &str) -> DeviceProfile {
-    profile(stem).expect("profile")
-}
-
-fn assemble(name: &str, body: &str) -> Option<Vec<u8>> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
+fn assemble(body: &str) -> Vec<u8> {
     let text = format!(
         "target datalayout = \"{DATALAYOUT}\"\ntarget triple = \"air64_v28-apple-macosx26.0.0\"\n\n{body}"
     );
-    let dir = std::env::temp_dir().join(format!(
-        "m2v-walks-{}-{}-{name}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&dir).expect("scratch");
-    let ll = dir.join("k.ll");
-    std::fs::write(&ll, &text).expect("write");
-    let r = llvm_assemble(&ll);
-    let _ = std::fs::remove_dir_all(&dir);
-    match r {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected {name}: {why}\n{text}"),
-    }
+    llvm_assemble_text(&text)
 }
 
 /// The work units and ledger peak of compiling entry `entry` of `bc` for `stem`, with L3 when it
 /// translates.
 fn charged(bc: &[u8], entry: &str, stem: &str) -> Result<(u64, u64), Error> {
-    charged_on(bc, entry, &p(stem), stem)
+    charged_on(bc, entry, &profile(stem).expect("profile"), stem)
 }
 
 /// [`charged`] on profile `prof`, named `stem` in messages.
@@ -123,12 +97,10 @@ fn homes_kernel(arena: u32, typed: u32) -> String {
 /// 32.0 s in a test build where this code took 6.8 s, L3 included (one run each).
 #[test]
 fn many_arena_and_typed_allocas_are_found_without_a_scan() {
-    let mut prof = p("moltenvk-m3");
-    prof.edit(|f| {
-        f.function_storage = crate::device::profile::FunctionStorage::Assumed(192 * 1024)
-    });
+    let mut prof = profile("moltenvk-m3").expect("profile");
+    prof.edit(|f| f.function_storage = 192 * 1024);
     let work = |n: u32| {
-        let bc = assemble(&format!("homes_{n}"), &homes_kernel(n, n))?;
+        let bc = assemble(&homes_kernel(n, n));
         Some(
             charged_on(&bc, "homes", &prof, "moltenvk-m3")
                 .expect("translates")
@@ -191,10 +163,7 @@ const LARGEST_TABLE: u32 = 30;
 #[test]
 fn a_chain_of_pointers_over_many_roots_reads_their_set_once() {
     let work = |steps: u32, roots: u32| {
-        let bc = assemble(
-            &format!("chain_{steps}_{roots}"),
-            &table_kernel(roots, &chain_body(steps)),
-        )?;
+        let bc = assemble(&table_kernel(roots, &chain_body(steps)));
         Some(charged(&bc, "roots", "lavapipe").expect("translates").0)
     };
     let extra = |steps: u32| Some(work(steps, LARGEST_TABLE)? - work(steps, 1)?);
@@ -225,8 +194,7 @@ fn reads_body(accesses: u32) -> String {
 /// once, so the slots are placed in work linear in their number. A table is at most
 /// [`LARGEST_TABLE`] buffers (Metal's 31 buffer entries), so the moves are bounded by Metal's
 /// table: tables of 15 and 30 buffers beside `out` on `lavapipe` held to 30 storage buffers per
-/// stage (`roadmap-2022`'s) translate, pass L3, and
-/// charge under 2.2 times the work units for twice the buffers. Previously
+/// stage translate, pass L3, and charge under 2.2 times the work units for twice the buffers. Previously
 /// each move recounted every slot and placed every push field, unmetered, so the units are the same
 /// there; the measured times (at 2^12 and 2^13 buffers, a table no Metal function binds) were
 /// measured.
@@ -235,10 +203,7 @@ fn slots_past_the_storage_limit_move_in_one_pass() {
     let prof =
         crate::pipeline::testing::profile_with_storage_buffers("lavapipe", 30).expect("profile");
     let work = |count: u32| {
-        let bc = assemble(
-            &format!("slots_{count}"),
-            &table_kernel(count, &reads_body(1)),
-        )?;
+        let bc = assemble(&table_kernel(count, &reads_body(1)));
         Some(
             charged_on(&bc, "roots", &prof, "lavapipe")
                 .expect("translates")
@@ -257,17 +222,11 @@ fn slots_past_the_storage_limit_move_in_one_pass() {
 /// The `(literal, label)` pairs of every `OpSwitch` in module `words`.
 fn switch_pairs(words: &[u32]) -> Vec<usize> {
     let mut out = Vec::new();
-    let mut at = 5;
-    while let Some(first) = words.get(at) {
-        let count = (first >> 16) as usize;
-        if count == 0 {
-            break;
-        }
+    for inst in spirv_insts(words) {
         // `OpSwitch selector default (literal label)*`, one-word literals for a 32-bit selector.
-        if first & 0xffff == 251 {
-            out.push((count - 3) / 2);
+        if inst[0] & 0xffff == 251 {
+            out.push((inst.len() - 3) / 2);
         }
-        at += count;
     }
     out
 }
@@ -294,9 +253,9 @@ fn switch_kernel(cases: u32) -> String {
 }
 
 /// The pairs of each `OpSwitch` of `@cases` with `cases` case values on `stem`, after L3.
-fn source_switches(cases: u32, stem: &str) -> Option<Vec<usize>> {
-    let bc = assemble(&format!("cases_{cases}"), &switch_kernel(cases))?;
-    let prof = p(stem);
+fn source_switches(cases: u32, stem: &str) -> Vec<usize> {
+    let bc = assemble(&switch_kernel(cases));
+    let prof = profile(stem).expect("profile");
     let mut m = Meter::with_caps(&Budget::default(), WORK_UNITS, LEDGER_BYTES);
     let a = compile_bitcode(
         &bc,
@@ -310,7 +269,7 @@ fn source_switches(cases: u32, stem: &str) -> Option<Vec<usize>> {
     .unwrap_or_else(|e| panic!("{cases} cases on {stem}: {e}"));
     let (_, words) =
         link_and_validate(&a, &prof).unwrap_or_else(|e| panic!("{cases} cases on {stem}: L3: {e}"));
-    Some(switch_pairs(&words))
+    switch_pairs(&words)
 }
 
 /// A switch of 16,384 case values is one more `(literal, label)` pair than one `OpSwitch` may carry
@@ -320,13 +279,9 @@ fn source_switches(cases: u32, stem: &str) -> Option<Vec<usize>> {
 /// switch is one `OpSwitch` of 16,383 pairs, as before.
 #[test]
 fn a_switch_past_the_pair_limit_is_split_and_passes_l3() {
-    let Some(at_limit) = source_switches(16_383, "moltenvk-m3") else {
-        return;
-    };
+    let at_limit = source_switches(16_383, "moltenvk-m3");
     assert_eq!(at_limit.iter().max(), Some(&16_383), "{at_limit:?}");
-    let Some(past) = source_switches(16_384, "moltenvk-m3") else {
-        return;
-    };
+    let past = source_switches(16_384, "moltenvk-m3");
     assert!(
         past.iter().all(|n| *n <= 16_383) && past.len() > 1,
         "an OpSwitch past the limit, or no split: {past:?}"
@@ -376,7 +331,7 @@ fn phi_kernel(incoming: u32, uses: u32) -> String {
 #[test]
 fn a_pointer_phi_is_read_once_however_many_uses_read_it() {
     let work = |n: u32| {
-        let bc = assemble(&format!("phis_{n}"), &phi_kernel(n, n))?;
+        let bc = assemble(&phi_kernel(n, n));
         Some(charged(&bc, "phis", "lavapipe").expect("translates").0)
     };
     let (Some(small), Some(large)) = (work(1 << 10), work(1 << 11)) else {
@@ -399,7 +354,7 @@ fn a_pointer_phi_is_read_once_however_many_uses_read_it() {
 #[test]
 fn a_phi_of_many_incoming_values_is_solved_in_linear_work() {
     let work = |n: u32| {
-        let bc = assemble(&format!("sccp_{n}"), &phi_kernel(n, 16))?;
+        let bc = assemble(&phi_kernel(n, 16));
         Some(charged(&bc, "phis", "lavapipe").expect("translates").0)
     };
     let (Some(small), Some(large)) = (work(1 << 11), work(1 << 12)) else {
@@ -449,10 +404,7 @@ fn handle_kernel(count: u32, uses: u32) -> String {
 #[test]
 fn a_handle_is_read_once_however_many_uses_read_it() {
     let work = |count: u32, uses: u32| {
-        let bc = assemble(
-            &format!("hands_{count}_{uses}"),
-            &handle_kernel(count, uses),
-        )?;
+        let bc = assemble(&handle_kernel(count, uses));
         Some(charged(&bc, "hands", "lavapipe").expect("translates").0)
     };
     let (Some(small), Some(large)) = (work(64, 1 << 10), work(128, 1 << 11)) else {

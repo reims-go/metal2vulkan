@@ -10,20 +10,18 @@
 //! sampler slot, which read the same texels. `hs_sample`'s textures placed in a heap and reached
 //! through their indices by a pass that names only the heap are read as they were where their
 //! last handles drop right after the commit (a GPU hazard).
-//!
-//! `llvm-as` assembles the kernels; without it the tests skip visibly.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
-mod on_device {
-    use crate::tests::command::on_device::{each_device, finished};
-    use crate::tests::labels::Label;
+pub(crate) mod on_device {
+    use crate::tests::command::on_device::{each_device, finished, ran, within};
+    use crate::tests::draw::on_device::put;
     use crate::{
         Block, Buffer, ComputePipelineDescriptor, ComputePipelineState, Device, DispatchType,
-        FunctionDescriptor, IndexClass, Library, MemoryClass, NumberedSampler, PixelFormat, Region,
+        FunctionDescriptor, IndexClass, Library, MemoryClass, NumberedSampler, PixelFormat,
         Resource, ResourceUsage, SamplerDescriptor, StageSource, Texture, TextureDescriptor,
         TextureType, TextureUsage,
     };
-    use metal2vulkan_devtools::{fixtures_dir, llvm_assemble, AssembleError};
+    use metal2vulkan_devtools::{fixtures_dir, llvm_assemble};
 
     /// The SPIR-V opcodes `OpImageSampleExplicitLod` and `OpSwitch`.
     const OP_IMAGE_SAMPLE_EXPLICIT_LOD: u32 = 88;
@@ -75,24 +73,17 @@ mod on_device {
         -1.5 - (4 * i + c) as f32
     }
 
-    /// The library of fixture `path`, or None where `llvm-as` is missing.
-    fn library(path: &str) -> Option<Library> {
-        match llvm_assemble(&fixtures_dir().join(path)) {
-            Ok(bitcode) => Some(Library::from_air(&bitcode).expect("the library")),
-            Err(AssembleError::Missing(why)) => {
-                eprintln!("SKIPPED: {why}");
-                None
-            }
-            Err(error) => panic!("{path}: {error:?}"),
-        }
+    /// The library of fixture `path`.
+    fn library(path: &str) -> Library {
+        Library::from_air(&llvm_assemble(&fixtures_dir().join(path))).expect("the library")
     }
 
-    /// A 2D texture of `format` (`texel` bytes a texel), `side` a side, shader-read, at texture
+    /// A 2D texture of `format`, `side` a side, shader-read, at texture
     /// index `index`, its bytes `bytes` row by row.
     fn texture(
         name: &str,
         device: &Device,
-        (format, texel): (PixelFormat, u64),
+        format: PixelFormat,
         (index, side): (u32, u32),
         bytes: &[u8],
     ) -> Texture {
@@ -100,20 +91,7 @@ mod on_device {
         d.usage = TextureUsage::SHADER_READ;
         let texture =
             (device.new_texture(&d, Some(index))).unwrap_or_else(|error| panic!("{name}: {error}"));
-        let whole = Region {
-            origin: [0; 3],
-            size: [side, side, 1],
-        };
-        let row = u64::from(side) * texel;
-        (texture.replace_region(
-            whole,
-            0,
-            0,
-            crate::HostBytes::from(bytes),
-            row,
-            row * u64::from(side),
-        ))
-        .unwrap_or_else(|error| panic!("{name}: {error}"));
+        put(&texture, 0, 0, bytes);
         texture
     }
 
@@ -158,7 +136,7 @@ mod on_device {
     }
 
     /// The `count` float4s at the start of `buffer`, read once its writer completed.
-    fn float4s(buffer: &Buffer, count: usize) -> Vec<[f32; 4]> {
+    pub(crate) fn float4s(buffer: &Buffer, count: usize) -> Vec<[f32; 4]> {
         let contents = buffer.contents().expect("a Shared buffer");
         // SAFETY: the work that wrote the buffer completed, and its writes reach the host; the
         // buffer holds at least `count` float4s.
@@ -172,10 +150,8 @@ mod on_device {
     /// nearest sampler state at slot 0, and writes the four answers: each is the texel.
     #[test]
     fn every_device_samples_an_argument_buffers_textures_through_slot_and_constexpr_samplers() {
-        let Some(library) = library("examples/heap_samples.ll") else {
-            return;
-        };
-        each_device(Label::ArgumentSampling, |name, _, device| {
+        let library = library("examples/heap_samples.ll");
+        each_device(|name, _, device| {
             let _grants = [
                 (IndexClass::Texture, 1),
                 (IndexClass::Sampler, SLOT_SAMPLER),
@@ -187,20 +163,8 @@ mod on_device {
             let state = hs_sample(name, &device, &library);
             let texels = (SIDE * SIDE) as usize;
             let (halves, floats) = hs_bytes();
-            let h = texture(
-                name,
-                &device,
-                (PixelFormat::RGBA16Float, 8),
-                (1, SIDE),
-                &halves,
-            );
-            let f = texture(
-                name,
-                &device,
-                (PixelFormat::RGBA32Float, 16),
-                (2, SIDE),
-                &floats,
-            );
+            let h = texture(name, &device, PixelFormat::RGBA16Float, (1, SIDE), &halves);
+            let f = texture(name, &device, PixelFormat::RGBA32Float, (2, SIDE), &floats);
             let sampler = (device.new_sampler_state(&SamplerDescriptor::new(), SLOT_SAMPLER))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             let block = (device.take_block(MemoryClass::Shared, 65_536)).expect("a Shared block");
@@ -225,9 +189,7 @@ mod on_device {
             (encoder.dispatch_threadgroups([1, 1, 1], [SIDE, SIDE, 1]))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             encoder.end_encoding();
-            command_buffer.commit().expect("a commit");
-            finished(name, &command_buffer);
-            assert_eq!(command_buffer.error(), None, "{name}");
+            ran(name, &command_buffer);
             let read = float4s(&out, 4 * texels);
             for i in 0..texels {
                 let half = [0, 1, 2, 3].map(|c| HALVES[half_at(i, c)].0);
@@ -254,7 +216,7 @@ mod on_device {
     /// 20 ms into a pass of `SAMPLINGS` dispatches, while it samples them. The heap's range and
     /// each form's GPU span beside the drop's host time are printed, so a fault's address and
     /// time can be placed. A texture's going waits for the command buffers committed before its
-    /// release (`crate::memory::Wait`): each completes with no error, and its pass reads the
+    /// release (`crate::reaching`): each completes with no error, and its pass reads the
     /// textures as they were.
     #[cfg(any(m2v_cpu_icd, all(m2v_gpu, m2v_gpu_hazards)))]
     #[test]
@@ -262,15 +224,11 @@ mod on_device {
         /// The dispatches of the pass that samples while its textures drop: about 200 ms on an
         /// RTX 3090.
         const SAMPLINGS: u32 = 40_000;
-        use crate::tests::command::on_device::shared_event;
+        use crate::tests::command::on_device::{private_heap, shared_event};
         use crate::tests::compute::on_device::step;
         use crate::tests::gpu_span::on_device::{dispatches_for, long, words, WORDS};
-        use crate::tests::labels::Label;
-        use crate::HeapRange;
-        let Some(library) = library("examples/heap_samples.ll") else {
-            return;
-        };
-        each_device(Label::ArgumentSamplingReleased, |name, _, device| {
+        let library = library("examples/heap_samples.ll");
+        each_device(|name, _, device| {
             let _grants = [
                 (IndexClass::Texture, 1, 6),
                 (IndexClass::Sampler, SLOT_SAMPLER, 2),
@@ -292,13 +250,7 @@ mod on_device {
             let sampler = (device.new_sampler_state(&SamplerDescriptor::new(), SLOT_SAMPLER))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             let len = MemoryClass::Private.block_len();
-            let heap_block = (device.take_block(MemoryClass::Private, len))
-                .unwrap_or_else(|error| panic!("{name}: {error}"));
-            let heap = HeapRange {
-                block: heap_block.id,
-                offset: 0,
-                len,
-            };
+            let (heap_block, heap) = private_heap(name, &device);
             println!(
                 "{name}: the heap's block at {:#x}..{:#x}",
                 heap_block.gpu_address.expect("a taken block's address"),
@@ -309,37 +261,21 @@ mod on_device {
                 d.usage = TextureUsage::SHADER_READ;
                 d
             };
-            let formats = [
-                (PixelFormat::RGBA16Float, 8),
-                (PixelFormat::RGBA32Float, 16),
-            ];
-            let fits = formats.map(|(format, _)| {
+            let formats = [PixelFormat::RGBA16Float, PixelFormat::RGBA32Float];
+            let fits = formats.map(|format| {
                 (device.heap_texture_size_and_align(&descriptor(format)))
                     .unwrap_or_else(|error| panic!("{name}: {error}"))
             });
             let align = fits.iter().map(|fit| fit.align).max().unwrap_or(1);
             let stride =
                 (fits.iter().map(|fit| fit.size).max().unwrap_or(0)).next_multiple_of(align);
-            // The texture of `format` (`texel` bytes a texel) at place `at` of the heap and texture
+            // The texture of `format` at place `at` of the heap and texture
             // index `index`, its bytes `bytes`.
-            let place = |at: u64, (format, texel): (PixelFormat, u64), index: u32, bytes: &[u8]| {
+            let place = |at: u64, format: PixelFormat, index: u32, bytes: &[u8]| {
                 let texture =
                     (device.new_heap_texture(&descriptor(format), Some(index), heap, at * stride))
                         .unwrap_or_else(|error| panic!("{name}: {error}"));
-                let whole = Region {
-                    origin: [0; 3],
-                    size: [SIDE, SIDE, 1],
-                };
-                let row = u64::from(SIDE) * texel;
-                (texture.replace_region(
-                    whole,
-                    0,
-                    0,
-                    crate::HostBytes::from(bytes),
-                    row,
-                    row * u64::from(SIDE),
-                ))
-                .unwrap_or_else(|error| panic!("{name}: {error}"));
+                put(&texture, 0, 0, bytes);
                 texture
             };
             let block = (device.take_block(MemoryClass::Shared, 65_536)).expect("a Shared block");
@@ -454,10 +390,8 @@ mod on_device {
             [blue, blue, blue, blue],
             [green, white, blue, zero],
         ];
-        let Some(library) = library("engine/sampler_table.ll") else {
-            return;
-        };
-        each_device(Label::ArgumentSamplingConstexprTable, |name, _, device| {
+        let library = library("engine/sampler_table.ll");
+        each_device(|name, _, device| {
             let _grants = [(IndexClass::Texture, 1, 1), (IndexClass::Sampler, 1, 4)].map(
                 |(class, first, count)| {
                     (device.grant_indices(class, first, count))
@@ -482,12 +416,7 @@ mod on_device {
             let texels: [u8; 16] = [
                 255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
             ];
-            let whole = Region {
-                origin: [0; 3],
-                size: [4, 1, 1],
-            };
-            (t.replace_region(whole, 0, 0, crate::HostBytes::from(&texels[..]), 16, 16))
-                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            put(&t, 0, 0, &texels);
             let block = (device.take_block(MemoryClass::Shared, 65_536)).expect("a Shared block");
             let which: Vec<u8> = (0..THREADS as u32)
                 .flat_map(|i| (i % 4).to_le_bytes())
@@ -512,9 +441,7 @@ mod on_device {
             (encoder.dispatch_threadgroups([1, 1, 1], [THREADS as u32, 1, 1]))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             encoder.end_encoding();
-            command_buffer.commit().expect("a commit");
-            finished(name, &command_buffer);
-            assert_eq!(command_buffer.error(), None, "{name}");
+            ran(name, &command_buffer);
             let read = float4s(&out, THREADS);
             for (i, texel) in read.iter().enumerate() {
                 assert_eq!(
@@ -545,10 +472,8 @@ mod on_device {
     fn every_device_samples_an_argument_buffers_texture_through_its_own_sampler() {
         use crate::SamplerMinMagFilter;
         const EDGE_SIDE: u32 = 4;
-        let Some(library) = library("engine/tail_argument_samplers.ll") else {
-            return;
-        };
-        each_device(Label::ArgumentSamplingOwnSampler, |name, _, device| {
+        let library = library("engine/tail_argument_samplers.ll");
+        each_device(|name, _, device| {
             let _grants = [
                 (IndexClass::Texture, 1),
                 (IndexClass::Sampler, SLOT_SAMPLER),
@@ -575,7 +500,7 @@ mod on_device {
             let t = texture(
                 name,
                 &device,
-                (PixelFormat::RGBA32Float, 16),
+                PixelFormat::RGBA32Float,
                 (1, EDGE_SIDE),
                 &texels,
             );
@@ -614,9 +539,7 @@ mod on_device {
                     .unwrap_or_else(|error| panic!("{name}: {error}"));
             }
             encoder.end_encoding();
-            command_buffer.commit().expect("a commit");
-            finished(name, &command_buffer);
-            assert_eq!(command_buffer.error(), None, "{name}");
+            ran(name, &command_buffer);
             assert_eq!(
                 float4s(&outs[0], 4),
                 [0.0, 2.5, 7.5, 12.5].map(|r| [r, 0.0, 0.0, 1.0]),
@@ -631,6 +554,110 @@ mod on_device {
             println!(
                 "{name}: an argument buffer's texture sampled through the argument buffer's sampler"
             );
+        });
+    }
+
+    /// Work that samples through a sampler state's resource ID alone holds no state, so a state
+    /// the program releases under it goes at once: an equal state made at its index then writes no
+    /// element of the sampler arrays and makes no device sampler. The command buffer waits on an
+    /// event ahead of the dispatch while the program releases the state and makes its equal, and
+    /// the dispatch samples as through the first. Once the work has retired, both released states'
+    /// device samplers go.
+    #[test]
+    fn every_device_writes_no_element_for_an_equal_sampler_at_an_index_an_id_reads() {
+        use crate::{CommandBufferStatus, SamplerMinMagFilter};
+        const EDGE_SIDE: u32 = 4;
+        let library = library("engine/tail_argument_samplers.ll");
+        each_device(|name, _, device| {
+            let counters = device.counters();
+            let samplers_before = counters.gauges().device_samplers;
+            let _grants = [
+                (IndexClass::Texture, 1),
+                (IndexClass::Sampler, SLOT_SAMPLER),
+            ]
+            .map(|(class, first)| {
+                (device.grant_indices(class, first, 1))
+                    .unwrap_or_else(|error| panic!("{name}: {error}"))
+            });
+            let function = library
+                .function("argument_sampler_edges")
+                .expect("the kernel");
+            let descriptor = ComputePipelineDescriptor::new(StageSource::Function(
+                FunctionDescriptor::new(function),
+            ));
+            let state = (device.new_compute_pipeline_state(&descriptor, |_| Ok(Vec::new())))
+                .unwrap_or_else(|error| panic!("{name}: argument_sampler_edges: {error}"));
+            let texels: Vec<u8> = (0..EDGE_SIDE * EDGE_SIDE)
+                .flat_map(|i| [i as f32, 0.0, 0.0, 1.0])
+                .flat_map(f32::to_le_bytes)
+                .collect();
+            let t = texture(
+                name,
+                &device,
+                PixelFormat::RGBA32Float,
+                (1, EDGE_SIDE),
+                &texels,
+            );
+            let sampler = || {
+                let mut linear = SamplerDescriptor::new();
+                linear.min_filter = SamplerMinMagFilter::Linear;
+                linear.mag_filter = SamplerMinMagFilter::Linear;
+                (device.new_sampler_state(&linear, SLOT_SAMPLER))
+                    .unwrap_or_else(|error| panic!("{name}: {error}"))
+            };
+            let first = sampler();
+            let block = (device.take_block(MemoryClass::Shared, 65_536)).expect("a Shared block");
+            let mut material = t.gpu_resource_id().to_bits().to_le_bytes().to_vec();
+            material.extend(first.gpu_resource_id().to_bits().to_le_bytes());
+            let held = shared(&device, &block, 0, &material);
+            let out = shared(&device, &block, 256, &[0; 64]);
+            let queue = device.new_command_queue(1).expect("a queue");
+            let release = device.new_shared_event().expect("an event");
+            let command_buffer = queue.command_buffer().expect("a command buffer");
+            (command_buffer.encode_wait_for_event(release.as_event(), 1)).expect("a wait");
+            let mut encoder =
+                (command_buffer.compute_command_encoder(DispatchType::Serial)).expect("an encoder");
+            encoder.set_compute_pipeline_state(&state).expect("a state");
+            (encoder.use_resource(Resource::Texture(&t), ResourceUsage::READ)).expect("a texture");
+            encoder.set_buffer(Some(&held), 0, 0).expect("held");
+            encoder.set_buffer(Some(&out), 0, 1).expect("out");
+            (encoder.dispatch_threadgroups([1, 1, 1], [EDGE_SIDE, 1, 1]))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            encoder.end_encoding();
+            command_buffer.commit().expect("a commit");
+            let writes = counters.metrics().sampler_element_writes;
+            let samplers = counters.gauges().device_samplers;
+            drop(first);
+            let equal = sampler();
+            assert_eq!(
+                (
+                    counters.metrics().sampler_element_writes,
+                    counters.gauges().device_samplers
+                ),
+                (writes, samplers),
+                "{name}: elements written and device samplers"
+            );
+            let status = command_buffer.status();
+            assert!(
+                !matches!(
+                    status,
+                    CommandBufferStatus::Completed | CommandBufferStatus::Error
+                ),
+                "{name}: the command buffer is held: {status:?}"
+            );
+            release.set_signaled_value(1);
+            finished(name, &command_buffer);
+            assert_eq!(command_buffer.error(), None, "{name}");
+            assert_eq!(
+                float4s(&out, 4),
+                [0.0, 2.5, 7.5, 12.5].map(|r| [r, 0.0, 0.0, 1.0]),
+                "{name}: through the released sampler's resource ID"
+            );
+            drop((equal, command_buffer, queue, state, t));
+            within("the released samplers", || {
+                counters.gauges().device_samplers == samplers_before
+            });
+            println!("{name}: an equal sampler at an index an ID reads wrote no element");
         });
     }
 
@@ -691,12 +718,10 @@ mod on_device {
         use crate::{SamplerAddressMode, SamplerBorderColor};
         const WIDTH: u32 = 5;
         const HEIGHT: u32 = 3;
-        let (Some(slots), Some(arguments)) = (
+        let (slots, arguments) = (
             library("engine/xr_samples.ll"),
             library("engine/px_samplers.ll"),
-        ) else {
-            return;
-        };
+        );
         let modes = [
             SamplerAddressMode::ClampToEdge,
             SamplerAddressMode::ClampToZero,
@@ -705,7 +730,7 @@ mod on_device {
         ];
         let uv = normalized_grid(WIDTH, HEIGHT);
         let count = uv.len();
-        each_device(Label::ArgumentSamplingAlike, |name, _, device| {
+        each_device(|name, _, device| {
             let _grants = [
                 (IndexClass::Texture, 1, 1),
                 (IndexClass::Sampler, SLOT_SAMPLER, 4),
@@ -743,20 +768,7 @@ mod on_device {
             d.usage = TextureUsage::SHADER_READ;
             let t =
                 (device.new_texture(&d, Some(1))).unwrap_or_else(|error| panic!("{name}: {error}"));
-            let whole = Region {
-                origin: [0; 3],
-                size: [WIDTH, HEIGHT, 1],
-            };
-            let row = u64::from(WIDTH) * 16;
-            (t.replace_region(
-                whole,
-                0,
-                0,
-                crate::HostBytes::from(&texels[..]),
-                row,
-                row * u64::from(HEIGHT),
-            ))
-            .unwrap_or_else(|error| panic!("{name}: {error}"));
+            put(&t, 0, 0, &texels);
             let samplers: Vec<_> = (modes.iter().zip(SLOT_SAMPLER..))
                 .map(|(mode, index)| {
                     let mut s = SamplerDescriptor::new();
@@ -820,9 +832,7 @@ mod on_device {
                     .unwrap_or_else(|error| panic!("{name}: {error}"));
             }
             encoder.end_encoding();
-            command_buffer.commit().expect("a commit");
-            finished(name, &command_buffer);
-            assert_eq!(command_buffer.error(), None, "{name}");
+            ran(name, &command_buffer);
             for (mode, [slot_out, argument_out]) in modes.iter().zip(&outs) {
                 let bits = |b: &Buffer| -> Vec<[u32; 4]> {
                     float4s(b, count)

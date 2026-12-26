@@ -49,11 +49,12 @@ pub(super) fn check<'r>(
                 index: Undefined::Constant(d.index),
                 supplied: values.contains_key(&d.index),
                 decl: true,
+                partial: false,
             },
         );
     }
     let mut pending = Vec::new();
-    m.reserve(&mut pending, values.len())?;
+    m.reserve_exact(&mut pending, values.len())?;
     for (&index, value) in values {
         m.tick(1)?;
         let decl = abi
@@ -88,7 +89,7 @@ pub(super) fn bind(
     m: &mut Meter,
 ) -> Result<(), Error> {
     let mut values = Vec::new();
-    m.reserve(&mut values, pending.len())?;
+    m.reserve_exact(&mut values, pending.len())?;
     for p in pending {
         let c = constant(types, consts, p.ty, p.value, m)?.ok_or(type_error(p.index))?;
         values.push((p.global, c));
@@ -133,12 +134,17 @@ fn constant(
         None => return Ok(None),
     };
     let n = lanes.unwrap_or(1);
-    if width == 0 || width > 8 || value.bytes.len() != width.saturating_mul(n) {
+    // A three-lane type takes the room of four in Metal's memory (`float3` 16 bytes), which is
+    // how far apart `setConstantValues:type:withRange:` reads them; the last lane says nothing.
+    let stated = value.bytes.len();
+    let packed = width.saturating_mul(n);
+    let padded = n == 3 && stated == packed.saturating_add(width);
+    if width == 0 || width > 8 || stated != packed && !padded {
         return Ok(None);
     }
     let mut elems = Vec::new();
-    m.reserve(&mut elems, n)?;
-    for chunk in value.bytes.chunks_exact(width) {
+    m.reserve_exact(&mut elems, n)?;
+    for chunk in value.bytes.chunks_exact(width).take(n) {
         let mut word = [0u8; 8];
         if let Some(dst) = word.get_mut(..width) {
             dst.copy_from_slice(chunk);

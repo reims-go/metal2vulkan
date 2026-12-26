@@ -3,7 +3,6 @@
 //! distance from the copy's start; any other copy stays.
 
 use super::*;
-use crate::abi::TextureArg;
 use crate::intrinsics::{Elem, LlvmIntrinsic};
 
 /// What [`table_copy`]'s kernel copies from its three-texture table `ts`.
@@ -63,14 +62,7 @@ fn table_copy(what: Copied) -> Result<Entry, Error> {
             },
         )
     };
-    let arr = f.push(
-        thread,
-        InstKind::Alloca {
-            ty: table,
-            count: single,
-            align: None,
-        },
-    );
+    let arr = f.push(thread, InstKind::alloca(table, single, None));
     let src = match what {
         Copied::Whole | Copied::Partial => arg(0),
         Copied::Tail => gep(&mut f, arg(0), one),
@@ -81,6 +73,7 @@ fn table_copy(what: Copied) -> Result<Entry, Error> {
         src: AddrSpace::Thread,
         len: Elem::I64,
         volatile: false,
+        overlaps: false,
     };
     call(
         &mut f,

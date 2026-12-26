@@ -14,18 +14,17 @@
 //!   `memoryless_uses.m`), of its own format, another, a swizzle or a range past its levels, while
 //!   a Private texture of the same descriptor makes its view.
 //! - Under a device cfg, on every device of the cfg's kind, as plain Metal fails a command buffer
-//!   whose draw or dispatch reads a memoryless texture through a texture slot its function uses,
-//!   or that uses one as a resource, with `InvalidResource` (probe `memoryless_bind.m`), each in a
+//!   whose draw or dispatch reads a memoryless texture through a texture slot its function uses, or
+//!   that uses one as a resource, with `InvalidResource` (probe `memoryless_bind.m`), each in a
 //!   command buffer of its own: the harness's `sample_down` sampling one at its slot 0, a compute
 //!   encoder's `use_resource` of one, `first_texel_fragment` reading one at its fragment slot 0,
 //!   and a render encoder's `use_resource` of one each answer `Ok`, record nothing (the kernel's
 //!   destination keeps its bytes, the pass's clear stands), and end the command buffer in
 //!   `InvalidResource`; with the memoryless texture at a slot the function does not use (the
 //!   kernel's slot 2, the fragment slot 1), the work runs with its texels and its command buffer
-//!   completes. A pass whose 4-sample colour attachment resolves into a memoryless texture ends
-//!   its command buffer in `InvalidResource` too, as plain Metal's (the header of probe
+//!   completes. A pass whose 4-sample colour attachment resolves into a memoryless texture ends its
+//!   command buffer in `InvalidResource` too, as plain Metal's (the header of probe
 //!   `memoryless_late_store_action.m`), and one that resolves into a Private texture completes.
-//!   `llvm-as` assembles the fixtures; without it the test skips visibly.
 //! - Under a device cfg, on every device of the cfg's kind, as `MTLHeap.h` lets a heap of either
 //!   mode make a texture of memoryless storage: placed in a Private heap and in a Shared one, at
 //!   0, at the heap's end and past it, it is an image of its own, in no heap's memory and in the
@@ -41,19 +40,20 @@
 //! - Under a device cfg, on every device of the cfg's kind, both with and without the attachment
 //!   feedback loop (simulating a lazily allocated memory type where the device offers none):
 //!   standalone `Memoryless` depth/stencil and eligible colour targets take transient backing,
-//!   retry on the ordinary pooled path on allocation OOM, fetch in place below `IN_PLACE_COLORS`,
-//!   and lazily materialise a non-transient fallback when attached at or past `IN_PLACE_COLORS`
-//!   (including when the parent handle drops before the command buffer retires) or in a pass
-//!   without `own_inputs`.
+//!   retry on the ordinary pooled path on allocation OOM, fetch in place below
+//!   `Capabilities::in_place_colors`, and lazily materialise a non-transient fallback when attached
+//!   at or past it (including when the parent handle drops before the command buffer retires, and
+//!   on a device capped at 4) or in a pass without `own_inputs`.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
     use crate::device::lock;
-    use crate::tests::command::on_device::{each_device, each_device_in_both_time_forms, finished};
+    use crate::tests::command::on_device::{
+        each_device, each_device_in_both_time_forms, finished, ran,
+    };
     use crate::tests::draw::on_device::{
         descriptor, examples, floats, library, pass, read, state, target as color_target, Buffers,
     };
-    use crate::tests::labels::Label;
     use crate::tests::no_constexpr_samplers;
     use crate::tests::slot_usage::on_device::{kernel, texels, texture, FILL, TEXEL};
     use crate::texture::TextureObject;
@@ -101,7 +101,7 @@ mod on_device {
 
     #[test]
     fn every_device_fails_a_memoryless_texture_s_blits_refuses_its_views_and_runs_the_rest() {
-        each_device(Label::MemorylessRefusals, |name, _, device| {
+        each_device(|name, _, device| {
             let make = |d: &TextureDescriptor| {
                 (device.new_texture_for_views(d))
                     .unwrap_or_else(|error| panic!("{name}: {d:?}: {error}"))
@@ -257,7 +257,7 @@ mod on_device {
     /// command buffer without the failing blit, which completes.
     #[test]
     fn every_device_counts_the_gpu_run_of_a_command_buffer_a_memoryless_texture_failed() {
-        each_device(Label::MemorylessGpuRun, |name, _, device| {
+        each_device(|name, _, device| {
             let make = |d: &TextureDescriptor| {
                 (device.new_texture_for_views(d))
                     .unwrap_or_else(|error| panic!("{name}: {d:?}: {error}"))
@@ -320,7 +320,7 @@ mod on_device {
     /// completes. In both of the device's forms of GPU times.
     #[test]
     fn every_device_gives_a_command_buffer_a_memoryless_texture_failed_the_gpu_times_of_its_run() {
-        each_device_in_both_time_forms(Label::MemorylessErrorTimes, |name, _, device| {
+        each_device_in_both_time_forms(|name, _, device| {
             let make = |d: &TextureDescriptor| {
                 (device.new_texture_for_views(d))
                     .unwrap_or_else(|error| panic!("{name}: {d:?}: {error}"))
@@ -334,7 +334,7 @@ mod on_device {
             let queue = device.new_command_queue(4).expect("a queue");
             let core = device.core();
             for (what, fails, value) in [("failed", true, 0x31_u8), ("completed", false, 0x32)] {
-                lock(&core.stamped).clear();
+                lock(&core.stands.stamped).clear();
                 let command_buffer = queue.command_buffer().expect("a command buffer");
                 let mut blit = (command_buffer.blit_command_encoder())
                     .unwrap_or_else(|error| panic!("{name}: {error}"));
@@ -353,9 +353,8 @@ mod on_device {
                 let before = host_time();
                 ended(name, what, &command_buffer, fails);
                 let handled = lock(&handled).expect("its completed handler ran");
-                let stamped = lock(&core.stamped).clone();
-                let pairs: Vec<_> = stamped.iter().filter(|pair| !pair.own).collect();
-                let [pair] = pairs.as_slice() else {
+                let stamped = lock(&core.stands.stamped).clone();
+                let [pair] = stamped.as_slice() else {
                     panic!("{name}: {what}: its one pair of timestamps read: {stamped:?}");
                 };
                 let (start, end) = (
@@ -391,7 +390,7 @@ mod on_device {
     /// times.
     #[test]
     fn every_device_times_a_command_buffer_failed_with_nothing_for_the_gpu_as_an_empty_one() {
-        each_device_in_both_time_forms(Label::MemorylessEmptyErrorTimes, |name, _, device| {
+        each_device_in_both_time_forms(|name, _, device| {
             let make = |d: &TextureDescriptor| {
                 (device.new_texture_for_views(d))
                     .unwrap_or_else(|error| panic!("{name}: {d:?}: {error}"))
@@ -412,7 +411,7 @@ mod on_device {
                 .unwrap_or_else(|error| panic!("{name}: the fill: {error}"));
             blit.end_encoding();
             ended(name, "the one before it", &first, false);
-            lock(&core.stamped).clear();
+            lock(&core.stands.stamped).clear();
             let before = device.counters().metrics().submissions;
             let failed = queue.command_buffer().expect("a command buffer");
             let mut blit =
@@ -423,9 +422,9 @@ mod on_device {
             ended(name, "the failed one", &failed, true);
             let submissions = device.counters().metrics().submissions - before;
             assert_eq!(submissions, 0, "{name}: it took no submission");
-            let stamped = lock(&core.stamped).clone();
+            let stamped = lock(&core.stands.stamped).clone();
             assert!(
-                stamped.iter().all(|pair| pair.own),
+                stamped.is_empty(),
                 "{name}: it had no timestamp read: {stamped:?}"
             );
             let (start, end) = (failed.gpu_start_time(), failed.gpu_end_time());
@@ -446,15 +445,11 @@ mod on_device {
     #[test]
     fn every_device_fails_a_command_buffer_whose_draw_dispatch_or_use_reaches_a_memoryless_texture()
     {
-        let Some(workloads) = library(&fixtures_dir().join("harness/workloads.ll")) else {
-            return;
-        };
-        let Some(examples) = examples() else {
-            return;
-        };
+        let workloads = library(&fixtures_dir().join("harness/workloads.ll"));
+        let examples = examples();
         let sample_down = kernel(&workloads, "sample_down");
         let first_texel = descriptor(&examples, "first_texel_fragment", PixelFormat::RGBA8Unorm);
-        each_device(Label::MemorylessUses, |name, _, device| {
+        each_device(|name, _, device| {
             let _textures = (device.grant_indices(IndexClass::Texture, 1, 16))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             let _samplers = (device.grant_indices(IndexClass::Sampler, 1, 1))
@@ -634,7 +629,7 @@ mod on_device {
 
     #[test]
     fn every_device_makes_a_memoryless_texture_in_a_heap_an_image_of_its_own() {
-        each_device(Label::MemorylessHeap, |name, _, device| {
+        each_device(|name, _, device| {
             let mut d = target(StorageMode::Memoryless, 1);
             (d.width, d.height) = (64, 64);
             for class in [MemoryClass::Private, MemoryClass::Shared] {
@@ -676,7 +671,7 @@ mod on_device {
             PixelFormat::RGBA16Float,
             PixelFormat::BGRA8Unorm,
         ];
-        each_device(Label::MemorylessBytes, |name, _, device| {
+        each_device(|name, _, device| {
             for pixel_format in formats {
                 for (width, height) in [(1920, 1080), (3840, 2160)] {
                     let shaped = |storage_mode| {
@@ -721,19 +716,19 @@ mod on_device {
     fn transient_memoryless_fetches_in_place_and_falls_back_past_bound_or_without_own_inputs() {
         use crate::tests::command::on_device::each_device_with;
         use crate::tests::draw::on_device::{
-            descriptor, examples, floats, read, readable, run, state, SIDE,
+            descriptor, examples, floats, read, readable, state, SIDE,
         };
         use crate::{
             ClearColor, ColorAttachmentDescriptor, Device, DeviceOptions, FunctionDescriptor,
-            Library, LoadAction, PrimitiveType, RenderPassDescriptor, StageSource, StoreAction,
-            Texture,
+            Library, LoadAction, PrimitiveType, RenderPassDescriptor, RenderPipelineState,
+            StageSource, StoreAction, Texture,
         };
         use ash::vk::ImageUsageFlags;
-        use metal2vulkan_devtools::{llvm_assemble_text, AssembleError};
+        use metal2vulkan_devtools::llvm_assemble_text;
         use std::sync::atomic::Ordering;
 
-        let Some(vertex) = examples() else { return };
-        let bitcode = match llvm_assemble_text(
+        let vertex = examples();
+        let bitcode = llvm_assemble_text(
             r#"target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
 target triple = "air64_v28-apple-macosx26.0.0"
 define <{ <4 x i32> }> @step_c1(<4 x i32> noundef %0) local_unnamed_addr {
@@ -754,7 +749,17 @@ define <{ <4 x i32> }> @fold_c4(<4 x i32> noundef %0) local_unnamed_addr {
   %2 = insertvalue <{ <4 x i32> }> undef, <4 x i32> %0, 0
   ret <{ <4 x i32> }> %2
 }
-!air.fragment = !{!0, !5, !9, !14}
+define <{ <4 x float> }> @step_x1(<4 x float> noundef %0) local_unnamed_addr {
+  %2 = fadd <4 x float> %0, <float 0x3FC99999A0000000, float 0x3FD99999A0000000, float 0xBFC99999A0000000, float 0.000000e+00>
+  %3 = insertvalue <{ <4 x float> }> undef, <4 x float> %2, 0
+  ret <{ <4 x float> }> %3
+}
+define <{ <4 x i32> }> @fold_x1(<4 x float> noundef %0) local_unnamed_addr {
+  %2 = bitcast <4 x float> %0 to <4 x i32>
+  %3 = insertvalue <{ <4 x i32> }> undef, <4 x i32> %2, 0
+  ret <{ <4 x i32> }> %3
+}
+!air.fragment = !{!0, !5, !9, !14, !21, !26}
 !air.compile_options = !{!18}
 !air.version = !{!19}
 !air.language_version = !{!20}
@@ -774,27 +779,31 @@ define <{ <4 x i32> }> @fold_c4(<4 x i32> noundef %0) local_unnamed_addr {
 !14 = !{ptr @fold_c4, !6, !12}
 !18 = !{!"air.compile.framebuffer_fetch_enable"}
 !19 = !{i32 2, i32 8, i32 0}
-!20 = !{!"Metal", i32 4, i32 0, i32 0}"#,
-        ) {
-            Ok(bitcode) => bitcode,
-            Err(AssembleError::Missing(why)) => return eprintln!("SKIPPED: {why}"),
-            Err(error) => panic!("assembling transient fetch AIR: {error:?}"),
-        };
+!20 = !{!"Metal", i32 4, i32 0, i32 0}
+!21 = !{ptr @step_x1, !22, !24}
+!22 = !{!23}
+!23 = !{!"air.render_target", i32 1, i32 0, !"air.arg_type_name", !"float4", !"air.arg_name", !"tag"}
+!24 = !{!25}
+!25 = !{i32 0, !"air.render_target", i32 1, !"air.arg_type_name", !"float4", !"air.arg_name", !"tag"}
+!26 = !{ptr @fold_x1, !6, !24}"#,
+        );
         let lib = Library::from_air(&bitcode).expect("transient fetch library");
         let format = PixelFormat::RGBA32Uint;
+        let extended = [PixelFormat::BGR10XR, PixelFormat::BGRA10XR];
+        let described = |e: &str, s: usize, scratch: PixelFormat| {
+            let mut d = descriptor(&vertex, "colored_fragment", format);
+            let fn_desc = FunctionDescriptor::new(lib.function(e).unwrap());
+            d.fragment = Some(StageSource::Function(fn_desc));
+            d.color_attachments[s] = Some(ColorAttachmentDescriptor::new(scratch));
+            d
+        };
         let descs = [
             ("step_c1", 1),
             ("fold_c1", 1),
             ("step_c4", 4),
             ("fold_c4", 4),
         ]
-        .map(|(e, s)| {
-            let mut d = descriptor(&vertex, "colored_fragment", format);
-            let fn_desc = FunctionDescriptor::new(lib.function(e).unwrap());
-            d.fragment = Some(StageSource::Function(fn_desc));
-            d.color_attachments[s] = Some(ColorAttachmentDescriptor::new(format));
-            d
-        });
+        .map(|(e, s)| described(e, s, format));
         let expected = [2u32, 4, 6, 8]
             .map(u32::to_le_bytes)
             .concat()
@@ -802,9 +811,10 @@ define <{ <4 x i32> }> @fold_c4(<4 x i32> noundef %0) local_unnamed_addr {
 
         let check_device = |name: &str, device: Device| {
             let core = device.core();
-            core.simulate_lazily_allocated
+            core.stands
+                .simulate_lazily_allocated
                 .store(true, Ordering::Relaxed);
-            device.grant_indices(IndexClass::Texture, 4096, 6).unwrap();
+            device.grant_indices(IndexClass::Texture, 4096, 7).unwrap();
             let output = readable(&device, format, 1, 4096);
             let mut td = TextureDescriptor::new(TextureType::Type2D, format, SIDE, SIDE);
             td.usage = TextureUsage::RENDER_TARGET;
@@ -814,18 +824,17 @@ define <{ <4 x i32> }> @fold_c4(<4 x i32> noundef %0) local_unnamed_addr {
             let colors = buffers.of(&device, &floats(&[0.0; 12]));
             let [sc1, fc1, sc4, fc4] = std::array::from_fn(|i| state(name, &device, &descs[i]));
             let queue = device.new_command_queue(4).unwrap();
-            let run_fetch = |out: &Texture, slot: usize, target: Texture| {
+            let run_pair = |out: &Texture,
+                            slot: usize,
+                            target: Texture,
+                            step: &RenderPipelineState,
+                            fold: &RenderPipelineState| {
                 let mut p = RenderPassDescriptor::default();
                 p.color_attachments[0].texture = Some(out.clone());
                 p.color_attachments[slot].texture = Some(target);
                 p.color_attachments[slot].load_action = LoadAction::Clear;
                 p.color_attachments[slot].clear_color = ClearColor::new(0.0, 0.0, 0.0, 0.0);
                 p.color_attachments[slot].store_action = StoreAction::DontCare;
-                let (step, fold) = if slot == 1 {
-                    (&sc1, &fc1)
-                } else {
-                    (&sc4, &fc4)
-                };
                 let cmd = queue.command_buffer().unwrap();
                 let mut enc = cmd.render_command_encoder(&p).unwrap();
                 enc.set_vertex_buffer(Some(&positions), 0, 0).unwrap();
@@ -839,7 +848,11 @@ define <{ <4 x i32> }> @fold_c4(<4 x i32> noundef %0) local_unnamed_addr {
                 }
                 enc.end_encoding();
                 drop(p);
-                run(name, &cmd);
+                ran(name, &cmd);
+            };
+            let run_fetch = |out: &Texture, slot: usize, target: Texture| match slot {
+                1 => run_pair(out, slot, target, &sc1, &fc1),
+                _ => run_pair(out, slot, target, &sc4, &fc4),
             };
             let tr_bit = ImageUsageFlags::TRANSIENT_ATTACHMENT;
             let is_tr = |t: &Texture| t.object().image_usage().contains(tr_bit);
@@ -872,16 +885,17 @@ define <{ <4 x i32> }> @fold_c4(<4 x i32> noundef %0) local_unnamed_addr {
             let enc = cmd.render_command_encoder(&dp).unwrap();
             enc.end_encoding();
             drop(dp);
-            run(name, &cmd);
+            ran(name, &cmd);
 
             let scratch = device.new_texture(&td, Some(4097)).unwrap();
-            let may_transient = !core.feedback_loop || core.tile_image_color_read;
+            let may_transient =
+                !core.capabilities.feedback_loop || core.capabilities.tile_image_color_read;
             let scratch_is_tr = is_tr(&scratch);
             assert!(
                 may_transient || !scratch_is_tr,
                 "{name}: ineligible device must stay pooled"
             );
-            if !core.feedback_loop {
+            if !core.capabilities.feedback_loop {
                 assert!(
                     scratch_is_tr,
                     "{name}: lazy color target without feedback loop must take transient backing"
@@ -889,21 +903,24 @@ define <{ <4 x i32> }> @fold_c4(<4 x i32> noundef %0) local_unnamed_addr {
             }
 
             if scratch_is_tr {
-                use crate::tests::allocation_retries::{holds, idle, settle};
+                use crate::tests::allocation_retries::{holds, idle};
+                use crate::tests::command::on_device::stocked;
                 // Fail the transient image's allocation, its first call and its retry, so transient
                 // creation falls back to the pooled path.
-                settle(&device);
-                let _ahead = core.pool.hold_ahead();
+                let _stocked = stocked(core);
                 // An idle Private allocation present, with the idle clock held so it stays idle
                 // until the take: the failed first call frees it inline, so its retry always comes,
                 // whether or not another free lands between the first call and the retry.
-                let _clock = core.pool.hold_idle_clock();
                 let unit = MemoryClass::Private.block_len();
                 let allocation = idle(name, &device, MemoryClass::Private, 2 * unit);
                 let before = device.counters().metrics();
-                core.fail_private.store(2, Ordering::Relaxed);
+                core.stands.fail_private.store(2, Ordering::Relaxed);
                 let pooled = device.new_texture(&td, Some(4101)).unwrap();
-                assert_eq!(core.fail_private.swap(0, Ordering::Relaxed), 0, "{name}");
+                assert_eq!(
+                    core.stands.fail_private.swap(0, Ordering::Relaxed),
+                    0,
+                    "{name}"
+                );
                 assert!(
                     !holds(&device, MemoryClass::Private, allocation),
                     "{name}: the idle allocation freed"
@@ -930,15 +947,48 @@ define <{ <4 x i32> }> @fold_c4(<4 x i32> noundef %0) local_unnamed_addr {
             assert_eq!(read(&output, 16), expected, "{name}: slot 1 in-place");
             assert!(!scratch.has_transient_fallback());
 
+            // Two draws add 0.2, 0.4 and -0.2 to an extended-range target through their reads of
+            // it, in place in transient memory, and a third reads the sum: a value below 0 and
+            // one past a step of the codes among them.
+            for pixel_format in extended {
+                let what = format!("{name}: {pixel_format:?}");
+                let xd = TextureDescriptor { pixel_format, ..td };
+                let target = device.new_texture(&xd, Some(4102)).unwrap();
+                assert_eq!(is_tr(&target), scratch_is_tr, "{what}: transient backing");
+                let [step, fold] = ["step_x1", "fold_x1"]
+                    .map(|e| state(&what, &device, &described(e, 1, pixel_format)));
+                run_pair(&output, 1, target.clone(), &step, &fold);
+                assert!(!target.has_transient_fallback(), "{what}");
+                let sums = read(&output, 16);
+                for texel in sums.as_chunks::<16>().0 {
+                    let got = [0, 4, 8].map(|at| {
+                        f32::from_le_bytes(texel[at..at + 4].try_into().expect("a float"))
+                    });
+                    assert!(
+                        (got.iter().zip([0.4, 0.8, -0.4]))
+                            .all(|(got, want)| (got - want).abs() <= 1.0 / 510.0),
+                        "{what}: {got:?}"
+                    );
+                }
+            }
+
             run_fetch(&output, 4, scratch.clone());
-            assert_eq!(read(&output, 16), expected, "{name}: slot 4 fallback");
-            assert_eq!(scratch.has_transient_fallback(), scratch_is_tr, "{name}");
+            assert_eq!(read(&output, 16), expected, "{name}: slot 4");
+            let past = core.capabilities.in_place_colors <= 4;
+            assert_eq!(
+                scratch.has_transient_fallback(),
+                scratch_is_tr && past,
+                "{name}: slot 4 of {}",
+                core.capabilities.in_place_colors
+            );
 
             run_fetch(&output, 4, device.new_texture(&td, Some(4098)).unwrap());
             assert_eq!(read(&output, 16), expected, "{name}: slot 4 dropped handle");
 
-            if !core.feedback_loop {
-                core.linear_inputs_refused.store(true, Ordering::Relaxed);
+            if !core.capabilities.feedback_loop {
+                core.stands
+                    .linear_inputs_refused
+                    .store(true, Ordering::Relaxed);
                 let align = device.minimum_linear_texture_alignment(format).unwrap();
                 let pitch = (u64::from(SIDE) * 16).next_multiple_of(align.max(1));
                 let (at, bytes) = (65_536, u64::from(SIDE) * pitch + 65_536);
@@ -964,16 +1014,19 @@ define <{ <4 x i32> }> @fold_c4(<4 x i32> noundef %0) local_unnamed_addr {
             println!(
                 "memoryless transient: {name}: feedback_loop={} tile_image={} \
                  depth_transient={depth_is_tr} color_transient={scratch_is_tr}",
-                core.feedback_loop, core.tile_image_color_read
+                core.capabilities.feedback_loop, core.capabilities.tile_image_color_read
             );
         };
 
         let run_all = |n: &_, _: &_, d: Device| check_device(n, d);
-        each_device(Label::MemorylessTransientFetch, run_all);
-        let opts = || DeviceOptions {
-            without: crate::floor::ATTACHMENT_READ_EXTENSIONS,
-            ..Default::default()
-        };
-        each_device_with(Label::MemorylessTransientFetchWithoutLoop, opts, run_all);
+        each_device(run_all);
+        for cap in [None, Some(4)] {
+            let opts = || DeviceOptions {
+                without: crate::floor::ATTACHMENT_READ_EXTENSIONS,
+                in_place_colors_cap: cap,
+                ..Default::default()
+            };
+            each_device_with(opts, run_all);
+        }
     }
 }

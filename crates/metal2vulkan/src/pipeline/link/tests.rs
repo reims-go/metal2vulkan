@@ -5,35 +5,30 @@
 mod property;
 mod render;
 
+use crate::pipeline::testing::{description, profile};
 use std::collections::BTreeSet;
 
 use super::*;
 use crate::device::derive::vk_stage;
 use crate::device::subgroup::SubgroupRequirement;
-use crate::error::{Cause, Needs, RefusalBasis, VaryingCause};
+use crate::error::{Capability, Cause, InternalKind, Needs, RefusalBasis, VaryingCause};
 use crate::library::FunctionCompileKey;
 use crate::lower::push::MOST_BYTES as MOST;
-use crate::pipeline::artifact::{Reconvergence, StrategyCensus};
-use crate::pipeline::interface::{StageDescriptor, StageSpec};
+use crate::pipeline::artifact::StrategyCensus;
+use crate::pipeline::interface::{MeshOutputShape, StageDescriptor, StageSpec};
 use crate::pipeline::stage_io::{
     Interpolation, IoNumeric, IoRole, IoType, IoVariable, Sampling, StageBuiltin, StageIo,
 };
-use crate::pipeline::sym::{
-    AirUserKey, HandleClass, ImageAccess, ImageDim, PushField, SyntheticBinding,
-};
+use crate::pipeline::sym::{AirUserKey, HandleClass, ImageAccess, ImageDim, PushField};
 use crate::spirv::builder::ModuleBuilder;
 use crate::spirv::ids::{GlobalId, TypeId};
 use crate::spirv::ir::{
-    natural_layout, ConstBits, Constant, Dim, ExecModel, ImageType, ImageUsage, IoDecor, IoDir,
-    LayoutRule, StorageClass, Type, TypedModule,
+    natural_layout, ConstBits, Constant, Dim, ExecMode, ExecModel, ImageType, ImageUsage, IoDecor,
+    IoDir, LayoutRule, StorageClass, Type, TypedModule,
 };
 use crate::spirv::serialize::serialize;
 
 // ---- Fixtures ----
-
-pub(super) fn profile(stem: &str) -> DeviceProfile {
-    crate::pipeline::testing::profile(stem).expect("profile")
-}
 
 /// Whether `r` is the refusal of an attribute fixed-function input cannot
 /// fetch as laid out (`Feature::VertexInputLayout`).
@@ -137,7 +132,6 @@ pub(super) fn iface(
     StageInterface {
         stage,
         slots: BTreeMap::new(),
-        threadgroup: Vec::new(),
         push: crate::lower::push::place(stage, 0, MOST, &BTreeSet::new()),
         descriptors,
         spec,
@@ -145,8 +139,13 @@ pub(super) fn iface(
         tessellation: None,
         writes_memory: false,
         payload: None,
+        mesh_outputs: (stage == Stage::Mesh).then_some(MeshOutputShape {
+            vertices: 3,
+            primitives: 1,
+            vertex_builtins: 1,
+            primitive_builtins: 2,
+        }),
         reaches_command_buffers: false,
-        command_writes: Default::default(),
         writes_textures: false,
         reads_unbound_resources: false,
         writes_unbound_resources: false,
@@ -158,7 +157,7 @@ pub(super) fn iface(
         in_place_textures: Vec::new(),
         private_bytes: 0,
         handle_float_images: false,
-        handle_image_writes: false,
+        handle_float_writes: false,
     }
 }
 
@@ -179,16 +178,14 @@ pub(super) fn artifact(
         interface,
         facts: Vec::new(),
         subgroup: SubgroupRequirement::NONE,
-        reconvergence: Reconvergence::Guaranteed,
         precision: Vec::new(),
         strategies: StrategyCensus::default(),
         stats: crate::pipeline::artifact::ModuleStats::default(),
         requirements,
-        variant_bits: 0,
         profile: [0; 32],
         kernel: Default::default(),
         reflection: None,
-        slot_writes: Vec::new(),
+        constant_data: None,
     }
 }
 
@@ -243,7 +240,7 @@ pub(super) fn ssbo(b: &mut ModuleBuilder, slot: ResourceSlot) -> GlobalId {
         .expect("ssbo")
 }
 
-/// A `Block { uvec4 data[n]; }` uniform buffer (std140) bound to `slot`.
+/// A `Block { uvec4 data[n]; }` uniform buffer bound to `slot`.
 pub(super) fn ubo(b: &mut ModuleBuilder, slot: ResourceSlot, n: u64) -> GlobalId {
     let u = u32_ty(b);
     let uvec4 = b.ty(Type::Vector { elem: u, len: 4 }).expect("uvec4");
@@ -255,7 +252,7 @@ pub(super) fn ubo(b: &mut ModuleBuilder, slot: ResourceSlot, n: u64) -> GlobalId
             stride: Some(16),
         })
         .expect("array");
-    let layout = natural_layout(b.types(), LayoutRule::Std140, true, &[arr]).expect("layout");
+    let layout = natural_layout(b.types(), LayoutRule::Std430, true, &[arr]).expect("layout");
     let block = b
         .ty(Type::Struct {
             members: [arr].into(),
@@ -281,23 +278,6 @@ pub(super) fn image(b: &mut ModuleBuilder, dim: Dim, usage: ImageUsage) -> TypeI
         },
     }))
     .expect("image")
-}
-
-/// Declare an opaque resource of type `ty` (or a descriptor array of `count` of them).
-pub(super) fn opaque(b: &mut ModuleBuilder, slot: ResourceSlot, ty: TypeId, count: u64) {
-    let ty = if count > 1 {
-        let len = u32_const(b, count);
-        b.ty(Type::Array {
-            elem: ty,
-            len,
-            stride: None,
-        })
-        .expect("descriptor array")
-    } else {
-        ty
-    };
-    b.resource(slot, StorageClass::UniformConstant, ty)
-        .expect("opaque resource");
 }
 
 /// Finish `b` with an empty entry of `model` (a compute entry takes its local size from the
@@ -332,7 +312,16 @@ pub(super) fn finish(mut b: ModuleBuilder, model: ExecModel) -> TypedModule {
     let mut f = b.function(void).expect("function");
     f.ret(None).expect("ret");
     let main = f.finish().expect("finish");
-    b.entry(model, main, Vec::new()).expect("entry");
+    let modes = match model {
+        ExecModel::MeshEXT => vec![
+            ExecMode::LocalSize { x: 1, y: 1, z: 1 },
+            ExecMode::OutputVertices { n: 3 },
+            ExecMode::OutputPrimitives { n: 1 },
+            ExecMode::OutputTriangles,
+        ],
+        _ => Vec::new(),
+    };
+    b.entry(model, main, modes).expect("entry");
     b.finalize().expect("finalize")
 }
 
@@ -349,15 +338,7 @@ fn the_contract_reads_descriptor_types_counts_and_spec_constants() {
     let k = Stage::Kernel;
     let mut b = ModuleBuilder::new();
     ssbo(&mut b, res(k, ResourceKind::Buffer, 3));
-    let directory = ResourceKind::Synthetic(SyntheticBinding::FunctionTableDirectory);
-    ubo(&mut b, res(k, directory, 0), 2);
-    let storage = image(&mut b, Dim::D2, ImageUsage::Storage);
-    opaque(
-        &mut b,
-        res(k, ResourceKind::TileAttachment(1), 0),
-        storage,
-        1,
-    );
+    ubo(&mut b, res(k, ResourceKind::Buffer, 4), 2);
     let sampled = image(&mut b, Dim::D2, ImageUsage::Sampled);
     heap_array(
         &mut b,
@@ -398,12 +379,7 @@ fn the_contract_reads_descriptor_types_counts_and_spec_constants() {
         .collect();
     let mut want = vec![
         (res(k, ResourceKind::Buffer, 3), T::STORAGE_BUFFER, 1),
-        (res(k, directory, 0), T::UNIFORM_BUFFER, 1),
-        (
-            res(k, ResourceKind::TileAttachment(1), 0),
-            T::STORAGE_IMAGE,
-            1,
-        ),
+        (res(k, ResourceKind::Buffer, 4), T::UNIFORM_BUFFER, 1),
         (
             res(k, heap(ImageDim::D2, ImageAccess::Sampled), 0),
             T::SAMPLED_IMAGE,
@@ -532,7 +508,7 @@ fn the_contract_checks_interface_variables_against_the_stage_io() {
 #[test]
 fn bindings_and_spec_ids_are_dense_and_exact() {
     use vk::DescriptorType as T;
-    let p = profile("moltenvk-m3");
+    let p = profile("moltenvk-m3").expect("profile");
     let (v, fr) = (Stage::Vertex, Stage::Fragment);
     let vs = iface(
         v,
@@ -547,15 +523,7 @@ fn bindings_and_spec_ids_are_dense_and_exact() {
         vec![
             StageDescriptor::new(res(fr, ResourceKind::Buffer, 0), T::UNIFORM_BUFFER, 1),
             StageDescriptor::new(res(fr, ResourceKind::Buffer, 2), T::STORAGE_BUFFER, 1),
-            StageDescriptor::new(
-                res(
-                    fr,
-                    ResourceKind::Synthetic(SyntheticBinding::FunctionTableDirectory),
-                    0,
-                ),
-                T::UNIFORM_BUFFER,
-                1,
-            ),
+            StageDescriptor::new(res(fr, ResourceKind::Buffer, 3), T::UNIFORM_BUFFER, 1),
         ],
         vec![
             StageSpec::new(SpecKey::SampleCount, 4, 1),
@@ -588,10 +556,11 @@ fn bindings_and_spec_ids_are_dense_and_exact() {
     }
     assert_eq!(
         set.bindings[4].source,
-        BindingSource::Synthetic {
+        BindingSource::Buffer(SlotRef {
             stage: fr,
-            binding: SyntheticBinding::FunctionTableDirectory
-        }
+            class: SlotClass::Buffer,
+            index: 3
+        })
     );
     assert_eq!(
         l.table.spec,
@@ -617,7 +586,7 @@ fn bindings_and_spec_ids_are_dense_and_exact() {
 /// function's from the vertex function's end, where it was placed.
 #[test]
 fn push_ranges_are_the_stage_windows() {
-    let p = profile("moltenvk-m3");
+    let p = profile("moltenvk-m3").expect("profile");
     let sb = |stage| {
         PushField::SlotBindOffset(SlotRef {
             stage,
@@ -659,7 +628,7 @@ fn push_ranges_are_the_stage_windows() {
 /// The stage list must match the pipeline kind.
 #[test]
 fn stages_must_match_the_pipeline_kind() {
-    let p = profile("moltenvk-m3");
+    let p = profile("moltenvk-m3").expect("profile");
     let k = artifact(iface(Stage::Kernel, vec![], vec![]), None);
     let v = artifact(iface(Stage::Vertex, vec![], vec![]), None);
     let f = artifact(iface(Stage::Fragment, vec![], vec![]), None);
@@ -690,7 +659,7 @@ fn stages_must_match_the_pipeline_kind() {
 /// fragment function where it rasterizes.
 #[test]
 fn a_mesh_pipeline_takes_its_stages_in_order() {
-    let p = profile("lavapipe");
+    let p = profile("lavapipe").expect("profile");
     let o = artifact(iface(Stage::Object, vec![], vec![]), None);
     let m = artifact(iface(Stage::Mesh, vec![], vec![]), None);
     let v = artifact(iface(Stage::Vertex, vec![], vec![]), None);
@@ -738,7 +707,7 @@ fn primitive_varying(name: &str, ty: IoType) -> IoVariable {
 #[test]
 fn a_mesh_pipelines_fragment_reads_its_primitive_outputs_per_primitive() {
     use crate::error::RuntimeInput;
-    let p = profile("lavapipe");
+    let p = profile("lavapipe").expect("profile");
     let f4 = io_ty(IoNumeric::Float, 4);
     let u1 = io_ty(IoNumeric::Uint, 1);
     let flat = Some(Interpolation::Flat);
@@ -795,24 +764,40 @@ fn a_mesh_pipelines_fragment_reads_its_primitive_outputs_per_primitive() {
         stage_io(vec![], vec![varying("weight", f4, None)]),
     );
     needs(link(&[&v, &f], &render(), &p));
-    // An input the mesh function does not write, or writes with another type, names how it
-    // differs: the key, then the numeric class, the width and the count.
+    // An input the mesh function does not write is Metal's link error. One it writes with another
+    // type, which Metal links, is the gap, naming how it differs: the numeric class, the width and
+    // the count. One of fewer components links.
     let mut h4 = f4;
     h4.source_bits = 16;
     let f2 = io_ty(IoNumeric::Float, 2);
-    for (name, ty, primitive, cause) in [
-        ("other", f4, &[][..], VaryingCause::KeyUnwritten),
-        ("id", f4, &["id"][..], VaryingCause::NumericClass),
-        ("weight", h4, &["weight"][..], VaryingCause::BitWidth),
-        ("weight", f2, &["weight"][..], VaryingCause::ComponentCount),
+    let narrower = fragment(vec![varying("weight", f2, flat)], &["weight"]);
+    assert!(link(&[&m, &narrower], &mesh, &p).is_ok());
+    for (name, ty, primitive, needs, cause) in [
+        (
+            "other",
+            f4,
+            &[][..],
+            Needs::NotRepresentable,
+            VaryingCause::KeyUnwritten,
+        ),
+        (
+            "id",
+            f4,
+            &["id"][..],
+            Needs::NotImplemented,
+            VaryingCause::NumericClass,
+        ),
+        (
+            "weight",
+            h4,
+            &["weight"][..],
+            Needs::NotImplemented,
+            VaryingCause::BitWidth,
+        ),
     ] {
         let input = varying(name, ty, flat);
         let r = link(&[&m, &fragment(vec![input], primitive)], &mesh, &p);
-        assert_eq!(
-            r.err(),
-            Some(unmatched(Needs::NotRepresentable, cause)),
-            "{name}: {cause:?}"
-        );
+        assert_eq!(r.err(), Some(unmatched(needs, cause)), "{name}: {cause:?}");
     }
 }
 
@@ -822,13 +807,14 @@ fn a_mesh_pipelines_fragment_reads_its_primitive_outputs_per_primitive() {
 /// function that does, Metal makes the pipeline: a narrower input reads the output's first lanes,
 /// so it takes the output's location and component, which Vulkan matches under `maintenance4`
 /// (one form, the floor's; a description without it is the gap), and a wider one, whose lanes
-/// past the output's Metal leaves undefined, is this translator's gap, as is any mismatch behind a
-/// mesh function, whose flag is not measured. The flag on the fragment function alone, another
+/// past the output's Metal leaves undefined, is this translator's gap. Behind a mesh function Metal
+/// links whatever the flag says: the narrower input links the same way, and a wider one is the gap.
+/// The flag on the fragment function alone, another
 /// numeric class, or a key the producer does not write stays Metal's link error.
 #[test]
 fn behind_the_agx_flag_a_narrower_input_takes_its_output_s_location() {
     use crate::device::requirements::VkFeature;
-    let p = profile("lavapipe");
+    let p = profile("lavapipe").expect("profile");
     let [f2, f4] = [2, 4].map(|n| io_ty(IoNumeric::Float, n));
     let [u1, u2, u3] = [1, 2, 3].map(|n| io_ty(IoNumeric::Uint, n));
     let flat = Some(Interpolation::Flat);
@@ -895,12 +881,13 @@ fn behind_the_agx_flag_a_narrower_input_takes_its_output_s_location() {
             link(&[&plain, &fs_flagged], &render(), &p).err(),
             Some(link_error.clone())
         );
-        // A mesh function's flag is not measured: either way the gap.
-        let mesh = producer(Stage::Mesh, vec![varying("v", written, None)], true);
-        assert_eq!(
-            link(&[&mesh, &fs], &LinkInputs::Mesh(Box::default()), &p).err(),
-            Some(gap.clone())
-        );
+        // Behind a mesh function the narrower input links with the flag and without it.
+        for flagged in [false, true] {
+            let mesh = producer(Stage::Mesh, vec![varying("v", written, None)], flagged);
+            let refused = link(&[&mesh, &fs], &LinkInputs::Mesh(Box::default()), &p).err();
+            let wider = read.components > written.components;
+            assert_eq!(refused, wider.then(|| gap.clone()), "flagged {flagged}");
+        }
     }
     // Behind the flag: another numeric class, another width, or a key the vertex function does
     // not write, each named.
@@ -926,7 +913,7 @@ fn behind_the_agx_flag_a_narrower_input_takes_its_output_s_location() {
 /// vertex function compiled alone does not, is this translator's gap (`Ours`).
 #[test]
 fn metals_link_errors_are_metals_and_the_flagged_count_is_ours() {
-    let p = profile("lavapipe");
+    let p = profile("lavapipe").expect("profile");
     let [f2, f4] = [2, 4].map(|n| io_ty(IoNumeric::Float, n));
     let mut h4 = f4;
     h4.source_bits = 16;
@@ -965,13 +952,14 @@ fn metals_link_errors_are_metals_and_the_flagged_count_is_ours() {
 
 /// Vertex-to-fragment `halfN -> floatN` (`1..=4` lanes) widens under every interpolation mode and
 /// packs under tight limits, and `bfloat -> bfloat` still links. Reverse `float -> half`,
-/// `bfloat -> float`, `bfloat` vs `half`, integer/bool width mismatches, lane-count mismatches,
-/// numeric-class mismatches, and mesh `half -> float` stay refused with their `VaryingCause`.
+/// `bfloat -> float`, `bfloat` vs `half`, integer/bool width mismatches, lane-count mismatches
+/// and numeric-class mismatches stay refused with their `VaryingCause`. Behind a mesh function
+/// `half -> float` widens too, and the reverse is the translator's gap.
 #[test]
 fn half_to_float_varyings_link_across_vertex_to_fragment_stages() {
     use IoNumeric::{Float, Uint};
     use VaryingCause::{BitWidth, NumericClass};
-    let p = profile("lavapipe");
+    let p = profile("lavapipe").expect("profile");
     let f4 = io_ty(Float, 4);
     let flat = Some(Interpolation::Flat);
     let nopersp = Some(Interpolation::Smooth {
@@ -1092,15 +1080,16 @@ fn half_to_float_varyings_link_across_vertex_to_fragment_stages() {
         }
     }
 
-    // Mesh-to-fragment `half -> float` and `float -> half` stay refused (`BitWidth`).
-    for (out_ty, in_ty) in [(h2, f2), (f2, h2)] {
+    // Mesh-to-fragment `half -> float` widens, and `float -> half`, which Metal links, is the gap.
+    let gap = unmatched(Needs::NotImplemented, BitWidth);
+    for (out_ty, in_ty, want) in [(h2, f2, None), (f2, h2, Some(gap))] {
         let ms = with_io(
             Stage::Mesh,
             stage_io(vec![], vec![varying("v", out_ty, None)]),
         );
         let fs = mk_fs(varying("v", in_ty, SMOOTH));
         let err = link(&[&ms, &fs], &LinkInputs::Mesh(Box::default()), &p).err();
-        assert_eq!(err, Some(unmatched(Needs::NotRepresentable, BitWidth)));
+        assert_eq!(err, want);
     }
 }
 
@@ -1121,7 +1110,7 @@ fn acceleration_structures_bind_at_their_buffer_slot() {
             })
             .collect::<Vec<_>>()
     };
-    let p = profile("lavapipe");
+    let p = profile("lavapipe").expect("profile");
     let a = artifact(iface(k, descs(1), vec![]), None);
     let l = link(&[&a], &LinkInputs::compute(), &p).expect("link");
     let b = &l.layout.sets[0].bindings[0];
@@ -1149,7 +1138,7 @@ fn acceleration_structures_bind_at_their_buffer_slot() {
             u.needs,
             crate::error::Needs::AnyOf(ref alts) if alts.iter().flatten().any(|c| matches!(
                 c,
-                crate::error::Capability::Limit {
+                Capability::Limit {
                     limit: VkLimit::MaxDescriptorSetAccelerationStructures,
                     required: 3,
                     available: 2,
@@ -1215,7 +1204,7 @@ fn heap_class(access: ImageAccess) -> HandleClass {
 #[test]
 fn heap_arrays_are_set_one_s_identity_arrays() {
     use vk::DescriptorType as T;
-    let p = profile("moltenvk-m3");
+    let p = profile("moltenvk-m3").expect("profile");
     let (v, fr) = (Stage::Vertex, Stage::Fragment);
     let (sampled, storage) = (
         heap_class(ImageAccess::Sampled),
@@ -1311,7 +1300,7 @@ fn heap_arrays_are_set_one_s_identity_arrays() {
 fn a_second_plane_class_is_set_two_s_array() {
     use crate::device::requirements::VkLimit;
     use vk::DescriptorType as T;
-    let p = profile("amd-780m-radv");
+    let p = profile("amd-780m-radv").expect("profile");
     assert!(p.second_planes());
     let (v, fr) = (Stage::Vertex, Stage::Fragment);
     let sampled = heap_class(ImageAccess::Sampled);
@@ -1369,7 +1358,7 @@ fn a_second_plane_class_is_set_two_s_array() {
         l.table.bindings[&res(fr, ResourceKind::Heap(sampled), 0)],
         (1, 0)
     );
-    let mut below = crate::pipeline::testing::description("amd-780m-radv").expect("profile");
+    let mut below = description("amd-780m-radv").expect("profile");
     below
         .limits
         .max_per_stage_descriptor_update_after_bind_sampled_images = 196_608;
@@ -1405,13 +1394,13 @@ pub(super) fn io_stage(stage: Stage, io: StageIo) -> FunctionArtifact {
     from_module(stage, m, io)
 }
 
-/// Attributes are dense in attribute order, colors sit at their attachment, vertex outputs are
-/// dense in output order and each fragment input takes its key's location; alone, a fragment
-/// function numbers its inputs in declaration order.
+/// Attributes are dense in attribute order, colors sit at their attachment, the vertex outputs the
+/// fragment function reads come before the one it does not, and each fragment input takes its
+/// key's location; alone, a fragment function's inputs are placed the widest first.
 #[test]
 fn locations_follow_the_stage_io_contract() {
     // The attributes are fixed function and so take locations.
-    let p = profile("moltenvk-m3");
+    let p = profile("moltenvk-m3").expect("profile");
     let f4 = io_ty(IoNumeric::Float, 4);
     let u1 = io_ty(IoNumeric::Uint, 1);
     let vs = io_stage(
@@ -1471,8 +1460,8 @@ fn locations_follow_the_stage_io_contract() {
             (VaryingKey::attribute(2), (0, 0)),
             (VaryingKey::attribute(7), (1, 0)),
             (key("a"), (0, 0)),
-            (key("b"), (1, 0)),
-            (key("c"), (2, 0)),
+            (key("c"), (1, 0)),
+            (key("b"), (2, 0)),
             (VaryingKey::color(3, 0), (3, 0)),
             (VaryingKey::color(0, 1), (0, 0)),
         ])
@@ -1488,8 +1477,8 @@ fn locations_follow_the_stage_io_contract() {
         .unwrap_or_else(|e| panic!("spirv-val: {e}"));
     }
     let alone = link(&[&fs], &LinkInputs::standalone(), &p).expect("alone");
-    assert_eq!(alone.table.locations[&key("c")], (0, 0));
-    assert_eq!(alone.table.locations[&key("a")], (1, 0));
+    assert_eq!(alone.table.locations[&key("a")], (0, 0));
+    assert_eq!(alone.table.locations[&key("c")], (1, 0));
     // A missing producer or a type mismatch is Metal's link error, naming which.
     for (input, cause) in [
         (varying("zz", f4, SMOOTH), VaryingCause::KeyUnwritten),
@@ -1511,7 +1500,7 @@ fn locations_follow_the_stage_io_contract() {
 fn the_raw_viewport_index_links_behind_a_vertex_function_that_writes_it() {
     use crate::error::RuntimeInput;
     use crate::pipeline::stage_io::StageBuiltin;
-    let p = profile("moltenvk-m3");
+    let p = profile("moltenvk-m3").expect("profile");
     let f4 = io_ty(IoNumeric::Float, 4);
     let raw = IoVariable {
         key: VaryingKey::viewport_index(),
@@ -1565,12 +1554,12 @@ fn the_raw_viewport_index_links_behind_a_vertex_function_that_writes_it() {
     }
 }
 
-/// Over the interface limits the varyings are packed into shared locations by numeric class and
-/// interpolation, fragment reads first; the packed modules pass `spirv-val`. Beyond what packing
-/// fits, the pipeline is refused naming the limit.
+/// The varyings share locations by numeric class and interpolation, fragment reads first, whatever
+/// the limits; the packed modules pass `spirv-val`. Beyond what packing fits, the pipeline is
+/// refused naming the limit.
 #[test]
-fn varyings_pack_into_components_when_the_limits_need_it() {
-    let mut p = profile("moltenvk-m3");
+fn varyings_share_locations_by_class_and_interpolation() {
+    let mut p = profile("moltenvk-m3").expect("profile");
     let f = |n| io_ty(IoNumeric::Float, n);
     let u = |n| io_ty(IoNumeric::Uint, n);
     let flat = Some(Interpolation::Flat);
@@ -1590,15 +1579,9 @@ fn varyings_pack_into_components_when_the_limits_need_it() {
         varying("f", u(2), flat),
     ];
     let fs = io_stage(Stage::Fragment, stage_io(inputs, vec![]));
-    // Dense: six locations out, fragment reads up to location 5.
-    p.edit(|x| {
-        x.limits.max_vertex_output_components = 6 * 4;
-        x.limits.max_fragment_input_components = 6 * 4;
-    });
-    let dense = link(&[&vs, &fs], &render(), &p).expect("dense");
-    assert!(dense.table.locations.values().all(|l| l.1 == 0));
-    // Four locations: packed. Reads first by decreasing width: d(3) a(1) | f(2) c(1) (uint,
-    // flat); then b(2) e(1) as unread float.
+    // Six varyings in three locations, where six would fit too and where only three do. Reads first
+    // by decreasing width: d(3) a(1) | f(2) c(1) (uint, flat); then b(2) e(1) as unread float.
+    let roomy = link(&[&vs, &fs], &render(), &p).expect("packed");
     p.edit(|x| {
         x.limits.max_vertex_output_components = 4 * 4;
         x.limits.max_fragment_input_components = 2 * 4;
@@ -1615,6 +1598,7 @@ fn varyings_pack_into_components_when_the_limits_need_it() {
             (key("e"), (2, 2)),
         ])
     );
+    assert_eq!(roomy.table.locations, l.table.locations);
     for a in [&vs, &fs] {
         let words = crate::pipeline::relocate::relocate(a, &l).expect("relocate");
         let opts = crate::spirv::testing::ValOptions::for_requirements(&a.requirements);
@@ -1677,7 +1661,7 @@ fn varyings_pack_into_components_when_the_limits_need_it() {
 /// the vertex limit does not, and are refused naming the evaluation limit where it does not.
 #[test]
 fn an_evaluation_stage_s_outputs_fit_the_evaluation_output_limit() {
-    let mut p = profile("moltenvk-m3");
+    let mut p = profile("moltenvk-m3").expect("profile");
     let f4 = io_ty(IoNumeric::Float, 4);
     let names = ["a", "b", "c"];
     let outputs = names.iter().map(|&n| varying(n, f4, None)).collect();
@@ -1717,12 +1701,140 @@ fn an_evaluation_stage_s_outputs_fit_the_evaluation_output_limit() {
     }
 }
 
-/// Link packs as little as the limits need. When packing the unread vertex outputs is enough, the
-/// varyings the fragment stage reads keep whole locations at component 0 (no interpolated input
-/// shares a location), and only the vertex module's unread outputs need a relocatable `Component`.
+/// A mesh function's outputs share locations as a vertex function's do, its per-vertex and its
+/// per-primitive ones never one: Vulkan decorates a whole location `PerPrimitiveEXT` or not.
+/// Beyond what packing fits, the pipeline is refused naming the limit.
 #[test]
-fn unread_outputs_pack_before_read_varyings() {
-    let mut p = profile("moltenvk-m3");
+fn a_mesh_functions_outputs_share_locations_by_vertex_and_by_primitive() {
+    let mut p = profile("lavapipe").expect("profile");
+    let f = |n| io_ty(IoNumeric::Float, n);
+    let flat = Some(Interpolation::Flat);
+    let outputs = vec![
+        varying("a", f(1), None),
+        varying("b", f(1), None),
+        varying("c", f(2), None),
+        primitive_varying("d", f(1)),
+        primitive_varying("e", f(3)),
+        primitive_varying("g", f(1)),
+        varying("h", f(1), None),
+    ];
+    let ms = io_stage(Stage::Mesh, stage_io(vec![], outputs));
+    let mut io = stage_io(
+        ["a", "c", "d", "e"]
+            .into_iter()
+            .zip([f(1), f(2), f(1), f(3)])
+            .map(|(name, ty)| varying(name, ty, flat))
+            .collect(),
+        vec![],
+    );
+    io.primitive_inputs = vec![key("d"), key("e")];
+    let fs = io_stage(Stage::Fragment, io);
+    let mesh = LinkInputs::Mesh(Box::default());
+    // Reads first by decreasing width: e(3) d(1) per primitive, c(2) a(1) per vertex; then the
+    // unread b and h per vertex, and g per primitive.
+    let packed = BTreeMap::from([
+        (key("e"), (0, 0)),
+        (key("d"), (0, 3)),
+        (key("c"), (1, 0)),
+        (key("a"), (1, 2)),
+        (key("b"), (2, 0)),
+        (key("h"), (2, 1)),
+        (key("g"), (3, 0)),
+    ]);
+    p.edit(|x| {
+        x.limits.mesh.max_mesh_output_components = 4 * 4;
+        x.limits.max_fragment_input_components = 2 * 4;
+    });
+    let l = link(&[&ms, &fs], &mesh, &p).expect("packed");
+    assert_eq!(l.table.locations, packed);
+    p.edit(|x| x.limits.mesh.max_mesh_output_components = 3 * 4);
+    match link(&[&ms, &fs], &mesh, &p) {
+        Err(Error::Unsupported(u)) => {
+            assert_eq!(u.feature, Feature::InterfaceComponents);
+            assert_eq!(
+                u.needs,
+                Needs::AnyOf(vec![vec![Capability::Limit {
+                    limit: VkLimit::MaxMeshOutputComponents,
+                    required: 16,
+                    available: 12,
+                }]])
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A mesh function's outputs fit the device's output memory: 16 bytes for each location of its
+/// user outputs and its built-in ones, at each vertex and at each primitive it declares, each count
+/// rounded up to the device's granularity (the specification's mesh shader output size); and with
+/// its payload the limit on the two. One byte past either is refused naming it.
+#[test]
+fn a_mesh_functions_outputs_fit_the_devices_output_memory() {
+    let f = |n| io_ty(IoNumeric::Float, n);
+    let outputs = vec![
+        varying("a", f(4), None),
+        varying("b", f(3), None),
+        varying("c", f(1), None),
+        primitive_varying("d", f(2)),
+    ];
+    let mut ms = io_stage(Stage::Mesh, stage_io(vec![], outputs));
+    ms.interface.mesh_outputs = Some(MeshOutputShape {
+        vertices: 33,
+        primitives: 5,
+        vertex_builtins: 4,
+        primitive_builtins: 2,
+    });
+    ms.interface.payload = Some(64);
+    let mut discard = RenderLinkInputs::new();
+    discard.rasterization_enabled = false;
+    let discard = LinkInputs::Mesh(Box::new(discard));
+    // Two user locations at each vertex and one at each primitive.
+    for (granularity, vertices, primitives) in [(0, 33, 5), (1, 33, 5), (8, 40, 8), (32, 64, 32)] {
+        let bytes = (2 + 4) * 16 * vertices + (1 + 2) * 16 * primitives;
+        let refused = |output: u32, payload: u32| {
+            let mut p = profile("lavapipe").expect("profile");
+            p.edit(|x| {
+                let mesh = &mut x.limits.mesh;
+                mesh.mesh_output_per_vertex_granularity = granularity;
+                mesh.mesh_output_per_primitive_granularity = granularity;
+                mesh.max_mesh_output_memory_size = output;
+                mesh.max_mesh_payload_and_output_memory_size = payload;
+            });
+            match link(&[&ms], &discard, &p) {
+                Ok(_) => None,
+                Err(Error::Unsupported(u)) => {
+                    assert_eq!(u.feature, Feature::MeshShading);
+                    Some(u.needs)
+                }
+                Err(other) => panic!("granularity {granularity}: {other:?}"),
+            }
+        };
+        let past = |limit, required: u32| {
+            Some(Needs::AnyOf(vec![vec![Capability::Limit {
+                limit,
+                required: u64::from(required),
+                available: u64::from(required - 1),
+            }]]))
+        };
+        assert_eq!(refused(bytes, bytes + 64), None, "{granularity}");
+        assert_eq!(
+            refused(bytes - 1, bytes + 64),
+            past(VkLimit::MaxMeshOutputMemorySize, bytes),
+            "{granularity}"
+        );
+        assert_eq!(
+            refused(bytes, bytes + 63),
+            past(VkLimit::MaxMeshPayloadAndOutputMemorySize, bytes + 64),
+            "{granularity}"
+        );
+    }
+}
+
+/// The outputs the fragment stage does not read share the last locations, apart from what it reads.
+/// A pipeline one of whose modules carries no relocatable `Component` keeps a location for each.
+#[test]
+fn unread_outputs_share_the_last_locations() {
+    let mut p = profile("moltenvk-m3").expect("profile");
     let f = |n| io_ty(IoNumeric::Float, n);
     let u = |n| io_ty(IoNumeric::Uint, n);
     let outputs = vec![
@@ -1736,23 +1848,18 @@ fn unread_outputs_pack_before_read_varyings() {
     let vs = io_stage(Stage::Vertex, stage_io(vec![], outputs));
     let inputs = vec![varying("a", f(1), SMOOTH), varying("g", f(3), SMOOTH)];
     let fs = io_stage(Stage::Fragment, stage_io(inputs.clone(), vec![]));
-    // Dense needs six locations out.
-    p.edit(|x| {
-        x.limits.max_vertex_output_components = 4 * 4;
-        x.limits.max_fragment_input_components = 4 * 4;
-    });
-    let l = link(&[&vs, &fs], &render(), &p).expect("unread outputs packed");
-    // Reads first, whole, in output order: a(0) g(1); then the unread by decreasing width,
-    // first fit per numeric class: c(2) b d | e (uint).
+    let l = link(&[&vs, &fs], &render(), &p).expect("packed");
+    // Reads first: g(3) a(1). Then the unread by decreasing width, first fit per numeric class:
+    // c(2) b d | e (uint).
     assert_eq!(
         l.table.locations,
         BTreeMap::from([
-            (key("a"), (0, 0)),
-            (key("g"), (1, 0)),
-            (key("c"), (2, 0)),
-            (key("b"), (2, 2)),
-            (key("d"), (2, 3)),
-            (key("e"), (3, 0)),
+            (key("g"), (0, 0)),
+            (key("a"), (0, 3)),
+            (key("c"), (1, 0)),
+            (key("b"), (1, 2)),
+            (key("d"), (1, 3)),
+            (key("e"), (2, 0)),
         ])
     );
     for a in [&vs, &fs] {
@@ -1765,8 +1872,7 @@ fn unread_outputs_pack_before_read_varyings() {
         )
         .unwrap_or_else(|e| panic!("packed spirv-val: {e}"));
     }
-    // A fragment module whose inputs carry no relocatable `Component` still links: its inputs
-    // are never moved off component 0.
+    // A fragment module whose inputs carry no relocatable `Component`.
     let mut b = ModuleBuilder::new();
     let f32_ = f32_ty(&mut b);
     let f3 = b.ty(Type::Vector { elem: f32_, len: 3 }).expect("vec3");
@@ -1779,14 +1885,13 @@ fn unread_outputs_pack_before_read_varyings() {
         finish(b, ExecModel::Fragment),
         stage_io(inputs, vec![]),
     );
-    let l2 = link(&[&vs, &fixed], &render(), &p).expect("fixed fragment inputs");
-    assert_eq!(l2.table.locations, l.table.locations);
-    // Without room for the reads' whole locations, everything packs (the fragment module must
-    // then relocate its components too).
+    let l = link(&[&vs, &fixed], &render(), &p).expect("fixed fragment inputs");
+    for (n, name) in ["b", "a", "c", "d", "e", "g"].into_iter().enumerate() {
+        assert_eq!(l.table.locations[&key(name)], (n as u32, 0), "{name}");
+    }
+    // Three locations hold the packed form alone.
     p.edit(|x| x.limits.max_vertex_output_components = 3 * 4);
-    let l3 = link(&[&vs, &fs], &render(), &p).expect("everything packed");
-    assert_eq!(l3.table.locations[&key("g")], (0, 0));
-    assert_eq!(l3.table.locations[&key("a")], (0, 3));
+    link(&[&vs, &fs], &render(), &p).expect("packed in three");
     assert!(link(&[&vs, &fixed], &render(), &p).is_err());
 }
 
@@ -1794,7 +1899,7 @@ fn unread_outputs_pack_before_read_varyings() {
 /// failure; too many attributes is refused naming the limit.
 #[test]
 fn stage_io_roles_and_attribute_limits_are_checked() {
-    let mut p = profile("moltenvk-m3");
+    let mut p = profile("moltenvk-m3").expect("profile");
     let f4 = io_ty(IoNumeric::Float, 4);
     let mut k = iface(Stage::Kernel, vec![], vec![]);
     k.io = stage_io(vec![], vec![varying("x", f4, None)]);
@@ -1828,7 +1933,7 @@ fn stage_io_roles_and_attribute_limits_are_checked() {
 /// pipeline: a descriptor error naming the key.
 #[test]
 fn specialization_disagreements_are_descriptor_errors() {
-    let p = profile("moltenvk-m3");
+    let p = profile("moltenvk-m3").expect("profile");
     let vs = iface(
         Stage::Vertex,
         vec![],
@@ -1851,55 +1956,4 @@ fn specialization_disagreements_are_descriptor_errors() {
 /// Render inputs with Metal's defaults.
 pub(super) fn render() -> LinkInputs {
     LinkInputs::Render(Box::default())
-}
-
-/// A module of words `body` after the header of SPIR-V `version`.
-fn module_words(version: u32, body: &[u32]) -> Vec<u32> {
-    [crate::spv::MAGIC_NUMBER, version, 0, 16, 0]
-        .into_iter()
-        .chain(body.iter().copied())
-        .collect()
-}
-
-/// A binding declared by two variables, `%5` and `%10`, counts the variables its entry point
-/// lists (`DescriptorBinding::variables`): `%10` alone where the entry point uses it alone, both
-/// where it uses both, and both in a module before SPIR-V 1.4, whose entry point lists its inputs
-/// and outputs alone.
-#[test]
-fn a_binding_counts_the_variables_its_entry_point_uses() {
-    let slot = res(Stage::Fragment, ResourceKind::Buffer, 0);
-    let mut table = LinkTable::default();
-    table.bindings.insert(slot, (0, 3));
-    let entry_point = |interface: &[u32]| {
-        // `OpEntryPoint Fragment %1 "main"`, then the interface.
-        let len = 5 + interface.len() as u32;
-        let mut words = vec![
-            len << 16 | crate::spv::Op::EntryPoint as u32,
-            4,
-            1,
-            u32::from_le_bytes(*b"main"),
-            0,
-        ];
-        words.extend_from_slice(interface);
-        words
-    };
-    let decorate = |id: u32| [4 << 16 | crate::spv::Op::Decorate as u32, id, 33, 0];
-    let module = |version: u32, interface: &[u32]| {
-        let mut body = entry_point(interface);
-        body.extend(decorate(5));
-        body.extend(decorate(10));
-        let words = module_words(version, &body);
-        // Each `Binding` literal: the last word of each decoration.
-        let at = |n: usize| (words.len() - 4 * (1 - n) - 1) as u32;
-        let relocs = vec![
-            (Symbol::Binding(slot), at(0)),
-            (Symbol::Binding(slot), at(1)),
-        ];
-        used_variables(&words, &relocs, &table)
-    };
-    let used = |counts: BTreeMap<(u32, u32), u32>| counts.get(&(0, 3)).copied();
-    assert_eq!(used(module(0x0001_0500, &[10, 17])), Some(1));
-    assert_eq!(used(module(0x0001_0500, &[5, 10, 17])), Some(2));
-    assert_eq!(used(module(0x0001_0300, &[17])), Some(2));
-    assert_eq!(used(module(0x0001_0500, &[17])), None);
 }

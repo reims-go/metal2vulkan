@@ -6,16 +6,11 @@ use super::*;
 use crate::device::{Device, DeviceDescription};
 use crate::error::Needs;
 use crate::pipeline::interface::PatchDomain;
-
-fn profile(stem: &str) -> DeviceProfile {
-    crate::pipeline::testing::profile(stem).expect("profile")
-}
+use crate::pipeline::testing::profile;
 
 /// Committed profile `stem` with `maxTessellationGenerationLevel` edited to `level`.
 fn profile_with_level(stem: &str, level: u32) -> DeviceProfile {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../metal2vulkan-validation/profiles")
-        .join(format!("{stem}.json"));
+    let path = metal2vulkan_devtools::profiles_dir().join(format!("{stem}.json"));
     let text = std::fs::read_to_string(path).expect("profile text");
     let edited = text.replace(
         "\"maxTessellationGenerationLevel\": 64",
@@ -45,8 +40,15 @@ fn descriptor(max: u32, partition: Partition) -> TessellationDescriptor {
 /// fractional partitions.
 #[test]
 fn the_factor_maximum_follows_metals_rules() {
-    let p = profile("moltenvk-m3");
-    let valid = |max, partition| control_plan(Some(&descriptor(max, partition)), stage(), 1, &p);
+    let p = profile("moltenvk-m3").expect("profile");
+    let valid = |max, partition| {
+        control_plan(
+            Some(&descriptor(max, partition)),
+            (stage(), false, false),
+            1,
+            &p,
+        )
+    };
     for (max, partition, ok) in [
         (16, Partition::Pow2, true),
         (64, Partition::Pow2, true),
@@ -73,8 +75,11 @@ fn the_factor_maximum_follows_metals_rules() {
         }
     }
     // `None` is Metal's defaults.
-    let plan = control_plan(None, stage(), 1, &p).expect("defaults");
-    assert_eq!(plan.desc, TessellationDescriptor::default());
+    let defaults = TessellationDescriptor::default();
+    assert_eq!(
+        control_plan(None, (stage(), false, false), 1, &p).expect("defaults"),
+        control_plan(Some(&defaults), (stage(), false, false), 1, &p).expect("the defaults stated")
+    );
 }
 
 /// A control-point index type goes to the control stage, which reads the indices at their pushed
@@ -82,17 +87,16 @@ fn the_factor_maximum_follows_metals_rules() {
 #[test]
 fn a_control_point_index_type_reaches_the_control_stage_and_its_state() {
     use crate::metal::TessellationControlPointIndexType;
-    let p = profile("moltenvk-m3");
+    let p = profile("moltenvk-m3").expect("profile");
     let mut d = TessellationDescriptor::default();
     for ty in [
         TessellationControlPointIndexType::UInt16,
         TessellationControlPointIndexType::UInt32,
     ] {
         d.control_point_index_type = ty;
-        let plan = control_plan(Some(&d), stage(), 1, &p).expect("indexed");
-        let c = plan.control(8);
+        let c = control_plan(Some(&d), (stage(), false, false), 1, &p).expect("indexed");
         assert_eq!((c.control_points, c.index_type), (3, ty));
-        assert_eq!(plan.state(8).control_point_index_type, ty);
+        assert_eq!(c.state().control_point_index_type, ty);
     }
 }
 
@@ -117,11 +121,11 @@ fn indexed_patches_with_instanced_or_scaled_factors_name_their_cause_on_the_addr
                 factor_scale_enabled: scale,
                 ..TessellationDescriptor::default()
             };
-            control_plan(Some(&d), stage(), 1, p)
+            control_plan(Some(&d), (stage(), false, false), 1, p)
                 .unwrap_or_else(|e| panic!("{stem}: {step:?}, scale {scale}: {e}"));
             d.control_point_index_type = TessellationControlPointIndexType::UInt32;
             assert_eq!(
-                control_plan(Some(&d), stage(), 1, p).err(),
+                control_plan(Some(&d), (stage(), false, false), 1, p).err(),
                 Some(Unsupported::tessellation(TessellationCause::IndexedPatchFactors).into()),
                 "{stem}: {step:?}, scale {scale}"
             );
@@ -136,7 +140,7 @@ fn indexed_patches_with_instanced_or_scaled_factors_name_their_cause_on_the_addr
 fn the_generation_level_is_refused_typed() {
     let low = profile_with_level("moltenvk-m3", 32);
     let d = descriptor(64, Partition::Pow2);
-    match control_plan(Some(&d), stage(), 1, &low) {
+    match control_plan(Some(&d), (stage(), false, false), 1, &low) {
         Err(Error::Unsupported(u)) => assert_eq!(
             u.needs,
             Needs::AnyOf(vec![vec![Capability::Limit {
@@ -147,15 +151,21 @@ fn the_generation_level_is_refused_typed() {
         ),
         other => panic!("{other:?}"),
     }
-    control_plan(Some(&descriptor(32, Partition::Pow2)), stage(), 1, &low).expect("32 fits");
+    control_plan(
+        Some(&descriptor(32, Partition::Pow2)),
+        (stage(), false, false),
+        1,
+        &low,
+    )
+    .expect("32 fits");
 }
 
 /// A multiview pipeline with tessellation stages needs `multiviewTessellationShader`, which
 /// MoltenVK's profile lacks and RADV's has.
 #[test]
 fn multiview_tessellation_needs_its_feature() {
-    let m3 = profile("moltenvk-m3");
-    match control_plan(None, stage(), 2, &m3) {
+    let m3 = profile("moltenvk-m3").expect("profile");
+    match control_plan(None, (stage(), false, false), 2, &m3) {
         Err(Error::Unsupported(u)) => {
             assert_eq!(u.feature, Feature::VertexAmplification);
             assert_eq!(
@@ -167,8 +177,14 @@ fn multiview_tessellation_needs_its_feature() {
         }
         other => panic!("{other:?}"),
     }
-    control_plan(None, stage(), 1, &m3).expect("one view");
-    control_plan(None, stage(), 2, &profile("amd-780m-radv")).expect("radv");
+    control_plan(None, (stage(), false, false), 1, &m3).expect("one view");
+    control_plan(
+        None,
+        (stage(), false, false),
+        2,
+        &profile("amd-780m-radv").expect("profile"),
+    )
+    .expect("radv");
 }
 
 /// A fragment stage behind an evaluation stage reads `[[primitive_id]]` from the varying the
@@ -200,7 +216,7 @@ fn the_control_push_range_takes_the_first_free_gap() {
         size,
     };
     for (stem, bytes) in [("lavapipe", 256), ("runtime-floor", 128)] {
-        let p = profile(stem);
+        let p = profile(stem).expect("profile");
         assert_eq!(p.limits().max_push_constants_size, bytes, "{stem}");
         let control_offset = |ranges: &[PushConstantRange]| {
             push_offset(ranges, (control::PUSH_BYTES, 4), Feature::Tessellation, &p)

@@ -1,5 +1,5 @@
 //! A fragment function's raster order group on memory it reads and writes (`floor`'s
-//! `PIXEL_INTERLOCK`), under a device cfg on every device of the cfg's kind: where device creation
+//! `REPORTED`), under a device cfg on every device of the cfg's kind: where device creation
 //! enabled `VK_EXT_fragment_shader_interlock`, the translator's profile has
 //! `fragmentShaderPixelInterlock`, the state is made and the draw answers Metal's values; elsewhere
 //! creation refuses the state, naming `RasterOrderGroups`.
@@ -7,16 +7,14 @@
 //! `rog_buffer` (engine `fragment_rog`) adds 1 to its pixel's float in a buffer in raster order
 //! group 0 and writes the sum, under four whole-target triangles in one draw, so each pixel's float
 //! ends at 4 and its texel holds the fourth fragment's sum.
-//!
-//! `llvm-as` assembles the function; without it the test skips visibly.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
     use crate::tests::command::on_device::each_device;
+    use crate::tests::command::on_device::ran;
     use crate::tests::draw::on_device::{
-        descriptor, examples, floats, library, pass, read, run, target, Buffers, SIDE,
+        descriptor, examples, floats, library, pass, read, target, Buffers, SIDE,
     };
-    use crate::tests::labels::Label;
     use crate::{Error, FunctionDescriptor, PixelFormat, PrimitiveType, StageSource, TextureUsage};
     use metal2vulkan::device::VkFeature;
     use metal2vulkan::error::Feature;
@@ -27,16 +25,12 @@ mod on_device {
     /// state is refused naming raster order groups.
     #[test]
     fn every_device_orders_raster_order_groups_where_it_offers_the_pixel_interlock() {
-        let (Some(examples), Some(groups)) =
-            (examples(), library(&engine_dir().join("fragment_rog.ll")))
-        else {
-            return;
-        };
+        let (examples, groups) = (examples(), library(&engine_dir().join("fragment_rog.ll")));
         let mut d = descriptor(&examples, "colored_fragment", PixelFormat::RGBA32Float);
         d.fragment = Some(StageSource::Function(FunctionDescriptor::new(
             groups.function("rog_buffer").expect("the function"),
         )));
-        each_device(Label::PixelInterlock, |name, _, device| {
+        each_device(|name, _, device| {
             // The translator's profile has the feature only where device creation enabled its
             // extension.
             let listed = (device.extensions().iter())
@@ -90,7 +84,7 @@ mod on_device {
             ok(encoder.set_fragment_buffer(Some(&width), 0, 1));
             ok(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3 * LAYERS as u32, 1, 0));
             encoder.end_encoding();
-            run(name, &command_buffer);
+            ran(name, &command_buffer);
             let layers = LAYERS as f32;
             let contents = sums.contents().expect("a Shared buffer");
             // SAFETY: the buffer holds `pixels` floats, is alive, and the GPU work is done.

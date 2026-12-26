@@ -1,41 +1,16 @@
 //! An 8-bit sRGB texel read by the device's decode: every form of access validates on every
 //! committed profile.
-//!
-//! `llvm-as` assembles the kernels; without it the tests skip visibly.
-
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::budget::SPIRV_WORDS;
 use crate::library::FunctionConstantValues;
 use crate::lower::select::LowerInputs;
 use crate::pipeline::compile::{compile_bitcode, EntryRef};
-use crate::pipeline::testing::{link_and_validate, llvm_assemble, meter, AssembleError};
+use crate::pipeline::testing::{link_and_validate, llvm_assemble_text, meter, spirv_insts, HEADER};
 use crate::spirv::testing::committed_profiles;
 
-const HEADER: &str = "target datalayout = \"e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32\"\ntarget triple = \"air64_v28-apple-macosx26.0.0\"\n\n";
-
-/// Bitcode of the module `body` (after the AIR header), or `None` without `llvm-as`.
-fn assemble(name: &str, body: &str) -> Option<Vec<u8>> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!(
-        "m2v-srgb-raw-{}-{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed),
-        name.replace(' ', "-")
-    ));
-    std::fs::create_dir_all(&dir).expect("scratch");
-    let ll = dir.join("k.ll");
-    std::fs::write(&ll, format!("{HEADER}{body}")).expect("write");
-    let r = llvm_assemble(&ll);
-    let _ = std::fs::remove_dir_all(&dir);
-    match r {
-        Ok(x) => Some(x),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("{name}: {why}"),
-    }
+/// Bitcode of the module `body` (after the AIR header).
+fn assemble(body: &str) -> Vec<u8> {
+    llvm_assemble_text(&format!("{HEADER}{body}"))
 }
 
 /// The words of a constexpr sampler (the `hlf_half_address` fixture's fields): minification and
@@ -179,15 +154,12 @@ fn kernel(access: Access, half: bool) -> String {
 
 /// Whether module `words` takes `GLSL.std.450`'s `Pow` (instruction 26): the transfer's decode.
 pub(super) fn takes_pow(words: &[u32]) -> bool {
-    const EXT_INST: u32 = 12;
+    const EXT_INST: u32 = crate::spv::Op::ExtInst as u32;
     const POW: u32 = 26;
-    let mut at = 5;
-    while let Some(&first) = words.get(at) {
-        let count = (first >> 16) as usize;
-        if first & 0xffff == EXT_INST && words.get(at + 4) == Some(&POW) {
+    for inst in spirv_insts(words) {
+        if inst[0] & 0xffff == EXT_INST && inst.get(4) == Some(&POW) {
             return true;
         }
-        at += count.max(1);
     }
     false
 }
@@ -337,9 +309,7 @@ fn every_srgb_form_validates() {
         kernels.push((name, filter_kernel_through(None, 3, half)));
     }
     for (name, k) in kernels {
-        let Some(bc) = assemble(name, &k) else {
-            return;
-        };
+        let bc = assemble(&k);
         for (stem, p) in committed_profiles().expect("profiles") {
             let what = format!("{name} on {stem}");
             let entry = EntryRef::Name("k");
@@ -351,4 +321,4 @@ fn every_srgb_form_validates() {
     }
 }
 
-// ---- The binder -------------------------------------------------------------------------------
+// ---- The consumer -----------------------------------------------------------------------------

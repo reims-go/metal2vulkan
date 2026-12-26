@@ -21,28 +21,34 @@
 //! of two units, stores what 16-bit floats in the pass give, as Metal's are: Metal's codes but at
 //! 0.5, a tie the device may store as 127. A pass's image of floats holds the nearest-even `half`
 //! of each value a draw, a clear or a load writes there, read back by a blit and held bit for bit
-//! to a reference worked in `f64` over a table of the `half`'s edges. The tests run under the
-//! layer, its synchronization validation where the job turns it on.
-//!
-//! `llvm-as` assembles the pipeline's functions; without it the draws skip visibly.
+//! to a reference worked in `f64` over a table of the `half`'s edges. A target a pass loads beside
+//! such a texture keeps its texels, by the layouts its barriers name. No such texture holds a
+//! handle of the device in its planes or its images. The tests run under the layer, its
+//! synchronization validation where the job turns it on.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 pub(crate) mod on_device {
-    use crate::tests::command::on_device::{each_device, finished};
+    use crate::tests::command::on_device::{each_device, fill, finished, ran, shared_event};
+    use crate::tests::compute::on_device::{step as adding, words, WORDS};
     use crate::tests::draw::on_device::{
         descriptor, examples, floats, library, state, vertices, Buffers,
     };
-    use crate::tests::labels::Label;
+    use crate::tests::layouts::{followed, named, submitted, Ordered, Recording};
+    use crate::tests::skips::skipped;
+    use crate::texture::TextureObject;
     use crate::{
-        Buffer, BufferLayout, ClearColor, ColorAttachmentDescriptor, CommandQueue, Device, Error,
-        FunctionDescriptor, Gap, IndexClass, LoadAction, MemoryClass, PixelFormat, PrimitiveType,
-        Refusal, RenderCommandEncoder, RenderPassDescriptor, RenderPipelineDescriptor,
-        RenderPipelineState, StageSource, StorageMode, StoreAction, Texture, TextureDescriptor,
-        TexturePlace, TextureType, TextureUsage, YCbCrMatrix, YCbCrPlanesGap, YCbCrRange,
+        Buffer, BufferLayout, ClearColor, ColorAttachmentDescriptor, CommandBufferError,
+        CommandQueue, Device, DispatchType, Error, FunctionDescriptor, Gap, IndexClass, LoadAction,
+        MemoryClass, PixelFormat, PrimitiveType, Refusal, Region, RenderCommandEncoder,
+        RenderPassDescriptor, RenderPipelineDescriptor, RenderPipelineState, StageSource,
+        StorageMode, StoreAction, Texture, TextureDescriptor, TexturePlace, TextureType,
+        TextureUsage, YCbCrMatrix, YCbCrPlanesGap, YCbCrRange,
     };
+    use ash::vk;
     use metal2vulkan::metal::BlendFactor;
     use metal2vulkan::pipeline::PrecisionNote;
     use metal2vulkan_devtools::engine_dir;
+    use std::sync::atomic::Ordering;
 
     /// The textures' side: past one 32-pixel step of a render area's rounding.
     const SIDE: u32 = 64;
@@ -51,7 +57,7 @@ pub(crate) mod on_device {
     const CHROMA: u64 = PITCH * SIDE as u64;
 
     /// A Shared buffer of both planes, at the start of a block of its own.
-    fn surface(name: &str, device: &Device) -> Buffer {
+    pub(crate) fn surface(name: &str, device: &Device) -> Buffer {
         let len = CHROMA + PITCH * u64::from(SIDE);
         let block = (device.take_block(MemoryClass::Shared, len))
             .unwrap_or_else(|error| panic!("{name}: a block: {error}"));
@@ -60,7 +66,7 @@ pub(crate) mod on_device {
     }
 
     /// A texture of `pf` and `usage` over `surface`'s two planes at index `at`.
-    fn planes(
+    pub(crate) fn planes(
         surface: &Buffer,
         pf: PixelFormat,
         usage: TextureUsage,
@@ -73,7 +79,7 @@ pub(crate) mod on_device {
     }
 
     /// A pass that clears `texture`, attachment 0, and stores it.
-    fn cleared(texture: &Texture) -> RenderPassDescriptor {
+    pub(crate) fn cleared(texture: &Texture) -> RenderPassDescriptor {
         let mut pass = RenderPassDescriptor::default();
         let color = &mut pass.color_attachments[0];
         color.texture = Some(texture.clone());
@@ -182,7 +188,9 @@ pub(crate) mod on_device {
     /// what the pass rendered into its image of floats before the store's draws read it (one for
     /// `RGB8_444_2P`, two for `RGB8_420_2P`: luma, then chroma), on a device with unified image
     /// layouts too, where nothing moves home. A pass that loads records a barrier after each load
-    /// draw, which orders the draw's writes before the rendering (`Metrics::other_barriers`).
+    /// draw, which orders the draw's writes before the rendering (`Metrics::other_barriers`). One
+    /// that stores leaves its planes for a barrier of every write of memory, and one that does not
+    /// may leave nothing past its end barrier.
     fn run(
         name: &str,
         device: &Device,
@@ -193,20 +201,26 @@ pub(crate) mod on_device {
         let before = own_draws(device);
         let ended = || device.counters().metrics().pass_home_barriers;
         let ended_before = ended();
+        let dispatched = || device.counters().metrics().ycbcr_store_dispatches;
+        let dispatched_before = dispatched();
         let others_before = others(device);
         let command_buffer = queue.command_buffer().expect("a command buffer");
         let mut encoder = (command_buffer.render_command_encoder(pass))
             .unwrap_or_else(|error| panic!("{name}: the pass: {error}"));
         draw(&mut encoder);
         encoder.end_encoding();
-        command_buffer.commit().expect("a commit");
-        finished(name, &command_buffer);
-        assert_eq!(command_buffer.error(), None, "{name}");
+        let ordered = command_buffer.orders_memory();
+        ran(name, &command_buffer);
         let after = own_draws(device);
         let (loads, stores) = (after[0] - before[0], after[1] - before[1]);
         assert!(
             stores == 0 || ended() > ended_before,
             "{name}: a pass that stores {stores} times records no end barrier before its store"
+        );
+        let stored = stores + dispatched() - dispatched_before;
+        assert!(
+            ordered || stored == 0 && ended() > ended_before,
+            "{name}: a pass that stores {stored} times leaves its writes of the planes unnoted"
         );
         assert!(
             others(device) - others_before >= loads,
@@ -271,14 +285,12 @@ pub(crate) mod on_device {
     /// of the runtime's own draws and the one image the texture keeps as they state.
     #[test]
     fn every_device_renders_an_rgb8_444_2p_texture_through_its_image_of_floats() {
-        let Some(library) = examples() else {
-            return;
-        };
+        let library = examples();
         let d = descriptor(&library, "colored_fragment", PixelFormat::RGB84442P);
         let blended = one_and_one(&d);
-        each_device(Label::YcbcrPlanesRenderTarget, |name, _, device| {
+        each_device(|name, _, device| {
             if !device.core().translator.profile().second_planes() {
-                println!("{name}: no second-plane array, no texture held as its planes");
+                skipped(name, "no second-plane array, no texture held as its planes");
                 return;
             }
             let first = IndexClass::Texture.range().start;
@@ -509,14 +521,12 @@ pub(crate) mod on_device {
     /// rule but upward. Each pass's codes are printed.
     #[test]
     fn every_device_holds_an_rgb8_444_2p_pass_in_16_bit_floats() {
-        let Some(library) = examples() else {
-            return;
-        };
+        let library = examples();
         let d = descriptor(&library, "colored_fragment", PixelFormat::RGB84442P);
         let d = one_and_one(&d);
-        each_device(Label::YcbcrPlanesHalves, |name, _, device| {
+        each_device(|name, _, device| {
             if !device.core().translator.profile().second_planes() {
-                println!("{name}: no second-plane array, no texture held as its planes");
+                skipped(name, "no second-plane array, no texture held as its planes");
                 return;
             }
             let first = IndexClass::Texture.range().start;
@@ -593,9 +603,9 @@ pub(crate) mod on_device {
     /// back `k`.
     #[test]
     fn every_device_loads_and_stores_every_code_of_an_rgb8_444_2p_texture() {
-        each_device(Label::YcbcrPlanesLoadStore, |name, _, device| {
+        each_device(|name, _, device| {
             if !device.core().translator.profile().second_planes() {
-                println!("{name}: no second-plane array, no texture held as its planes");
+                skipped(name, "no second-plane array, no texture held as its planes");
                 return;
             }
             let first = IndexClass::Texture.range().start;
@@ -637,6 +647,234 @@ pub(crate) mod on_device {
         });
     }
 
+    /// A target a pass loads beside an `RGB8_444_2P` attachment keeps its texels: the pass's first
+    /// barrier, which such a pass records at its begin, before the runtime's own draw or clear of
+    /// the image of floats (`render_encoder::begin`), moves the target from its home layout, never
+    /// from the undefined one, which would drop them, and the rendering names it in the layout that
+    /// barrier left it in. The two-plane attachment is loaded, beside a target of its size, then
+    /// cleared and stored past a smaller target, which cuts the rendering. A device without unified
+    /// image layouts moves the target each time; the others never do.
+    #[test]
+    fn every_device_keeps_the_texels_a_pass_loads_beside_a_two_plane_attachment() {
+        let _recording = Recording::start();
+        each_device(|name, _, device| {
+            if !device.core().translator.profile().second_planes() {
+                skipped(name, "no second-plane array, no texture held as its planes");
+                return;
+            }
+            let handle = device.core().device.handle();
+            let home = (device.core()).home(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL);
+            let first = IndexClass::Texture.range().start;
+            let _grant = (device.grant_indices(IndexClass::Texture, first, 1))
+                .unwrap_or_else(|error| panic!("{name}: a grant: {error}"));
+            let surface = surface(name, &device);
+            let usage = TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET;
+            let texture = planes(&surface, PixelFormat::RGB84442P, usage, first)
+                .unwrap_or_else(|error| panic!("{name}: the texture: {error}"));
+            let queue = (device.new_command_queue(4)).expect("a queue");
+            run(name, &device, &queue, &cleared(&texture), |_| {});
+            for (what, side, load, own) in [
+                ("beside a load", SIDE, LoadAction::Load, [1, 1]),
+                ("beside a wider clear", SIDE - 24, LoadAction::Clear, [0, 1]),
+            ] {
+                let mut d = TextureDescriptor::new(
+                    TextureType::Type2D,
+                    PixelFormat::RGBA8Unorm,
+                    side,
+                    side,
+                );
+                d.usage = usage;
+                d.storage_mode = StorageMode::Shared;
+                let target = (device.new_texture_for_views(&d))
+                    .unwrap_or_else(|error| panic!("{name}: {what}: the target: {error}"));
+                let texel = [51, 102, 204];
+                let mut pass = cleared(&target);
+                pass.color_attachments[0].clear_color = color(texel);
+                let command_buffer = queue.command_buffer().expect("a command buffer");
+                (command_buffer.render_command_encoder(&pass))
+                    .unwrap_or_else(|error| panic!("{name}: {what}: the target's clear: {error}"))
+                    .end_encoding();
+                command_buffer.commit().expect("a commit");
+                finished(name, &command_buffer);
+                let kept = named(handle, target.image()).len();
+                pass.color_attachments[0].load_action = LoadAction::Load;
+                let c = &mut pass.color_attachments[1];
+                c.texture = Some(texture.clone());
+                c.load_action = load;
+                c.store_action = StoreAction::Store;
+                if load == LoadAction::Load {
+                    // A third attachment's clear begins the rendering, which loads alone do not.
+                    let cleared = cleared(&beside(name, &device));
+                    pass.color_attachments[2] = cleared.color_attachments[0].clone();
+                }
+                let others_before = others(&device);
+                let drawn = run(name, &device, &queue, &pass, |_| {});
+                assert_eq!(drawn, own, "{name}: {what}: own draws, loads and stores");
+                assert!(
+                    others(&device) > others_before,
+                    "{name}: {what}: no barrier after a draw or a clear of the image of floats"
+                );
+                let (moves, broken) = followed(&named(handle, target.image()), kept);
+                println!("{name}: {what}: {moves} moves of the target, {broken:?}");
+                assert_eq!(
+                    moves > 0,
+                    home != vk::ImageLayout::GENERAL,
+                    "{name}: {what}: {moves} moves of a target at home in layout {}",
+                    home.as_raw()
+                );
+                assert!(broken.is_empty(), "{name}: {what}: {broken:?}");
+                let row = 4 * u64::from(side);
+                let mut bytes = vec![0; (row * u64::from(side)) as usize];
+                let len = bytes.len() as u64;
+                let region = Region {
+                    origin: [0; 3],
+                    size: [side, side, 1],
+                };
+                (target.get_bytes(&mut bytes, row, len, region, 0, 0))
+                    .unwrap_or_else(|error| panic!("{name}: {what}: {error}"));
+                let [r, g, b] = texel;
+                assert!(
+                    bytes.chunks(4).all(|got| got == [r, g, b, 255]),
+                    "{name}: {what}: the target's texels, from {:?}",
+                    &bytes[..4]
+                );
+            }
+        });
+    }
+
+    /// A texture over a surface's two planes holds its second plane, the buffer an image of it in
+    /// place lies over, and its image of floats once a pass made it, with no handle of the device:
+    /// with a command buffer held at an event wait that keeps such textures, a two-plane RGB one
+    /// that a pass rendered and one of the format with an alpha plane, the device's handles are the
+    /// test's two, the device and the event. The event then goes unsignalled, and with the test's
+    /// last handle the device is torn down, which ends the command buffer.
+    #[test]
+    fn every_device_counts_no_handle_in_a_texture_over_two_planes() {
+        each_device(|name, _, device| {
+            if !device.core().translator.profile().second_planes() {
+                skipped(name, "no second-plane array, no texture held as its planes");
+                return;
+            }
+            let first = IndexClass::Texture.range().start;
+            let _grant = (device.grant_indices(IndexClass::Texture, first, 2))
+                .unwrap_or_else(|error| panic!("{name}: a grant: {error}"));
+            let usage = TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET;
+            let surfaces = [surface(name, &device), surface(name, &device)];
+            let [rgb, alpha] = [
+                (PixelFormat::RGB84442P, &surfaces[0], first),
+                (PixelFormat::RGB10A82PXR10, &surfaces[1], first + 1),
+            ]
+            .map(|(pf, surface, at)| {
+                planes(surface, pf, usage, at)
+                    .unwrap_or_else(|error| panic!("{name}: {pf:?}: {error}"))
+            });
+            let queue = device.new_command_queue(4).expect("a queue");
+            run(name, &device, &queue, &cleared(&rgb), |_| {});
+            assert_eq!(
+                device.counters().gauges().ycbcr_float_images,
+                1,
+                "{name}: the image of floats"
+            );
+            let event = shared_event(&device);
+            let command_buffer = queue.command_buffer().expect("a command buffer");
+            (command_buffer.encode_wait_for_event(event.as_event(), 1)).expect("a wait");
+            fill(&command_buffer, &surfaces[0], 1);
+            (command_buffer.keep_for_test(&[&rgb, &alpha], &[])).expect("kept");
+            command_buffer.commit().expect("a commit");
+            drop((rgb, alpha, surfaces, queue));
+            assert_eq!(
+                device.handles(),
+                2,
+                "{name}: the test's device and event, and nothing the textures hold"
+            );
+            drop((event, device));
+            finished(name, &command_buffer);
+            assert_eq!(
+                command_buffer.error(),
+                Some(CommandBufferError::NotRun),
+                "{name}: ended by the teardown"
+            );
+        });
+    }
+
+    /// A pass that loads a two-plane attachment and cannot bind set 2, the device out of memory for
+    /// its pool, gives no encoder and leaves the barrier owed before it owed still: of two kernels
+    /// that each step the same buffer, one before the pass and one after it, the second waits for
+    /// the first, by a barrier between the two dispatches of the command buffer, and steps what
+    /// the first wrote.
+    #[test]
+    fn every_device_keeps_the_barrier_owed_before_a_pass_that_cannot_bind_its_planes() {
+        let _recording = Recording::start();
+        each_device(|name, _, device| {
+            if !device.core().translator.profile().second_planes() {
+                skipped(name, "no second-plane array, no texture held as its planes");
+                return;
+            }
+            let first = IndexClass::Texture.range().start;
+            let _grant = (device.grant_indices(IndexClass::Texture, first, 1))
+                .unwrap_or_else(|error| panic!("{name}: a grant: {error}"));
+            let surface = surface(name, &device);
+            let usage = TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET;
+            let texture = planes(&surface, PixelFormat::RGB84442P, usage, first)
+                .unwrap_or_else(|error| panic!("{name}: the texture: {error}"));
+            let queue = (device.new_command_queue(4)).expect("a queue");
+            run(name, &device, &queue, &cleared(&texture), |_| {});
+            let mut pass = cleared(&texture);
+            pass.color_attachments[0].load_action = LoadAction::Load;
+
+            let state = adding(&device);
+            let block = (device.take_block(MemoryClass::Shared, 4096)).expect("a Shared block");
+            let length = (WORDS * 4) as u64;
+            let stepped = (device.new_buffer(block.id, 0, length, None)).expect("a buffer");
+            let command_buffer = queue.command_buffer().expect("a command buffer");
+            let mut blit = command_buffer.blit_command_encoder().expect("an encoder");
+            blit.fill_buffer(&stepped, 0..length, 0).expect("a fill");
+            blit.end_encoding();
+            let dispatch = || {
+                let mut compute = (command_buffer.compute_command_encoder(DispatchType::Serial))
+                    .expect("an encoder");
+                compute.set_compute_pipeline_state(&state).expect("a state");
+                compute.set_buffer(Some(&stepped), 0, 0).expect("a buffer");
+                (compute.dispatch_threadgroups([4, 1, 1], [16, 1, 1])).expect("a dispatch");
+                compute.end_encoding();
+            };
+            dispatch();
+            device
+                .core()
+                .stands
+                .fail_plane_binds
+                .store(1, Ordering::Relaxed);
+            let refused = command_buffer.render_command_encoder(&pass).err();
+            assert!(
+                matches!(refused, Some(Error::Vulkan { .. })),
+                "{name}: the pass with no set 2: {refused:?}"
+            );
+            assert_eq!(
+                device
+                    .core()
+                    .stands
+                    .fail_plane_binds
+                    .load(Ordering::Relaxed),
+                0,
+                "{name}: the bind failed"
+            );
+            dispatch();
+            ran(name, &command_buffer);
+            assert!(
+                words(&stepped).iter().all(|&word| word == 3),
+                "{name}: two steps of zero, x * 2 + 1 each"
+            );
+            let submitted = submitted(device.core().device.handle());
+            let between = (submitted.iter()).find_map(|order| {
+                let at = |c: &Ordered| *c == Ordered::Dispatch;
+                let (first, last) = (order.iter().position(at)?, order.iter().rposition(at)?);
+                (first < last).then(|| order[first..last].contains(&Ordered::Barrier))
+            });
+            println!("{name}: a barrier between the two dispatches: {between:?}");
+            assert_eq!(between, Some(true), "{name}: {submitted:?}");
+        });
+    }
+
     /// A 4:2:0 target over an 8 x 4 surface, its rows padded. The two arrays of chroma
     /// pairs are the codes Metal stores over a `420f` surface of the ramp below (an Apple M3
     /// Max, macOS 27.0.1: the conformance cases `ycbcr-plane-targets-420-draw` and
@@ -646,14 +884,12 @@ pub(crate) mod on_device {
     /// clear the planes keep their original codes.
     #[test]
     fn every_device_renders_into_an_rgb8_420_2p_texture() {
-        let Some(library) = examples() else {
-            return;
-        };
+        let library = examples();
         let pf = PixelFormat::RGB84202P;
         let d = descriptor(&library, "colored_fragment", pf);
-        each_device(Label::YcbcrPlanesRenderSubsampled, |name, _, device| {
+        each_device(|name, _, device| {
             if !device.core().translator.profile().second_planes() {
-                println!("{name}: no second-plane array, no texture held as its planes");
+                skipped(name, "no second-plane array, no texture held as its planes");
                 return;
             }
             let index = IndexClass::Texture.range().start;
@@ -860,13 +1096,12 @@ pub(crate) mod on_device {
     #[test]
     fn every_device_loads_and_stores_an_rgb8_420_2p_texture_as_a_read_of_it_predicts() {
         use crate::tests::chroma_pairs::on_device as reads;
+        use crate::tests::draw::on_device::kernel_state;
         use crate::SamplerDescriptor;
-        let Some(library) = reads::library() else {
-            return;
-        };
-        each_device(Label::YcbcrPlanesLoadStoreSubsampled, |name, _, device| {
+        let library = reads::library();
+        each_device(|name, _, device| {
             if !device.core().translator.profile().second_planes() {
-                println!("{name}: no second-plane array, no texture held as its planes");
+                skipped(name, "no second-plane array, no texture held as its planes");
                 return;
             }
             let first = IndexClass::Texture.range().start;
@@ -876,7 +1111,7 @@ pub(crate) mod on_device {
                 .unwrap_or_else(|error| panic!("{name}: a grant: {error}"));
             let nearest = (device.new_sampler_state(&SamplerDescriptor::new(), 1))
                 .unwrap_or_else(|error| panic!("{name}: a sampler: {error}"));
-            let read = reads::state(&device, &library, "fpv_swz_read");
+            let read = kernel_state(&device, &library, "fpv_swz_read");
             let queue = (device.new_command_queue(4)).expect("a queue");
             let other = beside(name, &device);
             for [width, height] in [[8, 4], [6, 6]] {
@@ -1126,9 +1361,7 @@ pub(crate) mod on_device {
         (encoder.copy_from_texture_to_buffer(&image, from, [width, height, 1], &buffer, layout))
             .unwrap_or_else(|error| panic!("{name}: the image's copy: {error}"));
         encoder.end_encoding();
-        command_buffer.commit().expect("a commit");
-        finished(name, &command_buffer);
-        assert_eq!(command_buffer.error(), None, "{name}: the image's copy");
+        ran(&format!("{name}: the image's copy"), &command_buffer);
         let contents = buffer.contents().expect("a Shared buffer's bytes");
         // SAFETY: the buffer is Shared, `len` bytes long, and its copy completed.
         let bytes = unsafe { std::slice::from_raw_parts(contents.as_ptr(), len as usize) };
@@ -1163,9 +1396,7 @@ pub(crate) mod on_device {
     /// Mesa's `lp_build_float_to_half`) stores many of these one unit below without the rounding.
     #[test]
     fn every_device_holds_the_nearest_half_of_each_value_its_image_of_floats_takes() {
-        let Some(fills) = library(&engine_dir().join("rt6_samples.ll")) else {
-            return;
-        };
+        let fills = library(&engine_dir().join("rt6_samples.ll"));
         let function = |name| {
             StageSource::Function(FunctionDescriptor::new(
                 fills.function(name).expect("the function"),
@@ -1190,9 +1421,9 @@ pub(crate) mod on_device {
             }
             texel[3] = 1.0;
         }
-        each_device(Label::YcbcrPlanesNearestHalves, |name, _, device| {
+        each_device(|name, _, device| {
             if !device.core().translator.profile().second_planes() {
-                println!("{name}: no second-plane array, no texture held as its planes");
+                skipped(name, "no second-plane array, no texture held as its planes");
                 return;
             }
             let index = IndexClass::Texture.range().start;
@@ -1237,15 +1468,16 @@ pub(crate) mod on_device {
         });
     }
 
-    /// An `RGB8_420_2P` texture held as its planes of an odd width or height is refused where it
-    /// may render, of `RenderTarget` usage or of Metal's unknown usage, as Metal makes neither
-    /// (the conformance case `ycbcr-plane-targets-odd-makes`), and made for `ShaderRead` alone; an
-    /// `RGB8_444_2P` render target of an odd size is made.
+    /// An `RGB8_420_2P` or `RGB10_420_2P` texture held as its planes of an odd width or height is
+    /// refused where it may render, of `RenderTarget` usage or of Metal's unknown usage, as Metal
+    /// makes neither (the conformance cases `ycbcr-plane-targets-odd-makes` and
+    /// `ycbcr-plane-targets-odd-makes-codes10`), and made for `ShaderRead` alone; an `RGB8_444_2P`
+    /// render target of an odd size is made.
     #[test]
-    fn every_device_refuses_an_rgb8_420_2p_render_target_of_an_odd_size() {
-        each_device(Label::YcbcrPlanesOddTarget, |name, _, device| {
+    fn every_device_refuses_a_four_two_zero_code_render_target_of_an_odd_size() {
+        each_device(|name, _, device| {
             if !device.core().translator.profile().second_planes() {
-                println!("{name}: no second-plane array, no texture held as its planes");
+                skipped(name, "no second-plane array, no texture held as its planes");
                 return;
             }
             let first = IndexClass::Texture.range().start;
@@ -1260,31 +1492,30 @@ pub(crate) mod on_device {
                 surface.new_ycbcr_texture(&d, Some(first), planes, conversion)
             };
             let renders = TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET;
-            let pf = PixelFormat::RGB84202P;
-            for size in [[7, 5], [7, 4], [8, 5]] {
-                let [width, height] = size;
-                for usage in [renders, TextureUsage::empty()] {
-                    let made = make(pf, size, usage);
-                    assert!(
-                        matches!(
-                            made,
-                            Err(Error::Refused(Refusal::YCbCrTargetExtent {
-                                pixel_format: PixelFormat::RGB84202P,
-                                width: w,
-                                height: h,
-                            })) if [w, h] == size
-                        ),
-                        "{name}: a {width}x{height} RGB8_420_2P texture of {usage:?}: {:?}",
-                        made.err()
-                    );
+            for pf in [PixelFormat::RGB84202P, PixelFormat::RGB104202P] {
+                for size in [[7, 5], [7, 4], [8, 5]] {
+                    let [width, height] = size;
+                    for usage in [renders, TextureUsage::empty()] {
+                        let made = make(pf, size, usage);
+                        let refusal = Refusal::YCbCrTargetExtent {
+                            pixel_format: pf,
+                            width,
+                            height,
+                        };
+                        assert!(
+                            matches!(&made, Err(Error::Refused(r)) if *r == refusal),
+                            "{name}: a {width}x{height} {pf:?} texture of {usage:?}: {:?}",
+                            made.err()
+                        );
+                    }
+                    (make(pf, size, TextureUsage::SHADER_READ)).unwrap_or_else(|error| {
+                        panic!("{name}: a {width}x{height} {pf:?} texture to read: {error}")
+                    });
                 }
-                (make(pf, size, TextureUsage::SHADER_READ)).unwrap_or_else(|error| {
-                    panic!("{name}: a {width}x{height} RGB8_420_2P texture to read: {error}")
-                });
             }
             (make(PixelFormat::RGB84442P, [7, 5], renders))
                 .unwrap_or_else(|error| panic!("{name}: a 7x5 RGB8_444_2P target: {error}"));
-            println!("{name}: odd-size RGB8_420_2P render targets refused, read-only ones made");
+            println!("{name}: odd-size 4:2:0 code render targets refused, read-only ones made");
         });
     }
 
@@ -1302,13 +1533,17 @@ pub(crate) mod on_device {
     /// A converted texture is made of every usage, as Metal makes `YCBCR8_420_2P` over a `420f`
     /// surface for render target alone, for shader write alone and for both beside shader read
     /// (the conformance cases `two-plane-usage-ycbcr8-420-*`, an Apple M3 Max, macOS 27.0.1), and
-    /// answers it; a pass into one of render-target usage, or of Metal's unknown usage, renders,
-    /// and a pass into one of shader write alone fails before it uses a plane.
+    /// answers it. An explicit render target renders even where a plane lacks linear storage.
+    /// There a pass of unknown usage is refused for that loss. Shader write alone always fails
+    /// before the pass uses a plane.
     #[test]
     fn every_device_refuses_a_pass_into_the_planes_of_a_texture_that_does_not_render() {
-        each_device(Label::YcbcrPlanesUnrendered, |name, _, device| {
+        use crate::tests::ycbcr_converted::on_device::lacks_storage;
+        use ash::vk::Format;
+
+        each_device(|name, _, device| {
             if !device.core().translator.profile().second_planes() {
-                println!("{name}: no second-plane array, no texture held as its planes");
+                skipped(name, "no second-plane array, no texture held as its planes");
                 return;
             }
             let first = IndexClass::Texture.range().start;
@@ -1326,8 +1561,11 @@ pub(crate) mod on_device {
             let encoder = command_buffer.render_command_encoder(&cleared(&written));
             let encoder = encoder.map(|encoder| encoder.end_encoding());
             assert!(refused(&encoder), "{name}: a pass: {:?}", encoder.err());
+            let lacks = [Format::R8_UNORM, Format::R8G8_UNORM]
+                .into_iter()
+                .any(|format| lacks_storage(&device, format));
             for (at, usage) in [
-                (first, TextureUsage::empty()),
+                (first, TextureUsage::UNKNOWN),
                 (first + 1, TextureUsage::SHADER_READ | target),
                 (first + 2, target),
                 (first + 3, write | target),
@@ -1336,12 +1574,25 @@ pub(crate) mod on_device {
                     .unwrap_or_else(|error| panic!("{name}: {usage:?}: {error}"));
                 assert_eq!(texture.descriptor().usage, usage);
                 let command_buffer = queue.command_buffer().expect("a command buffer");
-                let encoder = (command_buffer.render_command_encoder(&cleared(&texture)))
-                    .unwrap_or_else(|error| panic!("{name}: a pass of {usage:?}: {error}"));
-                encoder.end_encoding();
-                command_buffer.commit().expect("a commit");
-                finished(name, &command_buffer);
-                assert_eq!(command_buffer.error(), None, "{name}: {usage:?}");
+                let result = command_buffer
+                    .render_command_encoder(&cleared(&texture))
+                    .map(|encoder| encoder.end_encoding());
+                if usage == TextureUsage::UNKNOWN && lacks {
+                    let gap = Gap::YCbCrPlanes {
+                        pixel_format: pf,
+                        cause: YCbCrPlanesGap::LinearStorage,
+                    };
+                    assert!(
+                        matches!(result, Err(Error::Unsupported(cause)) if cause == gap),
+                        "{name}: a pass of {usage:?}: {result:?}"
+                    );
+                    println!(
+                        "{name}: a pass of unknown usage refused for its planes' linear storage"
+                    );
+                    continue;
+                }
+                result.unwrap_or_else(|error| panic!("{name}: a pass of {usage:?}: {error}"));
+                ran(&format!("{name}: {usage:?}"), &command_buffer);
             }
         });
     }

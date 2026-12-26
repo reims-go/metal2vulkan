@@ -23,21 +23,19 @@
 //! unsigned 64-bit value and return nothing. Their one exact form is a 64-bit image atomic, which
 //! no runtime enables, so they are refused on every profile (`Unsupported{ImageAtomics}`, not
 //! implemented).
-//!
-//! `llvm-as` assembles the fixtures; without them the tests skip visibly.
 
 use std::collections::BTreeMap;
 
 use crate::device::profile::DeviceProfile;
 use crate::device::requirements::VkFeature;
-use crate::device::{Device, DeviceDescription};
 use crate::error::{Error, Feature, Needs, Unsupported};
 use crate::lower::select::Plan;
 use crate::metal::PixelFormat;
-use crate::pipeline::interface::{PushLoc, SlotInterface};
-use crate::pipeline::sym::{PushField, ResourceKind, ResourceSlot, SampledType, SlotClass, Stage};
+use crate::pipeline::interface::SlotInterface;
+use crate::pipeline::sym::{ResourceKind, ResourceSlot, SampledType, SlotClass, Stage};
 use crate::pipeline::testing::{
-    compile, engine_dir, link_and_validate, llvm_assemble, typed_module, AssembleError,
+    compile, engine_fixture, link_and_validate, profile_without, spirv_insts, texture_slot,
+    typed_module,
 };
 use crate::spirv::interp::{run_with_images, Buffer, Config, Image, Order, Resources};
 use crate::spirv::ir::TypedModule;
@@ -45,40 +43,13 @@ use crate::spirv::testing::committed_profiles;
 
 use super::identity_harness;
 
-const OP_TYPE_INT: u16 = 21;
-const OP_TYPE_IMAGE: u16 = 25;
-const OP_CAPABILITY: u16 = 17;
+const OP_TYPE_INT: u16 = crate::spv::Op::TypeInt as u16;
+const OP_TYPE_IMAGE: u16 = crate::spv::Op::TypeImage as u16;
+const OP_CAPABILITY: u16 = crate::spv::Op::Capability as u16;
 const FORMAT_UNKNOWN: u32 = 0;
 const FORMAT_RG32UI: u32 = 35;
 /// `Int64ImageEXT`.
 const CAPABILITY_INT64_IMAGE: u32 = 5016;
-
-fn fixture(name: &str) -> Option<Vec<u8>> {
-    match llvm_assemble(&engine_dir().join(format!("{name}.ll"))) {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected {name}: {why}"),
-    }
-}
-
-/// `stem` with the features in `drop` removed.
-fn without(stem: &str, drop: &[VkFeature]) -> DeviceProfile {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../metal2vulkan-validation/profiles")
-        .join(format!("{stem}.json"));
-    let text = std::fs::read_to_string(path).expect("profile");
-    let mut desc = DeviceDescription::from_khronos_json(&text, None).expect("description");
-    for f in drop {
-        desc.features.remove(f);
-    }
-    Device::from_queries(desc)
-        .expect("device")
-        .profile()
-        .clone()
-}
 
 /// Every committed profile, `moltenvk-m3` with `robustImageAccess` but not `robustImageAccess2`,
 /// and `moltenvk-m3` and `lavapipe` without robustness.
@@ -86,11 +57,14 @@ fn profiles() -> Vec<(String, DeviceProfile)> {
     let mut out = committed_profiles().expect("profiles");
     out.push((
         "moltenvk-m3 robust1".into(),
-        without("moltenvk-m3", &[VkFeature::RobustImageAccess2]),
+        profile_without("moltenvk-m3", &[VkFeature::RobustImageAccess2]).expect("profile"),
     ));
     let all = [VkFeature::RobustImageAccess, VkFeature::RobustImageAccess2];
     for stem in ["moltenvk-m3", "lavapipe"] {
-        out.push((format!("{stem} unrobust"), without(stem, &all)));
+        out.push((
+            format!("{stem} unrobust"),
+            profile_without(stem, &all).expect("profile"),
+        ));
     }
     out
 }
@@ -112,9 +86,9 @@ fn robust(p: &DeviceProfile, buffer: bool) -> Option<[u32; 4]> {
     }
 }
 
-/// The plan and module of `entry` on `p`; every module also links and passes L3 (`G-val`).
-/// `None` when `p` lacks a capability it needs (a typed device gap); any other refusal, a
-/// runtime input included (a `ulong` slot's format is Metal's one), fails the test.
+/// The plan and module of `entry` on `p`; every module also links and passes L3 . `None` when `p`
+/// lacks a capability it needs (a typed device gap); any other refusal, a runtime input included (a
+/// `ulong` slot's format is Metal's one), fails the test.
 fn module(bc: &[u8], entry: &str, stem: &str, p: &DeviceProfile) -> Option<(Plan, TypedModule)> {
     match typed_module(bc, entry, p) {
         Ok(m) => {
@@ -131,14 +105,7 @@ fn module(bc: &[u8], entry: &str, stem: &str, p: &DeviceProfile) -> Option<(Plan
 fn resources(plan: &Plan, out: usize) -> Resources {
     let mut spec = BTreeMap::new();
     spec.extend(crate::pipeline::threadgroup_constants([1, 1, 1]));
-    let push = vec![0u8; plan.push.push_range.map_or(0, |(_, end)| end as usize)];
-    for f in &plan.push.fields {
-        match (f.field, f.loc) {
-            (PushField::SlotBindOffset(_) | PushField::DispatchRegion, PushLoc::Push { .. }) => {}
-            (field, PushLoc::Push { .. }) if identity_harness::fills(field) => {}
-            other => panic!("unexpected push field {other:?}"),
-        }
-    }
+    let push = super::identity_harness::push_block(plan, super::identity_harness::no_region);
     Resources {
         buffers: vec![Buffer {
             slot: Some(ResourceSlot {
@@ -151,15 +118,6 @@ fn resources(plan: &Plan, out: usize) -> Resources {
         }],
         push,
         spec,
-    }
-}
-
-/// Texture slot `index`'s image before [`identity_harness::place`] places it.
-fn texture(index: u32) -> ResourceSlot {
-    ResourceSlot {
-        stage: Stage::Kernel,
-        kind: crate::spirv::testing::heap_image(),
-        index,
     }
 }
 
@@ -272,9 +230,7 @@ fn index(img: &Image, at: [u32; 4]) -> Option<usize> {
 /// lane 0's low word in R and its high word in G at the texel, and nothing outside it.
 #[test]
 fn ulong_reads_join_the_two_words_and_writes_split_them() {
-    let Some(bc) = fixture("unk_ulong_rw") else {
-        return;
-    };
+    let bc = engine_fixture("unk_ulong_rw");
     let (mut ran, mut gaps) = (0, Vec::new());
     for (stem, p) in profiles() {
         let Some((plan, m)) = module(&bc, "unk_ulong_rw", &stem, &p) else {
@@ -284,7 +240,7 @@ fn ulong_reads_join_the_two_words_and_writes_split_them() {
         let mut images = Vec::new();
         for (s, shape) in shapes().iter().enumerate() {
             let s = s as u32;
-            let mut img = Image::new(texture(s), shape.extent, shape.layers, 1, 1);
+            let mut img = Image::new(texture_slot(s), shape.extent, shape.layers, 1, 1);
             for (n, t) in img.texels.iter_mut().enumerate() {
                 *t = texel(s, n as u32).0;
             }
@@ -337,9 +293,7 @@ fn ulong_reads_join_the_two_words_and_writes_split_them() {
 /// for threads 0 to 15, out of bounds (rows 2 and 3) from thread 16 on.
 #[test]
 fn ulong_sampled_reads_and_write_only_writes() {
-    let Some(bc) = fixture("unk_ulong_rw") else {
-        return;
-    };
+    let bc = engine_fixture("unk_ulong_rw");
     let mut ran = 0;
     for (stem, p) in profiles() {
         let Some((plan, m)) = module(&bc, "unk_ulong_access", &stem, &p) else {
@@ -348,7 +302,7 @@ fn ulong_sampled_reads_and_write_only_writes() {
         let mut images = Vec::new();
         for (s, extent) in [[8, 2, 1], [8, 2, 1], [8, 2, 1]].into_iter().enumerate() {
             let s = s as u32;
-            let mut img = Image::new(texture(s), extent, 1, 1, 1);
+            let mut img = Image::new(texture_slot(s), extent, 1, 1, 1);
             for (n, t) in img.texels.iter_mut().enumerate() {
                 *t = texel(s, n as u32).0;
             }
@@ -384,14 +338,8 @@ fn ulong_sampled_reads_and_write_only_writes() {
 /// The instructions of a SPIR-V module: opcode and its words.
 fn insts(words: &[u32]) -> Vec<(u16, &[u32])> {
     let mut out = Vec::new();
-    let mut i = 5;
-    while i < words.len() {
-        let n = ((words[i] >> 16) as usize).max(1);
-        out.push((
-            (words[i] & 0xFFFF) as u16,
-            &words[i..(i + n).min(words.len())],
-        ));
-        i += n;
+    for inst in spirv_insts(words) {
+        out.push(((inst[0] & 0xFFFF) as u16, inst));
     }
     out
 }
@@ -401,9 +349,7 @@ fn insts(words: &[u32]) -> Vec<(u16, &[u32])> {
 /// `shaderStorageImageExtendedFormats`), and no module needs a 64-bit image.
 #[test]
 fn ulong_slots_are_rg32_images_of_ulong_texels() {
-    let Some(bc) = fixture("unk_ulong_rw") else {
-        return;
-    };
+    let bc = engine_fixture("unk_ulong_rw");
     let mut compiled = 0;
     for (stem, p) in profiles() {
         for (entry, storage) in [("unk_ulong_rw", 6), ("unk_ulong_access", 1)] {
@@ -472,9 +418,7 @@ fn ulong_slots_are_rg32_images_of_ulong_texels() {
 /// writes another `ulong` slot, where no device gap of that slot comes first.
 #[test]
 fn ulong_atomics_are_refused_on_every_device() {
-    let Some(bc) = fixture("unk_ulong_atomics") else {
-        return;
-    };
+    let bc = engine_fixture("unk_ulong_atomics");
     let refusal = |u: &Unsupported| {
         u.feature == Feature::ImageAtomics && matches!(u.needs, Needs::NotImplemented)
     };

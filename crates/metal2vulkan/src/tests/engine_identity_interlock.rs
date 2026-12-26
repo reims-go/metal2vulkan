@@ -13,7 +13,7 @@
 //!   fragment stage notes `UnorderedFetchWithinDraw`. Its modules are word for
 //!   word the same with and without the feature, so the interlock chose nothing of its form.
 //!
-//! `llvm-as` assembles the fixtures; a missing tool skips visibly. No GPU is used.
+//! No GPU is used.
 
 use crate::budget::Budget;
 use crate::device::requirements::VkFeature;
@@ -26,22 +26,14 @@ use crate::pipeline::descriptor::{
     ColorAttachmentDescriptor, FunctionDescriptor, RenderPipelineDescriptor, StageSource,
 };
 use crate::pipeline::sym::PushField;
-use crate::pipeline::testing::{description, engine_dir, llvm_assemble, AssembleError};
+use crate::pipeline::testing::{description, engine_dir, llvm_assemble, spirv_insts};
 use crate::spirv::testing::check_words_valid;
 use crate::vk;
 
-/// The library of `ll`, under the engine fixtures' directory, or `None` (printed) where `llvm-as`
-/// is missing.
-fn library(ll: &str) -> Option<Library> {
+/// The library of `ll`, under the engine fixtures' directory.
+fn library(ll: &str) -> Library {
     let ll = engine_dir().join(ll);
-    match llvm_assemble(&ll) {
-        Ok(bitcode) => Some(Library::from_air(&bitcode).expect("the library")),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(e) => panic!("{}: {e:?}", ll.display()),
-    }
+    Library::from_air(&llvm_assemble(&ll)).expect("the library")
 }
 
 /// Lavapipe's profile under the identity domains without rasterization-order color attachment
@@ -90,30 +82,25 @@ fn fragment(p: &RenderPipeline) -> &StageModule {
 /// Whether `words` interlocks: an interlock execution mode (`PixelInterlockOrderedEXT` 5366 to
 /// `ShadingRateInterlockUnorderedEXT` 5371) or an `OpBeginInvocationInterlockEXT` (5364).
 fn interlocks(words: &[u32]) -> bool {
-    const OP_EXECUTION_MODE: u32 = 16;
+    const OP_EXECUTION_MODE: u32 = crate::spv::Op::ExecutionMode as u32;
     const OP_BEGIN_INTERLOCK: u32 = 5364;
-    let mut at = 5;
-    while at < words.len() {
-        let len = (words[at] >> 16) as usize;
-        let op = words[at] & 0xffff;
-        let mode = words.get(at + 2).copied().unwrap_or(0);
+    for inst in spirv_insts(words) {
+        let op = inst[0] & 0xffff;
+        let mode = inst.get(2).copied().unwrap_or(0);
         if op == OP_BEGIN_INTERLOCK || (op == OP_EXECUTION_MODE && (5366..=5371).contains(&mode)) {
             return true;
         }
-        at += len.max(1);
     }
     false
 }
 
 #[test]
 fn the_pixel_interlock_orders_a_raster_order_group_on_memory_alone_under_the_identity_domains() {
-    let (Some(examples), Some(groups), Some(fetches)) = (
+    let (examples, groups, fetches) = (
         library("../examples/runtime_examples.ll"),
         library("fragment_rog.ll"),
         library("fragment_fetch.ll"),
-    ) else {
-        return;
-    };
+    );
     let (with, without) = (device(true), device(false));
 
     // A group on a buffer the function reads and writes: the interlock orders it.

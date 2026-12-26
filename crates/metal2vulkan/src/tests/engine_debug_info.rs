@@ -1,13 +1,13 @@
 //! Modules built with Metal debug info translate to the words they give without it.
 //!
-//! Xcode's `MTL_ENABLE_DEBUG_INFO` compiles with `-gline-tables-only`, and at `INCLUDE_SOURCE`
-//! (its default for Debug builds) with `-frecord-sources` too: a compile unit, a subprogram per
+//! Xcode's `MTL_ENABLE_DEBUG_INFO` compiles with `-gline-tables-only`, and at `INCLUDE_SOURCE` (its
+//! default for Debug builds) with `-frecord-sources` too: a compile unit, a subprogram per
 //! function, a location per instruction, two module flags and, until the linker moves them out of
 //! the module, the command line, the working directory and the sources. `FILL` is the kernel
 //! Apple's compiler writes with those flags (paths shortened); with its debug info removed it is,
-//! up to metadata numbering, the same compiler's output without them. Both spellings compile to
-//! the same words on every committed profile, and so do the linked-function fixtures with line
-//! tables added to their modules. `llvm-as` assembles them; a missing tool skips visibly.
+//! up to metadata numbering, the same compiler's output without them. Both spellings compile to the
+//! same words on every committed profile, and so do the linked-function fixtures with line tables
+//! added to their modules.
 //!
 //! Full debug info (`xcrun metal -g`) also describes the source's types and locals: each local
 //! gets a call to a debug marker, `llvm.dbg.declare` for one kept in memory and `llvm.dbg.value`
@@ -20,23 +20,27 @@
 //! `.air`, whose calls the decoded bodies no longer hold) and as `llvm-as` writes its text (the
 //! `.ll`, whose markers LLVM's reader turns into debug records).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 use crate::air::ir::{Callee, InstKind};
 use crate::budget::SPIRV_WORDS;
-use crate::device::Device;
+use crate::device::{Device, DeviceProfile};
 use crate::library::{FunctionConstantValues, Library};
 use crate::lower::select::LowerInputs;
 use crate::metal::PixelFormat;
 use crate::pipeline::compile::{compile_bitcode_linked, EntryRef, LinkedSource};
+use crate::pipeline::interface::StageInterface;
 use crate::pipeline::testing::{
-    compile, engine_dir, fixtures_dir, link_and_validate, llvm_assemble, meter, AssembleError,
-    Scratch,
+    compile, engine_dir, fixtures_dir, link_and_validate, llvm_assemble, llvm_assemble_text,
+    metal_compile, meter, profile, AssembleError,
 };
 use crate::pipeline::{
     ColorAttachmentDescriptor, ComputePipelineDescriptor, FunctionDescriptor,
     RenderPipelineDescriptor, StageModule, StageSource,
 };
+use crate::spirv::serialize::RelocatableModule;
 use crate::spirv::testing::{committed_descriptions, committed_profiles};
 use crate::Budget;
 
@@ -126,6 +130,19 @@ attributes #2 = { nounwind willreturn memory(none) }
 <d>!48 = !DILocation(line: 5, column: 1, scope: !35)
 </d>"#;
 
+/// Debug info describes a program-scope constant, a function constant, a threadgroup variable and a
+/// function another library defines, each by a record attached to it, and the module decodes.
+#[test]
+fn a_module_whose_globals_debug_info_describes_decodes() {
+    let bitcode = llvm_assemble(&debug_info_dir().join("debug_globals.ll"));
+    let library = Library::from_air(&bitcode).expect("the library");
+    for name in ["dg_table", "dg_calls"] {
+        let function = library.function(name).expect(name);
+        let reflected = function.reflection(&Budget::default());
+        assert!(reflected.is_ok(), "{name}: {reflected:?}");
+    }
+}
+
 /// `FILL` with its debug info or without it.
 fn fill(debug: bool) -> String {
     let mut out = String::new();
@@ -142,29 +159,12 @@ fn fill(debug: bool) -> String {
     out
 }
 
-/// `text` assembled, or `None` (skipped) without `llvm-as`.
-fn assemble(scratch: &Scratch, name: &str, text: &str) -> Option<Vec<u8>> {
-    let ll = scratch.path().join(format!("{name}.ll"));
-    std::fs::write(&ll, text).expect("write");
-    match llvm_assemble(&ll) {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(t)) => {
-            eprintln!("SKIPPED: {t}");
-            None
-        }
-        Err(e) => panic!("llvm-as rejected {name}: {e:?}"),
-    }
-}
-
 #[test]
 fn a_kernel_with_line_tables_and_recorded_sources_compiles_to_the_same_words() {
-    let scratch = Scratch::new("m2v-debug-info");
-    let (Some(debug), Some(plain)) = (
-        assemble(&scratch, "debug", &fill(true)),
-        assemble(&scratch, "plain", &fill(false)),
-    ) else {
-        return;
-    };
+    let (debug, plain) = (
+        llvm_assemble_text(&fill(true)),
+        llvm_assemble_text(&fill(false)),
+    );
     assert_ne!(debug, plain, "the debug info reaches the bitcode");
     let profiles = committed_profiles().expect("profiles");
     assert!(!profiles.is_empty());
@@ -233,7 +233,6 @@ fn with_line_tables(text: &str) -> String {
 /// words they give without them.
 #[test]
 fn linked_visible_functions_with_line_tables_compile_to_the_same_words() {
-    let scratch = Scratch::new("m2v-debug-info-linked");
     let read = |stem: &str| {
         std::fs::read_to_string(engine_dir().join(format!("{stem}.ll"))).expect("read")
     };
@@ -241,14 +240,12 @@ fn linked_visible_functions_with_line_tables_compile_to_the_same_words() {
         read("linked_visible_caller"),
         read("linked_visible_functions"),
     );
-    let (Some(caller), Some(functions), Some(debug_caller), Some(debug_functions)) = (
-        assemble(&scratch, "caller", &caller),
-        assemble(&scratch, "functions", &functions),
-        assemble(&scratch, "debug_caller", &with_line_tables(&caller)),
-        assemble(&scratch, "debug_functions", &with_line_tables(&functions)),
-    ) else {
-        return;
-    };
+    let (caller, functions, debug_caller, debug_functions) = (
+        llvm_assemble_text(&caller),
+        llvm_assemble_text(&functions),
+        llvm_assemble_text(&with_line_tables(&caller)),
+        llvm_assemble_text(&with_line_tables(&functions)),
+    );
     assert_ne!(debug_caller, caller, "the debug info reaches the bitcode");
     let none = FunctionConstantValues::defaults();
     for (stem, p) in &committed_profiles().expect("profiles") {
@@ -305,7 +302,7 @@ fn the_debug_fixture_is_the_plain_source_compiled_with_g() {
 }
 
 /// The plain and the `-g` module in each spelling at hand: Apple's bitcode, committed (`.air`),
-/// and `llvm-as` of the review text (`.ll`), skipped visibly without the tool.
+/// and `llvm-as` of the review text (`.ll`).
 fn locals_spellings() -> Vec<(&'static str, Vec<u8>, Vec<u8>)> {
     let read = |stem: &str| {
         let path = debug_info_dir().join(format!("{stem}.air"));
@@ -314,13 +311,7 @@ fn locals_spellings() -> Vec<(&'static str, Vec<u8>, Vec<u8>)> {
     let debug = format!("{LOCALS}_g");
     let mut out = vec![("xcrun metal", read(LOCALS), read(&debug))];
     let assembled = |stem: &str| llvm_assemble(&debug_info_dir().join(format!("{stem}.ll")));
-    match (assembled(LOCALS), assembled(&debug)) {
-        (Ok(plain), Ok(debug)) => out.push(("llvm-as", plain, debug)),
-        (Err(AssembleError::Missing(why)), _) | (_, Err(AssembleError::Missing(why))) => {
-            eprintln!("SKIPPED llvm-as: {why}")
-        }
-        (Err(e), _) | (_, Err(e)) => panic!("llvm-as rejected a debug_info fixture: {e:?}"),
-    }
+    out.push(("llvm-as", assembled(LOCALS), assembled(&debug)));
     out
 }
 
@@ -412,4 +403,123 @@ fn a_module_with_full_debug_info_compiles_to_the_same_stage_modules() {
             assert_eq!(locals_stages(&debug, &dev), plain, "{what} on {stem}");
         }
     }
+}
+
+/// Compiler settings a library may be built with, and whether a function's module stays the one of
+/// a build without them. `-gline-tables-only` is what Xcode's Debug configuration passes, `-Os` the
+/// one optimization level its settings offer beside the default, and the last two its math modes.
+const SETTINGS: [(&str, bool); 5] = [
+    ("-g", true),
+    ("-gline-tables-only", true),
+    ("-Os", false),
+    ("-fmetal-math-mode=safe", false),
+    ("-fmetal-math-mode=relaxed", false),
+];
+
+/// What each function of `source` gives with `options`: its compiled module and interface, or the
+/// refusal. `None` where Apple's compiler does not take the source.
+fn translated(
+    source: &Path,
+    options: &[&str],
+    p: &DeviceProfile,
+) -> Option<Vec<(String, Result<(RelocatableModule, StageInterface), String>)>> {
+    let bitcode = match metal_compile(source, options) {
+        Ok(bitcode) => bitcode,
+        Err(AssembleError::Missing(why)) => panic!("{why}"),
+        Err(AssembleError::Rejected(_)) => return None,
+    };
+    let library = match Library::from_air(&bitcode) {
+        Ok(library) => library,
+        Err(e) => return Some(vec![("the library".to_owned(), Err(e.to_string()))]),
+    };
+    let compiled = library.functions().map(|f| {
+        let name = f.name.to_owned();
+        let result = compile(&bitcode, &name, p)
+            .map(|a| (a.module.clone(), a.interface.clone()))
+            .map_err(|e| e.to_string());
+        (name, result)
+    });
+    Some(compiled.collect())
+}
+
+/// Each of our Metal sources, compiled with each of [`SETTINGS`], keeps every function that
+/// translates without the setting. Ignored: Apple's compiler runs thousands of times, minutes on
+/// every core of a Mac.
+///
+///   cargo nextest run -p metal2vulkan --all-features --run-ignored only every_compiler_setting
+#[test]
+#[ignore]
+fn a_function_translates_under_every_compiler_setting() {
+    let mut sources = Vec::new();
+    let mut folders = vec![fixtures_dir()];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(&folder).expect("a fixtures folder") {
+            let path = entry.expect("an entry").path();
+            let hidden = (path.file_name()).is_some_and(|n| n.to_string_lossy().starts_with('.'));
+            if path.is_dir() {
+                folders.push(path);
+            } else if !hidden && path.extension().is_some_and(|e| e == "metal") {
+                sources.push(path);
+            }
+        }
+    }
+    sources.sort();
+    let p = profile("amd-780m-radv").expect("profile");
+    let (next, held) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let broken = Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for _ in 0..std::thread::available_parallelism().map_or(1, usize::from) {
+            scope.spawn(|| {
+                while let Some(source) = sources.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let text = std::fs::read_to_string(source).expect("a source");
+                    let stated = |key: &str| {
+                        (text.lines()).find_map(|line| line.strip_prefix(key).map(str::trim))
+                    };
+                    let mut options = Vec::new();
+                    let std = stated("// metal-std:").map(|v| format!("-std={v}"));
+                    let min =
+                        stated("// metal-macos-min:").map(|v| format!("-mmacosx-version-min={v}"));
+                    options.extend(std.as_deref());
+                    options.extend(min.as_deref());
+                    if stated("// metal-fast-math:") == Some("off") {
+                        options.push("-fno-fast-math");
+                    }
+                    let Some(plain) = translated(source, &options, &p) else {
+                        continue;
+                    };
+                    for (setting, same) in SETTINGS {
+                        let mut with = options.clone();
+                        with.push(setting);
+                        let built = translated(source, &with, &p).unwrap_or_default();
+                        for (name, plain) in plain.iter().filter(|(_, r)| r.is_ok()) {
+                            held.fetch_add(1, Ordering::Relaxed);
+                            let built = built.iter().find(|(n, _)| n == name || n == "the library");
+                            let why = match built {
+                                Some((_, Err(e))) => e,
+                                Some((_, built)) if same && built != plain => "another module",
+                                Some(_) => continue,
+                                None => "no such function",
+                            };
+                            let line = format!("{} {name} {setting}: {why}", source.display());
+                            broken.lock().expect("the list").push(line);
+                        }
+                    }
+                }
+            });
+        }
+    });
+    let mut broken = broken.into_inner().expect("the list");
+    broken.sort();
+    let held = held.into_inner();
+    eprintln!(
+        "{} sources, {held} functions under a setting",
+        sources.len()
+    );
+    assert!(held > 5000, "{held} functions compared");
+    assert!(
+        broken.is_empty(),
+        "{}:\n{}",
+        broken.len(),
+        broken.join("\n")
+    );
 }

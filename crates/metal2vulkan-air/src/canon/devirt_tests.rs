@@ -2,73 +2,29 @@
 //! tables and through constant function addresses.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
+use super::tests::{
+    abi, arg, binding, buffer, call, kernel, linked_name, refusal, request, slot, store, visible,
+};
 use super::*;
 use crate::abi::{
-    AbiInt, Access, AirAbi, ArgTypeInfo, BufferArg, CompileOptions, EntryPoint, IndirectArg,
-    Member, MemberKind, ModuleLimits, ObjectArg, ParamBinding, ParamRole, Slot, Stage, StructInfo,
-    StructRef, UserKey, VisibleFunction,
+    Access, AirAbi, ArgTypeInfo, BufferArg, IndirectArg, Member, MemberKind, ObjectArg,
+    ParamBinding, ParamRole, StructInfo, StructRef, UserKey,
 };
-use crate::budget::{Budget, Meter};
+use crate::bitcode::Decoded;
+use crate::budget::tests::meter;
+use crate::canon::ConstValue;
+use crate::error::RequestError;
 use crate::intrinsics::{AirIntrinsic, FunctionTable};
 use crate::ir::build::{FunctionBuilder, ModuleBuilder};
 use crate::ir::print::print;
-use crate::ir::Value;
-use crate::ir::{AddrSpace, Align, BinOp, Call, CastOp, Const, FastMath, IntPredicate, TailKind};
-
-fn meter() -> Meter {
-    Meter::new(&Budget::default())
-}
-
-fn abi() -> AirAbi {
-    AirAbi {
-        air_version: None,
-        language: None,
-        compile: CompileOptions::default(),
-        limits: ModuleLimits::default(),
-        entries: Vec::new(),
-        function_constants: Vec::new(),
-        static_samplers: Vec::new(),
-        global_bindings: Vec::new(),
-        visible_function_refs: Vec::new(),
-        visible_functions: Vec::new(),
-        core_image_kernels: Vec::new(),
-        linkage_signature: None,
-        structs: Vec::new(),
-        producer: None,
-    }
-}
-
-fn slot(index: u32) -> Slot {
-    Slot {
-        index: AbiInt::Const(index),
-        count: AbiInt::Const(1),
-    }
-}
-
-fn binding(param: u32, role: ParamRole) -> ParamBinding {
-    ParamBinding {
-        param,
-        role,
-        unused: false,
-        predicate: None,
-        ty: ArgTypeInfo::default(),
-        name: None,
-    }
-}
+use crate::ir::{AddrSpace, Align, BinOp, CastOp, Const, FastMath, IntPredicate};
+use crate::ir::{BlockId, InstId, Value};
+use crate::metal::DataType;
 
 fn out(param: u32) -> ParamBinding {
-    binding(
-        param,
-        ParamRole::Buffer(BufferArg {
-            location: slot(0),
-            access: Access::ReadWrite,
-            space: AddrSpace::Device,
-            buffer_size: None,
-            layout: None,
-            raster_order_group: None,
-        }),
-    )
+    buffer(param, 0)
 }
 
 fn table(param: u32) -> ParamBinding {
@@ -83,58 +39,6 @@ fn table_at(param: u32, index: u32) -> ParamBinding {
             access: Some(Access::Read),
         }),
     )
-}
-
-fn kernel(func: FuncId, params: Vec<ParamBinding>) -> EntryPoint {
-    EntryPoint {
-        func,
-        stage: Stage::Kernel {
-            max_total_threads: None,
-            work_group_size: None,
-        },
-        params,
-        outputs: Vec::new(),
-        name: DiagName::new("k"),
-        user_annotation: None,
-        mismatched_component_counts: false,
-    }
-}
-
-fn call(f: &mut FunctionBuilder<'_>, ty: TypeId, callee: Callee, args: &[Value]) -> Value {
-    f.push(
-        ty,
-        InstKind::Call(Box::new(Call {
-            callee,
-            args: args.into(),
-            fmf: FastMath::NONE,
-            tail: TailKind::None,
-            attrs: None,
-            range: None,
-        })),
-    )
-}
-
-fn store(f: &mut FunctionBuilder<'_>, val: Value, ptr: Value) {
-    f.push_void(InstKind::Store {
-        val,
-        ptr,
-        align: Align::from_bytes(4),
-        volatile: false,
-        atomic: None,
-    });
-}
-
-fn arg(i: u32) -> Value {
-    Value::Arg(crate::ir::ArgIdx::new(i))
-}
-
-fn request() -> SpecRequest {
-    SpecRequest {
-        call_stack_depth: 1,
-        open_cl_mode: false,
-        entry: "k".into(),
-        constants: BTreeMap::new(),
-    }
 }
 
 /// `air.get_function_pointer_visible_function_table` declared in `m`.
@@ -190,7 +94,7 @@ fn table_kernel(dead: bool) -> (Module, AirAbi) {
     k.ret(None);
     let k = k.finish();
     let module = m.finish().unwrap();
-    let mut abi = abi();
+    let mut abi = abi(Vec::new(), Vec::new());
     abi.entries = vec![kernel(k, vec![out(0), table(1)])];
     (module, abi)
 }
@@ -217,31 +121,18 @@ fn candidates() -> LinkedModule {
     f.ret(Some(arg(0)));
     let neg = f.finish();
     let module = m.finish().unwrap();
-    let mut abi = abi();
+    let mut abi = abi(Vec::new(), Vec::new());
     abi.visible_functions = [(inc, "inc"), (dbl, "dbl"), (neg, "neg")]
         .into_iter()
-        .map(|(func, name)| VisibleFunction {
-            func,
-            params: Vec::new(),
-            outputs: Vec::new(),
-            stitching: None,
-            name: DiagName::new(name),
-        })
+        .map(|(func, name)| visible(func, name))
         .collect();
     LinkedModule {
         functions: ["inc", "dbl", "neg"]
             .into_iter()
             .zip(2..)
-            .map(|(name, word)| LinkedName {
-                name: name.as_bytes().into(),
-                function: name.as_bytes().into(),
-                specialized: false,
-                constants: Ok(BTreeMap::new()),
-                handle: Some(word),
-                resolves_references: true,
-            })
+            .map(|(name, word)| linked_name(name, name, Some(word)))
             .collect(),
-        code: Ok(LinkedCode { module, abi }),
+        code: Ok(Arc::new(Decoded::of(module, abi))),
     }
 }
 
@@ -282,7 +173,7 @@ fn a_devirtualized_body_is_charged_exactly_its_footprint() {
     let body = parts
         .funcs
         .get(k)
-        .and_then(|f| f.body.clone())
+        .and_then(|f| f.body.as_deref().cloned())
         .expect("k is defined");
     let candidates = [(2, "inc", inc), (3, "dbl", dbl)].map(|(word, name, f)| link::Candidate {
         word,
@@ -324,20 +215,12 @@ fn a_devirtualized_body_is_charged_exactly_its_footprint() {
     assert_eq!(ledger.ledger(), pass.body.footprint() as u64);
 }
 
-fn refusal(r: Result<Entry, Error>) -> Unsupported {
-    match r {
-        Err(Error::Unsupported(u)) => u,
-        Err(other) => panic!("{other}"),
-        Ok(_) => panic!("specialized"),
-    }
-}
-
 /// A call through a table is a switch over the candidates of its type, each inlined, with a
 /// default; the table is read as a buffer of words.
 #[test]
 fn a_table_call_is_a_switch_over_the_candidates_of_its_type() {
     let (module, abi) = table_kernel(false);
-    let e = specialize_linked(module, &abi, &request(), &[candidates()], &mut meter())
+    let e = specialize_linked(module, &abi, &request(&[]), &[candidates()], &mut meter())
         .unwrap_or_else(|e| panic!("{e}"));
     let text = print(&e.module);
     let switch = text
@@ -373,7 +256,7 @@ fn a_table_call_is_a_switch_over_the_candidates_of_its_type() {
 #[test]
 fn a_table_call_without_candidates_is_the_empty_switch() {
     let (module, abi) = table_kernel(false);
-    let e = specialize_linked(module, &abi, &request(), &[], &mut meter())
+    let e = specialize_linked(module, &abi, &request(&[]), &[], &mut meter())
         .unwrap_or_else(|e| panic!("{e}"));
     let text = print(&e.module);
     let switch = text
@@ -386,7 +269,7 @@ fn a_table_call_without_candidates_is_the_empty_switch() {
         "the default answers: {text}"
     );
     let (module, abi) = table_kernel(true);
-    assert!(specialize_linked(module, &abi, &request(), &[], &mut meter()).is_ok());
+    assert!(specialize_linked(module, &abi, &request(&[]), &[], &mut meter()).is_ok());
 }
 
 /// A candidate whose module cannot be imported is refused with its reason at a surviving call
@@ -394,28 +277,21 @@ fn a_table_call_without_candidates_is_the_empty_switch() {
 #[test]
 fn an_unimportable_candidate_is_refused_at_a_surviving_call() {
     let broken = || LinkedModule {
-        functions: vec![LinkedName {
-            name: b"inc".as_slice().into(),
-            function: b"inc".as_slice().into(),
-            specialized: false,
-            constants: Ok(BTreeMap::new()),
-            handle: Some(2),
-            resolves_references: true,
-        }],
+        functions: vec![linked_name("inc", "inc", Some(2))],
         code: Err(Unsupported::not_implemented(Feature::Linking).into()),
     };
     let (module, abi) = table_kernel(false);
     let u = refusal(specialize_linked(
         module,
         &abi,
-        &request(),
+        &request(&[]),
         &[broken()],
         &mut meter(),
     ));
     assert_eq!(u.feature, Feature::Linking);
     assert!(u.location.is_some());
     let (module, abi) = table_kernel(true);
-    assert!(specialize_linked(module, &abi, &request(), &[broken()], &mut meter()).is_ok());
+    assert!(specialize_linked(module, &abi, &request(&[]), &[broken()], &mut meter()).is_ok());
 }
 
 /// A candidate that is not imported but whose module decoded is a case only of calls of its
@@ -423,15 +299,20 @@ fn an_unimportable_candidate_is_refused_at_a_surviving_call() {
 /// (i32)` unimportable is refused with its reason at that call.
 #[test]
 fn an_unimportable_candidate_of_another_type_is_no_case() {
+    let seven = || ConstValue {
+        ty: DataType::Int,
+        bytes: 7u32.to_le_bytes().into(),
+    };
     let with_refused = |name: &str| {
         let mut linked = candidates();
         for f in &mut linked.functions {
             if &*f.name == name.as_bytes() {
-                f.constants = Err(Unsupported::not_implemented(Feature::Linking).into());
+                // Its module declares no constant of index 7.
+                f.constants.insert(7, seven());
             }
         }
         let (module, abi) = table_kernel(false);
-        specialize_linked(module, &abi, &request(), &[linked], &mut meter())
+        specialize_linked(module, &abi, &request(&[]), &[linked], &mut meter())
     };
     let e = with_refused("neg").unwrap_or_else(|e| panic!("{e}"));
     let text = print(&e.module);
@@ -439,9 +320,13 @@ fn an_unimportable_candidate_of_another_type_is_no_case() {
         text.contains("add i32") && text.contains("mul i32"),
         "{text}"
     );
-    let u = refusal(with_refused("dbl"));
-    assert_eq!(u.feature, Feature::Linking);
-    assert!(u.location.is_some());
+    let Err(e) = with_refused("dbl") else {
+        panic!("specialized");
+    };
+    assert_eq!(
+        e,
+        Error::InvalidRequest(RequestError::FunctionConstantIndex { index: 7 })
+    );
 }
 
 /// A candidate that calls through the table it is given calls itself: recursion, which the entry
@@ -469,27 +354,11 @@ fn a_candidate_calling_through_its_table_recurses_on_a_call_stack() {
     f.ret(Some(r));
     let rec = f.finish();
     let lmodule = m.finish().unwrap();
-    let mut labi = abi();
-    labi.visible_functions = vec![VisibleFunction {
-        func: rec,
-        params: Vec::new(),
-        outputs: Vec::new(),
-        stitching: None,
-        name: DiagName::new("rec"),
-    }];
+    let mut labi = abi(Vec::new(), Vec::new());
+    labi.visible_functions = vec![visible(rec, "rec")];
     let linked = LinkedModule {
-        functions: vec![LinkedName {
-            name: b"rec".as_slice().into(),
-            function: b"rec".as_slice().into(),
-            specialized: false,
-            constants: Ok(BTreeMap::new()),
-            handle: Some(2),
-            resolves_references: true,
-        }],
-        code: Ok(LinkedCode {
-            module: lmodule,
-            abi: labi,
-        }),
+        functions: vec![linked_name("rec", "rec", Some(2))],
+        code: Ok(Arc::new(Decoded::of(lmodule, labi))),
     };
     // The kernel: `*out = t[tid](tid, t)`.
     let mut m = ModuleBuilder::new();
@@ -514,9 +383,9 @@ fn a_candidate_calling_through_its_table_recurses_on_a_call_stack() {
     k.ret(None);
     let kf = k.finish();
     let module = m.finish().unwrap();
-    let mut abi = abi();
+    let mut abi = abi(Vec::new(), Vec::new());
     abi.entries = vec![kernel(kf, vec![out(0), table(1)])];
-    let e = specialize_linked(module, &abi, &request(), &[linked], &mut meter())
+    let e = specialize_linked(module, &abi, &request(&[]), &[linked], &mut meter())
         .unwrap_or_else(|e| panic!("{e}"));
     let text = print(&e.module);
     assert_eq!(e.module.parts().funcs.len(), 1, "{text}");
@@ -549,7 +418,7 @@ fn store_kernel(dead: bool) -> (Module, AirAbi) {
     k.ret(None);
     let kf = k.finish();
     let module = m.finish().unwrap();
-    let mut abi = abi();
+    let mut abi = abi(Vec::new(), Vec::new());
     abi.entries = vec![kernel(kf, vec![out(0), table(1)])];
     (module, abi)
 }
@@ -563,7 +432,7 @@ fn a_stored_function_pointer_is_a_dynamic_call_only_if_it_survives() {
     let u = refusal(specialize_linked(
         module,
         &abi,
-        &request(),
+        &request(&[]),
         &[candidates()],
         &mut meter(),
     ));
@@ -573,7 +442,7 @@ fn a_stored_function_pointer_is_a_dynamic_call_only_if_it_survives() {
         Some(Location::function(DiagName::new("k"), Some(0), Some(4)))
     );
     let (module, abi) = store_kernel(true);
-    let e = specialize_linked(module, &abi, &request(), &[candidates()], &mut meter())
+    let e = specialize_linked(module, &abi, &request(&[]), &[candidates()], &mut meter())
         .unwrap_or_else(|e| panic!("{e}"));
     let text = print(&e.module);
     assert!(!text.contains("store"), "{text}");
@@ -603,27 +472,10 @@ fn phi_kernel(dead: bool) -> (Module, AirAbi) {
         BlockId::new(0)
     };
     let fp = lookup(&mut k, decl, arg(1), arg(2));
-    let c = k.push(
-        i1,
-        InstKind::ICmp {
-            pred: IntPredicate::Eq,
-            a: arg(2),
-            b: zero,
-        },
-    );
+    let c = k.push(i1, InstKind::icmp(IntPredicate::Eq, arg(2), zero));
     k.cond_br(c, other, join);
     k.switch_to(other);
-    let loaded = k.push(
-        thread,
-        InstKind::Load {
-            ptr: arg(0),
-            align: Align::from_bytes(8),
-            volatile: false,
-            atomic: None,
-            range: None,
-            speculative: false,
-        },
-    );
+    let loaded = k.push(thread, InstKind::load(arg(0), Align::from_bytes(8)));
     k.br(join);
     k.switch_to(join);
     let p = k.push(
@@ -644,7 +496,7 @@ fn phi_kernel(dead: bool) -> (Module, AirAbi) {
     k.ret(None);
     let kf = k.finish();
     let module = m.finish().unwrap();
-    let mut abi = abi();
+    let mut abi = abi(Vec::new(), Vec::new());
     abi.entries = vec![kernel(kf, vec![out(0), table(1)])];
     (module, abi)
 }
@@ -658,13 +510,13 @@ fn a_phi_of_a_word_and_a_loaded_pointer_is_a_dynamic_call_only_if_it_survives() 
     let u = refusal(specialize_linked(
         module,
         &abi,
-        &request(),
+        &request(&[]),
         &[candidates()],
         &mut meter(),
     ));
     assert_eq!(u.feature, Feature::DynamicCall);
     let (module, abi) = phi_kernel(true);
-    assert!(specialize_linked(module, &abi, &request(), &[candidates()], &mut meter()).is_ok());
+    assert!(specialize_linked(module, &abi, &request(&[]), &[candidates()], &mut meter()).is_ok());
 }
 
 /// The kernel `k(device i32* out, table a, table b, i32 tid)`: `*out = f(g, tid)` for
@@ -697,7 +549,7 @@ fn argument_kernel(swapped: bool) -> (Module, AirAbi) {
     k.ret(None);
     let kf = k.finish();
     let module = m.finish().unwrap();
-    let mut abi = abi();
+    let mut abi = abi(Vec::new(), Vec::new());
     abi.entries = vec![kernel(kf, vec![out(0), table_at(1, 1), table_at(2, 2)])];
     (module, abi)
 }
@@ -716,78 +568,59 @@ fn pointer_candidates() -> LinkedModule {
     let mut f = m.define("is_set", sty);
     let c = f.push(
         i1,
-        InstKind::ICmp {
-            pred: IntPredicate::Eq,
-            a: arg(0),
-            b: Value::Const(null),
-        },
+        InstKind::icmp(IntPredicate::Eq, arg(0), Value::Const(null)),
     );
-    let v = f.push(
-        i32t,
-        InstKind::Select {
-            c,
-            t: one,
-            f: two,
-            fmf: FastMath::NONE,
-        },
-    );
+    let v = f.push(i32t, InstKind::select(c, one, two));
     f.ret(Some(v));
     let is_set = f.finish();
     let mut f = m.define("inc", ity);
     let v = f.bin(BinOp::Add, arg(0), one);
     f.ret(Some(v));
     let inc = f.finish();
-    let module = m.finish().unwrap();
-    let mut abi = abi();
-    abi.visible_functions = [(is_set, "is_set"), (inc, "inc")]
+    linked_pair(m.finish().unwrap(), [(is_set, "is_set"), (inc, "inc")])
+}
+
+/// `module`'s two visible `functions`, linked as words 2 and 3.
+fn linked_pair(module: Module, functions: [(FuncId, &'static str); 2]) -> LinkedModule {
+    let mut abi = abi(Vec::new(), Vec::new());
+    abi.visible_functions = functions
         .into_iter()
-        .map(|(func, name)| VisibleFunction {
-            func,
-            params: Vec::new(),
-            outputs: Vec::new(),
-            stitching: None,
-            name: DiagName::new(name),
-        })
+        .map(|(func, name)| visible(func, name))
         .collect();
     LinkedModule {
-        functions: ["is_set", "inc"]
+        functions: functions
             .into_iter()
             .zip(2..)
-            .map(|(name, word)| LinkedName {
-                name: name.as_bytes().into(),
-                function: name.as_bytes().into(),
-                specialized: false,
-                constants: Ok(BTreeMap::new()),
-                handle: Some(word),
-                resolves_references: true,
-            })
+            .map(|((_, name), word)| linked_name(name, name, Some(word)))
             .collect(),
-        code: Ok(LinkedCode { module, abi }),
+        code: Ok(Arc::new(Decoded::of(module, abi))),
     }
 }
 
-/// A function pointer passed as an argument, even to a call through a table, is a dynamic call
-/// (refused at that call), whichever of the two lookups comes first.
+/// A function pointer passed as an argument to a call through a table is its word in the function
+/// called, whichever of the two lookups comes first: `is_set`'s comparison with null compares the
+/// word with 0, and no pointer is left.
 #[test]
-fn a_function_pointer_argument_is_a_dynamic_call_in_either_order() {
-    let refused = |swapped| {
+fn a_function_pointer_argument_is_its_word_in_either_order() {
+    for swapped in [false, true] {
         let (module, abi) = argument_kernel(swapped);
-        refusal(specialize_linked(
-            module,
-            &abi,
-            &request(),
-            &[pointer_candidates()],
-            &mut meter(),
-        ))
-    };
-    let (u, v) = (refused(false), refused(true));
-    for u in [&u, &v] {
-        assert_eq!(u.feature, Feature::DynamicCall);
+        let linked = [pointer_candidates()];
+        let e = specialize_linked(module, &abi, &request(&[]), &linked, &mut meter())
+            .unwrap_or_else(|e| panic!("{swapped}: {e}"));
+        let text = print(&e.module);
+        let compared: Vec<&str> = text.lines().filter(|l| l.contains("icmp ")).collect();
+        assert!(
+            matches!(compared[..], [one] if one.contains("icmp eq %i") && one.ends_with(", i32 0")),
+            "{swapped}: {text}"
+        );
+        assert!(!text.contains("inttoptr"), "{swapped}: {text}");
+        let switch = (text.lines().find(|l| l.contains("switch ")))
+            .unwrap_or_else(|| panic!("no switch:\n{text}"));
+        assert!(
+            switch.contains(" 2: bb") && !switch.contains(" 3: bb"),
+            "{switch}"
+        );
     }
-    // At the refused call before the table call, after the two loads (four instructions for
-    // `b[tid]`, two for `a[0]` once SCCP folds its constant index).
-    let at = Some(Location::function(DiagName::new("k"), Some(0), Some(6)));
-    assert_eq!((u.location.clone(), v.location.clone()), (at.clone(), at));
 }
 
 /// `size()` and `is_null` alone read words 1 and 0: the table becomes a buffer, and no candidate
@@ -824,21 +657,15 @@ fn table_queries_read_words() {
         },
         &[arg(1)],
     );
-    let wide = k.push(
-        i32t,
-        InstKind::Cast {
-            op: crate::ir::CastOp::ZExt,
-            v: n,
-        },
-    );
+    let wide = k.push(i32t, InstKind::cast(crate::ir::CastOp::ZExt, n));
     let v = k.bin(BinOp::Add, s, wide);
     store(&mut k, v, arg(0));
     k.ret(None);
     let kf = k.finish();
     let module = m.finish().unwrap();
-    let mut abi = abi();
+    let mut abi = abi(Vec::new(), Vec::new());
     abi.entries = vec![kernel(kf, vec![out(0), table(1)])];
-    let e = specialize_linked(module, &abi, &request(), &[], &mut meter())
+    let e = specialize_linked(module, &abi, &request(&[]), &[], &mut meter())
         .unwrap_or_else(|e| panic!("{e}"));
     let text = print(&e.module);
     assert!(!text.contains("visible_function_table"), "{text}");
@@ -900,7 +727,7 @@ fn pointer_kernel(recurse: bool) -> (Module, AirAbi) {
     k.ret(None);
     let kf = k.finish();
     let module = m.finish().unwrap();
-    let mut abi = abi();
+    let mut abi = abi(Vec::new(), Vec::new());
     abi.entries = vec![kernel(kf, vec![out(0)])];
     (module, abi)
 }
@@ -915,12 +742,12 @@ fn pointer_kernel(recurse: bool) -> (Module, AirAbi) {
 #[test]
 fn a_call_through_a_constant_address_is_direct() {
     let (module, abi) = pointer_kernel(false);
-    let e = specialize(module, &abi, &request(), &mut meter()).unwrap_or_else(|e| panic!("{e}"));
+    let e = specialize(module, &abi, &request(&[]), &mut meter()).unwrap_or_else(|e| panic!("{e}"));
     let text = print(&e.module);
     assert!(!text.contains("call "), "{text}");
     assert!(text.contains("add i32"), "{text}");
     let (module, abi) = pointer_kernel(true);
-    let e = specialize(module, &abi, &request(), &mut meter()).unwrap_or_else(|e| panic!("{e}"));
+    let e = specialize(module, &abi, &request(&[]), &mut meter()).unwrap_or_else(|e| panic!("{e}"));
     let text = print(&e.module);
     assert_eq!(e.module.parts().funcs.len(), 1, "{text}");
     assert!(!text.contains("call "), "{text}");
@@ -954,27 +781,12 @@ fn odd(k: &mut FunctionBuilder<'_>, tid: Value) -> Value {
     let i32t = k.module().int(32);
     let (zero, one) = (k.module().const_int(i32t, 0), k.module().const_int(i32t, 1));
     let low = k.bin(BinOp::And, tid, one);
-    k.push(
-        i1,
-        InstKind::ICmp {
-            pred: IntPredicate::Ne,
-            a: low,
-            b: zero,
-        },
-    )
+    k.push(i1, InstKind::icmp(IntPredicate::Ne, low, zero))
 }
 
 fn select(k: &mut FunctionBuilder<'_>, c: Value, t: Value, f: Value) -> Value {
     let thread = k.module().ptr(AddrSpace::Thread);
-    k.push(
-        thread,
-        InstKind::Select {
-            c,
-            t,
-            f,
-            fmf: FastMath::NONE,
-        },
-    )
+    k.push(thread, InstKind::select(c, t, f))
 }
 
 /// `kernel k(device i32* out, i32 tid)` with `body` computing `*out`.
@@ -993,7 +805,7 @@ fn chosen_kernel(
     k.ret(None);
     let kf = k.finish();
     let module = m.finish().unwrap();
-    let mut abi = abi();
+    let mut abi = abi(Vec::new(), Vec::new());
     abi.entries = vec![kernel(kf, vec![out(0)])];
     (module, abi)
 }
@@ -1025,7 +837,7 @@ fn a_pointer_chosen_at_run_time_calls_the_function_it_holds() {
         let fp = select(k, c, a, b);
         call_through(k, fp, arg(1))
     });
-    let e = specialize(module, &abi, &request(), &mut meter()).unwrap_or_else(|e| panic!("{e}"));
+    let e = specialize(module, &abi, &request(&[]), &mut meter()).unwrap_or_else(|e| panic!("{e}"));
     let text = print(&e.module);
     assert!(!text.contains("call "), "{text}");
     assert!(text.contains("add i32"), "{text}");
@@ -1044,14 +856,7 @@ fn a_function_pointer_kept_in_a_thread_s_memory_is_its_word() {
         let pair = k.module().array(thread, 2);
         let one = k.module().const_int(i32t, 1);
         let (zero64, one64) = (k.module().const_int(i64t, 0), k.module().const_int(i64t, 1));
-        let slots = k.push(
-            thread,
-            InstKind::Alloca {
-                ty: pair,
-                count: one,
-                align: Align::from_bytes(8),
-            },
-        );
+        let slots = k.push(thread, InstKind::alloca(pair, one, Align::from_bytes(8)));
         let at = |k: &mut FunctionBuilder<'_>, i: Value| {
             k.push(
                 thread,
@@ -1067,28 +872,12 @@ fn a_function_pointer_kept_in_a_thread_s_memory_is_its_word() {
         store(k, a, first);
         store(k, b, second);
         let low = k.bin(BinOp::And, arg(1), one);
-        let wide = k.push(
-            i64t,
-            InstKind::Cast {
-                op: CastOp::ZExt,
-                v: low,
-            },
-        );
+        let wide = k.push(i64t, InstKind::cast(CastOp::ZExt, low));
         let slot = at(k, wide);
-        let fp = k.push(
-            thread,
-            InstKind::Load {
-                ptr: slot,
-                align: Align::from_bytes(8),
-                volatile: false,
-                atomic: None,
-                range: None,
-                speculative: false,
-            },
-        );
+        let fp = k.push(thread, InstKind::load(slot, Align::from_bytes(8)));
         call_through(k, fp, arg(1))
     });
-    let e = specialize(module, &abi, &request(), &mut meter()).unwrap_or_else(|e| panic!("{e}"));
+    let e = specialize(module, &abi, &request(&[]), &mut meter()).unwrap_or_else(|e| panic!("{e}"));
     let text = print(&e.module);
     assert!(!text.contains("call "), "{text}");
     assert!(text.contains("store i64"), "{text}");
@@ -1108,23 +897,10 @@ fn function_pointers_compare_as_their_words() {
         let i32t = k.module().int(32);
         let c = odd(k, arg(1));
         let fp = select(k, c, a, b);
-        let same = k.push(
-            i1,
-            InstKind::ICmp {
-                pred: IntPredicate::Eq,
-                a: fp,
-                b: a,
-            },
-        );
-        k.push(
-            i32t,
-            InstKind::Cast {
-                op: CastOp::ZExt,
-                v: same,
-            },
-        )
+        let same = k.push(i1, InstKind::icmp(IntPredicate::Eq, fp, a));
+        k.push(i32t, InstKind::cast(CastOp::ZExt, same))
     });
-    let e = specialize(module, &abi, &request(), &mut meter()).unwrap_or_else(|e| panic!("{e}"));
+    let e = specialize(module, &abi, &request(&[]), &mut meter()).unwrap_or_else(|e| panic!("{e}"));
     let text = print(&e.module);
     assert!(!text.contains("icmp eq ptr"), "{text}");
     assert!(!text.contains("call "), "{text}");
@@ -1149,32 +925,19 @@ fn an_unresolved_reference_s_address_needs_its_linked_function() {
     let mut k = m.define("k", kty);
     let c = odd(&mut k, arg(1));
     let fp = select(&mut k, c, a, f);
-    let same = k.push(
-        i1,
-        InstKind::ICmp {
-            pred: IntPredicate::Eq,
-            a: fp,
-            b: a,
-        },
-    );
-    let r = k.push(
-        i32t,
-        InstKind::Cast {
-            op: CastOp::ZExt,
-            v: same,
-        },
-    );
+    let same = k.push(i1, InstKind::icmp(IntPredicate::Eq, fp, a));
+    let r = k.push(i32t, InstKind::cast(CastOp::ZExt, same));
     store(&mut k, r, arg(0));
     k.ret(None);
     let kf = k.finish();
     let module = m.finish().unwrap();
-    let mut abi = abi();
+    let mut abi = abi(Vec::new(), Vec::new());
     abi.entries = vec![kernel(kf, vec![out(0)])];
     abi.visible_function_refs = vec![crate::abi::VisibleFunctionRef {
         target: crate::abi::VisibleTarget::Function(stub),
         symbol: crate::abi::VisibleSymbol(b"f".as_slice().into()),
     }];
-    match specialize(module, &abi, &request(), &mut meter()) {
+    match specialize(module, &abi, &request(&[]), &mut meter()) {
         Err(Error::NeedsInput(MissingInput::LinkedFunction { symbol })) => {
             assert_eq!(symbol, DiagName::new("f"));
         }
@@ -1193,29 +956,12 @@ fn a_loaded_pointer_no_function_can_answer_is_a_dynamic_call() {
         let i32t = k.module().int(32);
         let one = k.module().const_int(i32t, 1);
         let null = Value::Const(k.module().constant(thread, Const::Null));
-        let slot = k.push(
-            thread,
-            InstKind::Alloca {
-                ty: thread,
-                count: one,
-                align: Align::from_bytes(8),
-            },
-        );
+        let slot = k.push(thread, InstKind::alloca(thread, one, Align::from_bytes(8)));
         store(k, null, slot);
-        let fp = k.push(
-            thread,
-            InstKind::Load {
-                ptr: slot,
-                align: Align::from_bytes(8),
-                volatile: false,
-                atomic: None,
-                range: None,
-                speculative: false,
-            },
-        );
+        let fp = k.push(thread, InstKind::load(slot, Align::from_bytes(8)));
         call_through(k, fp, arg(1))
     });
-    let u = refusal(specialize(module, &abi, &request(), &mut meter()));
+    let u = refusal(specialize(module, &abi, &request(&[]), &mut meter()));
     assert_eq!(u.feature, Feature::DynamicCall);
 }
 
@@ -1236,25 +982,8 @@ fn constant_chosen_kernel() -> (Module, AirAbi, GlobalId) {
     let kty = m.fn_ty(void, &[dev, i32t]);
     let mut k = m.define("k", kty);
     let (then, exit) = (k.block(), k.block());
-    let v = k.push(
-        i32t,
-        InstKind::Load {
-            ptr: mode_addr,
-            align: Align::from_bytes(4),
-            volatile: false,
-            atomic: None,
-            range: None,
-            speculative: false,
-        },
-    );
-    let is = k.push(
-        i1,
-        InstKind::ICmp {
-            pred: IntPredicate::Eq,
-            a: v,
-            b: one,
-        },
-    );
+    let v = k.push(i32t, InstKind::load(mode_addr, Align::from_bytes(4)));
+    let is = k.push(i1, InstKind::icmp(IntPredicate::Eq, v, one));
     let fp = select(&mut k, is, a, b);
     let c = odd(&mut k, arg(1));
     k.cond_br(c, then, exit);
@@ -1266,7 +995,7 @@ fn constant_chosen_kernel() -> (Module, AirAbi, GlobalId) {
     k.ret(None);
     let kf = k.finish();
     let module = m.finish().unwrap();
-    let mut abi = abi();
+    let mut abi = abi(Vec::new(), Vec::new());
     abi.entries = vec![kernel(kf, vec![out(0)])];
     abi.function_constants = vec![super::tests::fc_decl(3, mode, i32t)];
     (module, abi, mode)
@@ -1302,6 +1031,7 @@ fn a_pointer_function_constants_choose_is_decided_before_its_switch() {
                 index: sccp::Undefined::Constant(3),
                 supplied,
                 decl: true,
+                partial: false,
             },
         )]);
         let funcs = |name: &[u8]| {
@@ -1322,7 +1052,7 @@ fn a_pointer_function_constants_choose_is_decided_before_its_switch() {
         let body = parts
             .funcs
             .get(k)
-            .and_then(|f| f.body.clone())
+            .and_then(|f| f.body.as_deref().cloned())
             .expect("k is defined");
         let cx = devirt::Cx {
             tables: &[],
@@ -1361,7 +1091,7 @@ fn a_pointer_function_constants_choose_is_decided_before_its_switch() {
     // Through the whole specialization: unsupplied, the call is `b`'s (`x << 1`), and `a`'s
     // `x + 1` is not inlined; supplied as 1, the call is `a`'s.
     let (module, abi, _) = constant_chosen_kernel();
-    let e = specialize(module, &abi, &request(), &mut meter()).unwrap_or_else(|e| panic!("{e}"));
+    let e = specialize(module, &abi, &request(&[]), &mut meter()).unwrap_or_else(|e| panic!("{e}"));
     let text = print(&e.module);
     assert!(text.contains("shl i32"), "{text}");
     assert!(
@@ -1369,7 +1099,7 @@ fn a_pointer_function_constants_choose_is_decided_before_its_switch() {
         "{text}"
     );
     let (module, abi, _) = constant_chosen_kernel();
-    let mut req = request();
+    let mut req = request(&[]);
     req.constants.insert(
         3,
         ConstValue {
@@ -1403,27 +1133,11 @@ fn inlining_candidates_at_every_table_call_is_capped() {
     f.ret(Some(v));
     let big = f.finish();
     let lmodule = m.finish().unwrap();
-    let mut labi = abi();
-    labi.visible_functions = vec![VisibleFunction {
-        func: big,
-        params: Vec::new(),
-        outputs: Vec::new(),
-        stitching: None,
-        name: DiagName::new("big"),
-    }];
+    let mut labi = abi(Vec::new(), Vec::new());
+    labi.visible_functions = vec![visible(big, "big")];
     let linked = LinkedModule {
-        functions: vec![LinkedName {
-            name: b"big".as_slice().into(),
-            function: b"big".as_slice().into(),
-            specialized: false,
-            constants: Ok(BTreeMap::new()),
-            handle: Some(2),
-            resolves_references: true,
-        }],
-        code: Ok(LinkedCode {
-            module: lmodule,
-            abi: labi,
-        }),
+        functions: vec![linked_name("big", "big", Some(2))],
+        code: Ok(Arc::new(Decoded::of(lmodule, labi))),
     };
     let mut m = ModuleBuilder::new();
     let void = m.void();
@@ -1446,10 +1160,10 @@ fn inlining_candidates_at_every_table_call_is_capped() {
     k.ret(None);
     let kf = k.finish();
     let module = m.finish().unwrap();
-    let mut abi = abi();
+    let mut abi = abi(Vec::new(), Vec::new());
     abi.entries = vec![kernel(kf, vec![out(0), table(1)])];
     assert_eq!(
-        specialize_linked(module, &abi, &request(), &[linked], &mut meter()).map(|_| ()),
+        specialize_linked(module, &abi, &request(&[]), &[linked], &mut meter()).map(|_| ()),
         Err(Error::LimitExceeded(
             crate::error::Limit::InlinedInstructions
         ))
@@ -1466,6 +1180,8 @@ enum TableUse {
     Select { null: bool },
     /// `size(t)` of the member `t`, and `t` stored to `out`.
     Stored,
+    /// `t[tid](tid, t)` of the member `t`.
+    Passed,
     /// `size(t)` of the member `t`, and a store to the address `t` (`inttoptr` of its id is no
     /// address: the store's address is the table), behind `br false` when `dead`.
     Escaped { dead: bool },
@@ -1483,6 +1199,7 @@ fn argument_buffer_kernel(how: TableUse) -> (Module, AirAbi) {
     let i64t = m.int(64);
     let dev = m.ptr(AddrSpace::Device);
     let fty = m.fn_ty(i32t, &[i32t]);
+    let pty = m.fn_ty(i32t, &[i32t, dev]);
     let decl = lookup_decl(&mut m);
     let size_ty = m.fn_ty(i32t, &[dev]);
     let size = m.declare("air.get_size_visible_function_table", size_ty);
@@ -1496,19 +1213,8 @@ fn argument_buffer_kernel(how: TableUse) -> (Module, AirAbi) {
     let null = Value::Const(m.constant(dev, Const::Null));
     let kty = m.fn_ty(void, &[dev, dev, i32t]);
     let mut k = m.define("k", kty);
-    let load = |k: &mut FunctionBuilder<'_>, ptr| {
-        k.push(
-            dev,
-            InstKind::Load {
-                ptr,
-                align: Align::from_bytes(8),
-                volatile: false,
-                atomic: None,
-                range: None,
-                speculative: false,
-            },
-        )
-    };
+    let load =
+        |k: &mut FunctionBuilder<'_>, ptr| k.push(dev, InstKind::load(ptr, Align::from_bytes(8)));
     let done = k.block();
     if how == (TableUse::Escaped { dead: true }) {
         let then = k.block();
@@ -1517,7 +1223,7 @@ fn argument_buffer_kernel(how: TableUse) -> (Module, AirAbi) {
     }
     let t = load(&mut k, arg(1));
     let table = match how {
-        TableUse::Calls | TableUse::Stored | TableUse::Escaped { .. } => t,
+        TableUse::Calls | TableUse::Stored | TableUse::Passed | TableUse::Escaped { .. } => t,
         TableUse::Select { null: other_null } => {
             let other = match other_null {
                 true => null,
@@ -1534,23 +1240,8 @@ fn argument_buffer_kernel(how: TableUse) -> (Module, AirAbi) {
                     load(&mut k, at)
                 }
             };
-            let c = k.push(
-                i1,
-                InstKind::ICmp {
-                    pred: IntPredicate::Eq,
-                    a: arg(2),
-                    b: zero,
-                },
-            );
-            k.push(
-                dev,
-                InstKind::Select {
-                    c,
-                    t: other,
-                    f: t,
-                    fmf: FastMath::NONE,
-                },
-            )
+            let c = k.push(i1, InstKind::icmp(IntPredicate::Eq, arg(2), zero));
+            k.push(dev, InstKind::select(c, other, t))
         }
     };
     let size_of = |k: &mut FunctionBuilder<'_>, table| {
@@ -1562,6 +1253,15 @@ fn argument_buffer_kernel(how: TableUse) -> (Module, AirAbi) {
         TableUse::Stored => {
             size_of(&mut k, table);
             store(&mut k, table, arg(0));
+        }
+        TableUse::Passed => {
+            let fp = lookup(&mut k, decl, table, arg(2));
+            let callee = Callee::Indirect {
+                callee: fp,
+                fn_ty: pty,
+            };
+            let r = call(&mut k, i32t, callee, &[arg(2), table]);
+            store(&mut k, r, arg(0));
         }
         TableUse::Escaped { .. } => {
             size_of(&mut k, table);
@@ -1578,13 +1278,7 @@ fn argument_buffer_kernel(how: TableUse) -> (Module, AirAbi) {
             size_of(&mut k, table);
             let op = AirIntrinsic::FunctionTable(FunctionTable::IsNull);
             let b = call(&mut k, i1, Callee::Air { decl: is_null, op }, &[table]);
-            let w = k.push(
-                i32t,
-                InstKind::Cast {
-                    op: crate::ir::CastOp::ZExt,
-                    v: b,
-                },
-            );
+            let w = k.push(i32t, InstKind::cast(crate::ir::CastOp::ZExt, b));
             store(&mut k, w, arg(0));
         }
     }
@@ -1593,7 +1287,7 @@ fn argument_buffer_kernel(how: TableUse) -> (Module, AirAbi) {
     k.ret(None);
     let kf = k.finish();
     let module = m.finish().unwrap();
-    let mut abi = abi();
+    let mut abi = abi(Vec::new(), Vec::new());
     let member = |offset: u32, id: u32| Member {
         offset,
         size: 8,
@@ -1647,7 +1341,7 @@ fn word_reads(text: &str) -> usize {
 fn a_table_loaded_from_memory_reads_its_words_by_its_id() {
     let (module, abi) = argument_buffer_kernel(TableUse::Calls);
     assert!(abi.reaches_function_tables(&abi.entries[0]));
-    let e = specialize_linked(module, &abi, &request(), &[candidates()], &mut meter())
+    let e = specialize_linked(module, &abi, &request(&[]), &[candidates()], &mut meter())
         .unwrap_or_else(|e| panic!("{e}"));
     let text = print(&e.module);
     assert!(text.contains("load i64"), "{text}");
@@ -1666,13 +1360,89 @@ fn a_table_loaded_from_memory_reads_its_words_by_its_id() {
     ));
 }
 
+/// A linked module defining the visible `through: i32 (i32, ptr addrspace(1))`, which returns
+/// `t[x](x)`, or with `recurse` `t[x](x, t)`, or with `varying` `t[x](x, x == 0 ? t : null)`, and
+/// `inc: i32 (i32)` (words 2 and 3).
+fn passing_candidates(recurse: bool, varying: bool) -> LinkedModule {
+    let mut m = ModuleBuilder::new();
+    let i1 = m.int(1);
+    let i32t = m.int(32);
+    let dev = m.ptr(AddrSpace::Device);
+    let tty = m.fn_ty(i32t, &[i32t, dev]);
+    let ity = m.fn_ty(i32t, &[i32t]);
+    let decl = lookup_decl(&mut m);
+    let null = Value::Const(m.constant(dev, Const::Null));
+    let (zero, one) = (m.const_int(i32t, 0), m.const_int(i32t, 1));
+    let mut f = m.define("through", tty);
+    let fp = lookup(&mut f, decl, arg(1), arg(0));
+    let v = if recurse {
+        let table = if varying {
+            let c = f.push(i1, InstKind::icmp(IntPredicate::Eq, arg(0), zero));
+            f.push(dev, InstKind::select(c, arg(1), null))
+        } else {
+            arg(1)
+        };
+        let callee = Callee::Indirect {
+            callee: fp,
+            fn_ty: tty,
+        };
+        call(&mut f, i32t, callee, &[arg(0), table])
+    } else {
+        let callee = Callee::Indirect {
+            callee: fp,
+            fn_ty: ity,
+        };
+        call(&mut f, i32t, callee, &[arg(0)])
+    };
+    f.ret(Some(v));
+    let through = f.finish();
+    let mut f = m.define("inc", ity);
+    let v = f.bin(BinOp::Add, arg(0), one);
+    f.ret(Some(v));
+    let inc = f.finish();
+    linked_pair(m.finish().unwrap(), [(through, "through"), (inc, "inc")])
+}
+
+/// A table loaded from an argument buffer and passed to a call through itself is its resource id
+/// in the function called: `through`'s lookup reads the table's words by the id the kernel loaded,
+/// and no pointer is left. A recursion that passes it on unchanged runs on a call stack, as with a
+/// table bound at a buffer index; one that passes another each time stays a dynamic call.
+#[test]
+fn a_loaded_table_passed_as_an_argument_is_its_id() {
+    let run = |recurse, varying| {
+        let (module, abi) = argument_buffer_kernel(TableUse::Passed);
+        let linked = [passing_candidates(recurse, varying)];
+        specialize_linked(module, &abi, &request(&[]), &linked, &mut meter())
+    };
+    let e = run(false, false).unwrap_or_else(|e| panic!("{e}"));
+    let text = print(&e.module);
+    assert_eq!(text.matches("load i64").count(), 1, "{text}");
+    assert_eq!(word_reads(&text), 2, "{text}");
+    assert_eq!(text.matches("switch ").count(), 2, "{text}");
+    assert!(!text.contains("inttoptr"), "{text}");
+    let e = run(true, false).unwrap_or_else(|e| panic!("{e}"));
+    let text = print(&e.module);
+    assert_eq!(
+        e.module
+            .parts()
+            .funcs
+            .values()
+            .filter(|f| f.body.is_some())
+            .count(),
+        1
+    );
+    assert!(text.contains("= type [1 x "), "{text}");
+    assert!(!text.contains("inttoptr"), "{text}");
+    assert_eq!(refusal(run(true, true)).feature, Feature::DynamicCall);
+}
+
 /// A `select` of two loaded tables, or of a loaded table and the null table, is carried as a
 /// `select` of their ids (the null table's id 0), whose words are read once per operation.
 #[test]
 fn a_select_of_loaded_tables_selects_their_ids() {
     for null in [false, true] {
         let (module, abi) = argument_buffer_kernel(TableUse::Select { null });
-        let e = specialize_linked(module, &abi, &request(), &[candidates()], &mut meter())
+        let e = specialize_linked(module, &abi, &request(&[]), &[candidates()], &mut meter())
             .unwrap_or_else(|e| panic!("{null}: {e}"));
         let text = print(&e.module);
         assert!(
@@ -1689,7 +1459,7 @@ fn a_select_of_loaded_tables_selects_their_ids() {
 #[test]
 fn a_loaded_table_call_without_candidates_is_the_empty_switch() {
     let (module, abi) = argument_buffer_kernel(TableUse::Calls);
-    let e = specialize_linked(module, &abi, &request(), &[], &mut meter())
+    let e = specialize_linked(module, &abi, &request(&[]), &[], &mut meter())
         .unwrap_or_else(|e| panic!("{e}"));
     let text = print(&e.module);
     let switch = text
@@ -1708,7 +1478,7 @@ fn a_loaded_table_call_without_candidates_is_the_empty_switch() {
 #[test]
 fn a_stored_table_stores_its_id() {
     let (module, abi) = argument_buffer_kernel(TableUse::Stored);
-    let e = specialize_linked(module, &abi, &request(), &[candidates()], &mut meter())
+    let e = specialize_linked(module, &abi, &request(&[]), &[candidates()], &mut meter())
         .unwrap_or_else(|e| panic!("{e}"));
     let text = print(&e.module);
     assert_eq!(word_reads(&text), 1, "{text}");
@@ -1732,11 +1502,348 @@ fn an_escaped_table_is_a_dynamic_call_only_if_it_survives() {
     let u = refusal(specialize_linked(
         module,
         &abi,
-        &request(),
+        &request(&[]),
         &[candidates()],
         &mut meter(),
     ));
     assert_eq!(u.feature, Feature::DynamicCall);
     let (module, abi) = argument_buffer_kernel(TableUse::Escaped { dead: true });
-    assert!(specialize_linked(module, &abi, &request(), &[candidates()], &mut meter()).is_ok());
+    assert!(specialize_linked(module, &abi, &request(&[]), &[candidates()], &mut meter()).is_ok());
+}
+
+/// The struct `{ { ptr }, i32 }` a helper returns, its pointer of type `ptr`.
+fn held_ty(m: &mut ModuleBuilder, ptr: TypeId) -> TypeId {
+    let i32t = m.int(32);
+    let inner = m.struct_ty(&[ptr]);
+    m.struct_ty(&[inner, i32t])
+}
+
+/// `{ { p }, x }` in `f`, chained from `poison`.
+fn held(f: &mut FunctionBuilder<'_>, ty: TypeId, p: Value, x: Value) -> Value {
+    let poison = Value::Const(f.module().constant(ty, Const::Poison));
+    let insert = |f: &mut FunctionBuilder<'_>, agg, val, indices: &[u32]| {
+        f.push(
+            ty,
+            InstKind::InsertValue {
+                agg,
+                val,
+                indices: indices.into(),
+            },
+        )
+    };
+    let v = insert(f, poison, p, &[0, 0]);
+    insert(f, v, x, &[1])
+}
+
+/// The member of `agg` at `indices`, of type `ty`, in `f`.
+fn member(f: &mut FunctionBuilder<'_>, ty: TypeId, agg: Value, indices: &[u32]) -> Value {
+    f.push(
+        ty,
+        InstKind::ExtractValue {
+            agg,
+            indices: indices.into(),
+        },
+    )
+}
+
+/// A function that returns a function pointer inside a struct, from one of two returns, returns it
+/// as a struct value: the caller's call through its member calls the function the pointer holds,
+/// a switch over the two, and the struct's other member is the value the return made. No struct
+/// value is left.
+#[test]
+fn a_function_pointer_returned_inside_a_struct_calls_the_function_it_holds() {
+    let mut m = ModuleBuilder::new();
+    let void = m.void();
+    let i32t = m.int(32);
+    let dev = m.ptr(AddrSpace::Device);
+    let thread = m.ptr(AddrSpace::Thread);
+    let (a, b) = chosen_functions(&mut m);
+    let ty = held_ty(&mut m, thread);
+    let three = m.const_int(i32t, 3);
+    let pick_ty = m.fn_ty(ty, &[i32t]);
+    let mut f = m.define("pick", pick_ty);
+    let c = odd(&mut f, arg(0));
+    let (then, other) = (f.block(), f.block());
+    f.cond_br(c, then, other);
+    f.switch_to(then);
+    let v = held(&mut f, ty, a, arg(0));
+    f.ret(Some(v));
+    f.switch_to(other);
+    let x = f.bin(BinOp::Mul, arg(0), three);
+    let v = held(&mut f, ty, b, x);
+    f.ret(Some(v));
+    let pick = f.finish();
+    let kty = m.fn_ty(void, &[dev, i32t]);
+    let mut k = m.define("k", kty);
+    let v = call(&mut k, ty, Callee::Direct(pick), &[arg(1)]);
+    let fp = member(&mut k, thread, v, &[0, 0]);
+    let x = member(&mut k, i32t, v, &[1]);
+    let r = call_through(&mut k, fp, arg(1));
+    let r = k.bin(BinOp::Xor, r, x);
+    store(&mut k, r, arg(0));
+    k.ret(None);
+    let kf = k.finish();
+    let module = m.finish().unwrap();
+    let mut abi = abi(Vec::new(), Vec::new());
+    abi.entries = vec![kernel(kf, vec![out(0)])];
+    let e = specialize(module, &abi, &request(&[]), &mut meter()).unwrap_or_else(|e| panic!("{e}"));
+    let text = print(&e.module);
+    assert!(!text.contains("call "), "{text}");
+    for op in ["add i32", "shl i32", "mul i32", "xor i32"] {
+        assert!(text.contains(op), "{op}: {text}");
+    }
+    assert!(!text.contains("value "), "a struct value is left: {text}");
+}
+
+/// A visible-function table returned inside a struct is the table its return put there: each of
+/// the caller's operations on it, through the struct inside the struct, reads a word of the table
+/// by the `i64` id loaded from the argument buffer. The struct chosen by a `select` of two such
+/// structs is the `select` of their ids, and one carried around a loop their `phi`.
+#[test]
+fn a_table_returned_inside_a_struct_reads_its_words_by_its_id() {
+    for looped in [false, true] {
+        let (module, abi) = returned_table_kernel(looped);
+        let e = specialize_linked(module, &abi, &request(&[]), &[candidates()], &mut meter())
+            .unwrap_or_else(|e| panic!("{looped}: {e}"));
+        let text = print(&e.module);
+        assert_eq!(word_reads(&text), 2, "{looped}: {text}");
+        let merge = if looped { "phi " } else { "select " };
+        assert!(
+            text.lines().any(|l| l.contains(merge) && l.contains("i64")),
+            "{looped}: {text}"
+        );
+        assert!(!text.contains("value "), "a struct value is left: {text}");
+    }
+}
+
+/// The kernel `k(device i32* out, device Tables* args, i32 tid)` that calls entry `tid` of the
+/// table in the struct `tid & 1 != 0 ? pick(args, tid) : pick(args + 8, tid)`, and stores its size:
+/// `pick` returns the table at its address and its integer in a struct. `looped`: the struct is
+/// instead carried around a loop of `tid` turns, each making the next from the last one's.
+fn returned_table_kernel(looped: bool) -> (Module, AirAbi) {
+    let (_, mut abi) = argument_buffer_kernel(TableUse::Calls);
+    let mut m = ModuleBuilder::new();
+    let void = m.void();
+    let i1 = m.int(1);
+    let i8t = m.int(8);
+    let i32t = m.int(32);
+    let i64t = m.int(64);
+    let dev = m.ptr(AddrSpace::Device);
+    let (ty, inner) = (held_ty(&mut m, dev), m.struct_ty(&[dev]));
+    let decl = lookup_decl(&mut m);
+    let size_ty = m.fn_ty(i32t, &[dev]);
+    let size = m.declare("air.get_size_visible_function_table", size_ty);
+    let (zero, one, eight) = (
+        m.const_int(i32t, 0),
+        m.const_int(i32t, 1),
+        m.const_int(i64t, 8),
+    );
+    let pick_ty = m.fn_ty(ty, &[dev, i32t]);
+    let mut f = m.define("pick", pick_ty);
+    let t = f.push(dev, InstKind::load(arg(0), Align::from_bytes(8)));
+    let v = held(&mut f, ty, t, arg(1));
+    f.ret(Some(v));
+    let pick = f.finish();
+    let kty = m.fn_ty(void, &[dev, dev, i32t]);
+    let mut k = m.define("k", kty);
+    let next = k.push(
+        dev,
+        InstKind::Gep {
+            src_ty: i8t,
+            base: arg(1),
+            indices: Box::new([eight]),
+            inbounds: true,
+        },
+    );
+    let first = call(&mut k, ty, Callee::Direct(pick), &[arg(1), arg(2)]);
+    let v = if looped {
+        // The loop's PHIs name instructions pushed after them, by the ids those get.
+        let Value::Inst(at) = first else {
+            panic!("a call's result");
+        };
+        let later = |n: u32| Value::Inst(InstId::new(at.raw() + n));
+        let (entry, head, body, done) = (BlockId::new(0), k.block(), k.block(), k.block());
+        let phi = |start: Value, next: Value| InstKind::Phi {
+            incoming: Box::new([(start, entry), (next, body)]),
+            fmf: FastMath::NONE,
+        };
+        k.br(head);
+        k.switch_to(head);
+        let n = k.push(i32t, phi(zero, later(8)));
+        let v = k.push(ty, phi(first, later(7)));
+        let more = k.push(i1, InstKind::icmp(IntPredicate::Ult, n, arg(2)));
+        k.cond_br(more, body, done);
+        k.switch_to(body);
+        let x = member(&mut k, i32t, v, &[1]);
+        let turned = call(&mut k, ty, Callee::Direct(pick), &[next, x]);
+        let step = k.bin(BinOp::Add, n, one);
+        assert_eq!((turned, step), (later(7), later(8)));
+        k.br(head);
+        k.switch_to(done);
+        v
+    } else {
+        let second = call(&mut k, ty, Callee::Direct(pick), &[next, arg(2)]);
+        let c = odd(&mut k, arg(2));
+        k.push(ty, InstKind::select(c, first, second))
+    };
+    let s = member(&mut k, inner, v, &[0]);
+    let t = member(&mut k, dev, s, &[0]);
+    let fp = lookup(&mut k, decl, t, arg(2));
+    let r = call_through(&mut k, fp, arg(2));
+    let op = AirIntrinsic::FunctionTable(FunctionTable::Size);
+    let n = call(&mut k, i32t, Callee::Air { decl: size, op }, &[t]);
+    let r = k.bin(BinOp::Xor, r, n);
+    store(&mut k, r, arg(0));
+    k.ret(None);
+    let kf = k.finish();
+    let module = m.finish().unwrap();
+    abi.entries[0].func = kf;
+    (module, abi)
+}
+
+/// A visible-function table bound at a buffer index, returned inside a struct by each return of a
+/// helper it is passed to, is the parameter still: the caller's lookup and size through the struct inside the
+/// struct read the parameter's words.
+#[test]
+fn a_bound_table_returned_inside_a_struct_is_its_parameter() {
+    let mut m = ModuleBuilder::new();
+    let void = m.void();
+    let i32t = m.int(32);
+    let dev = m.ptr(AddrSpace::Device);
+    let (ty, inner) = (held_ty(&mut m, dev), m.struct_ty(&[dev]));
+    let decl = lookup_decl(&mut m);
+    let size_ty = m.fn_ty(i32t, &[dev]);
+    let size = m.declare("air.get_size_visible_function_table", size_ty);
+    let three = m.const_int(i32t, 3);
+    let pick_ty = m.fn_ty(ty, &[dev, i32t]);
+    let mut f = m.define("pick", pick_ty);
+    let c = odd(&mut f, arg(1));
+    let (then, other) = (f.block(), f.block());
+    f.cond_br(c, then, other);
+    f.switch_to(then);
+    let v = held(&mut f, ty, arg(0), arg(1));
+    f.ret(Some(v));
+    f.switch_to(other);
+    let x = f.bin(BinOp::Mul, arg(1), three);
+    let v = held(&mut f, ty, arg(0), x);
+    f.ret(Some(v));
+    let pick = f.finish();
+    let kty = m.fn_ty(void, &[dev, dev, i32t]);
+    let mut k = m.define("k", kty);
+    let v = call(&mut k, ty, Callee::Direct(pick), &[arg(1), arg(2)]);
+    let s = member(&mut k, inner, v, &[0]);
+    let t = member(&mut k, dev, s, &[0]);
+    let x = member(&mut k, i32t, v, &[1]);
+    let fp = lookup(&mut k, decl, t, x);
+    let r = call_through(&mut k, fp, arg(2));
+    let op = AirIntrinsic::FunctionTable(FunctionTable::Size);
+    let n = call(&mut k, i32t, Callee::Air { decl: size, op }, &[t]);
+    let r = k.bin(BinOp::Xor, r, n);
+    store(&mut k, r, arg(0));
+    k.ret(None);
+    let kf = k.finish();
+    let module = m.finish().unwrap();
+    let mut abi = abi(Vec::new(), Vec::new());
+    abi.entries = vec![kernel(kf, vec![out(0), table(1)])];
+    let e = specialize_linked(module, &abi, &request(&[]), &[candidates()], &mut meter())
+        .unwrap_or_else(|e| panic!("{e}"));
+    let text = print(&e.module);
+    assert!(!text.contains("call "), "{text}");
+    assert!(text.contains("switch "), "{text}");
+    assert!(!text.contains("value "), "a struct value is left: {text}");
+}
+
+/// The bodies the members of struct values were read out of, made again, in this thread's tests.
+fn rebuilds() -> usize {
+    super::members::REBUILDS.with(std::cell::Cell::get)
+}
+
+/// A body is made again to read its structs' members only where devirtualization may carry a
+/// pointer they hold: a kernel that calls through a table and keeps a buffer's address in a struct
+/// is not, in any round, and keeps its struct; one that keeps a table's entry in the struct is,
+/// once.
+#[test]
+fn a_body_whose_structs_hold_data_pointers_is_not_made_again() {
+    for entry in [false, true] {
+        let mut m = ModuleBuilder::new();
+        let void = m.void();
+        let i32t = m.int(32);
+        let dev = m.ptr(AddrSpace::Device);
+        let thread = m.ptr(AddrSpace::Thread);
+        let ptr = if entry { thread } else { dev };
+        let ty = held_ty(&mut m, ptr);
+        let decl = lookup_decl(&mut m);
+        let kty = m.fn_ty(void, &[dev, dev, i32t]);
+        let mut k = m.define("k", kty);
+        let fp = lookup(&mut k, decl, arg(1), arg(2));
+        let v = held(&mut k, ty, if entry { fp } else { arg(0) }, arg(2));
+        let kept = member(&mut k, ptr, v, &[0, 0]);
+        let (fp, place) = if entry { (kept, arg(0)) } else { (fp, kept) };
+        let r = call_through(&mut k, fp, arg(2));
+        store(&mut k, r, place);
+        k.ret(None);
+        let kf = k.finish();
+        let module = m.finish().unwrap();
+        let mut abi = abi(Vec::new(), Vec::new());
+        abi.entries = vec![kernel(kf, vec![out(0), table(1)])];
+        let before = rebuilds();
+        let e = specialize_linked(module, &abi, &request(&[]), &[candidates()], &mut meter())
+            .unwrap_or_else(|e| panic!("{entry}: {e}"));
+        assert_eq!(rebuilds() - before, usize::from(entry), "{entry}");
+        let text = print(&e.module);
+        assert!(text.contains("switch "), "{entry}: {text}");
+        assert_eq!(text.contains("value "), !entry, "{entry}: {text}");
+    }
+}
+
+/// A default-constructed table is the null table: joined with a table of an argument buffer, it is
+/// the id 0 of the `select` that chooses between them. On its own it reads no table: it is null
+/// (the kernel stores 1). No call that makes one is left.
+#[test]
+fn a_default_constructed_table_is_the_null_table() {
+    let (_, mut abi) = argument_buffer_kernel(TableUse::Calls);
+    let mut m = ModuleBuilder::new();
+    let void = m.void();
+    let i1 = m.int(1);
+    let i32t = m.int(32);
+    let dev = m.ptr(AddrSpace::Device);
+    let decl = lookup_decl(&mut m);
+    let make_ty = m.fn_ty(dev, &[]);
+    let make = m.declare("air.get_null_visible_function_table", make_ty);
+    let null_ty = m.fn_ty(i1, &[dev]);
+    let is_null = m.declare("air.is_null_visible_function_table", null_ty);
+    let kty = m.fn_ty(void, &[dev, dev, i32t]);
+    let mut k = m.define("k", kty);
+    let op = AirIntrinsic::FunctionTable(FunctionTable::NullVisible);
+    let none = call(&mut k, dev, Callee::Air { decl: make, op }, &[]);
+    let t = k.push(dev, InstKind::load(arg(1), Align::from_bytes(8)));
+    let c = odd(&mut k, arg(2));
+    let t = k.push(dev, InstKind::select(c, t, none));
+    let test = |k: &mut FunctionBuilder<'_>, table| {
+        let op = AirIntrinsic::FunctionTable(FunctionTable::IsNull);
+        let b = call(k, i1, Callee::Air { decl: is_null, op }, &[table]);
+        let op = CastOp::ZExt;
+        let w = k.push(i32t, InstKind::cast(op, b));
+        store(k, w, arg(0));
+    };
+    test(&mut k, t);
+    test(&mut k, none);
+    let fp = lookup(&mut k, decl, t, arg(2));
+    let r = call_through(&mut k, fp, arg(2));
+    store(&mut k, r, arg(0));
+    k.ret(None);
+    let kf = k.finish();
+    let module = m.finish().unwrap();
+    abi.entries[0].func = kf;
+    let e = specialize_linked(module, &abi, &request(&[]), &[candidates()], &mut meter())
+        .unwrap_or_else(|e| panic!("{e}"));
+    let text = print(&e.module);
+    assert!(
+        text.lines()
+            .any(|l| l.contains("select ") && l.contains("i64")),
+        "{text}"
+    );
+    assert!(!text.contains("NullVisible"), "{text}");
+    // The joined table's `is_null` and its entry; none of the null table's own.
+    assert_eq!(word_reads(&text), 2, "{text}");
 }

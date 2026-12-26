@@ -1,20 +1,13 @@
-//! A fragment function's depth output stored as Metal stores it (`StageIoPlan::depth_clamp`), over
+//! A fragment function's depth output stored as Metal stores it (`StageIoPlan::depth`), over
 //! the owned fixture `engine/rfb_viewports` (`rfb_depth` writes a depth; `rfb_full` and
 //! `rfb_position` write none):
 //!
 //! - On every profile, `rfb_depth` kills the invocation of a positive NaN, which fails Metal's
-//!   depth test: one `if` whose arm kills. Vulkan clamps the depth to `[0, 1]` itself, as no
-//!   runtime enables `VK_EXT_depth_range_unrestricted`.
+//!   depth test: one `if` whose arm kills. No module clamps the depth: past the viewport's range it
+//!   is the device's.
 //! - Every module passes L3 (`spirv-val` and requirements within the profile).
 //!
-//! - Under `LoweringInputs::depth_clamp_range` `rfb_depth` states `RuntimeFact::DepthClampRange`,
-//!   reads `PushField::DepthClampRange` (8 bytes of the push window) and clamps the depth to it
-//!   after selecting +0 or 1 by the depth's bits: one ordered less-than and one ordered
-//!   greater-than more than without the input, and its kill. The functions that write no depth
-//!   are the same module under it.
-//!
-//! What the depth stores is Metal probes 3 and 3b's. `llvm-as` assembles the fixture; a missing
-//! tool skips visibly. No GPU is used.
+//! What the depth stores is Metal probes 3 and 3b's. No GPU is used.
 
 use std::collections::BTreeMap;
 
@@ -23,19 +16,12 @@ use crate::library::FunctionArtifact;
 use crate::pipeline::link::{link, LinkInputs};
 use crate::pipeline::lower_inputs::LoweringInputs;
 use crate::pipeline::relocate::relocate;
-use crate::pipeline::testing::{compile_with, engine_dir, llvm_assemble, AssembleError};
+use crate::pipeline::testing::{compile_with, engine_dir, llvm_assemble, spirv_insts};
 use crate::spirv::testing::check_words_valid;
 
-/// The bitcode of `engine/rfb_viewports.ll`, or `None` (printed) where `llvm-as` is missing.
-fn fixture() -> Option<Vec<u8>> {
-    match llvm_assemble(&engine_dir().join("rfb_viewports.ll")) {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected rfb_viewports.ll: {why}"),
-    }
+/// The bitcode of `engine/rfb_viewports.ll`.
+fn fixture() -> Vec<u8> {
+    llvm_assemble(&engine_dir().join("rfb_viewports.ll"))
 }
 
 /// Link `a` alone, relocate it, and run L3; its relocated words.
@@ -49,12 +35,8 @@ fn validate(a: &FunctionArtifact, p: &DeviceProfile) -> Vec<u32> {
 /// How many instructions of each opcode `words` (a SPIR-V module) holds.
 fn opcodes(words: &[u32]) -> BTreeMap<u32, usize> {
     let mut counts = BTreeMap::new();
-    let mut i = 5;
-    while i < words.len() {
-        let count = (words[i] >> 16) as usize;
-        assert!(count > 0, "a zero-length instruction at word {i}");
-        *counts.entry(words[i] & 0xffff).or_insert(0) += 1;
-        i += count;
+    for inst in spirv_insts(words) {
+        *counts.entry(inst[0] & 0xffff).or_insert(0) += 1;
     }
     counts
 }
@@ -77,9 +59,7 @@ fn kills(c: &BTreeMap<u32, usize>) -> usize {
 /// one kill in `rfb_depth`, none in the functions that write no depth.
 #[test]
 fn a_positive_nan_depth_kills_on_every_profile() {
-    let Some(bc) = fixture() else {
-        return;
-    };
+    let bc = fixture();
     let inputs = LoweringInputs::new();
     for stem in [
         "amd-780m-radv",

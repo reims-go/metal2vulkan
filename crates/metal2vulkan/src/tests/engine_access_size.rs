@@ -16,18 +16,14 @@
 //! access of a leaf of whole words is one device-address load or store (`memory::leaf`'s whole
 //! words; the pointer chase's two), and each shape's instructions stay within its bound. The
 //! table of the first profile is printed.
-//!
-//! `llvm-as` assembles the kernels; without it the tests skip visibly.
 
 use std::fmt::Write as _;
 
 use super::engine_word_phases::{device_alignments, identity_profiles};
 use crate::pipeline::testing::{
-    compile_kept, link_and_validate, llvm_assemble, meter, AssembleError,
+    compile_kept, link_and_validate, llvm_assemble_text, meter, HEADER,
 };
 use crate::spirv::roll::entry_weight;
-
-const HEADER: &str = "target datalayout = \"e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32\"\ntarget triple = \"air64_v28-apple-macosx26.0.0\"\n\n";
 
 /// One access shape: its name, the instructions of its `j`th access (`%x{j}` its loaded value,
 /// where it loads, of type `ty`), how the values are combined, and the most instructions one access
@@ -118,7 +114,7 @@ const SHAPES: &[Shape] = &[
         },
         value: Some(("<4 x float>", "fadd")),
         accesses: 1,
-        bound: 19,
+        bound: 18,
     },
     Shape {
         name: "float4 store at a uint offset",
@@ -130,7 +126,7 @@ const SHAPES: &[Shape] = &[
         },
         value: None,
         accesses: 1,
-        bound: 19,
+        bound: 18,
     },
     Shape {
         name: "float4 load at a float4 offset",
@@ -203,24 +199,6 @@ fn module() -> (String, Vec<(String, String)>) {
     (text, names)
 }
 
-/// The module assembled in a scratch directory of its own, removed once `llvm-as` is done.
-fn assemble(text: &str) -> Option<Vec<u8>> {
-    let dir = std::env::temp_dir().join(format!("m2v-access-size-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("scratch");
-    let ll = dir.join("k.ll");
-    std::fs::write(&ll, text).expect("write");
-    let r = llvm_assemble(&ll);
-    let _ = std::fs::remove_dir_all(&dir);
-    match r {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(e) => panic!("access size: {e:?}\n{text}"),
-    }
-}
-
 /// Each shape's instructions and device-address accesses for one access, on profile `p`.
 fn measure(
     bc: &[u8],
@@ -249,9 +227,7 @@ fn measure(
 #[test]
 fn a_device_access_of_whole_words_is_one_access() {
     let (text, names) = module();
-    let Some(bc) = assemble(&text) else {
-        return;
-    };
+    let bc = llvm_assemble_text(&text);
     let profiles = identity_profiles();
     assert!(!profiles.is_empty());
     for (k, (stem, p)) in profiles.iter().enumerate() {

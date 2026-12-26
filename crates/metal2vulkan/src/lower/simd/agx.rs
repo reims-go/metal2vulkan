@@ -1,10 +1,8 @@
-//! The AGX lane intrinsics `llvm.agx{2,3}.*`, ported from the old engine's device-measured
-//! lowerings (`passes/air_calls/agx_emask.rs`, `passes/air_calls/matrix.rs`,
-//! `native/emitter/ops/air_calls.rs`), and the bit interleave measured on an M3 Max. Every other
-//! AGX operation (`Agx(Unmodeled)`: the `wide` emask forms, `igemm`, …) is refused as
-//! `Unsupported{AgxUnmodeled, NotImplemented}`, by the memory analysis where it takes a pointer;
-//! `llvm.agx3.yield`, a delay with no data effect, never reaches lowering: decode drops it
-//! (`air::intrinsics::Dropped::AgxYield`).
+//! The AGX lane intrinsics `llvm.agx{2,3}.*`, whose contracts were measured on Apple GPUs, the bit
+//! interleave's on an M3 Max. Every other AGX operation (`Agx(Unmodeled)`: the `wide` emask forms,
+//! `igemm`, …) is refused as `Unsupported{AgxUnmodeled, NotImplemented}`, by the memory analysis
+//! where it takes a pointer; `llvm.agx3.yield`, a delay with no data effect, never reaches
+//! lowering: decode drops it (`air::intrinsics::Dropped::AgxYield`).
 //!
 //! - **`llvm.agx3.edgecheck(base, low, count)`** is the four-lane activity mask of the emask
 //!   accesses: bit `i` is set exactly when `base + i >= 0` (signed) and
@@ -25,8 +23,8 @@
 //!   `2i` is bit `i` of `a`, bit `2i + 1` bit `i` of `b` (measured on an M3 Max over all 2^32
 //!   pairs; MSL documents the same contract for `interleave(ushort, ushort)`, which compiles to
 //!   another intrinsic). Each operand, held zero-extended in its container, is spread to the even
-//!   bits by four mask-and-shift steps, and `b`'s is shifted up by one. Per-thread arithmetic,
-//!   exact on every device, no subgroup operation.
+//!   bits by four mask-and-shift steps ([`interleave::spread`]), and `b`'s is shifted up by one.
+//!   Per-thread arithmetic, exact on every device, no subgroup operation.
 //! - **`llvm.agx2.{f16,f32}matmad{4x4,8x8}.v2{f16,f32}(a, b, c)`** is `c + a·b` over an 8x8
 //!   tile distributed two cells per lane over the 32 lanes of the simdgroup (device-measured
 //!   storage mapping: lane `L` owns row `((L >> 1) & 3) | ((L >> 4) << 2)`, columns
@@ -42,27 +40,26 @@
 use std::borrow::Cow;
 
 use crate::air::intrinsics::{AgxOp, Elem};
-use crate::air::ir::{Call, Inst, InstId, Value, ValueId};
+use crate::air::ir::{Call, Inst, InstId, ValueId};
 use crate::budget::Meter;
 use crate::device::subgroup::OpBits;
 use crate::error::{Error, Feature, Unsupported};
 use crate::lower::access::copy::{self, Delta, Endpoint};
 use crate::lower::access::AccessPlan;
-use crate::lower::arith::legal::{form_on, FloatFmt, Form, Held, LoweredConst};
-use crate::lower::arith::{self, narrow, ops};
+use crate::lower::arith::legal::{form_on, FloatFmt, Form, LoweredConst};
+use crate::lower::arith::{interleave, narrow, ops};
 use crate::lower::emit::EmitCx;
 use crate::lower::select::SelectCx;
 use crate::memory::leaf::{Leaf, Path};
-use crate::pipeline::artifact::PrecisionNote;
 use crate::spirv::builder::constructs::{ArmEnd, ArmFn, Merged};
 use crate::spirv::builder::FunctionBuilder;
 use crate::spirv::error::BResult;
 use crate::spirv::ids::Value as SValue;
 use crate::spirv::ir::BinOp;
 
-use super::check_operands;
-use super::group::{args, bin_k, k, lane, nth};
-use super::matrix::{tile_mad, TileMad};
+use super::group::{args, bin_k, lane, nth};
+use super::matrix::{product, tile_mad, TileMad};
+use super::{arg, check_operands, value_id};
 
 /// The refusal of an AGX operation without a modeled contract.
 pub fn unmodeled() -> Error {
@@ -150,19 +147,6 @@ impl AgxStrategy {
     }
 }
 
-fn value_id(cx: &SelectCx<'_>, v: Value) -> Result<ValueId, Error> {
-    cx.values
-        .id(v)
-        .ok_or_else(|| cx.invariant("an AGX operand out of the value range"))
-}
-
-fn arg(cx: &SelectCx<'_>, call: &Call, i: usize) -> Result<Value, Error> {
-    call.args
-        .get(i)
-        .copied()
-        .ok_or_else(|| cx.invariant("an AGX call without its operands"))
-}
-
 /// Select the strategy of AGX call `inst` (`call`, operation `op`).
 pub(super) fn select(
     cx: &mut SelectCx<'_>,
@@ -213,24 +197,13 @@ fn select_matmad(
     if form.float_fmt() != Some(fmt) || form.lanes != 2 {
         return Err(cx.invariant("an AGX matrix multiply-add outside its signature"));
     }
-    let id = cx
-        .values
-        .inst(at)
-        .ok_or_else(|| cx.invariant("an instruction out of the value range"))?;
-    cx.precision.insert(PrecisionNote::ReductionOrder);
-    cx.precision.insert(PrecisionNote::DeviceArithmetic);
-    // The steps are `f32` `Fma`s, as the matrix form's.
-    arith::fp_env(cx, call.fmf, form.with(Held::Float(FloatFmt::F32)));
-    if fmt == FloatFmt::Half {
-        cx.precision.insert(PrecisionNote::F16FmaDoubleRounding);
-    }
+    product(cx, at, call, fmt == FloatFmt::Half)?;
     let simd = &mut cx.families.simd;
     simd.direct_ops = simd.direct_ops.union(OpBits::SHUFFLE);
     simd.cluster_ops = simd.cluster_ops.union(OpBits::SHUFFLE);
     simd.groups = true;
     simd.observes_lanes = true;
     simd.simdgroup_members = true;
-    cx.tangled.insert(id);
     Ok(AgxStrategy::MatMad(MatMad { form, dim }))
 }
 
@@ -285,8 +258,10 @@ fn select_emask(
         form: Form { lanes: 1, ..form },
         bytes,
         path,
+        on_word: false,
     };
     let end = copy::endpoint(cx, ptr, !load, m)?;
+    copy::note_displaced(cx, &end, &leaf, (true, !load))?;
     Ok(AgxStrategy::Emask(Emask {
         end,
         value: value.map(|v| value_id(cx, v)).transpose()?,
@@ -312,8 +287,9 @@ pub(super) fn emit<'c>(
         AgxStrategy::ClusterNum(form) => ops::splat(fb, *form, 0)?,
         AgxStrategy::Shfl => {
             let a = args(cx, fb, at)?;
-            let even = spread(fb, nth(&a, 0)?)?;
-            let odd = spread(fb, nth(&a, 1)?)?;
+            let f = interleave::narrow(16, 1);
+            let even = interleave::spread(fb, f, nth(&a, 0)?)?;
+            let odd = interleave::spread(fb, f, nth(&a, 1)?)?;
             let odd = bin_k(fb, BinOp::ShiftLeftLogical, odd, 1)?;
             fb.binary(BinOp::BitwiseOr, even, odd)?
         }
@@ -341,7 +317,7 @@ fn edgecheck(
     low: SValue,
     count: SValue,
 ) -> BResult<SValue> {
-    let zero = k(fb, 0)?;
+    let zero = fb.u32_value(0)?;
     let mut acc = zero;
     for i in 0..4u32 {
         let lane = if i == 0 {
@@ -349,12 +325,12 @@ fn edgecheck(
         } else {
             bin_k(fb, BinOp::IAdd, base, i)?
         };
-        let neg = k(fb, 0u32.wrapping_sub(i))?;
+        let neg = fb.u32_value(0u32.wrapping_sub(i))?;
         let nonneg = fb.binary(BinOp::SGreaterThanEqual, base, neg)?;
         let rel = fb.binary(BinOp::ISub, lane, low)?;
         let within = fb.binary(BinOp::ULessThan, rel, count)?;
         let on = fb.binary(BinOp::LogicalAnd, nonneg, within)?;
-        let bit = k(fb, 1 << i)?;
+        let bit = fb.u32_value(1 << i)?;
         let bits = fb.select(on, bit, zero)?;
         acc = if i == 0 {
             bits
@@ -363,23 +339,6 @@ fn edgecheck(
         };
     }
     Ok(acc)
-}
-
-/// The 16 bits of `x` (an `i16` held zero-extended) spread to the even bits of a word, bit `i` to
-/// bit `2i`: each step moves the upper half of every group of bits up by the step, and the mask
-/// keeps the moved halves and the lower ones.
-fn spread(fb: &mut FunctionBuilder<'_>, mut x: SValue) -> BResult<SValue> {
-    for (step, mask) in [
-        (8, 0x00FF_00FF),
-        (4, 0x0F0F_0F0F),
-        (2, 0x3333_3333),
-        (1, 0x5555_5555),
-    ] {
-        let up = bin_k(fb, BinOp::ShiftLeftLogical, x, step)?;
-        let both = fb.binary(BinOp::BitwiseOr, x, up)?;
-        x = bin_k(fb, BinOp::BitwiseAnd, both, mask)?;
-    }
-    Ok(x)
 }
 
 /// `c + a·b` of the distributed tile ([`super::matrix::tile_mad`]), each step rounded to the
@@ -424,7 +383,7 @@ fn emask<'c>(
     };
     let base = copy::base(cx, fb, &e.end)?;
     let zero = ops::splat(fb, e.leaf.form, 0)?;
-    let none = k(fb, 0)?;
+    let none = fb.u32_value(0)?;
     let mut parts = Vec::with_capacity(usize::from(e.form.lanes));
     for i in 0..u32::from(e.form.lanes) {
         let bit = bin_k(fb, BinOp::BitwiseAnd, mask, 1 << i)?;

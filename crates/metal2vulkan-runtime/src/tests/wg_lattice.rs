@@ -5,18 +5,15 @@
 //! (`grid_words_oblivious`), by `dispatchThreads` and by `dispatchThreadgroups`. Each thread
 //! stores its index in the grid plus 1 at that index, `x` fastest, over a buffer filled with
 //! 0xff. One line a case: every word right, or how many are, and where the right ones sit.
-//!
-//! `llvm-as` assembles the kernels; without it the test skips visibly.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
-    use crate::tests::command::on_device::{each_device, finished};
-    use crate::tests::labels::Label;
+    use crate::tests::command::on_device::{each_device, ran};
     use crate::{
         ComputePipelineDescriptor, DispatchType, FunctionDescriptor, Library, MemoryClass,
         StageSource,
     };
-    use metal2vulkan_devtools::{llvm_assemble_text, AssembleError};
+    use metal2vulkan_devtools::llvm_assemble_text;
 
     /// Thread `group * size + pos` stores its index in the grid plus 1 there.
     const GRID_WORDS: &str = "; Owned synthetic kernel.
@@ -71,14 +68,7 @@ entry:
     /// line says which threads did.
     #[test]
     fn every_device_runs_every_thread_of_a_picture_conversions_threadgroups() {
-        let bitcode = match llvm_assemble_text(GRID_WORDS) {
-            Ok(bitcode) => bitcode,
-            Err(AssembleError::Missing(why)) => {
-                eprintln!("SKIPPED: {why}");
-                return;
-            }
-            Err(error) => panic!("grid_words: {error:?}"),
-        };
+        let bitcode = llvm_assemble_text(GRID_WORDS);
         let library = Library::from_air(&bitcode).expect("the library");
         // (threadgroup, grid in threads, by dispatchThreadgroups)
         let cases: [([u32; 3], [u32; 3], bool); 5] = [
@@ -88,7 +78,7 @@ entry:
             ([16, 16, 1], [64, 64, 1], true),
             ([8, 8, 1], [16, 16, 1], false),
         ];
-        each_device(Label::WgLattice, |name, _, device| {
+        each_device(|name, _, device| {
             let queue = device.new_command_queue(4).expect("a queue");
             let mut bad = 0;
             for kernel in ["grid_words", "grid_words_oblivious"] {
@@ -124,9 +114,7 @@ entry:
                     };
                     dispatched.unwrap_or_else(|error| panic!("{name}: the dispatch: {error}"));
                     encoder.end_encoding();
-                    command_buffer.commit().expect("a commit");
-                    finished(name, &command_buffer);
-                    assert_eq!(command_buffer.error(), None, "{name}");
+                    ran(name, &command_buffer);
                     // SAFETY: the words lie in the buffer, which is alive, and its work completed.
                     let got = |i: u32| unsafe {
                         (contents.as_ptr().cast::<u32>())

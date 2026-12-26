@@ -54,13 +54,13 @@ use crate::spirv::builder::FunctionBuilder;
 use crate::spirv::error::BResult;
 use crate::spirv::ids::{DemoteTy, Value as SValue};
 use crate::spirv::ir::{
-    AtomicOp, BinOp, ConstBits, Constant, ConvOp, ImageQuery, MemAccess, MemoryOrder, Scope,
-    Semantics, Type as SType, UnOp,
+    AtomicOp, BinOp, Constant, ConvOp, ImageQuery, MemAccess, MemoryOrder, Scope, Semantics,
+    Type as SType, UnOp,
 };
 
 use super::{
-    const_int, coord, id, image_access, is_zero, mark, refuse, slot, Coord, ImageRef, Operands,
-    TexelClass, TexelConv, TexelForm,
+    coord, id, image_access, is_zero, mark, refuse, slot, Coord, ImageRef, Operands, TexelClass,
+    TexelConv, TexelForm,
 };
 
 /// A texture atomic.
@@ -141,7 +141,10 @@ pub(super) fn select(
     let signed = texel.1 == TexelClass::Sint;
     // The positions whose only established value is zero.
     let zero_offset = ops.get(TexRole::Offset).is_none_or(|v| is_zero(cx, v));
-    let relaxed = |role| ops.get(role).is_none_or(|v| const_int(cx, v) == Some(0));
+    let relaxed = |role| {
+        ops.get(role)
+            .is_none_or(|v| cx.entry.module.int(v) == Some(0))
+    };
     let ordered = ops.get(TexRole::Order).is_some() && relaxed(TexRole::Order);
     if !(zero_offset && ordered && relaxed(TexRole::FailureOrder)) || !image_access(cx, image)?.0 {
         return Err(refuse());
@@ -191,23 +194,6 @@ pub(super) fn select(
     }))
 }
 
-/// The SPIR-V operation of read-modify-write `op` on a texel of `signed`ness.
-fn rmw(op: AirOp, signed: bool) -> Option<AtomicOp> {
-    Some(match op {
-        AirOp::Add => AtomicOp::IAdd,
-        AirOp::Sub => AtomicOp::ISub,
-        AirOp::And => AtomicOp::And,
-        AirOp::Or => AtomicOp::Or,
-        AirOp::Xor => AtomicOp::Xor,
-        AirOp::Min if signed => AtomicOp::SMin,
-        AirOp::Min => AtomicOp::UMin,
-        AirOp::Max if signed => AtomicOp::SMax,
-        AirOp::Max => AtomicOp::UMax,
-        AirOp::Xchg => AtomicOp::Exchange,
-        AirOp::Load | AirOp::Store | AirOp::CmpXchgWeak => return None,
-    })
-}
-
 /// Emit texture atomic `a`: its result value (`None` for a store).
 pub(super) fn emit(
     cx: &mut EmitCx<'_>,
@@ -238,10 +224,7 @@ pub(super) fn emit(
         }
     };
     let coord = super::emit::coordinate(cx, fb, &decl, &a.at)?;
-    let u32_ = fb.module().ty(SType::Int {
-        width: 32,
-        signed: false,
-    })?;
+    let u32_ = fb.uint_ty(32)?;
     let sampled = fb.module().ty(SType::Int {
         width: 32,
         signed: a.signed,
@@ -296,8 +279,7 @@ pub(super) fn emit(
         ..order
     };
     let access = move |fb: &mut FunctionBuilder<'_>| -> BResult<Vec<SValue>> {
-        let zero = fb.u32_const(0)?;
-        let sample = fb.module().const_value(zero)?;
+        let sample = fb.u32_value(0)?;
         let p = fb.image_texel_pointer(ptr, coord, sample)?;
         Ok(match (op, x, comparator) {
             (AirOp::Load, _, _) => vec![fb.atomic_load(p, Scope::Device, sem)?],
@@ -311,7 +293,7 @@ pub(super) fn emit(
                 let equal = fb.binary(BinOp::IEqual, old, c)?;
                 vec![old, equal]
             }
-            (op, Some(x), _) => match rmw(op, signed) {
+            (op, Some(x), _) => match crate::lower::access::atomic::int_op(op, signed) {
                 Some(o) => {
                     let old = fb.atomic(o, p, Scope::Device, sem, x)?;
                     if returns {
@@ -344,10 +326,7 @@ pub(super) fn emit(
                 _ if !returns && comparator.is_none() => Vec::new(),
                 (AirOp::CmpXchgWeak, Some(c)) => {
                     let b = fb.module().ty(SType::Bool)?;
-                    let f = fb.module().constant(Constant::Scalar {
-                        ty: b,
-                        bits: ConstBits(0),
-                    })?;
+                    let f = fb.module().scalar_const(b, 0)?;
                     vec![c, fb.module().const_value(f)?]
                 }
                 _ => {
@@ -389,10 +368,8 @@ pub(super) fn emit(
     if !matches!(fb.module().types().get(ty)?, SType::Vector { len: 4, .. }) {
         return Err(cx.fail("a texture atomic result that is no four-lane vector"));
     }
-    let zero = fb.u32_const(0)?;
-    let zero = fb.module().const_value(zero)?;
-    let one = fb.u32_const(1)?;
-    let one = fb.module().const_value(one)?;
+    let zero = fb.u32_value(0)?;
+    let one = fb.u32_value(1)?;
     fb.composite_construct(ty, &[old, zero, zero, one])
         .map(Some)
 }

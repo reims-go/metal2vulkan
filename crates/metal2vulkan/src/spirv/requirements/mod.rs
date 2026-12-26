@@ -46,7 +46,7 @@
 //!   requirement's facts to what [`derive()`] finds: `subgroupSizeControl`, the stage in
 //!   `requiredSubgroupSizeStages`, the size range, and `REQUIRE_FULL_SUBGROUPS`. The verifier
 //!   accepts exactly those, and only where the module's own requirement justifies them.
-//! - Device *format* usages are bind facts: the binder checks each format it binds against the
+//! - Device *format* usages are bind facts: the consumer checks each format it binds against the
 //!   device, so no module's requirements name one.
 
 use std::collections::BTreeSet;
@@ -60,6 +60,7 @@ use crate::device::requirements::{
 };
 use crate::device::subgroup::SubgroupRequirement;
 use crate::pipeline::sym::Stage;
+use crate::spirv::builder::{mesh_array, MeshArray};
 use crate::spirv::error::{BResult, BuildError, Dangling, GlobalRule, TypeRule};
 use crate::spirv::ids::{FuncId, GlobalId, TypeId, Value};
 use crate::spirv::ir::{
@@ -116,9 +117,6 @@ pub struct ModuleView<'a> {
     pub(crate) enabling: &'a std::collections::BTreeMap<GlobalId, Cap>,
     /// The user varyings decorated `PerPrimitiveEXT`.
     pub(crate) per_primitive: &'a BTreeSet<GlobalId>,
-    /// The `InterpolateAtOffset` offsets are Metal's moved by 7/16
-    /// (`ModuleBuilder::offsets_from_seven_sixteenths`).
-    pub(crate) offsets_from_seven_sixteenths: bool,
 }
 
 /// The enabling capabilities of builtin `b` in direction `dir` that lowering chooses among by
@@ -177,9 +175,17 @@ pub(crate) fn reachable_functions(m: &ModuleView<'_>) -> BResult<Vec<bool>> {
     Ok(seen)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tests only: the times this thread has derived a module's interface, with its requirements.
+    pub(crate) static DERIVED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// The entry point's interface: every module-scope variable referenced by a function of the
 /// entry's static call tree, in declaration (global id) order, each once (SPIR-V 1.4+).
 pub fn interface(m: &ModuleView<'_>) -> BResult<Vec<GlobalId>> {
+    #[cfg(test)]
+    DERIVED.set(DERIVED.get() + 1);
     let reachable = reachable_functions(m)?;
     let mut used = vec![false; m.globals.len()];
     for (fi, f) in m.functions.iter().enumerate() {
@@ -421,33 +427,38 @@ impl Deriver<'_> {
         }
     }
 
-    /// The scalar component type of a scalar or vector type.
-    fn scalar_of(&self, t: TypeId) -> BResult<&Type> {
-        match self.ty(t)? {
-            Type::Vector { elem, .. } => self.ty(*elem),
-            other => Ok(other),
-        }
-    }
-
     /// The 8- and 16-bit scalars inside `t`, each type read once: members share types, so a walk
     /// of every path would be exponential in a struct DAG's nesting.
     fn narrow(&self, t: TypeId) -> BResult<Narrow> {
         let mut out = Narrow::default();
         let mut seen = BTreeSet::new();
-        let mut stack = vec![t];
-        while let Some(t) = stack.pop() {
-            if !seen.insert(t) {
-                continue;
+        let mut stack = Vec::new();
+        let mut next = Some(t);
+        while let Some(t) = next {
+            // The one type a type holds is read next; only a struct leaves some for later.
+            next = match self.ty(t)? {
+                Type::Int { width: 8, .. } => {
+                    out.w8 = true;
+                    None
+                }
+                Type::Int { width: 16, .. } | Type::Float { width: 16 } => {
+                    out.w16 = true;
+                    None
+                }
+                Type::Vector { elem, .. } => Some(*elem),
+                Type::Matrix { col, .. } => Some(*col),
+                Type::Array { elem, .. } | Type::RuntimeArray { elem, .. } => Some(*elem),
+                Type::Struct { members, .. } => match &**members {
+                    [only] => Some(*only),
+                    _ if seen.insert(t) => {
+                        stack.extend(members.iter().copied());
+                        None
+                    }
+                    _ => None,
+                },
+                _ => None,
             }
-            match self.ty(t)? {
-                Type::Int { width: 8, .. } => out.w8 = true,
-                Type::Int { width: 16, .. } | Type::Float { width: 16 } => out.w16 = true,
-                Type::Vector { elem, .. } => stack.push(*elem),
-                Type::Matrix { col, .. } => stack.push(*col),
-                Type::Array { elem, .. } | Type::RuntimeArray { elem, .. } => stack.push(*elem),
-                Type::Struct { members, .. } => stack.extend(members.iter().copied()),
-                _ => {}
-            }
+            .or_else(|| stack.pop());
         }
         Ok(out)
     }
@@ -703,7 +714,7 @@ impl Deriver<'_> {
             (ExecModel::TessellationEvaluation, IoDir::Input) | (ExecModel::TessellationControl, _)
         );
         let arrayed = (self.model == ExecModel::MeshEXT && dir == IoDir::Output)
-            || (arrays_vertices && crate::spirv::builder::geometry_per_vertex(b));
+            || (arrays_vertices && mesh_array(b) == Some(MeshArray::Vertex));
         let array_len = |d: &Self| -> BResult<Option<u32>> {
             let own = match (arrayed, d.ty(ty)?) {
                 (false, _) => ty,
@@ -744,14 +755,8 @@ impl Deriver<'_> {
         if self.model == ExecModel::MeshEXT
             && dir == IoDir::Output
             && matches!(
-                b,
-                B::PrimitiveId
-                    | B::Layer
-                    | B::ViewportIndex
-                    | B::CullPrimitiveEXT
-                    | B::PrimitivePointIndicesEXT
-                    | B::PrimitiveLineIndicesEXT
-                    | B::PrimitiveTriangleIndicesEXT
+                mesh_array(b),
+                Some(MeshArray::Primitive | MeshArray::Indices)
             )
         {
             match b {
@@ -859,11 +864,6 @@ impl Deriver<'_> {
                         .extensions
                         .insert(VkExtension::ExtShaderStencilExport);
                 }
-                ExecMode::DerivativeGroupLinear => {
-                    self.cap(Cap::ComputeDerivativeGroupLinearKHR);
-                    self.ext(SpirvExtension::KhrComputeShaderDerivatives);
-                    self.feat(VkFeature::ComputeDerivativeGroupLinear);
-                }
                 ExecMode::SubgroupUniformControlFlow => {
                     self.ext(SpirvExtension::KhrSubgroupUniformControlFlow);
                     self.feat(VkFeature::ShaderSubgroupUniformControlFlow);
@@ -877,8 +877,8 @@ impl Deriver<'_> {
                     self.ext(SpirvExtension::KhrQuadControl);
                     self.feat(VkFeature::ShaderQuadControl);
                 }
-                // A task or mesh entry's local size is bounded by the mesh shader limits, which no
-                // profile records yet: the stage's feature, which none enables, refuses it first.
+                // A task or mesh entry's local size is specialization constants, which the consumer
+                // holds within the device's mesh shader limits (`MeshLimits`).
                 ExecMode::LocalSize { x, y, z } if self.model == ExecModel::GLCompute => {
                     for (axis, v) in [x, y, z].into_iter().enumerate() {
                         self.at_least(VkLimit::MaxComputeWorkGroupSize(axis as u8), u64::from(v));
@@ -991,19 +991,11 @@ impl Deriver<'_> {
                 indices,
                 non_uniform,
             } => self.access_chain(*base, indices, *non_uniform)?,
-            Inst::AtomicLoad { ptr, scope, sem } => {
-                self.scope(*scope);
-                self.semantics(*sem);
-                self.atomic(*ptr)?;
-            }
-            Inst::AtomicStore {
+            Inst::AtomicLoad { ptr, scope, sem }
+            | Inst::AtomicStore {
                 ptr, scope, sem, ..
-            } => {
-                self.scope(*scope);
-                self.semantics(*sem);
-                self.atomic(*ptr)?;
             }
-            Inst::Atomic {
+            | Inst::Atomic {
                 ptr, scope, sem, ..
             } => {
                 self.scope(*scope);
@@ -1060,7 +1052,7 @@ impl Deriver<'_> {
             }
             Inst::ImageQuery { .. } | Inst::ImageQueryLod { .. } => self.cap(Cap::ImageQuery),
             Inst::Derivative { op, .. } => {
-                if !matches!(op, DerivOp::DPdx | DerivOp::DPdy | DerivOp::Fwidth) {
+                if !matches!(op, DerivOp::DPdx | DerivOp::DPdy) {
                     self.cap(Cap::DerivativeControl);
                 }
             }
@@ -1079,14 +1071,9 @@ impl Deriver<'_> {
                 self.cap(Cap::InterpolationFunction);
                 self.feat(VkFeature::SampleRateShading);
                 // An offset is read from the pixel center only where the device does as
-                // GLSL.std.450 states; a module whose offsets are Metal's moved by 7/16 needs the
-                // device that reads them so.
+                // GLSL.std.450 states.
                 if *op == GlslOp::InterpolateAtOffset {
-                    self.prop(if self.m.offsets_from_seven_sixteenths {
-                        VkProperty::InterpolateAtOffsetFromSevenSixteenths
-                    } else {
-                        VkProperty::InterpolateAtOffsetCentered
-                    });
+                    self.prop(VkProperty::InterpolateAtOffsetCentered);
                 }
             }
             Inst::RayQuery(RayQueryInst::Initialize { flags, .. }) => {
@@ -1335,11 +1322,15 @@ impl Deriver<'_> {
         // operands and lane indices are 32-bit by construction).
         let mut extended = false;
         let mut err = None;
-        op.for_each_value(|v| match self.value_ty(v).and_then(|t| self.scalar_of(t)) {
-            Ok(Type::Int { width, .. } | Type::Float { width }) if *width != 32 => extended = true,
-            Ok(_) => {}
-            Err(e) => err = Some(e),
-        });
+        op.for_each_value(
+            |v| match self.value_ty(v).and_then(|t| self.m.types.scalar(t)) {
+                Ok(Type::Int { width, .. } | Type::Float { width }) if *width != 32 => {
+                    extended = true
+                }
+                Ok(_) => {}
+                Err(e) => err = Some(e),
+            },
+        );
         if let Some(e) = err {
             return Err(e);
         }
@@ -1389,7 +1380,6 @@ pub const ALL_SPIRV_EXTENSIONS: &[SpirvExtension] = &[
     SpirvExtension::ExtShaderAtomicFloatMinMax,
     SpirvExtension::ExtShaderImageInt64,
     SpirvExtension::KhrWorkgroupMemoryExplicitLayout,
-    SpirvExtension::KhrComputeShaderDerivatives,
     SpirvExtension::KhrSubgroupUniformControlFlow,
     SpirvExtension::KhrMaximalReconvergence,
     SpirvExtension::KhrFloatControls,
@@ -1423,7 +1413,6 @@ pub fn spirv_extension_name(e: SpirvExtension) -> &'static str {
         SpirvExtension::KhrWorkgroupMemoryExplicitLayout => {
             "SPV_KHR_workgroup_memory_explicit_layout"
         }
-        SpirvExtension::KhrComputeShaderDerivatives => "SPV_KHR_compute_shader_derivatives",
         SpirvExtension::KhrSubgroupUniformControlFlow => "SPV_KHR_subgroup_uniform_control_flow",
         SpirvExtension::KhrMaximalReconvergence => "SPV_KHR_maximal_reconvergence",
         SpirvExtension::KhrFloatControls => "SPV_KHR_float_controls",

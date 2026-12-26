@@ -16,17 +16,14 @@
 //!   reads slot 0 first and names slot 1; after the merge each thread reads and writes the slot
 //!   its pointer names, compares the pointer with slot 1's (equal, and unsigned less than),
 //!   stores its address as two words and as a pointer, and reads slot 1 directly.
-//!
-//! `llvm-as` assembles the kernels; without it the tests skip visibly.
 
 use std::collections::BTreeMap;
 
 use super::engine_pointer_memory::{assemble, kernel};
-use super::engine_word_phases::{bounds_word, identity_profiles, slot_word, ZERO_UNMAPPED};
+use super::engine_word_phases::{bounds_word, identity_profiles, slot_word};
 use crate::lower::dispatch::region_bytes;
-use crate::pipeline::interface::PushLoc;
 use crate::pipeline::sym::PushField;
-use crate::pipeline::testing::{compile_kept, link_and_validate};
+use crate::pipeline::testing::{compile_kept, le_bytes, link_and_validate};
 use crate::spirv::interp::{run, Buffer, Config, Resources};
 
 /// One slot's buffer: its device address, the bind offset, and its bytes before the run.
@@ -42,10 +39,6 @@ impl Slot {
     fn at(&self) -> u64 {
         self.address + self.bind
     }
-}
-
-fn le_words(words: &[u32]) -> Vec<u8> {
-    words.iter().flat_map(|w| w.to_le_bytes()).collect()
 }
 
 fn words(bytes: &[u8]) -> Vec<u32> {
@@ -80,32 +73,24 @@ fn runs(bc: &[u8], name: &str, threads: u32, slots: &[Slot]) -> Vec<(String, Vec
             "{stem} {name}: every slot is reached at its device address"
         );
         link_and_validate(&a, &p).unwrap_or_else(|e| panic!("{stem} {name}: L3: {e}"));
-        let mut push = vec![0u8; plan.push.push_range.map_or(0, |(_, end)| end as usize)];
         let mut read = Vec::new();
-        for f in &plan.push.fields {
-            let PushLoc::Push { offset } = f.loc else {
-                panic!("{stem} {name}: {f:?} spilled");
-            };
-            let o = offset as usize;
-            match f.field {
-                PushField::SlotGuestBase(s) => {
-                    let slot = &slots[s.index as usize];
-                    push[o..o + 8].copy_from_slice(&slot_word(slot.at()).to_le_bytes());
-                    read.push(s.index);
-                }
-                PushField::SlotBounds(s) => {
-                    let slot = &slots[s.index as usize];
-                    push[o..o + 8].copy_from_slice(&bounds_word(slot.bytes.len(), slot.bind));
-                }
-                PushField::ZeroAddress => {
-                    push[o..o + 8].copy_from_slice(&ZERO_UNMAPPED.to_le_bytes())
-                }
-                PushField::DispatchRegion => push[o..o + 32].copy_from_slice(
-                    &region_bytes([0; 3], [threads, 1, 1], [threads, 1, 1]).expect("packs"),
-                ),
-                _ => panic!("{stem} {name}: unexpected push field {f:?}"),
+        let push = super::identity_harness::push_block(&plan, |field| match field {
+            PushField::SlotGuestBase(s) => {
+                let slot = &slots[s.index as usize];
+                read.push(s.index);
+                Some(slot_word(slot.at()).to_le_bytes().to_vec())
             }
-        }
+            PushField::SlotBounds(s) => {
+                let slot = &slots[s.index as usize];
+                Some(bounds_word(slot.bytes.len(), slot.bind).to_vec())
+            }
+            PushField::DispatchRegion => Some(
+                region_bytes([0; 3], [threads, 1, 1], [threads, 1, 1])
+                    .expect("packs")
+                    .to_vec(),
+            ),
+            _ => None,
+        });
         read.sort();
         assert_eq!(
             read,
@@ -238,9 +223,7 @@ fn cycle_answer(t: u32, w1: &[u32], w2: &[u32], at2: u64) -> (Vec<u32>, u32, u32
 #[test]
 fn an_irreducible_cycle_reaches_each_slot_at_its_device_address() {
     let name = "cycle";
-    let Some(bc) = assemble(name, &kernel(name, 4, CYCLE, "")) else {
-        return;
-    };
+    let bc = assemble(&kernel(name, 4, CYCLE, ""));
     let threads = CYCLE_THREADS as usize;
     let w1: Vec<u32> = (0..17u32).map(|k| 0x0100_0000 + 0x0101 * k).collect();
     let w2: Vec<u32> = (0..16u32).map(|k| 0x00AB_0000 ^ (0x01F1 * k)).collect();
@@ -256,12 +239,12 @@ fn an_irreducible_cycle_reaches_each_slot_at_its_device_address() {
         Slot {
             address: 0x8000_1000,
             bind: 0x20,
-            bytes: bound(0x20, &le_words(&w1)),
+            bytes: bound(0x20, &le_bytes(&w1)),
         },
         Slot {
             address: 0x1_7FFF_FFC0,
             bind: 0x20,
-            bytes: bound(0x20, &le_words(&w2)),
+            bytes: bound(0x20, &le_bytes(&w2)),
         },
         Slot {
             address: 0x2_FFFF_FFF0,
@@ -274,10 +257,10 @@ fn an_irreducible_cycle_reaches_each_slot_at_its_device_address() {
     for t in 0..CYCLE_THREADS {
         let (sums, sum, exit, address) = cycle_answer(t, &w1, &w2, slots[2].at());
         let record = 0x10 + 4 * RECORD * t as usize;
-        want0[record..record + 4 * sums.len()].copy_from_slice(&le_words(&sums));
+        want0[record..record + 4 * sums.len()].copy_from_slice(&le_bytes(&sums));
         let out = 16 * t as usize;
         let words = [sum, exit, address as u32, (address >> 32) as u32];
-        want3[out..out + 16].copy_from_slice(&le_words(&words));
+        want3[out..out + 16].copy_from_slice(&le_bytes(&words));
     }
     let lows: Vec<u32> = (want3.as_chunks::<16>().0.iter())
         .map(|w| u32::from_le_bytes([w[8], w[9], w[10], w[11]]))
@@ -361,9 +344,7 @@ m:
 #[test]
 fn a_phi_over_two_slots_is_the_slot_its_path_names_and_its_metal_address() {
     let name = "merged";
-    let Some(bc) = assemble(name, &kernel(name, 4, MERGED, "")) else {
-        return;
-    };
+    let bc = assemble(&kernel(name, 4, MERGED, ""));
     let threads = MERGED_THREADS as usize;
     let w0: Vec<u32> = (0..24u32).map(|k| 0x0A00_0000 + 3 * k).collect();
     let w1: Vec<u32> = (0..24u32).map(|k| 0x0B00_0000 + 5 * k).collect();
@@ -374,12 +355,12 @@ fn a_phi_over_two_slots_is_the_slot_its_path_names_and_its_metal_address() {
         Slot {
             address: 0x7FFF_FFC0,
             bind: 0x20,
-            bytes: bound(0x20, &le_words(&w0)),
+            bytes: bound(0x20, &le_bytes(&w0)),
         },
         Slot {
             address: 0x8000_1000,
             bind: 0x10,
-            bytes: bound(0x10, &le_words(&w1)),
+            bytes: bound(0x10, &le_bytes(&w1)),
         },
         Slot {
             address: 0x2_FFFF_FFE0,
@@ -413,7 +394,7 @@ fn a_phi_over_two_slots_is_the_slot_its_path_names_and_its_metal_address() {
             (address >> 32) as u32,
             w1[16 + i],
         ];
-        want2[32 * i..32 * i + 28].copy_from_slice(&le_words(&row));
+        want2[32 * i..32 * i + 28].copy_from_slice(&le_bytes(&row));
         want3[8 + 8 * i..16 + 8 * i].copy_from_slice(&address.to_le_bytes());
         match even {
             true => want0[i + 8] = t + 100,
@@ -426,8 +407,8 @@ fn a_phi_over_two_slots_is_the_slot_its_path_names_and_its_metal_address() {
         "the compare answers both ways"
     );
     for (stem, got) in runs(&bc, name, MERGED_THREADS, &slots) {
-        assert_eq!(got[0], bound(0x20, &le_words(&want0)), "{stem}: slot 0");
-        assert_eq!(got[1], bound(0x10, &le_words(&want1)), "{stem}: slot 1");
+        assert_eq!(got[0], bound(0x20, &le_bytes(&want0)), "{stem}: slot 0");
+        assert_eq!(got[1], bound(0x10, &le_bytes(&want1)), "{stem}: slot 1");
         assert_eq!(words(&got[2]), words(&want2), "{stem}: slot 2's rows");
         assert_eq!(got[3], want3, "{stem}: slot 3's pointers");
     }

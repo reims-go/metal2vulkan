@@ -1,14 +1,10 @@
 //! Stage-level families: derivatives, boolean vector reductions, function constants, fragment
 //! operations, and imageblocks.
 
-use super::sig::{Operand, Signature};
+use super::sig::{num, Operand, Signature};
 use super::ty::{Elem, NumTy};
 use crate::abi::Builtin;
 use crate::ir::AddrSpace;
-
-fn num(elem: Elem, lanes: u32) -> Operand {
-    Operand::Num(NumTy { elem, lanes })
-}
 
 /// A screen-space derivative.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -96,31 +92,6 @@ pub enum FunctionConstant {
     /// `.f32`: the same over a float, 1.0 where its bits are not all zero (`-0.0` and a NaN
     /// included) and 0.0 where it is `+0.0` or undefined.
     NormalizePredicate(Elem),
-    /// The texture operation `t` (a read, sample, gather, query, or atomic) of a texture argument
-    /// the pipeline's function constants removed, or through a sampler argument they removed,
-    /// whose result something observes: `T ()`, where `T` is `t`'s result. Metal gives such a
-    /// read no value, so lowering marks the command buffer's execution status where it runs and
-    /// yields zero, which no result reported as good then carries. Not an AIR intrinsic: no name
-    /// parses to it. Specialization makes it (`canon::interface`).
-    AbsentRead(super::texture::Texture),
-    /// A load or atomic of threadgroup memory the pipeline's function constants removed, whose
-    /// result something observes: `T ()`, where `T` is the scalar or vector it reads. Metal gives
-    /// such an access no defined value (its compiler dropped stores of a load's value, and an
-    /// atomic changed the threadgroup memory of another argument under its validation layer and
-    /// not without it), so lowering marks the command buffer's execution status
-    /// where it runs and yields zero, as for [`FunctionConstant::AbsentRead`]. Not an AIR
-    /// intrinsic: no name parses to it. Specialization makes it (`canon::interface`).
-    AbsentMemory(AbsentAccess),
-}
-
-/// What an access of threadgroup memory the function constants removed reads
-/// ([`FunctionConstant::AbsentMemory`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct AbsentAccess {
-    /// The scalar or vector it reads.
-    pub ty: NumTy,
-    /// Whether it was an atomic, which also writes: it stays where nothing observes its result.
-    pub atomic: bool,
 }
 
 impl FunctionConstant {
@@ -143,8 +114,6 @@ impl FunctionConstant {
                 Signature::new(num(Elem::I1, 1), &[Operand::Ptr(AddrSpace::Constant)])
             }
             FunctionConstant::NormalizePredicate(e) => Signature::new(num(e, 1), &[num(e, 1)]),
-            FunctionConstant::AbsentRead(t) => Signature::new(t.signature().ret, &[]),
-            FunctionConstant::AbsentMemory(a) => Signature::new(Operand::Num(a.ty), &[]),
         }
     }
 }
@@ -164,8 +133,19 @@ pub enum Fragment {
         /// The `uint2` overload (`.v2i32`) rather than the `float2` one (`.v2f32`).
         integer: bool,
     },
-    /// `air.get_num_samples.i32`: `i32 (i32)`, the rasterization sample count.
-    NumSamples,
+    /// `air.get_num_samples.i32`: `i32 (i32)`, the rasterization sample count; without `operand`,
+    /// Metal 1.1 to 2.0's `i32 ()`, the same count.
+    NumSamples {
+        /// Whether the declaration takes the operand.
+        operand: bool,
+    },
+    /// `air.get_sample_position.v2f32`: `<2 x float> (i32 index, i32)`, where sample `index` of the
+    /// render pass lies in its pixel, from the top left corner; without `operand`, the
+    /// `<2 x float> (i32 index)` of a library for macOS 10.13 or older, the same position.
+    SamplePosition {
+        /// Whether the declaration takes the second operand.
+        operand: bool,
+    },
     /// `air.quad_is_helper_thread` and `air.simd_is_helper_thread`: `i1 ()`, whether the calling
     /// thread is a helper. Apple's compiler takes both in every stage, and Metal answers them alike
     /// for every thread (measured): a fragment function's helper, one rasterization runs only to
@@ -193,10 +173,23 @@ impl Fragment {
                 to_physical: false,
                 integer: true,
             },
-            "get_num_samples.i32" => Fragment::NumSamples,
+            "get_num_samples.i32" => Fragment::NumSamples { operand: true },
+            "get_sample_position.v2f32" => Fragment::SamplePosition { operand: true },
             "quad_is_helper_thread" | "simd_is_helper_thread" => Fragment::IsHelperThread,
             _ => return None,
         })
+    }
+
+    /// The other declaration the same name may have: Metal 1.1 to 2.0's sample count and sample
+    /// position without the operand.
+    pub(super) fn alternative(self) -> Option<Fragment> {
+        match self {
+            Fragment::NumSamples { operand: true } => Some(Fragment::NumSamples { operand: false }),
+            Fragment::SamplePosition { operand: true } => {
+                Some(Fragment::SamplePosition { operand: false })
+            }
+            _ => None,
+        }
     }
 
     /// The typed signature.
@@ -210,7 +203,21 @@ impl Fragment {
                     &[v2, Operand::Ptr(AddrSpace::Constant), num(Elem::I32, 1)],
                 )
             }
-            Fragment::NumSamples => Signature::new(num(Elem::I32, 1), &[num(Elem::I32, 1)]),
+            Fragment::NumSamples { operand } => {
+                let i32s = num(Elem::I32, 1);
+                match operand {
+                    true => Signature::new(i32s, &[i32s]),
+                    false => Signature::new(i32s, &[]),
+                }
+            }
+            Fragment::SamplePosition { operand } => {
+                let i32s = num(Elem::I32, 1);
+                let position = num(Elem::F32, 2);
+                match operand {
+                    true => Signature::new(position, &[i32s, i32s]),
+                    false => Signature::new(position, &[i32s]),
+                }
+            }
             Fragment::IsHelperThread => Signature::new(num(Elem::I1, 1), &[]),
         }
     }
@@ -367,18 +374,24 @@ pub enum GlobalVar {
     SimdgroupsPerThreadgroup,
     /// `[[dispatch_simdgroups_per_threadgroup]]`: `air.get_dispatch_simdgroups_per_threadgroup`.
     DispatchSimdgroupsPerThreadgroup,
+    /// `[[dispatch_quadgroups_per_threadgroup]]`: `air.get_dispatch_quadgroups_per_threadgroup`.
+    DispatchQuadgroupsPerThreadgroup,
     /// `[[thread_index_in_quadgroup]]`: `air.get_thread_index_in_quadgroup`.
     ThreadIndexInQuadgroup,
     /// `[[quadgroup_index_in_threadgroup]]`: `air.get_quadgroup_index_in_threadgroup`.
     QuadgroupIndexInThreadgroup,
     /// `[[quadgroups_per_threadgroup]]`: `air.get_quadgroups_per_threadgroup`.
     QuadgroupsPerThreadgroup,
+    /// `[[grid_origin]]`: `air.get_stage_in_grid_origin`.
+    StageInGridOrigin,
+    /// `[[grid_size]]`: `air.get_stage_in_grid_size`.
+    StageInGridSize,
 }
 
 impl GlobalVar {
     /// Every global built-in with its AIR name (after `air.`, before the type) and whether it is
     /// a vector (`uint3`) read one lane at a time.
-    pub const ALL: [(GlobalVar, &'static str, bool); 15] = [
+    pub const ALL: [(GlobalVar, &'static str, bool); 18] = [
         (GlobalVar::ThreadPositionInGrid, "get_global_id", true),
         (GlobalVar::ThreadPositionInThreadgroup, "get_local_id", true),
         (GlobalVar::ThreadgroupPositionInGrid, "get_group_id", true),
@@ -416,6 +429,11 @@ impl GlobalVar {
             false,
         ),
         (
+            GlobalVar::DispatchQuadgroupsPerThreadgroup,
+            "get_dispatch_quadgroups_per_threadgroup",
+            false,
+        ),
+        (
             GlobalVar::ThreadIndexInQuadgroup,
             "get_thread_index_in_quadgroup",
             false,
@@ -430,6 +448,12 @@ impl GlobalVar {
             "get_quadgroups_per_threadgroup",
             false,
         ),
+        (
+            GlobalVar::StageInGridOrigin,
+            "get_stage_in_grid_origin",
+            true,
+        ),
+        (GlobalVar::StageInGridSize, "get_stage_in_grid_size", true),
     ];
 
     /// The entry-parameter built-in the variable reads.
@@ -449,9 +473,14 @@ impl GlobalVar {
             GlobalVar::DispatchSimdgroupsPerThreadgroup => {
                 Builtin::DispatchSimdgroupsPerThreadgroup
             }
+            GlobalVar::DispatchQuadgroupsPerThreadgroup => {
+                Builtin::DispatchQuadgroupsPerThreadgroup
+            }
             GlobalVar::ThreadIndexInQuadgroup => Builtin::ThreadIndexInQuadgroup,
             GlobalVar::QuadgroupIndexInThreadgroup => Builtin::QuadgroupIndexInThreadgroup,
             GlobalVar::QuadgroupsPerThreadgroup => Builtin::QuadgroupsPerThreadgroup,
+            GlobalVar::StageInGridOrigin => Builtin::StageInGridOrigin,
+            GlobalVar::StageInGridSize => Builtin::StageInGridSize,
         }
     }
 

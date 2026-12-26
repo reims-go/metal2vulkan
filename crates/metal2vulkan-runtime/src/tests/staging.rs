@@ -217,14 +217,15 @@ fn a_copy_s_bands_hold_whole_rows_of_at_most_a_band() {
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
     use crate::device::lock;
-    use crate::memory::QUIET_NANOS;
+    use crate::memory::{free_loose, QUIET_NANOS};
+    use crate::own_buffer::OwnKind;
     use crate::staging::{REGIONS, REGION_LEN};
     use crate::tests::command::on_device::{each_device, within, Release, Resume};
-    use crate::tests::labels::Label;
     use crate::{
         Device, HostBytes, PixelFormat, Region, StorageMode, Texture, TextureDescriptor,
         TextureType, TextureUsage,
     };
+    use std::sync::atomic::Ordering::Relaxed;
     use std::sync::{Arc, Barrier};
     use std::thread;
     use std::time::Duration;
@@ -256,17 +257,17 @@ mod on_device {
     }
 
     /// Two copies that both find no staging region, the device's first, make one region: the
-    /// first is held inside its make (`Core::park_region`) while the second comes, which either
+    /// first is held inside its make (`Stands::park_region`) while the second comes, which either
     /// waits for that make to end (`Work::region_waiters`) or, where it makes a region of its own,
     /// returns first; the first is then let go. One allocation at the staging region's site, as the device's only staging
     /// region; a second is a make the first call's already covered, on a consumer's thread.
     #[test]
     fn every_device_makes_one_staging_region_for_two_first_copies() {
-        each_device(Label::StagingFirstCopies, |name, _, device| {
+        each_device(|name, _, device| {
             let core = Arc::clone(device.core());
             let (first, second) = (texture(name, &device), texture(name, &device));
             let park = Arc::new(Barrier::new(2));
-            *lock(&core.park_region) = Some(Arc::clone(&park));
+            *lock(&core.stands.park_region) = Some(Arc::clone(&park));
             let before = device.counters().metrics().staging_region_allocations;
             thread::scope(|scope| {
                 let one = scope.spawn(|| replace(name, &first));
@@ -446,7 +447,7 @@ mod on_device {
     /// takes one submission a band, seventeen: sixteen of 256 rows and one of 128.
     #[test]
     fn every_device_stages_a_copy_past_the_regions_in_bands() {
-        each_device(Label::StagingBands, |name, _, device| {
+        each_device(|name, _, device| {
             // The staging region made, and the texture moved home, before the calls counted.
             replace(name, &texture(name, &device));
             let size = [4096, 4224, 1];
@@ -486,7 +487,7 @@ mod on_device {
     /// gauge zero (`each_device`), the staging bytes among them.
     #[test]
     fn every_device_gives_back_a_further_region_with_the_first_in_use() {
-        each_device(Label::StagingFurtherGone, |name, _, device| {
+        each_device(|name, _, device| {
             let core = device.core();
             let counters = device.counters();
             let clock = core.pool.hold_idle_clock();
@@ -548,7 +549,7 @@ mod on_device {
     /// device's drop then reads every gauge zero (`each_device`), the staging bytes among them.
     #[test]
     fn every_device_waits_past_four_regions_and_makes_no_fifth() {
-        each_device(Label::StagingFill, |name, _, device| {
+        each_device(|name, _, device| {
             // Held, so the device does not go quiet and give the first region back meanwhile.
             let clock = device.core().pool.hold_idle_clock();
             // The first region made, and the texture moved home, before the call counted.
@@ -616,6 +617,66 @@ mod on_device {
         });
     }
 
+    /// A write of the whole of a 3840 x 2160 `RGBA8Unorm` texture, eight bands, twice a region's
+    /// bytes, on a device whose every make of a staging region past the first fails out of memory
+    /// (`Stands::fail_own`): it waits for the first region's spans, makes no other, and its texels
+    /// read back as written, by a read that meets the same. The submit thread is paused until the
+    /// write asked for a further region: a write whose first bands complete before its next one is
+    /// staged finds room and asks for none.
+    #[test]
+    fn every_device_copies_through_one_region_where_no_other_can_be_made() {
+        each_device(|name, _, device| {
+            // Held, so the device does not go quiet and give the first region back meanwhile.
+            let clock = device.core().pool.hold_idle_clock();
+            replace(name, &texture(name, &device));
+            let size = [3840, 2160, 1];
+            let large = shared(name, &device, PixelFormat::RGBA8Unorm, size);
+            let row: u64 = 3840 * 4;
+            let bytes = pattern(row * 2160);
+            let whole = Region {
+                origin: [0; 3],
+                size,
+            };
+            let counters = device.counters();
+            let made = counters.metrics().staging_region_allocations.count;
+            let fails = &device.core().stands.fail_own[OwnKind::Staging.place()];
+            fails.store(u32::MAX, Relaxed);
+            let core = device.core();
+            core.work.pause();
+            let written = thread::scope(|scope| {
+                let resume = Resume(&core.work);
+                let call = scope.spawn(|| {
+                    large.replace_region(whole, 0, 0, HostBytes::from(&bytes[..]), row, 0)
+                });
+                within("a further region asked, the submit thread paused", || {
+                    fails.load(Relaxed) < u32::MAX || call.is_finished()
+                });
+                drop(resume);
+                call.join().expect("the call")
+            });
+            let mut read = vec![0_u8; bytes.len()];
+            let answered = large.get_bytes(&mut read, row, 0, whole, 0, 0);
+            let refused = u32::MAX - fails.swap(0, Relaxed);
+            written.unwrap_or_else(|error| panic!("{name}: a replace: {error}"));
+            answered.unwrap_or_else(|error| panic!("{name}: a read: {error}"));
+            assert!(refused > 0, "{name}: a further region was asked");
+            assert_eq!(
+                (
+                    counters.gauges().staging_bytes,
+                    counters.metrics().staging_region_allocations.count - made
+                ),
+                (REGION_LEN, 0),
+                "{name}: the bytes staged and the further regions made"
+            );
+            assert!(
+                read == bytes,
+                "{name}: the bytes read are the bytes written"
+            );
+            println!("staging further refused: {name}: {refused} makes refused, one region");
+            drop(clock);
+        });
+    }
+
     /// A copy longer than the region whose bands the staging regions hold waits for no upload: a
     /// `replace_region` of the whole of a 3840 x 2160 `BGRA8Unorm` texture, 33,177,600 bytes,
     /// eight bands, on idle regions, returns while the submit thread is paused (`Work::pause`),
@@ -624,7 +685,7 @@ mod on_device {
     /// written.
     #[test]
     fn every_device_stages_a_copy_the_regions_hold_without_a_wait() {
-        each_device(Label::StagingNoWait, |name, _, device| {
+        each_device(|name, _, device| {
             // The staging region made, and the texture moved home, before the call counted.
             replace(name, &texture(name, &device));
             let size = [3840, 2160, 1];
@@ -711,7 +772,7 @@ mod on_device {
     /// thread but a staging region, and the read takes one submission a band.
     #[test]
     fn every_device_stages_copies_at_a_band_s_edges() {
-        each_device(Label::StagingBandEdges, |name, _, device| {
+        each_device(|name, _, device| {
             replace(name, &texture(name, &device));
             let cases = [
                 Edge::flat(PixelFormat::RGBA8Unorm, 4, [1024, 1024], 4096, 1),
@@ -761,7 +822,7 @@ mod on_device {
     /// (`waits::takes`).
     #[test]
     fn every_device_s_copy_takes_the_work_lock_once_a_band() {
-        each_device(Label::StagingBandTakes, |name, _, device| {
+        each_device(|name, _, device| {
             // Held, so the device does not go quiet and give the first region back meanwhile.
             let clock = device.core().pool.hold_idle_clock();
             // The staging region made, and the texture moved home, before the call counted.
@@ -802,7 +863,7 @@ mod on_device {
     #[test]
     fn every_device_takes_the_staging_lock_from_copies_and_idle_passes_at_once() {
         use crate::memory::Pass;
-        each_device(Label::StagingLockOrder, |name, _, device| {
+        each_device(|name, _, device| {
             let core = device.core();
             let size = [4096, 768, 1];
             let row: u64 = 4096 * 4;
@@ -821,7 +882,7 @@ mod on_device {
                     {
                         // SAFETY: no span of it is live, so no copy uses it, and none can reach
                         // it: it is out of the work's hands.
-                        unsafe { region.free(core) };
+                        unsafe { free_loose(core, region) };
                         taken += 1;
                     }
                     thread::yield_now();

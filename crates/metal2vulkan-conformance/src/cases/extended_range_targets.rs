@@ -45,7 +45,7 @@ use crate::render::{
 use crate::transcript::{
     Aspect, ByteLayout, Digest, Element, Gaps, Node, Observed, Region, Sites, Value,
 };
-use metal2vulkan::metal::PixelFormat;
+use metal2vulkan::metal::{BlendOperation, PixelFormat};
 
 /// The fixture whose full-screen triangle and fills every draw here runs.
 pub(super) const FILLS: &str = "rt6_samples";
@@ -270,37 +270,86 @@ pub(super) fn half_bytes() -> Vec<u8> {
 }
 
 /// The notices a pipeline announces that blends `blend` into an attachment of `format`, where the
-/// attachment is `BGR10_XR`, `BGRA10_XR` or `RGB10A8_2P_XR10`, whose images blend their codes: `extended-range-blend`
+/// attachment holds an extended-range format's codes. A `BGR10_XR`, `BGRA10_XR` or
+/// `RGB10A8_2P_XR10` image blends its codes: `extended-range-blend`
 /// where the blend stores more than its source as it is, and `extended-range-blend-window` beside
 /// it where its corrected source term can leave the code range. This restates the translator's
 /// classification from the blend's factors (`PrecisionNote::ExtendedRangeBlendWindow`) for the
-/// blends this family draws: one and zero, added, stores its source; straight alpha-over holds the
-/// window; an addition of one and one and premultiplied source-over do not. A `BGR10_XR` blend
+/// blends this family draws: one and zero, added, stores its source; straight alpha-over, and zero
+/// and one, added, hold the window; an addition of one and one and premultiplied source-over do not. A `BGR10_XR` blend
 /// whose destination factor is one minus the source's alpha (straight and premultiplied
 /// source-over) reads that alpha from the first output and writes the two top bits as zeros,
-/// `extended-range-documented-padding` ([`padding_apart`]). A blend the family does not draw is a
-/// panic here, so a new one is classified before it is recorded. Every texel still compares
-/// exactly: a difference is the gap the notes describe.
+/// `extended-range-documented-padding` ([`padding_apart`]).
+///
+/// A `BGR10_XR_sRGB` or `BGRA10_XR_sRGB` attachment's blend runs in the fragment function, in
+/// linear light, so the notes of a blend's window and padding are not its. Each blend this family
+/// draws that stores more than its source reads the destination, and announces three:
+/// `extended-range-blend` and `extended-range-fetch` on every venue, and
+/// `unordered-fetch-within-draw` on every venue but one that reads a color in place through its
+/// tile image (the attachment feedback loop with coherent `VK_EXT_shader_tile_image` color reads),
+/// which announces neither it nor `undefined-fetch-in-helpers`: the read reaches the color output
+/// alone. A venue that orders input attachment reads within a draw announces
+/// `unordered-fetch-within-draw` too: the note is the function's, whatever read a draw takes. Each
+/// draw here is one fullscreen triangle, which overlaps itself nowhere, so no texel depends on that
+/// order.
+///
+/// A `BGRA10_XR` blend that reads the destination's alpha or color in a factor, or subtracts the
+/// source from the destination, runs in the fragment function too, on the destination it reads,
+/// and announces the same three. So does a `BGR10_XR` blend with a destination color factor or a
+/// reverse subtraction. One whose destination's factor is the saturated source alpha, zero over a
+/// destination alpha of one, runs there from the source alone and announces the blend's note only.
+///
+/// A blend the family does not draw is a panic here, so a new one is classified before it is
+/// recorded. Every texel still compares exactly: a difference is the gap the notes describe.
 pub(super) fn blend_notices(format: PixelFormat, blend: Option<&Blend>) -> Vec<Allowance> {
     use metal2vulkan::metal::BlendFactor as F;
+    let reads = |factor| match factor {
+        F::DestinationColor | F::OneMinusDestinationColor => true,
+        F::DestinationAlpha | F::OneMinusDestinationAlpha | F::SourceAlphaSaturated => {
+            format == PixelFormat::BGRA10XR
+        }
+        _ => false,
+    };
+    let destination = |blend: &Blend| {
+        matches!(format, PixelFormat::BGR10XR | PixelFormat::BGRA10XR)
+            && (reads(blend.source_rgb)
+                || reads(blend.destination_rgb)
+                || blend.rgb == BlendOperation::ReverseSubtract)
+    };
+    let fetched = matches!(format, PixelFormat::BGR10XRSRGB | PixelFormat::BGRA10XRSRGB)
+        || blend.is_some_and(destination);
     let codes = matches!(
         format,
         PixelFormat::BGR10XR | PixelFormat::BGRA10XR | PixelFormat::RGB10A82PXR10
     );
-    let Some(blend) = blend.filter(|_| codes) else {
+    let Some(blend) = blend.filter(|_| codes || fetched) else {
         return Vec::new();
     };
     let window = match (blend.source_rgb, blend.destination_rgb) {
+        _ if destination(blend) => false,
         (F::One, F::Zero) => return Vec::new(),
-        (F::SourceAlpha, F::OneMinusSourceAlpha) => false,
+        (F::SourceAlpha, F::OneMinusSourceAlpha) | (F::Zero, F::One) => false,
+        (F::One, F::SourceAlphaSaturated) if format == PixelFormat::BGR10XR => false,
         (F::One, F::One) | (F::One, F::OneMinusSourceAlpha) => true,
+        // `BGR10_XR`'s blends of a destination factor of the source's color: through a second
+        // output, whose factor Vulkan clamps to the unit range, outside the window.
+        (F::One, F::OneMinusSourceColor) | (F::Zero, F::SourceColor)
+            if format == PixelFormat::BGR10XR =>
+        {
+            true
+        }
         // A two-plane target's multiply: the mask's complement leaves the unit range for a mask
         // outside it (`pipeline::extended_blend::plane_multiply`).
         (F::DestinationColor, F::Zero) if format == PixelFormat::RGB10A82PXR10 => true,
         other => panic!("a blend this family does not draw: {other:?}"),
     };
     let mut notes = vec![Degradation::ExtendedRangeBlend];
-    if window {
+    if fetched {
+        notes.extend([
+            Degradation::ExtendedRangeFetch,
+            Degradation::UnorderedFetchWithinDraw,
+        ]);
+    } else if window {
         notes.push(Degradation::ExtendedRangeBlendWindow);
     }
     if padding_apart(format, Some(blend)) {
@@ -341,24 +390,14 @@ pub(super) fn codes_and_padding(stored: &[u8]) -> (Vec<u8>, Vec<u8>) {
 /// one byte a texel of a target of `size`, a row of the layout per row of texels.
 pub(super) fn padding_layout(size: [u32; 2]) -> ByteLayout {
     let [width, height] = size;
-    ByteLayout {
-        region: Region::Texture {
-            level: 0,
-            slice: 0,
-            aspect: Aspect::Color,
-            sample: 0,
-            origin: [0, 0, 0],
-            size: [width, height, 1],
-        },
-        element: Element::U8,
-        row_offset: 0,
-        row_elements: width,
-        row_pitch: width,
-        rows: height,
-        image_pitch: width * height,
-        images: 1,
-        gaps: Gaps::Ignored,
-    }
+    ByteLayout::image(
+        Aspect::Color,
+        [width, height],
+        Element::U8,
+        width,
+        width,
+        Gaps::Ignored,
+    )
 }
 
 /// The buffer the fills read their extent from: the row's width and the samples of a pixel, as the
@@ -505,44 +544,21 @@ pub(super) const FORMATS: [Format; 6] = [
 /// a diff names the texel by its position and prints the code it stored.
 pub(super) fn texel_layout(format: &Format, size: [u32; 2]) -> ByteLayout {
     let pitch = size[0] * format.texel;
-    ByteLayout {
-        region: Region::Texture {
-            level: 0,
-            slice: 0,
-            aspect: Aspect::Color,
-            sample: 0,
-            origin: [0, 0, 0],
-            size: [size[0], size[1], 1],
-        },
-        element: format.word,
-        row_offset: 0,
-        row_elements: size[0] * format.words,
-        row_pitch: pitch,
-        rows: size[1],
-        image_pitch: pitch * size[1],
-        images: 1,
-        // The rows are packed, so the sites cover every byte and there is no gap.
-        gaps: Gaps::Ignored,
-    }
+    // The rows are packed, so the sites cover every byte and there is no gap.
+    ByteLayout::image(
+        Aspect::Color,
+        [size[0], size[1]],
+        format.word,
+        size[0] * format.words,
+        pitch,
+        Gaps::Ignored,
+    )
 }
 
 /// The layout a `float4` read-back of `rows` rows of `per_row` texels is read under.
 pub(super) fn read_layout(per_row: u32, rows: u32) -> ByteLayout {
     let pitch = per_row * READ_BYTES;
-    ByteLayout {
-        region: Region::Buffer {
-            offset: 0,
-            length: u64::from(pitch) * u64::from(rows),
-        },
-        element: Element::F32,
-        row_offset: 0,
-        row_elements: per_row * 4,
-        row_pitch: pitch,
-        rows,
-        image_pitch: pitch * rows,
-        images: 1,
-        gaps: Gaps::Ignored,
-    }
+    ByteLayout::rows(rows, Element::F32, per_row * 4, pitch, Gaps::Ignored)
 }
 
 /// The two fixtures, under the entry points a case runs.
@@ -557,13 +573,7 @@ pub(super) fn shader_refs(
 ) -> Result<Vec<ShaderRef>, String> {
     let mut shaders = Vec::new();
     for entry in entries {
-        for extension in [RUNTIME_TEXT, METAL_TEXT] {
-            shaders.push(ShaderRef {
-                fixture: format!("{name}{extension}"),
-                entry: (*entry).to_owned(),
-                source_sha256: crate::sha256_hex(fixture(name, entry).text(extension)?.as_bytes()),
-            });
-        }
+        shaders.extend(fixture(name, entry).shaders(&[(*entry)])?);
     }
     Ok(shaders)
 }
@@ -731,10 +741,7 @@ impl Case for TargetDraw {
     }
 
     fn run(&self, side: &mut dyn Side, sites: &mut Sites) -> Result<(), Abort> {
-        let fills = fixture(FILLS, VERTEX)
-            .loaded()
-            .map_err(|why| not_read("library/fills", why))?;
-        let library = made(sites, "library/fills", side.library(&fills.source()))?;
+        let library = fixture(FILLS, VERTEX).library(side, sites, "library/fills")?;
         let colors = [Some(ColorState::new(self.format.format))];
         let pipeline = made(
             sites,
@@ -796,10 +803,7 @@ impl Case for TargetDraw {
         }
 
         // A two-plane target: Metal copies none, so the answer is what Metal's own kernel reads.
-        let planes = fixture(PLANES, READ_FLOAT)
-            .loaded()
-            .map_err(|why| not_read("library/planes", why))?;
-        let plane_library = made(sites, "library/planes", side.library(&planes.source()))?;
+        let plane_library = fixture(PLANES, READ_FLOAT).library(side, sites, "library/planes")?;
         let read = made(
             sites,
             "pipeline/read",
@@ -887,10 +891,7 @@ impl Case for ClearTexels {
     }
 
     fn run(&self, side: &mut dyn Side, sites: &mut Sites) -> Result<(), Abort> {
-        let planes = fixture(PLANES, READ_FLOAT)
-            .loaded()
-            .map_err(|why| not_read("library/planes", why))?;
-        let library = made(sites, "library/planes", side.library(&planes.source()))?;
+        let library = fixture(PLANES, READ_FLOAT).library(side, sites, "library/planes")?;
         let read = made(
             sites,
             "pipeline/read",
@@ -1070,6 +1071,41 @@ pub fn routes() -> Vec<ClearRoutes> {
 }
 
 impl ClearRoutes {
+    /// The one shape the recording's Mac compresses.
+    const PLAIN_16: Route = ROUTES[0];
+
+    /// The texel each of [`ROUTE_COLORS`] leaves in a target no Mac compresses: Metal's recorded
+    /// one of the three other shapes, which agree (`the_uncompressed_clears_are_metals`).
+    fn cleared_uncompressed(&self) -> [&'static [u8]; 4] {
+        match self.format.format {
+            PixelFormat::BGRA10XR => [
+                &b"\x00\x60\x00\x40\x00\x80\x80\xbf"[..],
+                &b"\x80\xdf\xc0\x9f\x00\x60\x00\x60"[..],
+                &b"\x40\x63\x80\x1d\x80\x64\x00\x80"[..],
+                &b"\xc0\xff\x00\xf6\x40\x34\x00\x60"[..],
+            ],
+            PixelFormat::BGRA10XRSRGB => [
+                &b"\x00\x60\x80\x1b\x80\xa4\x80\xbf"[..],
+                &b"\x80\xdf\xc0\xbd\x80\x61\x00\x60"[..],
+                &b"\x00\x76\x80\x00\x40\x7a\x00\x80"[..],
+                &b"\xc0\xff\x00\xe9\x00\x11\x00\x60"[..],
+            ],
+            PixelFormat::BGR10XR => [
+                &b"\x80\x01\x04\xe0"[..],
+                &b"\x7e\xff\x09\xd8"[..],
+                &b"\x8d\xd9\x21\xd9"[..],
+                &b"\xff\x63\x1f\xcd"[..],
+            ],
+            PixelFormat::BGR10XRSRGB => [
+                &b"\x80\xb9\x21\xe9"[..],
+                &b"\x7e\xdf\x6b\xd8"[..],
+                &b"\xd8\x09\x90\xde"[..],
+                &b"\xff\x93\x4e\xc4"[..],
+            ],
+            other => unreachable!("no clear routes of {other:?}"),
+        }
+    }
+
     /// The target one shape makes.
     fn target(&self, route: &Route) -> TargetSpec {
         let spec = TargetSpec::read(self.format.format, [route.side, route.side]);
@@ -1106,13 +1142,21 @@ impl Case for ClearRoutes {
     }
 
     fn allowances(&self) -> Vec<Allowance> {
-        // On a venue that presents no texture compression the blit that reads `plain-16` back,
-        // through the texture the recording's Mac compressed, keeps the device's encoding where the
-        // recording holds the compressor's canonical one, and the runtime announces no note for it
+        // On a venue that presents no texture compression the texture the recording's Mac
+        // compressed (`plain-16`) is cleared and read back as the other three are, where the
+        // recording holds the compressor's own route, and the runtime announces no note for it
         // (`compressed_blits`'s declaration says why). Measured on the RTX 5080 Laptop:
         // `case/plain-16/texels/*` alone differ against the recording with the key and matched
-        // before it.
-        vec![crate::replay::without_compression("plain-16")]
+        // before it. So each of those four sites may hold the other routes' texel and no other.
+        let texels = (Self::PLAIN_16.side * Self::PLAIN_16.side) as usize;
+        (self.cleared_uncompressed().iter().enumerate())
+            .map(|(index, texel)| {
+                crate::replay::without_compression(
+                    &format!("{}/texels/{index}", Self::PLAIN_16.name),
+                    Value::Bytes(texel.repeat(texels)),
+                )
+            })
+            .collect()
     }
 
     fn shaders(&self) -> Result<Vec<ShaderRef>, String> {
@@ -1147,10 +1191,7 @@ impl Case for ClearRoutes {
     }
 
     fn run(&self, side: &mut dyn Side, sites: &mut Sites) -> Result<(), Abort> {
-        let fills = fixture(FILLS, VERTEX)
-            .loaded()
-            .map_err(|why| not_read("library/fills", why))?;
-        let library = made(sites, "library/fills", side.library(&fills.source()))?;
+        let library = fixture(FILLS, VERTEX).library(side, sites, "library/fills")?;
         let colors = [
             Some(ColorState::new(OTHER)),
             Some(ColorState::new(self.format.format)),
@@ -1274,6 +1315,34 @@ mod tests {
     /// The SHA-256 of the probe's `half4` outputs (its `rt.src.h`).
     const SOURCE_HALF: &str = "e1e257f0dca558bae1d82053b821eea9a78ad59af1379462600590815d0f366a";
 
+    /// The texels a venue without compression may hold at `plain-16` are the ones Metal recorded
+    /// in each of the three shapes it does not compress, and not the ones it recorded there.
+    #[test]
+    fn the_uncompressed_clears_are_metals() {
+        for case in routes() {
+            let recording =
+                crate::recording::read(case.name()).unwrap_or_else(|why| panic!("{why}"));
+            for outcome in recording.answers.iter().flat_map(|answer| &answer.outcomes) {
+                let root = &outcome.transcript.root;
+                let mut moved = 0;
+                for (index, texel) in case.cleared_uncompressed().iter().enumerate() {
+                    for route in &ROUTES {
+                        let node = root.child(&format!("{}/texels/{index}", route.name));
+                        let Some(Value::Bytes(held)) = node.map(|node| &node.observed.value) else {
+                            panic!("{}: no texels of {}/{index}", case.name, route.name);
+                        };
+                        let alike = held.chunks(texel.len()).all(|held| held == *texel);
+                        match route.name == ClearRoutes::PLAIN_16.name {
+                            true => moved += usize::from(!alike),
+                            false => assert!(alike, "{}: {}/{index}", case.name, route.name),
+                        }
+                    }
+                }
+                assert!(moved > 0, "{}: the route changes no texel", case.name);
+            }
+        }
+    }
+
     /// The rebuilt generator is the probe's: both digests the probe printed. Without this the
     /// cases would be comparing Metal's answer against other bytes the moment the generator
     /// drifted, which is exactly what the input fingerprint exists to stop.
@@ -1367,10 +1436,10 @@ mod documented_padding {
     };
     use crate::degradation::Degradation;
     use crate::render::{RenderPipelineSpec, RenderWork, TargetSpec};
-    use crate::transcript::{Sites, Value};
+    use crate::transcript::{Node, Sites, Value};
     use metal2vulkan::metal::PixelFormat;
 
-    /// A side that makes every object it is asked for and reads back zeros.
+    /// A side that makes every object it is asked for, completes every pass and reads back zeros.
     #[derive(Default)]
     struct Answering {
         made: u32,
@@ -1496,7 +1565,7 @@ mod documented_padding {
         fn render(&mut self, work: &[RenderWork]) -> Answer<PassOutcome> {
             Ok(PassOutcome {
                 refused: vec![None; work.len()],
-                status: Value::Absent,
+                status: Value::unit_variant("Completed"),
                 error: None,
             })
         }
@@ -1510,15 +1579,18 @@ mod documented_padding {
         })
     }
 
-    /// Whether `case`, walked by [`Answering`], records `texels` and `padding` apart.
+    /// Whether `case`, walked by [`Answering`], records `texels` and `padding` apart, of its own or
+    /// in a row of it.
     fn records_apart(case: &dyn Case) -> bool {
         let mut sites = Sites::new();
         if let Err(abort) = case.run(&mut Answering::default(), &mut sites) {
             panic!("{}: the walk stopped at {}", case.name(), abort.at);
         }
-        let root = sites.finish().root;
-        let recorded = |name: &str| root.children.iter().any(|node| node.name == name);
-        recorded("texels") && recorded("padding")
+        fn apart(node: &Node) -> bool {
+            let recorded = |name: &str| node.children.iter().any(|child| child.name == name);
+            (recorded("texels") && recorded("padding")) || node.children.iter().any(apart)
+        }
+        apart(&sites.finish().root)
     }
 
     /// Every case whose pipeline may announce `extended-range-documented-padding` records its

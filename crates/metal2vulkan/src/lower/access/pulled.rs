@@ -22,15 +22,16 @@
 //! - **Own.** Otherwise the source buffer is a read-only `Whole` slot of its own.
 //!
 //! Either way every source buffer is its device address, which the fetch reads from the slot's own
-//! pushed address (`SlotGuestBase`) plus its displacement, read as signed, checked against the
-//! slot's buffer (`SlotBounds`): outside its buffer a fetch reads zero at the zero range
-//! (`ZeroAddress`). Reads are plain:
-//! a vertex function has no barrier a coherence could order them with.
+//! pushed address (`SlotGuestBase`) plus its displacement, read as signed. One at a run-time
+//! displacement is checked against the slot's buffer (`SlotBounds`): outside it a fetch reads zero
+//! at the zero range (`ZeroAddress`). One at a constant displacement, of an attribute whose step is
+//! `Constant`, is not, as no access at a constant offset is. Reads are plain: a vertex function has
+//! no barrier a coherence could order them with.
 
 use crate::error::{Error, StageIoCause, Unsupported};
 use crate::lower::emit::EmitCx;
 use crate::lower::stage_io::fetch;
-use crate::memory::leaf::{self, k32, Leaf, WordMem};
+use crate::memory::leaf::{self, Leaf, WordMem};
 use crate::pipeline::interface::{
     AccessSet, BufferForm, BufferKind, BufferSlot, SlotInterface, Window,
 };
@@ -38,7 +39,6 @@ use crate::pipeline::sym::{PushField, SlotRef};
 use crate::spirv::builder::FunctionBuilder;
 use crate::spirv::error::{BResult, BuildError, Dangling};
 use crate::spirv::ids::Value as SValue;
-use crate::spirv::ir::BinOp;
 
 use super::psb::{self, PsbMem};
 use super::{AccessPlan, SlotLowering};
@@ -88,7 +88,7 @@ pub(super) fn shared_access(access: AccessSet) -> AccessSet {
 }
 
 /// The artifact's statement of every source buffer with a slot of its own: a read-only `Whole` slot
-/// of its Metal vertex-buffer index, in its chosen form, which the binder binds like any other
+/// of its Metal vertex-buffer index, in its chosen form, which the consumer binds like any other
 /// buffer slot of the stage. A shared source buffer is its slot's
 /// [`crate::lower::select::SlotChoice`].
 pub fn slot_interfaces(plan: &AccessPlan) -> impl Iterator<Item = (SlotRef, SlotInterface)> + '_ {
@@ -192,7 +192,7 @@ fn address_read(
     Ok(SourceRead {
         mem: SourceMem(mem),
         off: a.off,
-        inb: a.inb,
+        inb: None,
     })
 }
 
@@ -211,11 +211,10 @@ pub fn prepare(
 
 /// [`prepare`] of a read whose `u32` Metal displacement `m` is Metal's own only where `fits` (a
 /// bool) holds, the read's `n` bytes then lying in the first `2^32` bytes from the bind offset.
-/// Where it does not, the read lies past the first `2^32` bytes of the slot: outside every buffer
-/// a command that may read past them is not refused for (the runtime's `StageInFetchPast4GiB`). It
-/// then reads at the bind offset and yields zero bytes, Metal's answer for a fetch outside its
-/// buffer there, on every device, its robustness aside: a wrapped offset could land inside the
-/// buffer.
+/// Where it does not, the read lies past the first `2^32` bytes of the slot. It then reads at the
+/// bind offset and yields zero bytes, Metal's answer for a fetch outside its buffer (no buffer the
+/// runtime makes is longer than 2 GiB), on every device, its robustness aside: a wrapped offset
+/// could land inside the buffer.
 pub fn prepare_within(
     cx: &mut EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,
@@ -225,15 +224,11 @@ pub fn prepare_within(
     n: u32,
 ) -> BResult<SourceRead> {
     let Source { address, check } = source(cx, fb, buffer)?;
-    let zero = k32(fb, 0)?;
+    let zero = fb.u32_value(0)?;
     let m = fb.select(fits, m, zero)?;
     let read = address_read(cx, fb, address, m, (n, check))?;
-    let inb = match read.inb {
-        Some(inb) => fb.binary(BinOp::LogicalAnd, inb, fits)?,
-        None => fits,
-    };
     Ok(SourceRead {
-        inb: Some(inb),
+        inb: Some(fits),
         ..read
     })
 }

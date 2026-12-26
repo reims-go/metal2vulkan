@@ -6,17 +6,14 @@
 //! `RGBA16Unorm` and `R8Unorm`, a clamp to [-1, 1] for `RGBA8Snorm`, and no clamp for
 //! `RGBA16Float`. A slot's word is pushed, or in the dispatch's parameter block where the push
 //! window has no room for it. Each format is bound at every slot over six dispatches; a slot
-//! bound to nothing passes the unbound word. A dispatch whose slot holds an `RGBA8Unorm_sRGB`
+//! bound to nothing passes the unbound word. A dispatch whose slot holds an `R10Unorm_X6`
 //! texture is refused, naming the slot and the format. The command buffer is never committed.
-//!
-//! `llvm-as` assembles the kernel; without it the test skips visibly.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
     use crate::pipeline::{FieldValue, Place};
     use crate::tests::command::on_device::each_device;
     use crate::tests::draw::on_device::Buffers;
-    use crate::tests::labels::Label;
     use crate::{
         ComputePipelineDescriptor, DispatchType, Error, FunctionDescriptor, Gap, IndexClass,
         Library, NumberedSampler, PixelFormat, StageSource, Texture, TextureDescriptor,
@@ -24,7 +21,7 @@ mod on_device {
     };
     use metal2vulkan::metal::format::{bicubic_texels_word, BICUBIC_TEXELS_UNBOUND};
     use metal2vulkan::metal::TextureSwizzleChannels;
-    use metal2vulkan_devtools::{engine_dir, llvm_assemble, AssembleError};
+    use metal2vulkan_devtools::{engine_dir, llvm_assemble};
 
     /// The kernel's texture slots.
     const SLOTS: usize = 10;
@@ -57,19 +54,13 @@ mod on_device {
 
     #[test]
     fn every_device_pushes_each_bicubic_slots_format_treatment() {
-        let library = match llvm_assemble(&engine_dir().join("bcu_formats.ll")) {
-            Ok(bitcode) => Library::from_air(&bitcode).expect("the library"),
-            Err(AssembleError::Missing(why)) => {
-                eprintln!("SKIPPED: {why}");
-                return;
-            }
-            Err(error) => panic!("bcu_formats.ll: {error:?}"),
-        };
+        let library = Library::from_air(&llvm_assemble(&engine_dir().join("bcu_formats.ll")))
+            .expect("the library");
         let function = library.function("bcu_formats").expect("the kernel");
         let descriptor = ComputePipelineDescriptor::new(StageSource::Function(
             FunctionDescriptor::new(function),
         ));
-        each_device(Label::BicubicTexels, |name, _, device| {
+        each_device(|name, _, device| {
             let _grants = [
                 (IndexClass::Texture, 1, ARMS.len() as u32 + 1),
                 (IndexClass::Sampler, CONSTEXPR, 1),
@@ -98,10 +89,10 @@ mod on_device {
             let textures: Vec<Texture> = (ARMS.iter().zip(1..))
                 .map(|(&(format, _), index)| texture(name, &device, format, index))
                 .collect();
-            let srgb = texture(
+            let padded = texture(
                 name,
                 &device,
-                PixelFormat::RGBA8UnormSRGB,
+                PixelFormat::R10UnormX6,
                 ARMS.len() as u32 + 1,
             );
             let mut buffers = Buffers::new(&device);
@@ -146,23 +137,23 @@ mod on_device {
                     );
                 }
             }
-            // An sRGB texture at slot 3 is refused, the slot and the format named.
-            call(encoder.set_texture(Some(&srgb), 3));
+            // A padded texture at slot 3 is refused, the slot and the format named.
+            call(encoder.set_texture(Some(&padded), 3));
             let refused = encoder.dispatch_threads([4, 1, 1], [4, 1, 1]);
             let Err(Error::Unsupported(gap)) = refused else {
-                panic!("{name}: an sRGB texture's bicubic sample: {refused:?}");
+                panic!("{name}: a padded texture's bicubic sample: {refused:?}");
             };
             assert_eq!(
                 gap,
                 Gap::BicubicTexels {
                     slot: 3,
-                    pixel_format: PixelFormat::RGBA8UnormSRGB
+                    pixel_format: PixelFormat::R10UnormX6
                 },
                 "{name}"
             );
             let text = gap.to_string();
             assert!(
-                text.contains("texture slot 3") && text.contains("RGBA8UnormSRGB"),
+                text.contains("texture slot 3") && text.contains("R10UnormX6"),
                 "{name}: {text}"
             );
             encoder.end_encoding();

@@ -43,8 +43,7 @@
 //! without the extension.
 //!
 //! `colored_vertex` (the runtime's examples) draws the geometry; `overlap_stencil` and
-//! `blit_stencil` are owned AIR text ([`STENCIL_FRAGMENTS`]). `llvm-as` assembles the functions;
-//! without it the tests skip visibly.
+//! `blit_stencil` are owned AIR text ([`STENCIL_FRAGMENTS`]).
 
 use crate::depth_stencil::{BitDraw, BitDraws, Tests, EVERY_FRAGMENT};
 use ash::vk;
@@ -207,22 +206,21 @@ declare { <4 x i32>, i8 } @air.read_texture_2d_ms.u.v4i32(ptr addrspace(1), ptr 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
     use super::{replacing, STENCIL_FRAGMENTS};
-    use crate::tests::command::on_device::{
-        each_device, each_device_and_without, finished, Without,
+    use crate::tests::command::on_device::{each_device, each_device_and_without, ran, Without};
+    use crate::tests::draw::on_device::{
+        bytes_of, examples, floats, library, stage, Buffers, SIDE,
     };
-    use crate::tests::draw::on_device::{examples, floats, library, Buffers, SIDE};
-    use crate::tests::labels::Label;
     use crate::{
         Buffer, BufferLayout, ClearColor, ColorAttachmentDescriptor, CompareFunction,
-        DepthStencilDescriptor, DepthStencilState, Device, DrawKind, Error, FunctionDescriptor,
-        Gap, IndexClass, Library, LoadAction, PixelFormat, PrimitiveType, RenderPassDescriptor,
-        RenderPipelineDescriptor, RenderPipelineState, ScissorRect, StageSource, StencilOperation,
-        StorageMode, StoreAction, Texture, TextureDescriptor, TexturePlace, TextureType,
-        TextureUsage, VisibilityResultMode,
+        DepthStencilDescriptor, DepthStencilState, Device, DrawKind, Error, Gap, IndexClass,
+        Library, LoadAction, PixelFormat, PrimitiveType, RenderPassDescriptor,
+        RenderPipelineDescriptor, RenderPipelineState, ScissorRect, StencilOperation, StorageMode,
+        StoreAction, Texture, TextureDescriptor, TexturePlace, TextureType, TextureUsage,
+        VisibilityResultMode,
     };
     use metal2vulkan::error::Feature;
     use metal2vulkan::metal::ColorWriteMask;
-    use metal2vulkan_devtools::{engine_dir, llvm_assemble_text, AssembleError};
+    use metal2vulkan_devtools::{engine_dir, llvm_assemble_text};
 
     /// The stencil the attachments clear to, and the depth.
     const CLEARED: u32 = 0x3c;
@@ -251,22 +249,9 @@ mod on_device {
         ((i + i / SIDE) % 8) as f32 / 8.0
     }
 
-    /// The library of [`STENCIL_FRAGMENTS`], or `None` where `llvm-as` is missing.
-    fn ours() -> Option<Library> {
-        match llvm_assemble_text(STENCIL_FRAGMENTS) {
-            Ok(bitcode) => Some(Library::from_air(&bitcode).expect("the library")),
-            Err(AssembleError::Missing(why)) => {
-                eprintln!("SKIPPED: {why}");
-                None
-            }
-            Err(error) => panic!("the stencil fragments: {error:?}"),
-        }
-    }
-
-    fn stage(library: &Library, name: &str) -> StageSource {
-        StageSource::Function(FunctionDescriptor::new(
-            library.function(name).expect("the function"),
-        ))
+    /// The library of [`STENCIL_FRAGMENTS`].
+    fn ours() -> Library {
+        Library::from_air(&llvm_assemble_text(STENCIL_FRAGMENTS)).expect("the library")
     }
 
     /// A pipeline of `colored_vertex` and `fragment`, drawing into a `format` attachment as its
@@ -297,13 +282,6 @@ mod on_device {
     /// The bit draws the device counted.
     fn bit_draws(device: &Device) -> u64 {
         device.counters().metrics().stencil_bit_draws
-    }
-
-    /// A Shared buffer's bytes, as the host reads them.
-    fn bytes(buffer: &Buffer) -> Vec<u8> {
-        let contents = buffer.contents().expect("a Shared buffer");
-        // SAFETY: the buffer is alive, `length` bytes long, and no GPU work uses it.
-        unsafe { std::slice::from_raw_parts(contents.as_ptr(), buffer.length() as usize) }.to_vec()
     }
 
     fn floats_of(bytes: &[u8]) -> Vec<f32> {
@@ -434,8 +412,8 @@ mod on_device {
             [&depth_out, &stencil_out],
         );
         Stored {
-            stencil: bytes(&stencil_out),
-            depth: floats_of(&bytes(&depth_out)),
+            stencil: bytes_of(&stencil_out),
+            depth: floats_of(&bytes_of(&depth_out)),
             bit_draws: bit_draws(device) - before,
         }
     }
@@ -488,9 +466,7 @@ mod on_device {
             }
         }
         blit.end_encoding();
-        command_buffer.commit().expect("a commit");
-        finished(name, command_buffer);
-        assert_eq!(command_buffer.error(), None, "{name}");
+        ran(name, command_buffer);
     }
 
     /// Panics, naming the first texel and how many differ, where `got` is not `want`.
@@ -520,11 +496,7 @@ mod on_device {
     /// texel exact, and the draws by bits counted where the device has no stencil export.
     #[test]
     fn every_device_stores_a_fragment_functions_stencil_output() {
-        let (Some(examples), Some(stencils)) =
-            (examples(), library(&engine_dir().join("stx_stencil.ll")))
-        else {
-            return;
-        };
+        let (examples, stencils) = (examples(), library(&engine_dir().join("stx_stencil.ll")));
         let alone = descriptor(
             &examples,
             (&stencils, "stx_stencil_by_pixel"),
@@ -535,7 +507,7 @@ mod on_device {
             (&stencils, "stx_stencil_with_depth"),
             PixelFormat::Depth32FloatStencil8,
         );
-        each_device(Label::StencilExport, |name, _, device| {
+        each_device(|name, _, device| {
             let export = exports(name, &device);
             let make = |d: &RenderPipelineDescriptor| {
                 (device.new_render_pipeline_state(d, crate::tests::no_constexpr_samplers))
@@ -640,11 +612,9 @@ mod on_device {
     /// the later output with the extension and the OR of both without it, the row printed.
     #[test]
     fn every_device_stores_its_answer_where_two_fragments_of_one_draw_overlap() {
-        let (Some(examples), Some(ours)) = (examples(), ours()) else {
-            return;
-        };
+        let (examples, ours) = (examples(), ours());
         let d = descriptor(&examples, (&ours, "overlap_stencil"), PixelFormat::Stencil8);
-        each_device(Label::StencilOverlap, |name, _, device| {
+        each_device(|name, _, device| {
             let export = exports(name, &device);
             let state = (device.new_render_pipeline_state(&d, crate::tests::no_constexpr_samplers))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
@@ -740,12 +710,14 @@ mod on_device {
         }
         ok(encoder.set_visibility_result_mode(VisibilityResultMode::Disabled, 0));
         encoder.end_encoding();
-        command_buffer.commit().expect("a commit");
-        finished(name, &command_buffer);
-        assert_eq!(command_buffer.error(), None, "{name}");
+        ran(name, &command_buffer);
         let after = metrics();
+        let word = u64::from_le_bytes(bytes_of(&visibility).try_into().expect("8 bytes"));
         Counted {
-            word: u64::from_le_bytes(bytes(&visibility).try_into().expect("8 bytes")),
+            word: match mode {
+                VisibilityResultMode::Boolean => u64::from(word != 0),
+                _ => word,
+            },
             bit_draws: after.stencil_bit_draws - before.stencil_bit_draws,
             splits: after.visibility_queries_split - before.visibility_queries_split,
         }
@@ -763,8 +735,8 @@ mod on_device {
     /// - `Counting` over a `Depth32Float_Stencil8` attachment, one draw of the triangle twice under
     ///   depth `Less` that writes: the second at the depth the first wrote, which it does not
     ///   pass, so 64; 128 would be each tested against the clear;
-    /// - `Boolean`, the front triangle: 64, the count (`docs/API.md`'s accepted difference: Metal
-    ///   writes 1).
+    /// - `Boolean`, the front triangle: nonzero, read here as 1 (`docs/API.md`'s accepted
+    ///   difference: Metal writes 1).
     ///
     /// By bits, 8, 9 and 8 bit draws, and the query ended after the first draw in the first and
     /// the last shape, where that draw is the counted one (`BitDraws::counted`), a split each
@@ -772,11 +744,7 @@ mod on_device {
     /// segment's first to begin its query, which ends none. With the extension, none of either.
     #[test]
     fn every_device_counts_a_draw_by_bits_as_metal_counts_its_one_draw() {
-        let (Some(examples), Some(stencils)) =
-            (examples(), library(&engine_dir().join("stx_stencil.ll")))
-        else {
-            return;
-        };
+        let (examples, stencils) = (examples(), library(&engine_dir().join("stx_stencil.ll")));
         let alone = descriptor(
             &examples,
             (&stencils, "stx_stencil_by_pixel"),
@@ -787,82 +755,78 @@ mod on_device {
             (&stencils, "stx_stencil_by_pixel"),
             PixelFormat::Depth32FloatStencil8,
         );
-        each_device_and_without(
-            Label::StencilCounted,
-            Without::StencilExport,
-            |name, _, device| {
-                let export = exports(name, &device);
-                let make = |d: &RenderPipelineDescriptor| {
-                    (device.new_render_pipeline_state(d, crate::tests::no_constexpr_samplers))
-                        .unwrap_or_else(|error| panic!("{name}: {error}"))
-                };
-                let (alone, with_depth) = (make(&alone), make(&with_depth));
-                let mut buffers = Buffers::new(&device);
-                let words: Vec<u8> = (0..SIDE * SIDE)
-                    .flat_map(|i| value(i).to_le_bytes())
-                    .collect();
-                let values = buffers.of(&device, &words);
-                let replace = replacing(DepthStencilDescriptor::default());
-                let mut less = replace;
-                less.depth_compare_function = CompareFunction::Less;
-                less.depth_write_enabled = true;
-                let kept = device.new_depth_stencil_state(&DepthStencilDescriptor::default());
-                let (replace, less) = (
-                    device.new_depth_stencil_state(&replace),
-                    device.new_depth_stencil_state(&less),
-                );
-                let by_bits = |draws: u64, splits: u64| match export {
-                    true => (0, 0),
-                    false => (draws, splits),
-                };
-                let shapes = [
+        each_device_and_without(Without::StencilExport, |name, _, device| {
+            let export = exports(name, &device);
+            let make = |d: &RenderPipelineDescriptor| {
+                (device.new_render_pipeline_state(d, crate::tests::no_constexpr_samplers))
+                    .unwrap_or_else(|error| panic!("{name}: {error}"))
+            };
+            let (alone, with_depth) = (make(&alone), make(&with_depth));
+            let mut buffers = Buffers::new(&device);
+            let words: Vec<u8> = (0..SIDE * SIDE)
+                .flat_map(|i| value(i).to_le_bytes())
+                .collect();
+            let values = buffers.of(&device, &words);
+            let replace = replacing(DepthStencilDescriptor::default());
+            let mut less = replace;
+            less.depth_compare_function = CompareFunction::Less;
+            less.depth_write_enabled = true;
+            let kept = device.new_depth_stencil_state(&DepthStencilDescriptor::default());
+            let (replace, less) = (
+                device.new_depth_stencil_state(&replace),
+                device.new_depth_stencil_state(&less),
+            );
+            let by_bits = |draws: u64, splits: u64| match export {
+                true => (0, 0),
+                false => (draws, splits),
+            };
+            let shapes = [
+                (
+                    "counted",
+                    (PixelFormat::Stencil8, VisibilityResultMode::Counting),
+                    vec![(&alone, &replace, 3), (&alone, &kept, 3)],
+                    128,
+                    by_bits(8, 1),
+                ),
+                (
+                    "overlap",
                     (
-                        "counted",
-                        (PixelFormat::Stencil8, VisibilityResultMode::Counting),
-                        vec![(&alone, &replace, 3), (&alone, &kept, 3)],
-                        128,
-                        by_bits(8, 1),
+                        PixelFormat::Depth32FloatStencil8,
+                        VisibilityResultMode::Counting,
                     ),
-                    (
-                        "overlap",
-                        (
-                            PixelFormat::Depth32FloatStencil8,
-                            VisibilityResultMode::Counting,
-                        ),
-                        vec![(&with_depth, &less, 6)],
-                        64,
-                        by_bits(9, 0),
-                    ),
-                    (
-                        "boolean",
-                        (PixelFormat::Stencil8, VisibilityResultMode::Boolean),
-                        vec![(&alone, &replace, 3)],
-                        64,
-                        by_bits(8, 1),
-                    ),
-                ];
-                let mut got = Vec::new();
-                for (shape, target, draws, word, (bit_draws, splits)) in shapes {
-                    let what = format!("{name}: {shape}");
-                    let answer = counted(&what, &device, target, &values, &draws);
-                    let want = Counted {
-                        word,
-                        bit_draws,
-                        splits,
-                    };
-                    assert_eq!(answer, want, "{what}");
-                    got.push(format!(
-                        "{shape} {} ({} bit draws, {} split)",
-                        answer.word, answer.bit_draws, answer.splits
-                    ));
-                }
-                let form = match export {
-                    true => "VK_EXT_shader_stencil_export enabled",
-                    false => "no VK_EXT_shader_stencil_export: drawn by bits",
+                    vec![(&with_depth, &less, 6)],
+                    64,
+                    by_bits(9, 0),
+                ),
+                (
+                    "boolean",
+                    (PixelFormat::Stencil8, VisibilityResultMode::Boolean),
+                    vec![(&alone, &replace, 3)],
+                    1,
+                    by_bits(8, 1),
+                ),
+            ];
+            let mut got = Vec::new();
+            for (shape, target, draws, word, (bit_draws, splits)) in shapes {
+                let what = format!("{name}: {shape}");
+                let answer = counted(&what, &device, target, &values, &draws);
+                let want = Counted {
+                    word,
+                    bit_draws,
+                    splits,
                 };
-                println!("{name}: {form}; visibility words {}", got.join(", "));
-            },
-        );
+                assert_eq!(answer, want, "{what}");
+                got.push(format!(
+                    "{shape} {} ({} bit draws, {} split)",
+                    answer.word, answer.bit_draws, answer.splits
+                ));
+            }
+            let form = match export {
+                true => "VK_EXT_shader_stencil_export enabled",
+                false => "no VK_EXT_shader_stencil_export: drawn by bits",
+            };
+            println!("{name}: {form}; visibility words {}", got.join(", "));
+        });
     }
 
     /// Without the extension: a function that writes a colour beside its stencil is refused at
@@ -870,13 +834,11 @@ mod on_device {
     /// each is made and drawn.
     #[test]
     fn without_stencil_export_what_draws_by_bits_cannot_answer_is_refused() {
-        let (Some(examples), Some(stencils), Some(colors)) = (
+        let (examples, stencils, colors) = (
             examples(),
             library(&engine_dir().join("stx_stencil.ll")),
             library(&engine_dir().join("stx_stencil_ms.ll")),
-        ) else {
-            return;
-        };
+        );
         let alone = descriptor(
             &examples,
             (&stencils, "stx_stencil_by_pixel"),
@@ -888,7 +850,7 @@ mod on_device {
             PixelFormat::Stencil8,
         );
         colored.color_attachments[0] = Some(ColorAttachmentDescriptor::new(PixelFormat::R32Uint));
-        each_device(Label::StencilRefusals, |name, _, device| {
+        each_device(|name, _, device| {
             let export = exports(name, &device);
             let made =
                 device.new_render_pipeline_state(&colored, crate::tests::no_constexpr_samplers);
@@ -945,9 +907,7 @@ mod on_device {
             ok(encoder.set_depth_stencil_state(Some(&equal)));
             refused(quad(&mut encoder), "under Equal");
             encoder.end_encoding();
-            command_buffer.commit().expect("a commit");
-            finished(name, &command_buffer);
-            assert_eq!(command_buffer.error(), None, "{name}");
+            ran(name, &command_buffer);
             let refusals = match export {
                 true => "made and drawn: a colour beside the stencil, Equal",
                 false => {
@@ -963,13 +923,11 @@ mod on_device {
     /// a single-sample target beside a colour attachment whose write mask is none.
     #[test]
     fn every_device_draws_a_multisampled_depth_and_stencil_into_a_single_sample_target() {
-        let (Some(examples), Some(ours), Some(fill)) = (
+        let (examples, ours, fill) = (
             examples(),
             ours(),
             library(&engine_dir().join("depth_fill.ll")),
-        ) else {
-            return;
-        };
+        );
         let format = PixelFormat::Depth32FloatStencil8;
         let mut filling = RenderPipelineDescriptor::new(stage(&fill, "depth_fill_vertex"));
         filling.fragment = Some(stage(&fill, "depth_fill_fragment"));
@@ -986,7 +944,7 @@ mod on_device {
             let (x, y) = (i % SIDE, i / SIDE);
             quadrants[usize::from(y >= SIDE / 2) * 2 + usize::from(x >= SIDE / 2)]
         };
-        each_device(Label::StencilRoute, |name, _, device| {
+        each_device(|name, _, device| {
             let export = exports(name, &device);
             let make = |d: &RenderPipelineDescriptor| {
                 (device.new_render_pipeline_state(d, crate::tests::no_constexpr_samplers))
@@ -1128,11 +1086,11 @@ mod on_device {
             let counted = bit_draws(&device) - before;
 
             let want: Vec<u8> = (0..SIDE * SIDE).map(|i| quadrant(i) as u8).collect();
-            exact(name, "the route's stencil", &bytes(&stencil_out), &want);
+            exact(name, "the route's stencil", &bytes_of(&stencil_out), &want);
             exact(
                 name,
                 "the route's depth",
-                &bits(&floats_of(&bytes(&depth_out))),
+                &bits(&floats_of(&bytes_of(&depth_out))),
                 &bits(&depths),
             );
             let colours = crate::tests::draw::on_device::read(&colors_target, 4);

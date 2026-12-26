@@ -1,9 +1,8 @@
 //! L0 tests of the P8a data model and builder: construction-time acceptance and rejection.
 
 use crate::error::{Error, InternalKind};
-use crate::pipeline::sym::{
-    AirUserKey, Axis, PushField, ResourceKind, ResourceSlot, SpecKey, Stage, VaryingKey,
-};
+use crate::pipeline::sym::{AirUserKey, Axis, PushField, ResourceSlot, SpecKey, Stage, VaryingKey};
+use crate::pipeline::testing::buffer_slot;
 use crate::spirv::builder::ModuleBuilder;
 use crate::spirv::error::{
     BuildError, ConstRule, ControlRule, EntryRule, GlobalRule, LayoutViolation, OperandRule,
@@ -12,8 +11,8 @@ use crate::spirv::error::{
 use crate::spirv::ids::{ConstId, GlobalId, TypeId};
 use crate::spirv::ir::{
     natural_layout, ConstBits, Constant, Decl, Dim, ExecMode, ExecModel, ImageType, ImageUsage,
-    Inst, IoDecor, IoDir, LayoutRule, MemAccess, MemberLayout, Scope, SpecOp, StorageClass,
-    StructLayout, Terminator, Type, TypedModule, ValueOrigin,
+    Inst, IoDecor, IoDir, LayoutRule, MemAccess, Scope, SpecOp, StorageClass, StructLayout,
+    Terminator, Type, TypedModule, ValueOrigin,
 };
 use std::collections::BTreeSet;
 
@@ -70,10 +69,8 @@ impl T {
     fn offsets(&self, rule: LayoutRule, members: &[TypeId]) -> Vec<u32> {
         natural_layout(self.b.types(), rule, false, members)
             .expect("layout")
-            .members
-            .iter()
-            .map(|m| m.offset)
-            .collect()
+            .offsets
+            .into_vec()
     }
     fn explicit(
         &mut self,
@@ -87,23 +84,9 @@ impl T {
                 rule,
                 block: false,
                 non_writable: false,
-                members: offsets
-                    .iter()
-                    .map(|o| MemberLayout {
-                        offset: *o,
-                        matrix_stride: None,
-                    })
-                    .collect(),
+                offsets: offsets.into(),
             }),
         })
-    }
-}
-
-fn slot(index: u32) -> ResourceSlot {
-    ResourceSlot {
-        stage: Stage::Kernel,
-        kind: ResourceKind::Buffer,
-        index,
     }
 }
 
@@ -203,9 +186,6 @@ fn natural_layouts_follow_each_rule() {
     assert_eq!(t.offsets(LayoutRule::Scalar, &[f, v3, f]), [0, 4, 16]);
     assert_eq!(t.offsets(LayoutRule::Std430, &[f, v3, f]), [0, 16, 28]);
     assert_eq!(t.offsets(LayoutRule::Std430, &[f, v2]), [0, 8]);
-    // std140: arrays and structs round their alignment up to 16.
-    let arr = t.array(f, 4, Some(16));
-    assert_eq!(t.offsets(LayoutRule::Std140, &[f, arr, f]), [0, 16, 80]);
     // std430 pads after an aggregate to its alignment; scalar does not.
     let inner430 = t.laid(LayoutRule::Std430, false, &[v3]);
     assert_eq!(t.offsets(LayoutRule::Std430, &[inner430, f]), [0, 16]);
@@ -244,17 +224,17 @@ fn explicit_offsets_are_checked_against_the_rule() {
             violation: LayoutViolation::MemberCount
         })
     );
-    // A std140 struct cannot nest a std430-only array (stride 4 is not a multiple of 16).
-    let arr = t.array(f, 4, Some(4));
+    // A std430 struct cannot nest a scalar-only array (stride 12 is not a multiple of 16).
+    let arr = t.array(v3, 4, Some(12));
     assert_eq!(
-        t.explicit(LayoutRule::Std140, &[arr], &[0]),
+        t.explicit(LayoutRule::Std430, &[arr], &[0]),
         Err(BuildError::Layout {
             member: Some(0),
             violation: LayoutViolation::NestedRule
         })
     );
-    t.explicit(LayoutRule::Std430, &[arr], &[0])
-        .expect("std430 array");
+    t.explicit(LayoutRule::Scalar, &[arr], &[0])
+        .expect("scalar array");
 }
 
 #[test]
@@ -341,17 +321,7 @@ fn runtime_arrays_only_end_blocks_or_index_descriptors() {
         t.b.ty(Type::Struct {
             members: [rta, u].into(),
             layout: Some(StructLayout {
-                members: [
-                    MemberLayout {
-                        offset: 0,
-                        matrix_stride: None
-                    },
-                    MemberLayout {
-                        offset: 4,
-                        matrix_stride: None
-                    },
-                ]
-                .into(),
+                offsets: [0, 4].into(),
                 ..not_last.clone()
             }),
         }),
@@ -462,71 +432,20 @@ fn pointer_classes_admit_only_their_layouts() {
 }
 
 #[test]
-fn matrix_members_need_a_valid_matrix_stride() {
+fn an_explicit_layout_holds_no_matrix() {
     let mut t = T::new();
     let f = t.f32();
-    let v3 = t.vec(f, 3);
-    let m3 = t.ty(Type::Matrix { col: v3, cols: 3 });
-    let l = natural_layout(t.b.types(), LayoutRule::Std430, false, &[m3, f]).expect("layout");
-    assert_eq!(l.members[0].matrix_stride, Some(16));
-    assert_eq!(l.members[1].offset, 48);
-    t.ty(Type::Struct {
-        members: [m3, f].into(),
-        layout: Some(l),
-    });
-    let with = |rule, ms| Type::Struct {
-        members: [m3].into(),
-        layout: Some(StructLayout {
-            rule,
-            block: false,
-            non_writable: false,
-            members: [MemberLayout {
-                offset: 0,
-                matrix_stride: ms,
-            }]
-            .into(),
-        }),
+    let v4 = t.vec(f, 4);
+    let m4 = t.ty(Type::Matrix { col: v4, cols: 4 });
+    let not_layoutable = Err(BuildError::Type(TypeRule::NotLayoutable));
+    assert_eq!(t.explicit(LayoutRule::Std430, &[m4], &[0]), not_layoutable);
+    let len = t.uconst(2);
+    let strided = Type::Array {
+        elem: m4,
+        len,
+        stride: Some(64),
     };
-    assert_eq!(
-        t.b.ty(with(LayoutRule::Std430, None)),
-        Err(BuildError::Layout {
-            member: Some(0),
-            violation: LayoutViolation::MatrixStridePresence
-        })
-    );
-    assert_eq!(
-        t.b.ty(with(LayoutRule::Std430, Some(12))),
-        Err(BuildError::Layout {
-            member: Some(0),
-            violation: LayoutViolation::MatrixStride { stride: 12 }
-        })
-    );
-    t.b.ty(with(LayoutRule::Scalar, Some(12)))
-        .expect("scalar mat3 stride 12");
-    // An array of matrices: its stride must hold the whole matrix.
-    let arr = t.array(m3, 2, Some(32));
-    let too_small = Type::Struct {
-        members: [arr].into(),
-        layout: Some(StructLayout {
-            rule: LayoutRule::Std430,
-            block: false,
-            non_writable: false,
-            members: [MemberLayout {
-                offset: 0,
-                matrix_stride: Some(16),
-            }]
-            .into(),
-        }),
-    };
-    assert_eq!(
-        t.b.ty(too_small),
-        Err(BuildError::Layout {
-            member: Some(0),
-            violation: LayoutViolation::ArrayStride { stride: 32 }
-        })
-    );
-    let arr = t.array(m3, 2, Some(48));
-    t.laid(LayoutRule::Std430, false, &[arr, f]);
+    assert_eq!(t.b.ty(strided), not_layoutable);
 }
 
 #[test]
@@ -744,24 +663,26 @@ fn resources_need_their_class_shape_and_a_unique_slot() {
     let block = t.laid(LayoutRule::Std430, true, &[f]);
     let laid = t.laid(LayoutRule::Std430, false, &[f]);
     let g =
-        t.b.resource(slot(0), StorageClass::StorageBuffer, block)
+        t.b.resource(buffer_slot(0), StorageClass::StorageBuffer, block)
             .expect("ssbo");
     assert_eq!(
-        t.b.resource(slot(0), StorageClass::StorageBuffer, block),
-        Err(BuildError::Global(GlobalRule::DuplicateResource(slot(0))))
+        t.b.resource(buffer_slot(0), StorageClass::StorageBuffer, block),
+        Err(BuildError::Global(GlobalRule::DuplicateResource(
+            buffer_slot(0)
+        )))
     );
     assert_eq!(
-        t.b.resource(slot(1), StorageClass::StorageBuffer, laid),
+        t.b.resource(buffer_slot(1), StorageClass::StorageBuffer, laid),
         Err(BuildError::Global(GlobalRule::ResourceType))
     );
     assert_eq!(
-        t.b.resource(slot(1), StorageClass::Private, block),
+        t.b.resource(buffer_slot(1), StorageClass::Private, block),
         Err(BuildError::Global(GlobalRule::ResourceClass(
             StorageClass::Private
         )))
     );
     let blocks = t.array(block, 4, None);
-    t.b.resource(slot(2), StorageClass::StorageBuffer, blocks)
+    t.b.resource(buffer_slot(2), StorageClass::StorageBuffer, blocks)
         .expect("descriptor array of blocks");
     let sampler = t.ty(Type::Sampler);
     let samplers = t.ty(Type::RuntimeArray {
@@ -816,7 +737,8 @@ fn only_storage_images_are_volatile_and_never_under_the_vulkan_model() {
         t.b.resource(texture(1), StorageClass::UniformConstant, views);
     let read =
         t.b.resource(texture(2), StorageClass::UniformConstant, sampled);
-    let ssbo = t.b.resource(slot(0), StorageClass::StorageBuffer, block);
+    let ssbo =
+        t.b.resource(buffer_slot(0), StorageClass::StorageBuffer, block);
     let (one, array, read, ssbo) = (
         one.expect("image"),
         array.expect("views"),
@@ -900,7 +822,7 @@ fn coherent_resources_are_the_shared_ones_and_never_under_the_vulkan_model() {
     let views = t.array(storage, 4, None);
     let f = t.f32();
     let block = t.laid(LayoutRule::Std430, true, &[f]);
-    let uniform_block = t.laid(LayoutRule::Std140, true, &[f]);
+    let uniform_block = t.laid(LayoutRule::Std430, true, &[f]);
     let one =
         t.b.resource(texture(0), StorageClass::UniformConstant, storage)
             .expect("image");
@@ -911,10 +833,10 @@ fn coherent_resources_are_the_shared_ones_and_never_under_the_vulkan_model() {
         t.b.resource(texture(2), StorageClass::UniformConstant, sampled)
             .expect("sampled");
     let ssbo =
-        t.b.resource(slot(0), StorageClass::StorageBuffer, block)
+        t.b.resource(buffer_slot(0), StorageClass::StorageBuffer, block)
             .expect("ssbo");
     let ubo =
-        t.b.resource(slot(1), StorageClass::Uniform, uniform_block)
+        t.b.resource(buffer_slot(1), StorageClass::Uniform, uniform_block)
             .expect("ubo");
     let m = finish_compute(t.b).expect("a GLSL450 module with coherent resources");
     let want: BTreeSet<GlobalId> = [one, array, ssbo].into_iter().collect();
@@ -961,9 +883,7 @@ fn push_members_are_placed_in_order_and_sealed() {
     let m0 =
         t.b.push_member(PushField::ArgumentTableAddress, ulong, 0)
             .expect("m0");
-    let m1 =
-        t.b.push_member(PushField::BaseVertexInstance, u, 8)
-            .expect("m1");
+    let m1 = t.b.push_member(PushField::ZeroAddress, u, 8).expect("m1");
     assert_eq!((m0.index, m1.index), (0, 1));
     assert_eq!(
         t.b.push_member(PushField::DispatchRegion, u, 8),
@@ -996,7 +916,7 @@ fn a_push_block_that_is_not_std430_uses_scalar_layout() {
     let v3 = t.vec(f, 3);
     t.b.push_member(PushField::DispatchRegion, u, 0)
         .expect("u32");
-    t.b.push_member(PushField::BaseVertexInstance, v3, 4)
+    t.b.push_member(PushField::ZeroAddress, v3, 4)
         .expect("vec3 at 4");
     let m = finish_compute(t.b).expect("module");
     let push = m
@@ -1335,11 +1255,7 @@ fn operand_rules_are_enforced() {
                 rule: LayoutRule::Std430,
                 block: true,
                 non_writable: false,
-                members: [MemberLayout {
-                    offset: 0,
-                    matrix_stride: None,
-                }]
-                .into(),
+                offsets: [0].into(),
             }),
         })
         .expect("block");
@@ -1499,9 +1415,12 @@ fn declaration_order_is_topological() {
     let u = t.u32();
     let v3 = t.vec(f, 3);
     let m3 = t.ty(Type::Matrix { col: v3, cols: 3 });
-    let arr = t.array(m3, 2, Some(48));
+    t.b.plain_global(StorageClass::Private, m3, None)
+        .expect("private");
+    let v4 = t.vec(f, 4);
+    let arr = t.array(v4, 2, Some(16));
     let block = t.laid(LayoutRule::Std430, true, &[u, arr]);
-    t.b.resource(slot(0), StorageClass::StorageBuffer, block)
+    t.b.resource(buffer_slot(0), StorageClass::StorageBuffer, block)
         .expect("ssbo");
     let tg =
         t.b.spec(SpecKey::TgLength(0), u, ConstBits(4))

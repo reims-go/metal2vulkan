@@ -6,19 +6,17 @@
 //! smaller, booleans `or`, flag lists the union), which is how a profile's layered requirement
 //! blocks combine.
 //!
-//! Only structures this reader knows are read, so an unrelated vendor structure can never supply
-//! a value. A feature counts only when its structure is exposed: a core `VkPhysicalDeviceVulkanXY`
-//! structure needs `api-version ≥ X.Y`, and an extension structure needs its extension listed
-//! (or the core version that promoted it). Members the base version requires unconditionally
+//! Only the members this reader knows are read, by name, from any structure but one of another
+//! extension that has a member of the same name (`structure_counts`). A feature counts only where
+//! the device exposes it ([`VkFeature::exposure`]): from its core version, or with an extension
+//! that defines it listed. Members the base version requires unconditionally
 //! ([`required_features`]) are added when the document does not mention them.
 //!
-//! A limit, subgroup property, or depth/stencil resolve mode set the document omits takes the
-//! value its API version guarantees (`required_limits`; `maxDrawIndexedIndexValue` is `2^32 - 1`
-//! where the document states `fullDrawIndexUint32`, which the specification makes exact): profile
-//! documents state only what they raise. Otherwise absence means "not supported"
-//! (validation/profiles/README.md): unlisted features and format usages are unavailable, other
-//! missing `max*` limits are 0, other missing alignments `u64::MAX`, and other missing booleans
-//! and flag sets (`independentResolve`, the sample-location properties) state nothing.
+//! A limit or subgroup property the document omits takes the value its API version guarantees
+//! (`required_limits`): profile documents state only what they raise. Otherwise absence means "not
+//! supported" (validation/profiles/README.md): unlisted features and format usages are
+//! unavailable, other missing `max*` limits are 0, other missing alignments `u64::MAX`, and other
+//! missing booleans and flag sets state nothing.
 //!
 //! Where a profile's device departs from the specifications, which no Vulkan query reports,
 //! is not the document's to state, and translation takes no deviation: it reads no driver
@@ -291,7 +289,6 @@ impl Merged {
     }
 
     fn describe(mut self, api_version: ApiVersion) -> Result<DeviceDescription, Error> {
-        let index_value_omitted = !self.properties.contains_key("maxDrawIndexedIndexValue");
         // Members the document omits take the value every device of its version guarantees.
         for (name, value) in required_limits(api_version) {
             self.properties.entry(name.to_string()).or_insert(value);
@@ -302,19 +299,17 @@ impl Merged {
                 desc.extensions.insert(ext);
             }
         }
-        // Features: explicit values from exposed structures; `true` anywhere wins.
+        // Features: explicit values of those the device exposes; `true` anywhere wins.
         let mut explicit: BTreeMap<VkFeature, bool> = BTreeMap::new();
         for (structure, members) in &self.features {
-            let Some(route) = feature_route(structure) else {
-                continue;
-            };
-            if !route.exposed(api_version, &self.extensions) {
+            if !structure_counts(structure, api_version) {
                 continue;
             }
             for (member, &value) in members {
-                if let Some(feature) = feature_from_member(member) {
-                    let e = explicit.entry(feature).or_insert(false);
-                    *e |= value;
+                let feature = VkFeature::of_member(member)
+                    .filter(|f| f.exposure().exposed(api_version, &desc.extensions));
+                if let Some(feature) = feature {
+                    *explicit.entry(feature).or_insert(false) |= value;
                 }
             }
         }
@@ -339,24 +334,16 @@ impl Merged {
         desc.device_id = p.u32("deviceID")?;
         desc.device_name = p.string("deviceName");
         desc.device_type = p.enum_value("deviceType", vk::PhysicalDeviceType::from_name)?;
-        desc.limits = limits(&p, api_version, &self.extensions)?;
-        // `robustBufferAccess2` as the document states it supported, from an exposed structure:
-        // a limit of the description, which no enable set removes (`Limits::robust_buffer_access2`).
-        desc.limits.robust_buffer_access2 = self.features.iter().any(|(structure, members)| {
-            feature_route(structure)
-                .is_some_and(|route| route.exposed(api_version, &self.extensions))
-                && members.get("robustBufferAccess2") == Some(&true)
-        });
+        desc.limits = limits(&p, api_version, &desc.extensions)?;
+        // `robustBufferAccess2` as the document states it supported, where its extension is
+        // listed: a limit of the description, which no enable set removes
+        // (`Limits::robust_buffer_access2`).
+        desc.limits.robust_buffer_access2 = desc.extensions.contains(&VkExtension::ExtRobustness2)
+            && (self.features.values()).any(|m| m.get("robustBufferAccess2") == Some(&true));
         desc.allocation = AllocationLimits::new(
             p.u64_or("maxMemoryAllocationSize", 0)?,
             p.u64_or("maxBufferSize", 0)?,
         );
-        // "If this feature is supported, `maxDrawIndexedIndexValue` must be `2^32 - 1`"
-        // (`fullDrawIndexUint32`): a document that states the feature and omits the limit states
-        // that value.
-        if index_value_omitted && desc.features.contains(&VkFeature::FullDrawIndexUint32) {
-            desc.limits.max_draw_indexed_index_value = u32::MAX;
-        }
         desc.subgroup = SubgroupProperties {
             size: p.u32_any(&["subgroupSize"])?,
             supported_stages: p.flags_any(
@@ -380,15 +367,6 @@ impl Merged {
             )?,
         };
         desc.float_controls = float_controls(&p)?;
-        desc.filter_minmax_single_component_formats =
-            p.bool_any(&["filterMinmaxSingleComponentFormats"])?;
-        // `VK_KHR_maintenance10`'s property, read where the extension is exposed.
-        desc.rgba4_opaque_black_swizzled =
-            if Route::Ext(&["VK_KHR_maintenance10"], None).exposed(api_version, &self.extensions) {
-                p.bool("rgba4OpaqueBlackSwizzled")?
-            } else {
-                false
-            };
         // `VkFormatProperties3` is core in 1.3 and the extension's before.
         desc.khr_format_feature_flags2 = self.extensions.contains("VK_KHR_format_feature_flags2");
         let mut formats = FormatSupport::default();
@@ -665,33 +643,37 @@ impl Props<'_> {
     }
 }
 
-fn limits(p: &Props<'_>, api: ApiVersion, extensions: &BTreeSet<String>) -> Result<Limits, Error> {
+fn limits(
+    p: &Props<'_>,
+    api: ApiVersion,
+    extensions: &BTreeSet<VkExtension>,
+) -> Result<Limits, Error> {
+    let listed = |extension| extensions.contains(&extension);
+    let core14 = api >= ApiVersion { major: 1, minor: 4 };
     let align = |name: &str| p.u64_or(name, u64::MAX);
     // `supportsNonZeroFirstInstance` exists where the KHR divisor (or 1.4) is exposed. An
     // EXT-only divisor cannot report it, and drivers implementing the EXT do carry the
     // restriction (lavapipe exposes the EXT and reports `false`), so it reads `false`.
     let supports_non_zero_first_instance =
-        if Route::Ext(&["VK_KHR_vertex_attribute_divisor"], Some(4)).exposed(api, extensions) {
+        if core14 || listed(VkExtension::KhrVertexAttributeDivisor) {
             p.bool("supportsNonZeroFirstInstance")?
         } else {
             false
         };
     // The portability subset's stride rule exists exactly where the extension is exposed (and
     // so must be enabled); an unreported alignment is the most restrictive.
-    let min_vertex_input_binding_stride_alignment =
-        if Route::Ext(&["VK_KHR_portability_subset"], None).exposed(api, extensions) {
-            let a = align("minVertexInputBindingStrideAlignment")?;
-            Some(u32::try_from(a).unwrap_or(u32::MAX))
-        } else {
-            None
-        };
+    let min_vertex_input_binding_stride_alignment = if listed(VkExtension::KhrPortabilitySubset) {
+        let a = align("minVertexInputBindingStrideAlignment")?;
+        Some(u32::try_from(a).unwrap_or(u32::MAX))
+    } else {
+        None
+    };
     // The acceleration-structure limits exist where `VK_KHR_acceleration_structure` is exposed;
     // an omitted one there is the required minimum, 16.
     // The parallelogram property exists where `VK_KHR_maintenance5` is exposed.
-    let maintenance5 = Route::Ext(&["VK_KHR_maintenance5"], Some(4)).exposed(api, extensions);
-    let robustness2 =
-        Route::Ext(&["VK_EXT_robustness2", "VK_KHR_robustness2"], None).exposed(api, extensions);
-    let accel = Route::Ext(&["VK_KHR_acceleration_structure"], None).exposed(api, extensions);
+    let maintenance5 = core14 || listed(VkExtension::KhrMaintenance5);
+    let robustness2 = listed(VkExtension::ExtRobustness2);
+    let accel = listed(VkExtension::KhrAccelerationStructure);
     let accel_limit = |name: &str| -> Result<u32, Error> {
         if accel {
             Ok(u32::try_from(p.u64_or(name, 16)?).unwrap_or(u32::MAX))
@@ -701,11 +683,9 @@ fn limits(p: &Props<'_>, api: ApiVersion, extensions: &BTreeSet<String>) -> Resu
     };
     Ok(Limits {
         max_compute_work_group_size: p.u32x3("maxComputeWorkGroupSize")?,
-        max_compute_work_group_count: p.u32x3("maxComputeWorkGroupCount")?,
         max_compute_work_group_invocations: p.u32("maxComputeWorkGroupInvocations")?,
         max_compute_shared_memory_size: p.u32("maxComputeSharedMemorySize")?,
         max_push_constants_size: p.u32("maxPushConstantsSize")?,
-        max_push_descriptors: p.u32("maxPushDescriptors")?,
         max_bound_descriptor_sets: p.u32("maxBoundDescriptorSets")?,
         max_per_stage_descriptor_samplers: p.u32("maxPerStageDescriptorSamplers")?,
         max_per_stage_descriptor_uniform_buffers: p.u32("maxPerStageDescriptorUniformBuffers")?,
@@ -713,23 +693,12 @@ fn limits(p: &Props<'_>, api: ApiVersion, extensions: &BTreeSet<String>) -> Resu
         max_per_stage_descriptor_sampled_images: p.u32("maxPerStageDescriptorSampledImages")?,
         max_per_stage_descriptor_storage_images: p.u32("maxPerStageDescriptorStorageImages")?,
         max_per_stage_resources: p.u32("maxPerStageResources")?,
-        max_descriptor_set_samplers: p.u32("maxDescriptorSetSamplers")?,
         max_descriptor_set_uniform_buffers: p.u32("maxDescriptorSetUniformBuffers")?,
         max_descriptor_set_storage_buffers: p.u32("maxDescriptorSetStorageBuffers")?,
-        max_descriptor_set_sampled_images: p.u32("maxDescriptorSetSampledImages")?,
-        max_descriptor_set_storage_images: p.u32("maxDescriptorSetStorageImages")?,
-        max_descriptor_set_update_after_bind_samplers: p
-            .u32("maxDescriptorSetUpdateAfterBindSamplers")?,
         max_descriptor_set_update_after_bind_sampled_images: p
             .u32("maxDescriptorSetUpdateAfterBindSampledImages")?,
-        max_descriptor_set_update_after_bind_storage_images: p
-            .u32("maxDescriptorSetUpdateAfterBindStorageImages")?,
-        max_per_stage_descriptor_update_after_bind_samplers: p
-            .u32("maxPerStageDescriptorUpdateAfterBindSamplers")?,
         max_per_stage_descriptor_update_after_bind_sampled_images: p
             .u32("maxPerStageDescriptorUpdateAfterBindSampledImages")?,
-        max_per_stage_descriptor_update_after_bind_storage_images: p
-            .u32("maxPerStageDescriptorUpdateAfterBindStorageImages")?,
         max_per_stage_update_after_bind_resources: p.u32("maxPerStageUpdateAfterBindResources")?,
         max_update_after_bind_descriptors_in_all_pools: p
             .u32("maxUpdateAfterBindDescriptorsInAllPools")?,
@@ -737,8 +706,6 @@ fn limits(p: &Props<'_>, api: ApiVersion, extensions: &BTreeSet<String>) -> Resu
         max_uniform_buffer_range: p.u32("maxUniformBufferRange")?,
         min_storage_buffer_offset_alignment: align("minStorageBufferOffsetAlignment")?,
         min_uniform_buffer_offset_alignment: align("minUniformBufferOffsetAlignment")?,
-        min_texel_buffer_offset_alignment: align("minTexelBufferOffsetAlignment")?,
-        max_texel_buffer_elements: p.u32("maxTexelBufferElements")?,
         max_sampler_lod_bias_bits: p.f32_bits("maxSamplerLodBias")?,
         max_sampler_anisotropy_bits: p.f32_bits("maxSamplerAnisotropy")?,
         min_texel_offset: p.i32("minTexelOffset")?,
@@ -751,7 +718,6 @@ fn limits(p: &Props<'_>, api: ApiVersion, extensions: &BTreeSet<String>) -> Resu
         max_image_dimension_2d: p.u32("maxImageDimension2D")?,
         max_image_dimension_3d: p.u32("maxImageDimension3D")?,
         max_image_dimension_cube: p.u32("maxImageDimensionCube")?,
-        max_image_array_layers: p.u32("maxImageArrayLayers")?,
         max_vertex_input_attributes: p.u32("maxVertexInputAttributes")?,
         max_vertex_input_bindings: p.u32("maxVertexInputBindings")?,
         max_vertex_input_attribute_offset: p.u32("maxVertexInputAttributeOffset")?,
@@ -763,7 +729,6 @@ fn limits(p: &Props<'_>, api: ApiVersion, extensions: &BTreeSet<String>) -> Resu
         max_fragment_input_components: p.u32("maxFragmentInputComponents")?,
         max_fragment_output_attachments: p.u32("maxFragmentOutputAttachments")?,
         max_fragment_dual_src_attachments: p.u32("maxFragmentDualSrcAttachments")?,
-        max_fragment_combined_output_resources: p.u32("maxFragmentCombinedOutputResources")?,
         max_color_attachments: p.u32("maxColorAttachments")?,
         max_clip_distances: p.u32("maxClipDistances")?,
         max_cull_distances: p.u32("maxCullDistances")?,
@@ -787,7 +752,6 @@ fn limits(p: &Props<'_>, api: ApiVersion, extensions: &BTreeSet<String>) -> Resu
         )?,
         // Absent is 0: no view count is known to be supported.
         max_multiview_view_count: p.u32("maxMultiviewViewCount")?,
-        max_multiview_instance_index: p.u32("maxMultiviewInstanceIndex")?,
         framebuffer_integer_color_sample_counts: p.flags_any(
             &["framebufferIntegerColorSampleCounts"],
             vk::SampleCountFlags::from_name,
@@ -800,29 +764,7 @@ fn limits(p: &Props<'_>, api: ApiVersion, extensions: &BTreeSet<String>) -> Resu
             &["framebufferNoAttachmentsSampleCounts"],
             vk::SampleCountFlags::from_name,
         )?,
-        storage_image_sample_counts: p.flags_any(
-            &["storageImageSampleCounts"],
-            vk::SampleCountFlags::from_name,
-        )?,
-        max_framebuffer_width: p.u32("maxFramebufferWidth")?,
-        max_framebuffer_height: p.u32("maxFramebufferHeight")?,
-        max_framebuffer_layers: p.u32("maxFramebufferLayers")?,
-        max_draw_indexed_index_value: p.u32("maxDrawIndexedIndexValue")?,
-        max_tessellation_patch_size: p.u32("maxTessellationPatchSize")?,
-        max_geometry_input_components: p.u32("maxGeometryInputComponents")?,
-        max_geometry_output_components: p.u32("maxGeometryOutputComponents")?,
-        max_geometry_total_output_components: p.u32("maxGeometryTotalOutputComponents")?,
-        supported_depth_resolve_modes: p.flags_any(
-            &["supportedDepthResolveModes"],
-            vk::ResolveModeFlags::from_name,
-        )?,
-        supported_stencil_resolve_modes: p.flags_any(
-            &["supportedStencilResolveModes"],
-            vk::ResolveModeFlags::from_name,
-        )?,
-        independent_resolve_none: p.bool("independentResolveNone")?,
-        independent_resolve: p.bool("independentResolve")?,
-        mesh: if Route::Ext(&["VK_EXT_mesh_shader"], None).exposed(api, extensions) {
+        mesh: if listed(VkExtension::ExtMeshShader) {
             mesh_limits(p)?
         } else {
             MeshLimits::default()
@@ -881,7 +823,8 @@ fn mesh_limits(p: &Props<'_>) -> Result<MeshLimits, Error> {
         max_mesh_output_vertices: p.u32("maxMeshOutputVertices")?,
         max_mesh_output_primitives: p.u32("maxMeshOutputPrimitives")?,
         max_mesh_output_layers: p.u32("maxMeshOutputLayers")?,
-        max_mesh_multiview_view_count: p.u32("maxMeshMultiviewViewCount")?,
+        mesh_output_per_vertex_granularity: p.u32("meshOutputPerVertexGranularity")?,
+        mesh_output_per_primitive_granularity: p.u32("meshOutputPerPrimitiveGranularity")?,
     })
 }
 
@@ -918,7 +861,7 @@ fn float_controls(p: &Props<'_>) -> Result<FloatControls, Error> {
 
 /// The limits and subgroup properties every device of `version` guarantees, for the members the
 /// core reads: the Vulkan "Required Limits" table as transcribed by Vulkan-Profiles
-/// `VP_LUNARG_minimum_requirements_1_2` (the source of `below-floor/vk12-floor`), plus
+/// `VP_LUNARG_minimum_requirements_1_2`, plus
 /// `maxBufferSize ≥ 2^30` from Vulkan 1.3. A Khronos *profile* document states only what it
 /// raises above its base version, so an omitted member means this value, never "unsupported".
 /// Device reports list every member and are not affected.
@@ -931,8 +874,6 @@ fn required_limits(version: ApiVersion) -> Vec<(&'static str, Value)> {
         ("maxImageDimension2D", n(4096)),
         ("maxImageDimension3D", n(256)),
         ("maxImageDimensionCube", n(4096)),
-        ("maxImageArrayLayers", n(256)),
-        ("maxTexelBufferElements", n(65536)),
         ("maxUniformBufferRange", n(16384)),
         ("maxStorageBufferRange", n(1 << 27)),
         ("maxPushConstantsSize", n(128)),
@@ -956,9 +897,7 @@ fn required_limits(version: ApiVersion) -> Vec<(&'static str, Value)> {
         ("maxFragmentInputComponents", n(64)),
         ("maxFragmentOutputAttachments", n(4)),
         ("maxFragmentDualSrcAttachments", n(0)),
-        ("maxFragmentCombinedOutputResources", n(4)),
         ("maxComputeSharedMemorySize", n(16384)),
-        ("maxComputeWorkGroupCount", Value::from(vec![65535u64; 3])),
         ("maxComputeWorkGroupInvocations", n(128)),
         (
             "maxComputeWorkGroupSize",
@@ -968,7 +907,6 @@ fn required_limits(version: ApiVersion) -> Vec<(&'static str, Value)> {
         ("maxSamplerAnisotropy", f(1.0)),
         ("subPixelPrecisionBits", n(4)),
         ("lineWidthGranularity", f(0.0)),
-        ("minTexelBufferOffsetAlignment", n(256)),
         ("minUniformBufferOffsetAlignment", n(256)),
         ("minStorageBufferOffsetAlignment", n(256)),
         ("minTexelOffset", Value::from(-8i64)),
@@ -998,13 +936,6 @@ fn required_limits(version: ApiVersion) -> Vec<(&'static str, Value)> {
             list(&["VK_SAMPLE_COUNT_1_BIT"]),
         ),
         ("maxColorAttachments", n(4)),
-        ("maxFramebufferWidth", n(4096)),
-        ("maxFramebufferHeight", n(4096)),
-        ("maxFramebufferLayers", n(256)),
-        // `2^32 - 1` where the document states `fullDrawIndexUint32` (`Merged::describe`).
-        ("maxDrawIndexedIndexValue", n((1 << 24) - 1)),
-        // Without `shaderStorageImageMultisample`; a device with it states its own counts.
-        ("storageImageSampleCounts", list(&["VK_SAMPLE_COUNT_1_BIT"])),
         ("maxClipDistances", n(0)),
         ("maxCullDistances", n(0)),
         ("maxCombinedClipAndCullDistances", n(0)),
@@ -1018,16 +949,6 @@ fn required_limits(version: ApiVersion) -> Vec<(&'static str, Value)> {
             list(&["VK_SUBGROUP_FEATURE_BASIC_BIT"]),
         ),
         ("maxMemoryAllocationSize", n(1 << 30)),
-        // `VkPhysicalDeviceDepthStencilResolveProperties` (core in 1.2, the floor):
-        // "`VK_RESOLVE_MODE_SAMPLE_ZERO_BIT` must be included in the set" of each.
-        (
-            "supportedDepthResolveModes",
-            list(&["VK_RESOLVE_MODE_SAMPLE_ZERO_BIT"]),
-        ),
-        (
-            "supportedStencilResolveModes",
-            list(&["VK_RESOLVE_MODE_SAMPLE_ZERO_BIT"]),
-        ),
     ];
     if version >= ApiVersion::V1_3 {
         out.push(("maxBufferSize", n(1 << 30)));
@@ -1051,8 +972,6 @@ const PROPERTY_STRUCTS: &[&str] = &[
     "VkPhysicalDeviceFloatControlsPropertiesKHR",
     "VkPhysicalDeviceDescriptorIndexingProperties",
     "VkPhysicalDeviceDescriptorIndexingPropertiesEXT",
-    "VkPhysicalDeviceSamplerFilterMinmaxProperties",
-    "VkPhysicalDeviceSamplerFilterMinmaxPropertiesEXT",
     "VkPhysicalDeviceSubgroupSizeControlProperties",
     "VkPhysicalDeviceSubgroupSizeControlPropertiesEXT",
     "VkPhysicalDeviceMaintenance4Properties",
@@ -1061,641 +980,28 @@ const PROPERTY_STRUCTS: &[&str] = &[
     "VkPhysicalDeviceMaintenance5PropertiesKHR",
     "VkPhysicalDeviceRobustness2PropertiesEXT",
     "VkPhysicalDeviceRobustness2PropertiesKHR",
-    "VkPhysicalDevicePushDescriptorProperties",
-    "VkPhysicalDevicePushDescriptorPropertiesKHR",
     "VkPhysicalDeviceVertexAttributeDivisorProperties",
     "VkPhysicalDeviceVertexAttributeDivisorPropertiesKHR",
     "VkPhysicalDeviceVertexAttributeDivisorPropertiesEXT",
     "VkPhysicalDevicePortabilitySubsetPropertiesKHR",
-    "VkPhysicalDeviceMaintenance10PropertiesKHR",
     "VkPhysicalDeviceAccelerationStructurePropertiesKHR",
-    "VkPhysicalDeviceDepthStencilResolveProperties",
-    "VkPhysicalDeviceDepthStencilResolvePropertiesKHR",
-    "VkPhysicalDeviceSampleLocationsPropertiesEXT",
     "VkPhysicalDeviceMeshShaderPropertiesEXT",
-    "VkPhysicalDeviceProvokingVertexPropertiesEXT",
 ];
 
-/// How a feature structure is exposed.
-#[derive(Clone, Copy)]
-enum Route {
-    /// A core structure, valid from this version.
-    Core(u32),
-    /// An extension structure: valid when any extension that defines it (or an alias of it) is
-    /// available, and from the core version that promoted it. Exporters name a structure by its
-    /// newest alias, so every defining extension is listed.
-    Ext(&'static [&'static str], Option<u32>),
-}
-
-impl Route {
-    fn exposed(self, api: ApiVersion, extensions: &BTreeSet<String>) -> bool {
-        let core = |minor: u32| api >= ApiVersion { major: 1, minor };
-        match self {
-            Route::Core(minor) => core(minor),
-            Route::Ext(exts, promoted) => {
-                exts.iter().any(|e| extensions.contains(*e)) || promoted.is_some_and(core)
-            }
-        }
+/// Whether the members of the feature structure `structure` count at `api`. The structures of
+/// versions 1.3 and 1.4 hold members that extensions expose too, and an older device has not the
+/// structure. The other three are of extensions the core does not read, whose members have the
+/// names of another structure's.
+fn structure_counts(structure: &str, api: ApiVersion) -> bool {
+    let core = |minor| api >= ApiVersion { major: 1, minor };
+    match structure {
+        "VkPhysicalDeviceVulkan13Features" => core(3),
+        "VkPhysicalDeviceVulkan14Features" => core(4),
+        "VkPhysicalDeviceBufferDeviceAddressFeaturesEXT"
+        | "VkPhysicalDeviceMeshShaderFeaturesNV"
+        | "VkPhysicalDeviceFragmentShaderBarycentricFeaturesNV" => false,
+        _ => true,
     }
-}
-
-/// The feature structures read, by every spelling the schema and gpuinfo use.
-fn feature_route(structure: &str) -> Option<Route> {
-    use Route::{Core, Ext};
-    Some(match structure {
-        "VkPhysicalDeviceFeatures" => Core(0),
-        "VkPhysicalDeviceVulkan11Features" | "VkPhysicalDeviceVulkan12Features" => Core(2),
-        "VkPhysicalDeviceVulkan13Features" => Core(3),
-        "VkPhysicalDeviceVulkan14Features" => Core(4),
-        "VkPhysicalDevice16BitStorageFeatures" | "VkPhysicalDevice16BitStorageFeaturesKHR" => {
-            Ext(&["VK_KHR_16bit_storage"], Some(1))
-        }
-        "VkPhysicalDeviceMultiviewFeatures" | "VkPhysicalDeviceMultiviewFeaturesKHR" => {
-            Ext(&["VK_KHR_multiview"], Some(1))
-        }
-        "VkPhysicalDeviceShaderDrawParametersFeatures"
-        | "VkPhysicalDeviceShaderDrawParameterFeatures" => {
-            Ext(&["VK_KHR_shader_draw_parameters"], Some(1))
-        }
-        "VkPhysicalDevice8BitStorageFeatures" | "VkPhysicalDevice8BitStorageFeaturesKHR" => {
-            Ext(&["VK_KHR_8bit_storage"], Some(2))
-        }
-        "VkPhysicalDeviceShaderAtomicInt64Features"
-        | "VkPhysicalDeviceShaderAtomicInt64FeaturesKHR" => {
-            Ext(&["VK_KHR_shader_atomic_int64"], Some(2))
-        }
-        "VkPhysicalDeviceShaderFloat16Int8Features"
-        | "VkPhysicalDeviceShaderFloat16Int8FeaturesKHR"
-        | "VkPhysicalDeviceFloat16Int8FeaturesKHR" => Ext(&["VK_KHR_shader_float16_int8"], Some(2)),
-        "VkPhysicalDeviceDescriptorIndexingFeatures"
-        | "VkPhysicalDeviceDescriptorIndexingFeaturesEXT" => {
-            Ext(&["VK_EXT_descriptor_indexing"], Some(2))
-        }
-        "VkPhysicalDeviceScalarBlockLayoutFeatures"
-        | "VkPhysicalDeviceScalarBlockLayoutFeaturesEXT" => {
-            Ext(&["VK_EXT_scalar_block_layout"], Some(2))
-        }
-        "VkPhysicalDeviceUniformBufferStandardLayoutFeatures"
-        | "VkPhysicalDeviceUniformBufferStandardLayoutFeaturesKHR" => {
-            Ext(&["VK_KHR_uniform_buffer_standard_layout"], Some(2))
-        }
-        "VkPhysicalDeviceShaderSubgroupExtendedTypesFeatures"
-        | "VkPhysicalDeviceShaderSubgroupExtendedTypesFeaturesKHR" => {
-            Ext(&["VK_KHR_shader_subgroup_extended_types"], Some(2))
-        }
-        // The EXT buffer-device-address structure is a different extension with different
-        // capture semantics; only the KHR/core one is read.
-        "VkPhysicalDeviceBufferDeviceAddressFeatures"
-        | "VkPhysicalDeviceBufferDeviceAddressFeaturesKHR" => {
-            Ext(&["VK_KHR_buffer_device_address"], Some(2))
-        }
-        "VkPhysicalDeviceVulkanMemoryModelFeatures"
-        | "VkPhysicalDeviceVulkanMemoryModelFeaturesKHR" => {
-            Ext(&["VK_KHR_vulkan_memory_model"], Some(2))
-        }
-        "VkPhysicalDeviceImageRobustnessFeatures"
-        | "VkPhysicalDeviceImageRobustnessFeaturesEXT" => {
-            Ext(&["VK_EXT_image_robustness"], Some(3))
-        }
-        "VkPhysicalDeviceSubgroupSizeControlFeatures"
-        | "VkPhysicalDeviceSubgroupSizeControlFeaturesEXT" => {
-            Ext(&["VK_EXT_subgroup_size_control"], Some(3))
-        }
-        "VkPhysicalDeviceShaderDemoteToHelperInvocationFeatures"
-        | "VkPhysicalDeviceShaderDemoteToHelperInvocationFeaturesEXT" => {
-            Ext(&["VK_EXT_shader_demote_to_helper_invocation"], Some(3))
-        }
-        "VkPhysicalDeviceShaderTerminateInvocationFeatures"
-        | "VkPhysicalDeviceShaderTerminateInvocationFeaturesKHR" => {
-            Ext(&["VK_KHR_shader_terminate_invocation"], Some(3))
-        }
-        "VkPhysicalDeviceZeroInitializeWorkgroupMemoryFeatures"
-        | "VkPhysicalDeviceZeroInitializeWorkgroupMemoryFeaturesKHR" => {
-            Ext(&["VK_KHR_zero_initialize_workgroup_memory"], Some(3))
-        }
-        "VkPhysicalDeviceSynchronization2Features"
-        | "VkPhysicalDeviceSynchronization2FeaturesKHR" => {
-            Ext(&["VK_KHR_synchronization2"], Some(3))
-        }
-        "VkPhysicalDeviceMaintenance4Features" | "VkPhysicalDeviceMaintenance4FeaturesKHR" => {
-            Ext(&["VK_KHR_maintenance4"], Some(3))
-        }
-        "VkPhysicalDeviceShaderSubgroupRotateFeatures"
-        | "VkPhysicalDeviceShaderSubgroupRotateFeaturesKHR" => {
-            Ext(&["VK_KHR_shader_subgroup_rotate"], Some(4))
-        }
-        "VkPhysicalDeviceDynamicRenderingLocalReadFeatures"
-        | "VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR" => {
-            Ext(&["VK_KHR_dynamic_rendering_local_read"], Some(4))
-        }
-        "VkPhysicalDeviceMaintenance5Features" | "VkPhysicalDeviceMaintenance5FeaturesKHR" => {
-            Ext(&["VK_KHR_maintenance5"], Some(4))
-        }
-        "VkPhysicalDevicePipelineRobustnessFeatures"
-        | "VkPhysicalDevicePipelineRobustnessFeaturesEXT" => {
-            Ext(&["VK_EXT_pipeline_robustness"], Some(4))
-        }
-        "VkPhysicalDeviceVertexAttributeDivisorFeatures"
-        | "VkPhysicalDeviceVertexAttributeDivisorFeaturesKHR"
-        | "VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT" => Ext(
-            &[
-                "VK_KHR_vertex_attribute_divisor",
-                "VK_EXT_vertex_attribute_divisor",
-            ],
-            Some(4),
-        ),
-        "VkPhysicalDeviceRobustness2FeaturesEXT" | "VkPhysicalDeviceRobustness2FeaturesKHR" => {
-            Ext(&["VK_EXT_robustness2", "VK_KHR_robustness2"], None)
-        }
-        "VkPhysicalDeviceMeshShaderFeaturesEXT" => Ext(&["VK_EXT_mesh_shader"], None),
-        "VkPhysicalDeviceShaderTileImageFeaturesEXT" => Ext(&["VK_EXT_shader_tile_image"], None),
-        "VkPhysicalDeviceShaderAtomicFloatFeaturesEXT" => {
-            Ext(&["VK_EXT_shader_atomic_float"], None)
-        }
-        "VkPhysicalDeviceShaderAtomicFloat2FeaturesEXT" => {
-            Ext(&["VK_EXT_shader_atomic_float2"], None)
-        }
-        "VkPhysicalDeviceShaderImageAtomicInt64FeaturesEXT" => {
-            Ext(&["VK_EXT_shader_image_atomic_int64"], None)
-        }
-        "VkPhysicalDeviceWorkgroupMemoryExplicitLayoutFeaturesKHR" => {
-            Ext(&["VK_KHR_workgroup_memory_explicit_layout"], None)
-        }
-        "VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR" => {
-            Ext(&["VK_KHR_shader_maximal_reconvergence"], None)
-        }
-        "VkPhysicalDeviceShaderQuadControlFeaturesKHR" => {
-            Ext(&["VK_KHR_shader_quad_control"], None)
-        }
-        "VkPhysicalDeviceShaderSubgroupUniformControlFlowFeaturesKHR" => {
-            Ext(&["VK_KHR_shader_subgroup_uniform_control_flow"], None)
-        }
-        "VkPhysicalDeviceComputeShaderDerivativesFeaturesKHR"
-        | "VkPhysicalDeviceComputeShaderDerivativesFeaturesNV" => Ext(
-            &[
-                "VK_KHR_compute_shader_derivatives",
-                "VK_NV_compute_shader_derivatives",
-            ],
-            None,
-        ),
-        "VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR" => {
-            Ext(&["VK_KHR_fragment_shader_barycentric"], None)
-        }
-        "VkPhysicalDeviceFragmentShaderInterlockFeaturesEXT" => {
-            Ext(&["VK_EXT_fragment_shader_interlock"], None)
-        }
-        "VkPhysicalDeviceRasterizationOrderAttachmentAccessFeaturesEXT"
-        | "VkPhysicalDeviceRasterizationOrderAttachmentAccessFeaturesARM" => Ext(
-            &[
-                "VK_EXT_rasterization_order_attachment_access",
-                "VK_ARM_rasterization_order_attachment_access",
-            ],
-            None,
-        ),
-        "VkPhysicalDeviceExtendedDynamicStateFeaturesEXT" => {
-            Ext(&["VK_EXT_extended_dynamic_state"], None)
-        }
-        "VkPhysicalDeviceExtendedDynamicState2FeaturesEXT" => {
-            Ext(&["VK_EXT_extended_dynamic_state2"], None)
-        }
-        // Not promoted to a core version.
-        "VkPhysicalDeviceExtendedDynamicState3FeaturesEXT" => {
-            Ext(&["VK_EXT_extended_dynamic_state3"], None)
-        }
-        "VkPhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT" => {
-            Ext(&["VK_EXT_attachment_feedback_loop_layout"], None)
-        }
-        "VkPhysicalDeviceMaintenance8FeaturesKHR" => Ext(&["VK_KHR_maintenance8"], None),
-        "VkPhysicalDeviceShaderFmaFeaturesKHR" => Ext(&["VK_KHR_shader_fma"], None),
-        "VkPhysicalDeviceShaderFloat8FeaturesEXT" => Ext(&["VK_EXT_shader_float8"], None),
-        "VkPhysicalDeviceBorderColorSwizzleFeaturesEXT" => {
-            Ext(&["VK_EXT_border_color_swizzle"], None)
-        }
-        "VkPhysicalDeviceDepthBiasControlFeaturesEXT" => Ext(&["VK_EXT_depth_bias_control"], None),
-        "VkPhysicalDeviceDepthClipEnableFeaturesEXT" => Ext(&["VK_EXT_depth_clip_enable"], None),
-        "VkPhysicalDeviceDepthClampControlFeaturesEXT" => {
-            Ext(&["VK_EXT_depth_clamp_control"], None)
-        }
-        "VkPhysicalDevicePrimitiveTopologyListRestartFeaturesEXT" => {
-            Ext(&["VK_EXT_primitive_topology_list_restart"], None)
-        }
-        "VkPhysicalDeviceProvokingVertexFeaturesEXT" => Ext(&["VK_EXT_provoking_vertex"], None),
-        "VkPhysicalDeviceLineRasterizationFeaturesEXT"
-        | "VkPhysicalDeviceLineRasterizationFeaturesKHR" => Ext(
-            &["VK_EXT_line_rasterization", "VK_KHR_line_rasterization"],
-            None,
-        ),
-        "VkPhysicalDeviceMultiDrawFeaturesEXT" => Ext(&["VK_EXT_multi_draw"], None),
-        "VkPhysicalDeviceRayQueryFeaturesKHR" => Ext(&["VK_KHR_ray_query"], None),
-        "VkPhysicalDeviceAccelerationStructureFeaturesKHR" => {
-            Ext(&["VK_KHR_acceleration_structure"], None)
-        }
-        "VkPhysicalDevicePortabilitySubsetFeaturesKHR" => Ext(&["VK_KHR_portability_subset"], None),
-        _ => return None,
-    })
-}
-
-/// Every feature structure member the reader takes, with the feature it enables: one row per
-/// `VkFeature` (`every_feature_has_a_member_name`), so a feature the device query reads is never
-/// missing from a profile that lists it. Member names are unique across the structures
-/// [`feature_route`] accepts.
-pub(super) const FEATURE_MEMBERS: &[(&str, VkFeature)] = {
-    use VkFeature as F;
-    &[
-        ("robustImageAccess", F::RobustImageAccess),
-        ("robustImageAccess2", F::RobustImageAccess2),
-        ("nullDescriptor", F::NullDescriptor),
-        ("shaderInt8", F::ShaderInt8),
-        ("shaderInt16", F::ShaderInt16),
-        ("shaderInt64", F::ShaderInt64),
-        ("shaderFloat16", F::ShaderFloat16),
-        ("shaderFloat64", F::ShaderFloat64),
-        ("storageBuffer8BitAccess", F::StorageBuffer8BitAccess),
-        (
-            "uniformAndStorageBuffer8BitAccess",
-            F::UniformAndStorageBuffer8BitAccess,
-        ),
-        ("storagePushConstant8", F::StoragePushConstant8),
-        ("storageBuffer16BitAccess", F::StorageBuffer16BitAccess),
-        (
-            "uniformAndStorageBuffer16BitAccess",
-            F::UniformAndStorageBuffer16BitAccess,
-        ),
-        ("storagePushConstant16", F::StoragePushConstant16),
-        ("storageInputOutput16", F::StorageInputOutput16),
-        ("shaderBufferInt64Atomics", F::ShaderBufferInt64Atomics),
-        ("shaderSharedInt64Atomics", F::ShaderSharedInt64Atomics),
-        ("shaderImageInt64Atomics", F::ShaderImageInt64Atomics),
-        ("shaderBufferFloat32Atomics", F::ShaderBufferFloat32Atomics),
-        (
-            "shaderBufferFloat32AtomicAdd",
-            F::ShaderBufferFloat32AtomicAdd,
-        ),
-        (
-            "shaderBufferFloat32AtomicMinMax",
-            F::ShaderBufferFloat32AtomicMinMax,
-        ),
-        ("shaderSharedFloat32Atomics", F::ShaderSharedFloat32Atomics),
-        (
-            "shaderSharedFloat32AtomicAdd",
-            F::ShaderSharedFloat32AtomicAdd,
-        ),
-        (
-            "shaderSharedFloat32AtomicMinMax",
-            F::ShaderSharedFloat32AtomicMinMax,
-        ),
-        ("shaderImageFloat32Atomics", F::ShaderImageFloat32Atomics),
-        (
-            "shaderImageFloat32AtomicAdd",
-            F::ShaderImageFloat32AtomicAdd,
-        ),
-        (
-            "shaderImageFloat32AtomicMinMax",
-            F::ShaderImageFloat32AtomicMinMax,
-        ),
-        ("bufferDeviceAddress", F::BufferDeviceAddress),
-        ("scalarBlockLayout", F::ScalarBlockLayout),
-        (
-            "uniformBufferStandardLayout",
-            F::UniformBufferStandardLayout,
-        ),
-        ("vulkanMemoryModel", F::VulkanMemoryModel),
-        (
-            "vulkanMemoryModelDeviceScope",
-            F::VulkanMemoryModelDeviceScope,
-        ),
-        (
-            "workgroupMemoryExplicitLayout",
-            F::WorkgroupMemoryExplicitLayout,
-        ),
-        (
-            "workgroupMemoryExplicitLayout8BitAccess",
-            F::WorkgroupMemoryExplicitLayout8BitAccess,
-        ),
-        (
-            "workgroupMemoryExplicitLayout16BitAccess",
-            F::WorkgroupMemoryExplicitLayout16BitAccess,
-        ),
-        (
-            "shaderZeroInitializeWorkgroupMemory",
-            F::ShaderZeroInitializeWorkgroupMemory,
-        ),
-        (
-            "vertexPipelineStoresAndAtomics",
-            F::VertexPipelineStoresAndAtomics,
-        ),
-        ("fragmentStoresAndAtomics", F::FragmentStoresAndAtomics),
-        ("shaderDrawParameters", F::ShaderDrawParameters),
-        ("geometryShader", F::GeometryShader),
-        (
-            "shaderTessellationAndGeometryPointSize",
-            F::ShaderTessellationAndGeometryPointSize,
-        ),
-        ("tessellationShader", F::TessellationShader),
-        ("wideLines", F::WideLines),
-        ("sampleRateShading", F::SampleRateShading),
-        ("dualSrcBlend", F::DualSrcBlend),
-        ("logicOp", F::LogicOp),
-        ("independentBlend", F::IndependentBlend),
-        ("shaderClipDistance", F::ShaderClipDistance),
-        ("shaderCullDistance", F::ShaderCullDistance),
-        ("shaderOutputLayer", F::ShaderOutputLayer),
-        ("shaderOutputViewportIndex", F::ShaderOutputViewportIndex),
-        ("multiview", F::Multiview),
-        (
-            "multiviewTessellationShader",
-            F::MultiviewTessellationShader,
-        ),
-        ("multiviewGeometryShader", F::MultiviewGeometryShader),
-        ("fragmentShaderBarycentric", F::FragmentShaderBarycentric),
-        (
-            "fragmentShaderPixelInterlock",
-            F::FragmentShaderPixelInterlock,
-        ),
-        (
-            "fragmentShaderSampleInterlock",
-            F::FragmentShaderSampleInterlock,
-        ),
-        (
-            "shaderDemoteToHelperInvocation",
-            F::ShaderDemoteToHelperInvocation,
-        ),
-        ("shaderTerminateInvocation", F::ShaderTerminateInvocation),
-        ("dynamicRenderingLocalRead", F::DynamicRenderingLocalRead),
-        (
-            "rasterizationOrderColorAttachmentAccess",
-            F::RasterizationOrderColorAttachmentAccess,
-        ),
-        (
-            "rasterizationOrderDepthAttachmentAccess",
-            F::RasterizationOrderDepthAttachmentAccess,
-        ),
-        (
-            "rasterizationOrderStencilAttachmentAccess",
-            F::RasterizationOrderStencilAttachmentAccess,
-        ),
-        (
-            "vertexAttributeInstanceRateDivisor",
-            F::VertexAttributeInstanceRateDivisor,
-        ),
-        (
-            "vertexAttributeInstanceRateZeroDivisor",
-            F::VertexAttributeInstanceRateZeroDivisor,
-        ),
-        ("drawIndirectFirstInstance", F::DrawIndirectFirstInstance),
-        ("multiDrawIndirect", F::MultiDrawIndirect),
-        ("depthClamp", F::DepthClamp),
-        ("depthBiasClamp", F::DepthBiasClamp),
-        ("fillModeNonSolid", F::FillModeNonSolid),
-        ("imageCubeArray", F::ImageCubeArray),
-        ("shaderImageGatherExtended", F::ShaderImageGatherExtended),
-        ("shaderResourceMinLod", F::ShaderResourceMinLod),
-        ("shaderResourceResidency", F::ShaderResourceResidency),
-        ("samplerAnisotropy", F::SamplerAnisotropy),
-        ("samplerFilterMinmax", F::SamplerFilterMinmax),
-        ("drawIndirectCount", F::DrawIndirectCount),
-        ("samplerMirrorClampToEdge", F::SamplerMirrorClampToEdge),
-        (
-            "shaderStorageImageMultisample",
-            F::ShaderStorageImageMultisample,
-        ),
-        (
-            "shaderStorageImageExtendedFormats",
-            F::ShaderStorageImageExtendedFormats,
-        ),
-        (
-            "shaderStorageImageReadWithoutFormat",
-            F::ShaderStorageImageReadWithoutFormat,
-        ),
-        (
-            "shaderStorageImageWriteWithoutFormat",
-            F::ShaderStorageImageWriteWithoutFormat,
-        ),
-        ("runtimeDescriptorArray", F::RuntimeDescriptorArray),
-        (
-            "descriptorBindingPartiallyBound",
-            F::DescriptorBindingPartiallyBound,
-        ),
-        (
-            "descriptorBindingVariableDescriptorCount",
-            F::DescriptorBindingVariableDescriptorCount,
-        ),
-        (
-            "descriptorBindingSampledImageUpdateAfterBind",
-            F::DescriptorBindingSampledImageUpdateAfterBind,
-        ),
-        (
-            "descriptorBindingStorageImageUpdateAfterBind",
-            F::DescriptorBindingStorageImageUpdateAfterBind,
-        ),
-        (
-            "descriptorBindingStorageBufferUpdateAfterBind",
-            F::DescriptorBindingStorageBufferUpdateAfterBind,
-        ),
-        (
-            "descriptorBindingUniformTexelBufferUpdateAfterBind",
-            F::DescriptorBindingUniformTexelBufferUpdateAfterBind,
-        ),
-        (
-            "descriptorBindingStorageTexelBufferUpdateAfterBind",
-            F::DescriptorBindingStorageTexelBufferUpdateAfterBind,
-        ),
-        (
-            "descriptorBindingUpdateUnusedWhilePending",
-            F::DescriptorBindingUpdateUnusedWhilePending,
-        ),
-        (
-            "shaderSampledImageArrayNonUniformIndexing",
-            F::ShaderSampledImageArrayNonUniformIndexing,
-        ),
-        (
-            "shaderStorageImageArrayNonUniformIndexing",
-            F::ShaderStorageImageArrayNonUniformIndexing,
-        ),
-        (
-            "shaderStorageBufferArrayNonUniformIndexing",
-            F::ShaderStorageBufferArrayNonUniformIndexing,
-        ),
-        (
-            "shaderUniformTexelBufferArrayNonUniformIndexing",
-            F::ShaderUniformTexelBufferArrayNonUniformIndexing,
-        ),
-        (
-            "shaderStorageTexelBufferArrayNonUniformIndexing",
-            F::ShaderStorageTexelBufferArrayNonUniformIndexing,
-        ),
-        ("subgroupSizeControl", F::SubgroupSizeControl),
-        ("computeFullSubgroups", F::ComputeFullSubgroups),
-        (
-            "shaderSubgroupExtendedTypes",
-            F::ShaderSubgroupExtendedTypes,
-        ),
-        ("shaderMaximalReconvergence", F::ShaderMaximalReconvergence),
-        ("shaderQuadControl", F::ShaderQuadControl),
-        (
-            "shaderSubgroupUniformControlFlow",
-            F::ShaderSubgroupUniformControlFlow,
-        ),
-        ("shaderSubgroupRotate", F::ShaderSubgroupRotate),
-        (
-            "shaderSubgroupRotateClustered",
-            F::ShaderSubgroupRotateClustered,
-        ),
-        (
-            "computeDerivativeGroupQuads",
-            F::ComputeDerivativeGroupQuads,
-        ),
-        (
-            "computeDerivativeGroupLinear",
-            F::ComputeDerivativeGroupLinear,
-        ),
-        ("maintenance4", F::Maintenance4),
-        ("maintenance8", F::Maintenance8),
-        ("maintenance5", F::Maintenance5),
-        ("occlusionQueryPrecise", F::OcclusionQueryPrecise),
-        ("depthBiasControl", F::DepthBiasControl),
-        ("floatRepresentation", F::FloatRepresentation),
-        ("depthBiasExact", F::DepthBiasExact),
-        ("shaderFmaFloat16", F::ShaderFmaFloat16),
-        ("shaderFmaFloat32", F::ShaderFmaFloat32),
-        ("shaderFloat8", F::ShaderFloat8),
-        ("synchronization2", F::Synchronization2),
-        ("extendedDynamicState", F::ExtendedDynamicState),
-        ("extendedDynamicState2", F::ExtendedDynamicState2),
-        (
-            "extendedDynamicState3ColorWriteMask",
-            F::ExtendedDynamicState3ColorWriteMask,
-        ),
-        (
-            "attachmentFeedbackLoopLayout",
-            F::AttachmentFeedbackLoopLayout,
-        ),
-        (
-            "shaderUniformBufferArrayDynamicIndexing",
-            F::ShaderUniformBufferArrayDynamicIndexing,
-        ),
-        (
-            "shaderSampledImageArrayDynamicIndexing",
-            F::ShaderSampledImageArrayDynamicIndexing,
-        ),
-        (
-            "shaderStorageBufferArrayDynamicIndexing",
-            F::ShaderStorageBufferArrayDynamicIndexing,
-        ),
-        (
-            "shaderStorageImageArrayDynamicIndexing",
-            F::ShaderStorageImageArrayDynamicIndexing,
-        ),
-        (
-            "shaderUniformTexelBufferArrayDynamicIndexing",
-            F::ShaderUniformTexelBufferArrayDynamicIndexing,
-        ),
-        (
-            "shaderStorageTexelBufferArrayDynamicIndexing",
-            F::ShaderStorageTexelBufferArrayDynamicIndexing,
-        ),
-        (
-            "shaderInputAttachmentArrayDynamicIndexing",
-            F::ShaderInputAttachmentArrayDynamicIndexing,
-        ),
-        ("shaderBufferFloat16Atomics", F::ShaderBufferFloat16Atomics),
-        (
-            "shaderBufferFloat16AtomicAdd",
-            F::ShaderBufferFloat16AtomicAdd,
-        ),
-        (
-            "shaderBufferFloat16AtomicMinMax",
-            F::ShaderBufferFloat16AtomicMinMax,
-        ),
-        ("shaderSharedFloat16Atomics", F::ShaderSharedFloat16Atomics),
-        (
-            "shaderSharedFloat16AtomicAdd",
-            F::ShaderSharedFloat16AtomicAdd,
-        ),
-        (
-            "shaderSharedFloat16AtomicMinMax",
-            F::ShaderSharedFloat16AtomicMinMax,
-        ),
-        ("shaderBufferFloat64Atomics", F::ShaderBufferFloat64Atomics),
-        (
-            "shaderBufferFloat64AtomicAdd",
-            F::ShaderBufferFloat64AtomicAdd,
-        ),
-        (
-            "shaderBufferFloat64AtomicMinMax",
-            F::ShaderBufferFloat64AtomicMinMax,
-        ),
-        ("shaderSharedFloat64Atomics", F::ShaderSharedFloat64Atomics),
-        (
-            "shaderSharedFloat64AtomicAdd",
-            F::ShaderSharedFloat64AtomicAdd,
-        ),
-        (
-            "shaderSharedFloat64AtomicMinMax",
-            F::ShaderSharedFloat64AtomicMinMax,
-        ),
-        (
-            "workgroupMemoryExplicitLayoutScalarBlockLayout",
-            F::WorkgroupMemoryExplicitLayoutScalarBlockLayout,
-        ),
-        ("multiViewport", F::MultiViewport),
-        ("borderColorSwizzle", F::BorderColorSwizzle),
-        (
-            "borderColorSwizzleFromImage",
-            F::BorderColorSwizzleFromImage,
-        ),
-        ("rayQuery", F::RayQuery),
-        ("taskShader", F::TaskShader),
-        ("meshShader", F::MeshShader),
-        ("accelerationStructure", F::AccelerationStructure),
-        (
-            "constantAlphaColorBlendFactors",
-            F::ConstantAlphaColorBlendFactors,
-        ),
-        (
-            "vertexAttributeAccessBeyondStride",
-            F::VertexAttributeAccessBeyondStride,
-        ),
-        ("samplerMipLodBias", F::SamplerMipLodBias),
-        ("mutableComparisonSamplers", F::MutableComparisonSamplers),
-        (
-            "shaderSampleRateInterpolationFunctions",
-            F::ShaderSampleRateInterpolationFunctions,
-        ),
-        ("multisampleArrayImage", F::MultisampleArrayImage),
-        ("imageView2DOn3DImage", F::ImageView2DOn3DImage),
-        ("separateStencilMaskRef", F::SeparateStencilMaskRef),
-        ("imageViewFormatSwizzle", F::ImageViewFormatSwizzle),
-        ("pointPolygons", F::PointPolygons),
-        ("pipelineRobustness", F::PipelineRobustness),
-        (
-            "shaderTileImageColorReadAccess",
-            F::ShaderTileImageColorReadAccess,
-        ),
-        ("fullDrawIndexUint32", F::FullDrawIndexUint32),
-        ("depthClipEnable", F::DepthClipEnable),
-        ("depthClampControl", F::DepthClampControl),
-        (
-            "primitiveTopologyListRestart",
-            F::PrimitiveTopologyListRestart,
-        ),
-        (
-            "primitiveTopologyPatchListRestart",
-            F::PrimitiveTopologyPatchListRestart,
-        ),
-        ("provokingVertexLast", F::ProvokingVertexLast),
-        ("bresenhamLines", F::BresenhamLines),
-        ("alphaToOne", F::AlphaToOne),
-        ("multiDraw", F::MultiDraw),
-    ]
-};
-
-/// The feature a structure member enables ([`FEATURE_MEMBERS`]).
-fn feature_from_member(member: &str) -> Option<VkFeature> {
-    FEATURE_MEMBERS
-        .iter()
-        .find(|(name, _)| *name == member)
-        .map(|&(_, feature)| feature)
 }
 
 /// The typed extension for a registry extension name.
@@ -1720,7 +1026,6 @@ pub(crate) fn extension_from_name(name: &str) -> Option<VkExtension> {
         "VK_EXT_external_memory_host" => E::ExtExternalMemoryHost,
         "VK_EXT_extended_dynamic_state" => E::ExtExtendedDynamicState,
         "VK_EXT_extended_dynamic_state2" => E::ExtExtendedDynamicState2,
-        "VK_EXT_extended_dynamic_state3" => E::ExtExtendedDynamicState3,
         "VK_KHR_format_feature_flags2" => E::KhrFormatFeatureFlags2,
         "VK_EXT_post_depth_coverage" => E::ExtPostDepthCoverage,
         "VK_EXT_attachment_feedback_loop_layout" => E::ExtAttachmentFeedbackLoopLayout,
@@ -1733,26 +1038,15 @@ pub(crate) fn extension_from_name(name: &str) -> Option<VkExtension> {
         "VK_KHR_shader_maximal_reconvergence" => E::KhrShaderMaximalReconvergence,
         "VK_KHR_shader_quad_control" => E::KhrShaderQuadControl,
         "VK_KHR_shader_subgroup_uniform_control_flow" => E::KhrShaderSubgroupUniformControlFlow,
-        "VK_KHR_shader_subgroup_rotate" => E::KhrShaderSubgroupRotate,
         "VK_KHR_fragment_shader_barycentric" => E::KhrFragmentShaderBarycentric,
-        "VK_KHR_compute_shader_derivatives" | "VK_NV_compute_shader_derivatives" => {
-            E::KhrComputeShaderDerivatives
-        }
-        "VK_KHR_workgroup_memory_explicit_layout" => E::KhrWorkgroupMemoryExplicitLayout,
         "VK_KHR_zero_initialize_workgroup_memory" => E::KhrZeroInitializeWorkgroupMemory,
         "VK_KHR_dynamic_rendering_local_read" => E::KhrDynamicRenderingLocalRead,
         "VK_KHR_vertex_attribute_divisor" => E::KhrVertexAttributeDivisor,
         "VK_KHR_push_descriptor" => E::KhrPushDescriptor,
         "VK_KHR_maintenance4" => E::KhrMaintenance4,
         "VK_KHR_maintenance8" => E::KhrMaintenance8,
-        "VK_KHR_shader_fma" => E::KhrShaderFma,
         "VK_EXT_depth_range_unrestricted" => E::ExtDepthRangeUnrestricted,
-        "VK_EXT_depth_bias_control" => E::ExtDepthBiasControl,
-        "VK_EXT_depth_clip_enable" => E::ExtDepthClipEnable,
-        "VK_EXT_depth_clamp_control" => E::ExtDepthClampControl,
         "VK_EXT_sample_locations" => E::ExtSampleLocations,
-        "VK_EXT_primitive_topology_list_restart" => E::ExtPrimitiveTopologyListRestart,
-        "VK_EXT_provoking_vertex" => E::ExtProvokingVertex,
         "VK_EXT_line_rasterization" | "VK_KHR_line_rasterization" => E::ExtLineRasterization,
         "VK_KHR_synchronization2" => E::KhrSynchronization2,
         "VK_KHR_shader_untyped_pointers" => E::KhrShaderUntypedPointers,
@@ -1763,8 +1057,6 @@ pub(crate) fn extension_from_name(name: &str) -> Option<VkExtension> {
         "VK_KHR_maintenance5" => E::KhrMaintenance5,
         "VK_EXT_texture_compression_astc_hdr" => E::ExtTextureCompressionAstcHdr,
         "VK_EXT_4444_formats" => E::Ext4444Formats,
-        "VK_EXT_multi_draw" => E::ExtMultiDraw,
-        "VK_EXT_shader_float8" => E::ExtShaderFloat8,
         "VK_EXT_pipeline_robustness" => E::ExtPipelineRobustness,
         "VK_EXT_shader_tile_image" => E::ExtShaderTileImage,
         "VK_IMG_format_pvrtc" => E::ImgFormatPvrtc,

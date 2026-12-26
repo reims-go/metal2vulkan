@@ -36,7 +36,7 @@ use crate::error::Error;
 use crate::lower::arith::legal::{self, chunk_lanes, not_lowered, Form, Held};
 use crate::lower::arith::libm::Lib;
 use crate::lower::arith::math::{self, FloatFn};
-use crate::lower::arith::{narrow, operands_of, ops, ArithStrategy};
+use crate::lower::arith::{for_each_operand, narrow, ops, ArithStrategy};
 use crate::lower::emit::EmitCx;
 use crate::lower::select::SelectCx;
 use crate::spirv::builder::FunctionBuilder;
@@ -134,17 +134,11 @@ fn freezes_per_chunk(cx: &SelectCx<'_>, v: Value) -> bool {
     padded && !matches!(cx.constant(v), Some(legal::LoweredConst::Undef(_)))
 }
 
-/// The value operands of `inst` as emission reads them (a call's arguments).
-fn value_operands(inst: &Inst) -> Vec<Value> {
-    match &inst.kind {
-        InstKind::Call(call) => call.args.to_vec(),
-        kind => operands_of(kind),
-    }
-}
-
 /// Whether instruction `inst` reads or produces a chunked vector.
 pub fn involved(cx: &SelectCx<'_>, inst: &Inst) -> bool {
-    is_chunked(cx, inst.ty) || value_operands(inst).iter().any(|v| value_chunked(cx, *v))
+    let mut chunked = is_chunked(cx, inst.ty);
+    for_each_operand(inst, |v| chunked = chunked || value_chunked(cx, v));
+    chunked
 }
 
 /// The lane count of a chunked instruction's lane-wise operation: its result's, else its first
@@ -154,10 +148,14 @@ fn lanes_of(cx: &SelectCx<'_>, inst: &Inst) -> Option<u32> {
     if let Some((_, n)) = legal::chunked(types, inst.ty) {
         return Some(n);
     }
-    value_operands(inst)
-        .iter()
-        .find_map(|v| cx.value_ty(*v).and_then(|t| legal::chunked(types, t)))
-        .map(|(_, n)| n)
+    let mut lanes = None;
+    for_each_operand(inst, |v| {
+        if lanes.is_none() {
+            let ty = cx.value_ty(v);
+            lanes = ty.and_then(|t| legal::chunked(types, t)).map(|(_, n)| n);
+        }
+    });
+    lanes
 }
 
 /// The integer form of a dynamic lane index `v` (a held integer), or a refusal.
@@ -170,15 +168,6 @@ fn index_form(cx: &SelectCx<'_>, v: Value) -> Result<Form, Error> {
         return Err(not_lowered());
     }
     Ok(f)
-}
-
-/// The constant lane index `v`, if it is one.
-fn const_index(cx: &SelectCx<'_>, v: Value) -> Option<u64> {
-    let Value::Const(c) = v else { return None };
-    match cx.entry.module.consts().get(c)?.value {
-        crate::air::ir::Const::Int(b) => Some(b),
-        _ => None,
-    }
 }
 
 /// Select the strategy of instruction `inst` that involves a chunked vector, metering in `m`
@@ -209,7 +198,7 @@ pub fn select(
             let src = shape_of(cx, ty)?;
             super::check_operands(cx, &[*vec])?;
             let result = cx.lowered_repr(Value::Inst(at), inst.ty)?;
-            Ok(match (idx, const_index(cx, *idx)) {
+            Ok(match (idx, cx.entry.module.int(*idx)) {
                 (Value::Const(_), Some(i)) if i < u64::from(src.lanes) => S::LaneExtract {
                     src,
                     at: Some(i as u32),
@@ -230,7 +219,7 @@ pub fn select(
             let dst = shape_of(cx, inst.ty)?;
             super::check_operands(cx, &[*vec, *elt])?;
             let result = cx.lowered_repr(Value::Inst(at), inst.ty)?;
-            Ok(match (idx, const_index(cx, *idx)) {
+            Ok(match (idx, cx.entry.module.int(*idx)) {
                 (Value::Const(_), Some(i)) if i < u64::from(dst.lanes) => S::LaneInsert {
                     dst,
                     at: Some(i as u32),
@@ -312,13 +301,12 @@ pub fn select(
                 .first()
                 .map(|(_, s)| super::arity(s))
                 .ok_or_else(|| cx.invariant("a chunked vector without chunks"))?;
-            let ops = value_operands(inst);
-            let take = arity.unwrap_or(ops.len()).min(ops.len());
-            let wide: Vec<bool> = ops
-                .iter()
-                .take(take)
-                .map(|v| value_chunked(cx, *v))
-                .collect();
+            let mut wide: Vec<bool> = Vec::new();
+            for_each_operand(inst, |v| {
+                if arity.is_none_or(|n| wide.len() < n) {
+                    wide.push(value_chunked(cx, v));
+                }
+            });
             let result = cx.lowered_repr(Value::Inst(at), inst.ty)?;
             Ok(S::Chunked {
                 lanes: u16::try_from(n).map_err(|_| not_lowered())?,
@@ -410,22 +398,19 @@ pub fn dot_words(lanes: u16, elem: Form) -> u32 {
         .saturating_add(8 + narrow::round_words(elem))
 }
 
-/// The sine and cosine of `x` of shape `s`: per chunk for a chunked vector, Metal's fast ones for
-/// `air.fast_sincos` on `float` (`fast`, [`sin_cos_fns`]), each the device's instruction as `lib`
-/// reads it ([`math::float_fn`]).
+/// The sine and cosine of `x` of shape `s`: per chunk for a chunked vector, each the device's
+/// instruction as `lib` reads it ([`math::float_fn`]).
 pub fn sin_cos(
     fb: &mut FunctionBuilder<'_>,
     s: Shape,
     x: SValue,
-    fast: bool,
     lib: &Lib,
 ) -> BResult<(SValue, SValue)> {
-    let (sin, cos) = sin_cos_fns(fast);
     let one = |fb: &mut FunctionBuilder<'_>, f: Form, x: SValue| -> BResult<(SValue, SValue)> {
         let c = Contraction::Forbidden;
         Ok((
-            math::float_fn(fb, sin, f, c, &[x], lib)?,
-            math::float_fn(fb, cos, f, c, &[x], lib)?,
+            math::float_fn(fb, FloatFn::Sin, f, c, &[x], lib)?,
+            math::float_fn(fb, FloatFn::Cos, f, c, &[x], lib)?,
         ))
     };
     if !s.chunked {
@@ -452,19 +437,12 @@ pub fn sin_cos(
     ))
 }
 
-/// The sine and cosine [`sin_cos`] computes: `air.fast_sincos`'s on `float` when `fast`.
-pub fn sin_cos_fns(fast: bool) -> (FloatFn, FloatFn) {
-    if fast {
-        (FloatFn::FastSin, FloatFn::FastCos)
-    } else {
-        (FloatFn::Sin, FloatFn::Cos)
-    }
-}
-
 /// The words of [`sin_cos`] on shape `s`.
-pub fn sin_cos_words(s: Shape, fast: bool) -> u32 {
-    let (sin, cos) = sin_cos_fns(fast);
-    let per = |f: Form| sin.words(f).saturating_add(cos.words(f)).saturating_add(8);
+pub fn sin_cos_words(s: Shape) -> u32 {
+    let per = |f: Form| {
+        let [sin, cos] = [FloatFn::Sin, FloatFn::Cos].map(|op| op.words(f));
+        sin.saturating_add(cos).saturating_add(8)
+    };
     if !s.chunked {
         return per(s.form());
     }

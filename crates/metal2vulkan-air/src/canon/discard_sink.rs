@@ -164,7 +164,6 @@ fn has_side_effect(kind: &InstKind) -> bool {
                 op,
                 crate::intrinsics::LlvmIntrinsic::Memset { .. }
                     | crate::intrinsics::LlvmIntrinsic::Memcpy { .. }
-                    | crate::intrinsics::LlvmIntrinsic::Memmove { .. }
             ),
             Callee::Direct(_)
             | Callee::Indirect { .. }
@@ -237,14 +236,6 @@ impl Between {
             self.look(&i.kind, result);
         }
     }
-}
-
-/// The block holding instruction `id`.
-fn block_of(body: &Body, id: InstId) -> Option<BlockId> {
-    body.blocks
-        .iter()
-        .find(|(_, k)| k.start.raw() <= id.raw() && id.raw() < k.end.raw())
-        .map(|(b, _)| b)
 }
 
 /// Where Metal places the non-quad simdgroup operation `op` (in block `home`) relative to the
@@ -335,7 +326,7 @@ pub fn placement(f: &Facts, body: &Body, op: InstId, home: BlockId) -> Placement
         let mut defined = true;
         inst.kind.for_each_value(|v| {
             if let Value::Inst(d) = v {
-                defined &= block_of(body, d).is_some_and(|b| f.dom.dominates(b, next));
+                defined &= body.block_of(d).is_some_and(|b| f.dom.dominates(b, next));
             }
         });
         if !f.dom.dominates(home, next)
@@ -443,13 +434,11 @@ pub(super) fn expand(body: Body, m: &mut Meter) -> Result<Body, Error> {
         if moves.is_empty() {
             return Ok(body);
         }
-        let next = scoped(m, |m, held| {
+        scoped(m, |m, held| {
             let mut edit = BodyEdit::keep_all(&body, m, held)?;
             edit.moved = moves;
-            apply(&body, &edit, &|c| c, m)
+            apply(&mut body, &edit, &|c| c, m)
         })?;
-        body.release(m);
-        body = next;
         rounds += 1;
     }
 }

@@ -4,15 +4,15 @@ use crate::air::ir::{InstId, ValueId};
 use crate::lower::access::imageblock;
 use crate::lower::arith::narrow;
 use crate::lower::emit::EmitCx;
-use crate::lower::sync::barrier::{memory_model, BarrierModel};
+use crate::lower::sync::barrier::memory_model;
 use crate::pipeline::lower_inputs::StorageImageClass;
-use crate::spirv::builder::constructs::{ArmEnd, ArmFn, LoopFn, LoopSpec};
+use crate::spirv::builder::constructs::{ArmEnd, ArmFn};
 use crate::spirv::builder::FunctionBuilder;
 use crate::spirv::error::BResult;
 use crate::spirv::ids::{ConstId, TypeId, Value as SValue};
 use crate::spirv::ir::{
-    BinOp, ConstBits, Constant, ConvOp, Dim, GlslOp, ImageOperands, ImageQuery, ImageUsage,
-    MemAccess, MemoryOrder, Scope, Semantics, TexelMemory, Type as SType, UnOp,
+    BinOp, Constant, ConvOp, Dim, GlslOp, ImageOperands, ImageQuery, ImageUsage, MemAccess,
+    MemoryOrder, Scope, TexelMemory, Type as SType, UnOp,
 };
 
 use super::slice::Slice;
@@ -54,10 +54,7 @@ pub(super) fn value(
         }
         TextureStrategy::Atomic(a) => return super::atomic::emit(cx, fb, a),
         TextureStrategy::Query(q) => query(cx, fb, q)?,
-        TextureStrategy::Fence => {
-            fence(cx, fb)?;
-            return Ok(None);
-        }
+        TextureStrategy::Fence => return Ok(None),
         TextureStrategy::Sampling(x) => crate::lower::sampler::sampling_value(cx, fb, x, grads)?,
         // A slot is nil where its resource ID's index is 0.
         TextureStrategy::IsNull { index } => {
@@ -71,16 +68,15 @@ pub(super) fn value(
             let null = u32s(fb, 1, NEUTRAL_ELEMENT)?;
             fb.binary(BinOp::IEqual, e, null)?
         }
-        TextureStrategy::NullHandle => {
-            let c = fb.u32_const(NULL_HANDLE)?;
-            fb.module().const_value(c)?
-        }
+        TextureStrategy::NullHandle => fb.u32_value(NULL_HANDLE)?,
         TextureStrategy::Switch(sw) => return switch(cx, fb, sw),
         TextureStrategy::ImageblockSlice(sl) => {
             slice(cx, fb, sl)?;
             return Ok(None);
         }
-        TextureStrategy::ExtendedSample(e) => crate::lower::sampler::extended::emit(cx, fb, e)?,
+        TextureStrategy::ExtendedSample(e) => {
+            crate::lower::sampler::extended::emit(cx, fb, e, grads)?
+        }
         TextureStrategy::AbsentArgument(a) => {
             return Ok(null_value(cx, fb, &a.value)?.first().copied());
         }
@@ -168,10 +164,7 @@ fn null_value(
         NullArm::Nothing => Vec::new(),
         NullArm::True => {
             let b = fb.module().ty(SType::Bool)?;
-            let t = fb.module().constant(Constant::Scalar {
-                ty: b,
-                bits: ConstBits(1),
-            })?;
+            let t = fb.module().scalar_const(b, 1)?;
             vec![fb.module().const_value(t)?]
         }
         NullArm::Zero(d) => {
@@ -247,31 +240,13 @@ fn define(cx: &mut EmitCx<'_>, at: InstId, x: SValue) -> BResult<()> {
     }
 }
 
-pub(super) fn u32_ty(fb: &mut FunctionBuilder<'_>) -> BResult<TypeId> {
-    fb.module().ty(SType::Int {
-        width: 32,
-        signed: false,
-    })
-}
-
-fn f32_ty(fb: &mut FunctionBuilder<'_>) -> BResult<TypeId> {
-    fb.module().ty(SType::Float { width: 32 })
-}
-
-fn u64_ty(fb: &mut FunctionBuilder<'_>) -> BResult<TypeId> {
-    fb.module().ty(SType::Int {
-        width: 64,
-        signed: false,
-    })
-}
-
 /// Metal's `ulong` texel `(R | G << 32, 0, 0, 1)` of `RG32` image texel `x`: the low word in R and
 /// the high word in G (measured on Apple M3 Max), and Metal's constant lanes past the first, which
 /// out of bounds, where R and G are 0, are the same.
 fn join_words(fb: &mut FunctionBuilder<'_>, x: SValue) -> BResult<SValue> {
     let lo = fb.composite_extract(x, &[0])?;
     let hi = fb.composite_extract(x, &[1])?;
-    let u64_ = u64_ty(fb)?;
+    let u64_ = fb.uint_ty(64)?;
     let lo = fb.convert(ConvOp::UConvert, lo, u64_)?;
     let hi = fb.convert(ConvOp::UConvert, hi, u64_)?;
     let shift = splat(fb, u64_, 1, 32)?;
@@ -279,44 +254,32 @@ fn join_words(fb: &mut FunctionBuilder<'_>, x: SValue) -> BResult<SValue> {
     let v = fb.binary(BinOp::BitwiseOr, lo, hi)?;
     let zero = splat(fb, u64_, 1, 0)?;
     let one = splat(fb, u64_, 1, 1)?;
-    let ty = vec(fb, u64_, 4)?;
+    let ty = fb.vec_of(u64_, 4)?;
     fb.composite_construct(ty, &[v, zero, zero, one])
 }
 
 /// The `RG32` image texel `(low, high, 0, 0)` of lane 0 of held `ulong` texel `v`: Metal's write
 /// stores that lane only, its low word in R and its high word in G.
 fn split_words(fb: &mut FunctionBuilder<'_>, v: SValue) -> BResult<SValue> {
-    let u = u32_ty(fb)?;
-    let u64_ = u64_ty(fb)?;
+    let u = fb.uint_ty(32)?;
+    let u64_ = fb.uint_ty(64)?;
     let x = fb.composite_extract(v, &[0])?;
     let lo = fb.convert(ConvOp::UConvert, x, u)?;
     let shift = splat(fb, u64_, 1, 32)?;
     let hi = fb.binary(BinOp::ShiftRightLogical, x, shift)?;
     let hi = fb.convert(ConvOp::UConvert, hi, u)?;
     let zero = u32s(fb, 1, 0)?;
-    let ty = vec(fb, u, 4)?;
+    let ty = fb.vec_of(u, 4)?;
     fb.composite_construct(ty, &[lo, hi, zero, zero])
-}
-
-/// A vector of `n` elements of `elem`, or `elem` itself for `n = 1`.
-pub(super) fn vec(fb: &mut FunctionBuilder<'_>, elem: TypeId, n: u8) -> BResult<TypeId> {
-    if n == 1 {
-        Ok(elem)
-    } else {
-        fb.module().ty(SType::Vector { elem, len: n })
-    }
 }
 
 /// The constant `bits` of scalar type `elem`, splatted to `n` lanes.
 fn splat(fb: &mut FunctionBuilder<'_>, elem: TypeId, n: u8, bits: u64) -> BResult<SValue> {
-    let s = fb.module().constant(Constant::Scalar {
-        ty: elem,
-        bits: ConstBits(bits),
-    })?;
+    let s = fb.module().scalar_const(elem, bits)?;
     if n == 1 {
         return fb.module().const_value(s);
     }
-    let ty = vec(fb, elem, n)?;
+    let ty = fb.vec_of(elem, n)?;
     let c = fb.module().constant(Constant::Composite {
         ty,
         parts: vec![s; usize::from(n)].into(),
@@ -325,26 +288,35 @@ fn splat(fb: &mut FunctionBuilder<'_>, elem: TypeId, n: u8, bits: u64) -> BResul
 }
 
 pub(super) fn u32s(fb: &mut FunctionBuilder<'_>, n: u8, v: u32) -> BResult<SValue> {
-    let u = u32_ty(fb)?;
+    let u = fb.uint_ty(32)?;
     splat(fb, u, n, u64::from(v))
 }
 
 fn f32s(fb: &mut FunctionBuilder<'_>, n: u8, v: f32) -> BResult<SValue> {
-    let f = f32_ty(fb)?;
+    let f = fb.f32_ty()?;
     splat(fb, f, n, u64::from(v.to_bits()))
 }
 
 /// A loaded image.
-struct Loaded {
-    decl: ImageDecl,
+pub(super) struct Loaded {
+    pub(super) decl: ImageDecl,
     img: SValue,
-    /// A heap element's handle is not null (the null arm's value is then the operation's, as for a
-    /// static null handle).
-    live: Option<SValue>,
     /// The level of a slot's level views is one of the bound texture's.
     within: Option<SValue>,
     /// A heap element's flags, where its handle carries the out-of-bounds-alpha flag.
     flagged: Option<HeapFlags>,
+}
+
+impl Loaded {
+    /// Image `img` of declaration `decl`, a heap element with no flags.
+    pub(super) fn plain(decl: ImageDecl, img: SValue) -> Loaded {
+        Loaded {
+            decl,
+            img,
+            within: None,
+            flagged: None,
+        }
+    }
 }
 
 /// The declaration of `image`.
@@ -384,20 +356,49 @@ fn image(
     image: &ImageRef,
     level: Option<ValueId>,
 ) -> BResult<Loaded> {
+    image_as(cx, fb, image, level, false)
+}
+
+/// [`image`], the unsigned image of the plane a heap handle names where `padded`
+/// ([`padded_image`]).
+fn image_as(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    image: &ImageRef,
+    level: Option<ValueId>,
+    padded: bool,
+) -> BResult<Loaded> {
     let index = match *image {
         ImageRef::Slot(index) => index,
         ImageRef::Heap { group, handle } => {
+            if padded {
+                let h = cx.operand(fb, handle)?;
+                let (decl, img) = padded_image(cx, fb, group, h)?;
+                return Ok(Loaded {
+                    decl,
+                    img,
+                    within: None,
+                    flagged: None,
+                });
+            }
             let h = heap_element(cx, fb, group, handle)?;
             return Ok(Loaded {
                 decl: h.decl,
                 img: h.img,
-                live: h.live,
                 within: None,
                 flagged: h.flagged,
             });
         }
     };
     identity_image(cx, fb, index, level)
+}
+
+/// Under the identity domains, texture slot `index`'s resource ID as pushed, a `uvec2`.
+fn pushed_id(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, index: u32) -> BResult<SValue> {
+    let Some(slot) = cx.plan.families.texture.slots.get(&index).map(|s| s.slot) else {
+        return Err(cx.fail(format!("texture slot {index} is not planned")));
+    };
+    cx.push_field(fb, crate::pipeline::sym::PushField::SlotGuestBase(slot))
 }
 
 /// Under the identity domains, texture slot `index`'s resource ID, from its push field: the index
@@ -408,17 +409,13 @@ pub(crate) fn identity_id(
     fb: &mut FunctionBuilder<'_>,
     index: u32,
 ) -> BResult<(SValue, SValue)> {
-    let Some(slot) = cx.plan.families.texture.slots.get(&index).map(|s| s.slot) else {
-        return Err(cx.fail(format!("texture slot {index} is not planned")));
-    };
-    let id = cx.push_field(fb, crate::pipeline::sym::PushField::SlotGuestBase(slot))?;
+    let id = pushed_id(cx, fb, index)?;
     let low = fb.composite_extract(id, &[0])?;
     // An in-place slot's low word holds its element's index in its low bits
     // (`fragment::input::INDEX_MASK`), beside the in-place bit and color its texel read tests.
     let low = match cx.plan.families.texture.in_place.contains_key(&index) {
         true => {
-            let mask = fb.u32_const(crate::lower::fragment::input::INDEX_MASK)?;
-            let mask = fb.module().const_value(mask)?;
+            let mask = fb.u32_value(crate::lower::fragment::input::INDEX_MASK)?;
             fb.binary(BinOp::BitwiseAnd, low, mask)?
         }
         false => low,
@@ -430,10 +427,7 @@ pub(crate) fn identity_id(
 /// (`TexturePlan::in_place`): its element's index, and where bit 31 is set the color whose input
 /// attachment its texel read reads (`fragment::input`).
 fn in_place_word(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, index: u32) -> BResult<SValue> {
-    let Some(slot) = cx.plan.families.texture.slots.get(&index).map(|s| s.slot) else {
-        return Err(cx.fail(format!("texture slot {index} is not planned")));
-    };
-    let id = cx.push_field(fb, crate::pipeline::sym::PushField::SlotGuestBase(slot))?;
+    let id = pushed_id(cx, fb, index)?;
     fb.composite_extract(id, &[0])
 }
 
@@ -443,10 +437,7 @@ pub(crate) fn identity_word(
     fb: &mut FunctionBuilder<'_>,
     index: u32,
 ) -> BResult<SValue> {
-    let Some(slot) = cx.plan.families.texture.slots.get(&index).map(|s| s.slot) else {
-        return Err(cx.fail(format!("texture slot {index} is not planned")));
-    };
-    let id = cx.push_field(fb, crate::pipeline::sym::PushField::SlotGuestBase(slot))?;
+    let id = pushed_id(cx, fb, index)?;
     fb.composite_extract(id, &[1])
 }
 
@@ -469,11 +460,10 @@ fn identity_image(
     };
     let base = fb.module().global_value(g)?;
     if decl.level_views.is_some() {
-        let (img, within) = level_element(cx, fb, at, base, None, level)?;
+        let (img, within) = level_element(cx, fb, at, base, level)?;
         return Ok(Loaded {
             decl,
             img,
-            live: None,
             within: Some(within),
             flagged: None,
         });
@@ -489,7 +479,6 @@ fn identity_image(
     Ok(Loaded {
         decl,
         img,
-        live: None,
         within: None,
         flagged: None,
     })
@@ -507,19 +496,16 @@ pub(crate) fn slot_image(
 }
 
 /// Element `level` (`None`: 0) of slot `slot`'s level views, and whether the level is below the
-/// bound texture's level count (`PushField::TextureLevels`). The views are the `n` elements of the
-/// slot's own array `ptr` points to (`Some(n)`), or under the identity domains (`None`) the run of
-/// the set-1 array `ptr` points to from the element the slot's `PushField::TextureLevelBase`
-/// names. A constant level below `n` indexes the slot's array as is (that element is a neutral
-/// where the texture lacks the level), and the level 0 the run's first element; any other level is
-/// clamped below the count first (the first element for a count of 0), so the access never leaves
-/// the views, and indexes them `NonUniform` where the level is not a constant.
+/// bound texture's level count (`PushField::TextureLevels`). The views are the run of the set-1
+/// array `ptr` points to from the element the slot's `PushField::TextureLevelBase` names. The
+/// constant level 0 is the run's first element; any other level is clamped below the count first
+/// (the first element for a count of 0), so the access never leaves the views, and indexes them
+/// `NonUniform` where the level is not a constant.
 fn level_element(
     cx: &mut EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,
     slot: crate::pipeline::sym::SlotRef,
     ptr: SValue,
-    n: Option<u32>,
     level: Option<ValueId>,
 ) -> BResult<(SValue, SValue)> {
     use crate::pipeline::sym::PushField;
@@ -529,40 +515,31 @@ fn level_element(
         None => u32s(fb, 1, 0)?,
     };
     let within = fb.binary(BinOp::ULessThan, l, count)?;
-    let first = match n {
-        Some(_) => None,
-        None => Some(cx.push_field(fb, PushField::TextureLevelBase(slot))?),
-    };
+    let first = cx.push_field(fb, PushField::TextureLevelBase(slot))?;
     let constant = fb.const_scalar(l)?;
-    let element = match (constant, n, first) {
-        (Some(k), Some(n), _) if k < u64::from(n) => fb.access_chain(ptr, &[l])?,
-        (Some(0), _, Some(first)) => fb.access_chain(ptr, &[first])?,
-        _ => {
-            let one = u32s(fb, 1, 1)?;
-            let some = fb.glsl(GlslOp::UMax, &[count, one])?;
-            let top = fb.binary(BinOp::ISub, some, one)?;
-            let mut index = fb.glsl(GlslOp::UMin, &[l, top])?;
-            if let Some(first) = first {
-                index = fb.binary(BinOp::IAdd, first, index)?;
-            }
-            match (constant, first) {
-                (Some(_), Some(_)) => fb.access_chain(ptr, &[index])?,
-                _ => fb.access_chain_non_uniform(ptr, index)?,
-            }
+    let element = if constant == Some(0) {
+        fb.access_chain(ptr, &[first])?
+    } else {
+        let one = u32s(fb, 1, 1)?;
+        let some = fb.glsl(GlslOp::UMax, &[count, one])?;
+        let top = fb.binary(BinOp::ISub, some, one)?;
+        let index = fb.glsl(GlslOp::UMin, &[l, top])?;
+        let index = fb.binary(BinOp::IAdd, first, index)?;
+        match constant {
+            Some(_) => fb.access_chain(ptr, &[index])?,
+            None => fb.access_chain_non_uniform(ptr, index)?,
         }
     };
     let img = fb.load(element, MemAccess::default())?;
     Ok((img, within))
 }
 
-/// A heap element.
+/// A heap element. Element 0, a null handle's, is a null descriptor, which answers as Metal's nil
+/// texture does.
 pub(crate) struct HeapElement {
     pub decl: ImageDecl,
     /// The image, loaded through a `NonUniform` access chain.
     pub img: SValue,
-    /// The handle is live (not the null element). `None` under the identity domains, whose
-    /// element 0 is a null descriptor that answers as Metal's nil texture does.
-    pub live: Option<SValue>,
     /// The handle's flags, where the function's heap handles carry the texture's
     /// out-of-bounds-alpha flag (`memory::handles::Lookup::Flagged`): `heap_alpha_one` reads the
     /// flag.
@@ -582,8 +559,10 @@ pub(crate) fn heap_element_index(
     let access = &cx.plan.families.access;
     // Every handle carries its word's low bits where the function reads a heap texture's border
     // texels (`AccessPlan::heap_border`) or maps an extended-range texture's codes
-    // (`AccessPlan::heap_extended`, beside `extended_unorm::HANDLE_EXTENDED`).
-    if access.heap_border || access.heap_extended {
+    // (`AccessPlan::marks_handles`, beside `extended_unorm::HANDLE_EXTENDED`), and a storage image's
+    // its form's mark where the function stores the texels of other formats' views
+    // (`AccessPlan::heap_aliased`).
+    if access.heap_border || access.marks_handles() || access.heap_aliased {
         let element = u32s(fb, 1, crate::pipeline::link::IDENTITY_TEXTURES - 1)?;
         return fb.binary(BinOp::BitwiseAnd, h, element);
     }
@@ -651,14 +630,14 @@ fn heap_declared(
     group: u32,
 ) -> BResult<(crate::pipeline::sym::ImageHandleClass, ImageDecl)> {
     let h = cx.plan.families.texture.heap.get(&group);
-    match h.and_then(|h| h.class.zip(h.decl)) {
+    match h.and_then(|h| h.class().zip(h.decl)) {
         Some(declared) => Ok(declared),
         None => Err(cx.fail(format!("heap group {group} is not declared"))),
     }
 }
 
 /// Element `handle` of heap group `group`'s array: its declaration, the image loaded through a
-/// `NonUniform` access chain, whether the handle is live (not the null element), and the handle
+/// `NonUniform` access chain, and the handle
 /// where it carries the out-of-bounds-alpha flag, in the group's own class.
 pub(crate) fn heap_element(
     cx: &mut EmitCx<'_>,
@@ -668,6 +647,82 @@ pub(crate) fn heap_element(
 ) -> BResult<HeapElement> {
     let declared = heap_declared(cx, group)?;
     heap_element_of(cx, fb, declared, handle)
+}
+
+/// [`heap_element`] of a texel access of a sampler's: where `padded`, the null element for a
+/// handle that names a padded plane ([`padded_mark`]), whose unsigned image a `float` access may
+/// not reach and whose value the site replaces with the plane's own.
+pub(crate) fn sampled_heap_element(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    (group, handle): (u32, ValueId),
+    padded: bool,
+) -> BResult<HeapElement> {
+    if !padded {
+        return heap_element(cx, fb, group, handle);
+    }
+    let declared = heap_declared(cx, group)?;
+    let h = cx.operand(fb, handle)?;
+    let element = heap_element_index(cx, fb, h)?;
+    let plane = padded_mark(fb, h)?;
+    let null = u32s(fb, 1, 0)?;
+    let element = fb.select(plane, null, element)?;
+    heap_element_at(cx, fb, declared, (element, h))
+}
+
+/// Whether heap handle `h` (a `u32`) carries [`super::PADDED_MARK`]: its texture is a padded plane
+/// (`LoweringInputs::padded_handles`), a `bool`.
+pub(crate) fn padded_mark(fb: &mut FunctionBuilder<'_>, h: SValue) -> BResult<SValue> {
+    let mask = u32s(fb, 1, super::PADDED_MASK)?;
+    let mark = u32s(fb, 1, super::PADDED_MARK)?;
+    let bits = fb.binary(BinOp::BitwiseAnd, h, mask)?;
+    fb.binary(BinOp::IEqual, bits, mark)
+}
+
+/// [`padded_mark`] of access `image`'s handle, where its heap group may hold a padded plane;
+/// `None` for any other image.
+pub(crate) fn padded_test(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    image: ImageRef,
+) -> BResult<Option<SValue>> {
+    let ImageRef::Heap { group, handle } = image else {
+        return Ok(None);
+    };
+    let heap = cx.plan.families.texture.heap.get(&group);
+    if heap.and_then(|h| h.padded).is_none() {
+        return Ok(None);
+    }
+    let h = cx.operand(fb, handle)?;
+    Ok(Some(padded_mark(fb, h)?))
+}
+
+/// The unsigned image of the padded plane heap handle `h` (a `u32`) of group `group` names, and its
+/// declaration.
+pub(crate) fn padded_image(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    group: u32,
+    h: SValue,
+) -> BResult<(ImageDecl, SValue)> {
+    let heap = cx.plan.families.texture.heap.get(&group);
+    let Some(declared) = heap.and_then(|h| h.padded) else {
+        return Err(cx.fail(format!("heap group {group} declares no unsigned planes")));
+    };
+    raw_heap_image(cx, fb, declared, h)
+}
+
+/// The unsigned image `declared` at the element heap handle `h` (a `u32`) names, and its
+/// declaration.
+pub(super) fn raw_heap_image(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    declared: (crate::pipeline::sym::ImageHandleClass, ImageDecl),
+    h: SValue,
+) -> BResult<(ImageDecl, SValue)> {
+    let element = heap_element_index(cx, fb, h)?;
+    let e = heap_element_at(cx, fb, declared, (element, h))?;
+    Ok((e.decl, e.img))
 }
 
 /// The pointer to the element of heap handle `handle` in the array of heap group `group`'s `R32`
@@ -682,59 +737,51 @@ pub(crate) fn heap_element_pointer(
     let Some((class, decl)) = h.and_then(|h| h.atomic) else {
         return Err(cx.fail(format!("heap group {group} has no atomic class")));
     };
-    let (pointer, _) = heap_pointer_of(cx, fb, class, handle)?;
-    Ok((decl, pointer))
+    let h = cx.operand(fb, handle)?;
+    let element = heap_element_index(cx, fb, h)?;
+    Ok((decl, heap_pointer_of(cx, fb, class, element)?))
 }
 
-/// The pointer to the element of heap handle `handle` in the array of heap class `class`, and the
-/// handle's operand.
+/// The pointer to element `element` of the array of heap class `class`.
 fn heap_pointer_of(
     cx: &mut EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,
     class: crate::pipeline::sym::ImageHandleClass,
-    handle: ValueId,
-) -> BResult<(SValue, SValue)> {
+    element: SValue,
+) -> BResult<SValue> {
     let Some(g) = cx.decl.families.texture.heap.get(&class).copied() else {
         return Err(cx.fail(format!("heap class {class:?} is not declared")));
     };
     let base = fb.module().global_value(g)?;
-    let h = cx.operand(fb, handle)?;
-    let element = heap_element_index(cx, fb, h)?;
-    Ok((fb.access_chain_non_uniform(base, element)?, h))
+    fb.access_chain_non_uniform(base, element)
 }
 
 /// The element of heap handle `handle` in the array of heap class `class`, declared `decl`.
 fn heap_element_of(
     cx: &mut EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,
-    (class, decl): (crate::pipeline::sym::ImageHandleClass, ImageDecl),
+    declared: (crate::pipeline::sym::ImageHandleClass, ImageDecl),
     handle: ValueId,
 ) -> BResult<HeapElement> {
-    let (p, h) = heap_pointer_of(cx, fb, class, handle)?;
+    let h = cx.operand(fb, handle)?;
+    let element = heap_element_index(cx, fb, h)?;
+    heap_element_at(cx, fb, declared, (element, h))
+}
+
+/// Element `element` of the array of heap class `class`, declared `decl`, for handle `h`.
+fn heap_element_at(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    (class, decl): (crate::pipeline::sym::ImageHandleClass, ImageDecl),
+    (element, h): (SValue, SValue),
+) -> BResult<HeapElement> {
+    let p = heap_pointer_of(cx, fb, class, element)?;
     let flagged = match cx.plan.families.access.heap_alpha {
         true => Some(HeapFlags(h)),
         false => None,
     };
     let img = fb.load(p, MemAccess::default())?;
-    Ok(HeapElement {
-        decl,
-        img,
-        live: None,
-        flagged,
-    })
-}
-
-/// `v` where `live` holds (a heap element's handle is not null), else the zero of `v`'s type.
-pub(crate) fn live_or_zero(
-    fb: &mut FunctionBuilder<'_>,
-    live: Option<SValue>,
-    v: SValue,
-) -> BResult<SValue> {
-    let Some(live) = live else { return Ok(v) };
-    let ty = fb.value_ty(v)?;
-    let z = fb.module().constant(Constant::Null { ty })?;
-    let z = fb.module().const_value(z)?;
-    fb.select(live, v, z)
+    Ok(HeapElement { decl, img, flagged })
 }
 
 /// The number of coordinate components of `decl`: its plane plus the array layer.
@@ -801,8 +848,8 @@ fn compose(
     let n = coord_len(decl);
     let coord = match extra {
         Some(e) => {
-            let u = u32_ty(fb)?;
-            let ty = vec(fb, u, n)?;
+            let u = fb.uint_ty(32)?;
+            let ty = fb.vec_of(u, n)?;
             fb.composite_construct(ty, &[plane, e])?
         }
         None => plane,
@@ -869,8 +916,8 @@ fn srgb_codes(fb: &mut FunctionBuilder<'_>, form: TexelForm, x: SValue) -> BResu
         lanes: 4,
     };
     let word = crate::lower::arith::pack::pack(fb, PackFormat::Unorm4x8Srgb, f, x)?;
-    let u = u32_ty(fb)?;
-    let vu = vec(fb, u, 4)?;
+    let u = fb.uint_ty(32)?;
+    let vu = fb.vec_of(u, 4)?;
     let spread = fb.composite_construct(vu, &[word; 4])?;
     let mut shifts = Vec::with_capacity(4);
     for lane in 0..4u32 {
@@ -880,8 +927,8 @@ fn srgb_codes(fb: &mut FunctionBuilder<'_>, form: TexelForm, x: SValue) -> BResu
     let codes = fb.binary(BinOp::ShiftRightLogical, spread, shifts)?;
     let byte = u32s(fb, 4, 0xff)?;
     let codes = fb.binary(BinOp::BitwiseAnd, codes, byte)?;
-    let f32_ = f32_ty(fb)?;
-    let vf = vec(fb, f32_, 4)?;
+    let f32_ = fb.f32_ty()?;
+    let vf = fb.vec_of(f32_, 4)?;
     let c = fb.convert(ConvOp::ConvertUToF, codes, vf)?;
     let scale = f32s(fb, 4, 1.0 / 255.0)?;
     fb.binary(BinOp::FMul, c, scale)
@@ -906,12 +953,12 @@ pub(super) fn from_image(
                 true => x_channel_read(fb, decl, x)?,
                 false => x,
             };
-            return srgb_texel(fb, form, x, SRGB_TEXEL);
+            return srgb_texel(fb, form, x);
         }
         // `BGRA8Unorm_sRGB`'s codes through an rgba8 view: red and blue exchanged, then decoded.
         StorageImageClass::SrgbEncodeBgra => {
             let x = swizzle_bgra(fb, x)?;
-            return srgb_texel(fb, form, x, SRGB_TEXEL);
+            return srgb_texel(fb, form, x);
         }
         StorageImageClass::RotateArgb => rotate_argb(fb, x, true)?,
         StorageImageClass::AlphaInRed => alpha_in_red(fb, x, true)?,
@@ -936,18 +983,16 @@ pub(super) fn from_image(
 /// device's filter of such codes. A color lane is decoded by the MSL transfer through the device's
 /// division and `Pow` (`pack::srgb_decode_texel`), an alpha lane kept, and a `half` result is the
 /// `float` value rounded to nearest even. Metal decodes each code through its twelve-bit table
-/// and filters the decoded values (`PrecisionNote::SrgbTexelDecode`). `color` says which lanes are
-/// color: a texel's first three, every lane of a gather of a color channel, none of a gather of
-/// alpha. A format of fewer channels reads 0 for green and blue and 1 for alpha through its view,
+/// and filters the decoded values (`PrecisionNote::SrgbTexelDecode`). The
+/// color lanes are red, green and blue. A format of fewer channels reads 0 for green and blue and 1 for alpha through its view,
 /// which decode to the same.
 pub(crate) fn srgb_texel(
     fb: &mut FunctionBuilder<'_>,
     form: TexelForm,
     x: SValue,
-    color: [bool; 4],
 ) -> BResult<SValue> {
     use crate::lower::arith::legal::{FloatFmt, Form, Held};
-    let d = crate::lower::arith::pack::srgb_decode_texel(fb, x, color)?;
+    let d = crate::lower::arith::pack::srgb_decode_texel(fb, x, [true, true, true, false])?;
     let d = match form.conv {
         TexelConv::F16 => {
             let half = Form {
@@ -965,9 +1010,6 @@ pub(crate) fn srgb_texel(
     }
 }
 
-/// The color lanes of an sRGB texel ([`srgb_texel`]): red, green, and blue.
-pub(crate) const SRGB_TEXEL: [bool; 4] = [true, true, true, false];
-
 /// The words [`srgb_texel`] emits, at most: the transfer's steps, a `half` result's rounding, and
 /// the lane's extraction.
 pub(crate) const SRGB_DECODE_WORDS: u32 =
@@ -984,8 +1026,8 @@ pub fn held_texel(
     x: SValue,
 ) -> BResult<SValue> {
     let n = form.lanes;
-    let u = u32_ty(fb)?;
-    let held = vec(fb, u, n)?;
+    let u = fb.uint_ty(32)?;
+    let held = fb.vec_of(u, n)?;
     match form.conv {
         TexelConv::F32 => Ok(x),
         TexelConv::F16 => narrow::round_texel(fb, form.half(), x),
@@ -1029,7 +1071,7 @@ pub(super) fn saturated(
         width: 32,
         signed: true,
     })?;
-    let u = u32_ty(fb)?;
+    let u = fb.uint_ty(32)?;
     match range {
         IntRange::Full => Ok(x),
         IntRange::Widths(bits) => {
@@ -1065,7 +1107,7 @@ pub(super) fn saturated(
             let words = match n {
                 1 => word,
                 _ => {
-                    let t = vec(fb, u, n)?;
+                    let t = fb.vec_of(u, n)?;
                     fb.composite_construct(t, &vec![word; usize::from(n)])?
                 }
             };
@@ -1077,7 +1119,7 @@ pub(super) fn saturated(
                 let top = u32s(fb, n, 0x7FFF_FFFF)?;
                 let hi = fb.binary(BinOp::ShiftRightLogical, top, shifts)?;
                 let lo = fb.unary(UnOp::Not, hi)?;
-                let ivec = vec(fb, i32_, n)?;
+                let ivec = fb.vec_of(i32_, n)?;
                 let hi = fb.convert(ConvOp::Bitcast, hi, ivec)?;
                 let lo = fb.convert(ConvOp::Bitcast, lo, ivec)?;
                 fb.glsl(GlslOp::SClamp, &[x, lo, hi])
@@ -1094,18 +1136,13 @@ pub(super) fn saturated(
 fn int_lanes(fb: &mut FunctionBuilder<'_>, elem: TypeId, lanes: &[u32]) -> BResult<SValue> {
     let parts = lanes
         .iter()
-        .map(|b| {
-            fb.module().constant(Constant::Scalar {
-                ty: elem,
-                bits: ConstBits(u64::from(*b)),
-            })
-        })
+        .map(|b| fb.module().scalar_const(elem, u64::from(*b)))
         .collect::<BResult<Vec<ConstId>>>()?;
     if let [one] = parts.as_slice() {
         return fb.module().const_value(*one);
     }
     let n = u8::try_from(parts.len()).unwrap_or(4);
-    let ty = vec(fb, elem, n)?;
+    let ty = fb.vec_of(elem, n)?;
     let c = fb.module().constant(Constant::Composite {
         ty,
         parts: parts.into(),
@@ -1116,7 +1153,7 @@ fn int_lanes(fb: &mut FunctionBuilder<'_>, elem: TypeId, lanes: &[u32]) -> BResu
 /// The image texel (a `vec4` of the image's sampled type) of held AIR texel `v`; an 8-bit sRGB
 /// format's codes encoded by the device's conversion (`SrgbEncode`, [`srgb_codes`]); an
 /// `RGB9E5Float` word's mantissas rounded half up where `half_up` ([`rgb9e5_word`]).
-pub fn to_image(
+pub(crate) fn to_image(
     fb: &mut FunctionBuilder<'_>,
     decl: &ImageDecl,
     (form, half_up): (TexelForm, bool),
@@ -1127,7 +1164,7 @@ pub fn to_image(
         width: 32,
         signed: true,
     })?;
-    let ivec = vec(fb, i32_, form.lanes)?;
+    let ivec = fb.vec_of(i32_, form.lanes)?;
     let x = match form.conv {
         TexelConv::F32 | TexelConv::F16 => v,
         TexelConv::I32 if signed => fb.convert(ConvOp::Bitcast, v, ivec)?,
@@ -1198,32 +1235,27 @@ pub(super) fn shared_exponent_texel(
     form: TexelForm,
     x: SValue,
 ) -> BResult<SValue> {
-    let f = f32_ty(fb)?;
+    let f = fb.f32_ty()?;
     let word = fb.composite_extract(x, &[0])?;
-    let twenty_seven = fb.u32_const(27)?;
-    let twenty_seven = fb.module().const_value(twenty_seven)?;
+    let twenty_seven = fb.u32_value(27)?;
     let e = fb.binary(BinOp::ShiftRightLogical, word, twenty_seven)?;
     // `2^(e - 24)`: the `f32` of biased exponent `e + 103`, a normal for every `e` in `[0, 31]`.
-    let bias = fb.u32_const(103)?;
-    let bias = fb.module().const_value(bias)?;
+    let bias = fb.u32_value(103)?;
     let biased = fb.binary(BinOp::IAdd, e, bias)?;
-    let twenty_three = fb.u32_const(23)?;
-    let twenty_three = fb.module().const_value(twenty_three)?;
+    let twenty_three = fb.u32_value(23)?;
     let scale = fb.binary(BinOp::ShiftLeftLogical, biased, twenty_three)?;
     let scale = fb.convert(ConvOp::Bitcast, scale, f)?;
-    let nine_bits = fb.u32_const(0x1ff)?;
-    let nine_bits = fb.module().const_value(nine_bits)?;
+    let nine_bits = fb.u32_value(0x1ff)?;
     let mut lanes = Vec::with_capacity(4);
     for c in 0..3u32 {
-        let shift = fb.u32_const(9 * c)?;
-        let shift = fb.module().const_value(shift)?;
+        let shift = fb.u32_value(9 * c)?;
         let m = fb.binary(BinOp::ShiftRightLogical, word, shift)?;
         let m = fb.binary(BinOp::BitwiseAnd, m, nine_bits)?;
         let m = fb.convert(ConvOp::ConvertUToF, m, f)?;
         lanes.push(fb.binary(BinOp::FMul, m, scale)?);
     }
     lanes.push(f32s(fb, 1, 1.0)?);
-    let v4 = vec(fb, f, 4)?;
+    let v4 = fb.vec_of(f, 4)?;
     let v = fb.composite_construct(v4, &lanes)?;
     match form.lanes {
         1 => fb.composite_extract(v, &[0]),
@@ -1246,11 +1278,10 @@ fn shared_exponent_word(
             crate::spirv::error::TypeRule::FunctionSignature,
         ));
     }
-    let u = u32_ty(fb)?;
+    let u = fb.uint_ty(32)?;
     let word = rgb9e5_word(fb, x, half_up)?;
-    let zero = fb.u32_const(0)?;
-    let zero = fb.module().const_value(zero)?;
-    let v4 = vec(fb, u, 4)?;
+    let zero = fb.u32_value(0)?;
+    let v4 = fb.vec_of(u, 4)?;
     fb.composite_construct(v4, &[word, zero, zero, zero])
 }
 
@@ -1274,12 +1305,9 @@ pub(crate) fn rgb9e5_word(
     x: SValue,
     half_up: bool,
 ) -> BResult<SValue> {
-    let u = u32_ty(fb)?;
-    let f = f32_ty(fb)?;
-    let constant = |fb: &mut FunctionBuilder<'_>, v: u32| -> BResult<SValue> {
-        let c = fb.u32_const(v)?;
-        fb.module().const_value(c)
-    };
+    let u = fb.uint_ty(32)?;
+    let f = fb.f32_ty()?;
+    let constant = |fb: &mut FunctionBuilder<'_>, v: u32| -> BResult<SValue> { fb.u32_value(v) };
     let zero = constant(fb, 0)?;
     let top = constant(fb, 65408.0f32.to_bits())?;
     let magnitude = constant(fb, 0x7fff_ffff)?;
@@ -1394,7 +1422,7 @@ pub(super) fn out_of_bounds_texel(
 ) -> BResult<SValue> {
     // An extended-range slot's out-of-bounds texel is Metal's value, selected after the decode.
     let (elem, one) = match decl.held_class() {
-        TexelClass::Float => (f32_ty(fb)?, u64::from(1.0f32.to_bits())),
+        TexelClass::Float => (fb.f32_ty()?, u64::from(1.0f32.to_bits())),
         TexelClass::Sint => (
             fb.module().ty(SType::Int {
                 width: 32,
@@ -1403,9 +1431,9 @@ pub(super) fn out_of_bounds_texel(
             1,
         ),
         // A `ulong` slot's image is `RG32` unsigned.
-        TexelClass::Uint | TexelClass::Uint64 => (u32_ty(fb)?, 1),
+        TexelClass::Uint | TexelClass::Uint64 => (fb.uint_ty(32)?, 1),
     };
-    let ty = vec(fb, elem, 4)?;
+    let ty = fb.vec_of(elem, 4)?;
     if !alpha {
         let z = fb.module().constant(Constant::Null { ty })?;
         return fb.module().const_value(z);
@@ -1436,57 +1464,31 @@ pub(super) fn out_of_bounds_texel(
     fb.composite_construct(ty, &[zero, zero, zero, alpha])
 }
 
-/// `a && b` of two optional conditions (`None`: true).
-fn and_kept(
-    fb: &mut FunctionBuilder<'_>,
-    a: Option<SValue>,
-    b: Option<SValue>,
-) -> BResult<Option<SValue>> {
-    Ok(match (a, b) {
-        (None, c) | (c, None) => c,
-        (Some(a), Some(b)) => Some(fb.binary(BinOp::LogicalAnd, a, b)?),
-    })
-}
-
-/// The `{T, i8}` value of `texel` with status word `word` (0 where none is given), or the texel
+/// The `{T, i8}` value of `texel` with status word 0, Metal's for a resident access, or the texel
 /// itself where `result` is no such struct.
 pub(crate) fn with_word(
     cx: &mut EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,
     result: &crate::spirv::ids::DemoteTy,
     texel: SValue,
-    word: Option<SValue>,
 ) -> BResult<SValue> {
     let Some(ty) = crate::lower::arith::spirv_type(fb.module(), result)? else {
         return Err(cx.fail("a texel result without a lowered type"));
     };
     match fb.module().types().get(ty)? {
         SType::Struct { .. } => {
-            let word = match word {
-                Some(w) => w,
-                None => u32s(fb, 1, 0)?,
-            };
+            let word = u32s(fb, 1, 0)?;
             fb.composite_construct(ty, &[texel, word])
         }
         _ => Ok(texel),
     }
 }
 
-/// The texel a read hands the function, before a heap element's null handle zeroes it: the held
-/// texel, and the heap element's liveness where the image is one.
-struct ReadTexel {
-    texel: SValue,
-    live: Option<SValue>,
-}
-
 fn read(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, r: &Read) -> BResult<SValue> {
-    let ReadTexel { texel, live } = read_texel(cx, fb, r)?;
-    let texel = live_or_zero(fb, live, texel)?;
-    // `{T, i8}`: the status word is 0, Metal's for a resident access.
-    with_word(cx, fb, &r.result, texel, None)
+    let texel = read_texel(cx, fb, r)?;
+    with_word(cx, fb, &r.result, texel)
 }
 
-/// [`read`]'s texel ([`ReadTexel`]).
 /// Under the identity domains, read `r` of a sampled cube or cube array slot, a depth one's
 /// included, whose element `img` (declared `decl`) is the texture's cube view
 /// (`slot::samples_cube_element`): the texel `(x, y)` of face `f` (of cube `c`) at level `l` is
@@ -1542,8 +1544,8 @@ fn cube_face_texel(
     }
     // The texel's centre on the face: `2x + 1 − w` over `w` (a nil element's extent of 0 divides
     // by 1, its read out of bounds).
-    let f = f32_ty(fb)?;
-    let f2 = vec(fb, f, 2)?;
+    let f = fb.f32_ty()?;
+    let f2 = fb.vec_of(f, 2)?;
     let one = u32s(fb, 2, 1)?;
     let twice = fb.binary(BinOp::IAdd, plane, plane)?;
     let odd = fb.binary(BinOp::IAdd, twice, one)?;
@@ -1565,7 +1567,7 @@ fn cube_face_texel(
     let mtc = fb.binary(BinOp::FMul, m, tc)?;
     let ntc = fb.unary(UnOp::FNegate, tc)?;
     let nmsc = fb.unary(UnOp::FNegate, msc)?;
-    let f3 = vec(fb, f, 3)?;
+    let f3 = fb.vec_of(f, 3)?;
     let x_face = fb.composite_construct(f3, &[m, ntc, nmsc])?;
     let y_face = fb.composite_construct(f3, &[sc, m, mtc])?;
     let z_face = fb.composite_construct(f3, &[msc, ntc, m])?;
@@ -1577,16 +1579,13 @@ fn cube_face_texel(
     let coord = match cube {
         Some(c) => {
             let c = fb.convert(ConvOp::ConvertUToF, c, f)?;
-            let f4 = vec(fb, f, 4)?;
+            let f4 = fb.vec_of(f, 4)?;
             fb.composite_construct(f4, &[direction, c])?
         }
         None => direction,
     };
     // Element 0 of the use's sampler array, the default sampler.
-    let use_ = super::slot::face_sampler_use(decl);
-    let Some(samplers) = cx.decl.families.sampler.identity.get(&use_).copied() else {
-        return Err(cx.fail(format!("the sampler array of {use_:?} is not declared")));
-    };
+    let samplers = crate::lower::sampler::sampler_array(cx, super::slot::face_sampler_use(decl))?;
     let base = fb.module().global_value(samplers)?;
     let p = fb.access_chain(base, &[zero])?;
     let sampler = fb.load(p, MemAccess::default())?;
@@ -1600,28 +1599,28 @@ fn cube_face_texel(
     Ok((texel, inb))
 }
 
-/// The device's texel `texel` (a `vec4` of `f32`) of a `float` sampled colour image read at
-/// `image`, as Metal reads it where the texture's word names an extended-range format held as
-/// UNORM codes (`extended_unorm`): each channel by its code. A storage image's, a depth
-/// texture's, a texture buffer's, another class's and a slot's held raw
-/// (`ImageDecl::extended`) are `texel`.
+/// The device's texel `texel` (a `vec4` of `f32`) of read `r` of an image of `decl`, a `float`
+/// sampled colour one, as Metal reads it where the texture's word names an extended-range format
+/// held as UNORM codes (`extended_unorm`): each channel by its code. A storage image's, a depth
+/// texture's, a texture buffer's, another class's and a slot's held raw (`ImageDecl::extended`) are
+/// `texel`.
 fn extended_texel(
     cx: &mut EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,
-    (image, decl): (ImageRef, &ImageDecl),
+    (r, decl): (&Read, &ImageDecl),
     texel: SValue,
     in_range: Option<super::extended_unorm::InRange<'_>>,
 ) -> BResult<SValue> {
     use super::extended_unorm::{self as xr, Lanes, Word};
     let held = decl.usage == ImageUsage::Sampled
         && decl.texel == TexelClass::Float
-        && !decl.depth
+        && !(decl.depth || r.depth)
         && decl.dim != Dim::Buffer
         && decl.extended.is_none();
     if !held {
         return Ok(texel);
     }
-    let word = match image {
+    let word = match r.image {
         ImageRef::Slot(index) => Word::Slot(index),
         ImageRef::Heap { handle, .. } => Word::Heap(cx.operand(fb, handle)?),
     };
@@ -1631,6 +1630,7 @@ fn extended_texel(
         word,
         texel,
         (Lanes::Texel, xr::Source::Texel),
+        r.texel.is_half(),
         in_range,
     )
 }
@@ -1679,11 +1679,31 @@ fn unchecked_in_range(
     Ok(ok)
 }
 
-fn read_texel<'c>(
-    cx: &mut EmitCx<'c>,
-    fb: &mut FunctionBuilder<'_>,
-    r: &Read,
-) -> BResult<ReadTexel> {
+/// The texel of read `r`: where its handle may name a padded plane ([`padded_test`]), the plane's
+/// codes through its unsigned image, decoded, in one arm and the read of any other texture in the
+/// other.
+fn read_texel<'c>(cx: &mut EmitCx<'c>, fb: &mut FunctionBuilder<'_>, r: &Read) -> BResult<SValue> {
+    let Some(test) = padded_test(cx, fb, r.image)? else {
+        return read_as(cx, fb, r);
+    };
+    // The code an out-of-bounds fetch reads is not Metal's texel there, so the shader selects it.
+    let mut raw = r.clone();
+    raw.extended = Some(crate::metal::format::ExtendedRange::Rg10X12);
+    raw.check = super::ReadCheck::Shader;
+    let codes: ArmFn<'_, EmitCx<'c>> =
+        Box::new(move |fb, cx| Ok(ArmEnd::FallThrough(vec![read_as(cx, fb, &raw)?])));
+    let plain: ArmFn<'_, EmitCx<'c>> =
+        Box::new(move |fb, cx| Ok(ArmEnd::FallThrough(vec![read_as(cx, fb, r)?])));
+    let merged = fb.if_(cx, test, codes, Some(plain))?.0;
+    match merged[..] {
+        [texel] => Ok(texel),
+        _ => Err(cx.fail("missing plane read")),
+    }
+}
+
+/// The texel of read `r` through the image it names: under `r.extended`, a heap handle's unsigned
+/// image.
+fn read_as<'c>(cx: &mut EmitCx<'c>, fb: &mut FunctionBuilder<'_>, r: &Read) -> BResult<SValue> {
     // A two-plane 3D texture's read takes its first texel ([`planes_volume`]).
     let volume = decl_of(cx, &r.image).is_some_and(|d| planes_volume(&d));
     // A storage read's level is its level views'; a sampled read's, its `Lod`.
@@ -1695,12 +1715,11 @@ fn read_texel<'c>(
     let Loaded {
         decl,
         img,
-        live,
         within,
         flagged,
-    } = image(cx, fb, &r.image, view)?;
+    } = image_as(cx, fb, &r.image, view, r.extended.is_some())?;
     // A sampled cube's element is its cube view, whose read samples it ([`cube_face_texel`]),
-    // checked in the shader; the planner gives such a read no other form.
+    // checked in the shader; selection gives such a read no other form.
     if decl.dim == Dim::Cube {
         let other = !r.checked()
             || volume
@@ -1714,11 +1733,10 @@ fn read_texel<'c>(
             return Err(cx.fail("a cube element's read of another form"));
         }
         let (texel, inb) = cube_face_texel(cx, fb, r, &decl, img)?;
-        let texel = extended_texel(cx, fb, (r.image, &decl), texel, None)?;
+        let texel = extended_texel(cx, fb, (r, &decl), texel, None)?;
         let oob = out_of_bounds_texel(cx, fb, &decl, &r.image, r.alpha, flagged)?;
         let texel = fb.select(inb, texel, oob)?;
-        let texel = from_image(fb, &decl, r.texel, texel)?;
-        return Ok(ReadTexel { texel, live });
+        return from_image(fb, &decl, r.texel, texel);
     }
     let plain = match (volume, r.through) {
         (true, _) => Some(u32s(fb, coord_len(&decl), 0)?),
@@ -1827,6 +1845,13 @@ fn read_texel<'c>(
         (true, None) => fb.fetch(img, coord, &ops)?,
         (false, _) => fb.read(img, coord, &ops, mem)?,
     };
+    // A read the device's robustness bounds is answered zero out of bounds, which is Metal's texel
+    // only where the texel is the image's own: a decode of it, or of texels beside it, tests the
+    // read's operands itself, in its own arm.
+    let bounds = (!r.checked() && through.is_none() && sampled && !volume).then(|| {
+        let n = coord_len(&decl);
+        move |fb: &mut FunctionBuilder<'_>| unchecked_in_range(fb, img, (coord, n), level, sample)
+    });
     // A 4:2:2 texture's texel: its bytes decoded as Metal reads them, where the function decodes
     // its texture (`super::chroma`).
     let texel = match sampled && !volume && sample.is_none() && chroma_image(&decl) {
@@ -1835,27 +1860,17 @@ fn read_texel<'c>(
                 ImageRef::Slot(index) => super::chroma::Bound::Slot(index),
                 ImageRef::Heap { handle, .. } => super::chroma::Bound::Handle(handle),
             };
-            let texel = super::chroma::read(cx, fb, (bound, img), coord, &ops, texel)?;
+            let texel = super::chroma::read(cx, fb, (bound, img), (coord, &ops), texel, bounds)?;
             // A texture held as its planes: the texel converted from both, where the function
             // converts its texture (`super::planes`).
-            super::planes::read(cx, fb, bound, (coord, &ops), texel)?
+            super::planes::read(cx, fb, bound, (coord, &ops), texel, bounds)?
         }
         false => texel,
     };
     // An extended-range texel's value: a texture held as UNORM codes mapped where its word names
-    // one, a slot's raw code decoded, before Metal's out-of-bounds texel is selected. A read the
-    // device's robustness bounds tests its operands in the arm, whose zero texel is not Metal's.
-    let bounds: Option<super::extended_unorm::InRange<'_>> =
-        match (r.checked(), &through, sampled, volume) {
-            (false, None, true, false) => {
-                let n = coord_len(&decl);
-                Some(Box::new(move |fb: &mut FunctionBuilder<'_>| {
-                    unchecked_in_range(fb, img, (coord, n), level, sample)
-                }))
-            }
-            _ => None,
-        };
-    let texel = extended_texel(cx, fb, (r.image, &decl), texel, bounds)?;
+    // one, a slot's raw code decoded, before Metal's out-of-bounds texel is selected.
+    let bounds = bounds.map(|f| Box::new(f) as super::extended_unorm::InRange<'_>);
+    let texel = extended_texel(cx, fb, (r, &decl), texel, bounds)?;
     let texel = match r.extended {
         Some(form) => {
             let half = r.texel.conv == TexelConv::F16;
@@ -1865,28 +1880,88 @@ fn read_texel<'c>(
     };
     let texel = match inb {
         Some(inb) => {
-            let oob = out_of_bounds_texel(cx, fb, &decl, &r.image, r.alpha, flagged)?;
+            let oob = match (r.image, r.extended) {
+                // Neither padded plane has an alpha, whatever the handle's flag.
+                (ImageRef::Heap { .. }, Some(_)) => {
+                    crate::lower::arith::extended_range::per_lane_f(fb, [0.0, 0.0, 0.0, 1.0])?
+                }
+                _ => out_of_bounds_texel(cx, fb, &decl, &r.image, r.alpha, flagged)?,
+            };
             fb.select(inb, texel, oob)?
         }
         None => texel,
     };
     let texel = from_image(fb, &decl, r.texel, texel)?;
     // A read through a sampler's border texel, and its zero past its level or layer.
-    let texel = match &through {
-        Some((state, a)) => through::finish(cx, fb, r, (state, a), texel, None)?,
-        None => texel,
-    };
-    Ok(ReadTexel { texel, live })
+    match &through {
+        Some((state, a)) => through::finish(cx, fb, r, (state, a), texel, None),
+        None => Ok(texel),
+    }
 }
 
-fn write(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, w: &Write) -> BResult<()> {
+/// Write `w`: where its handle names a texture stored through a view of another format
+/// (`super::alias`), the texel as that stores it, else as [`write_plain`] does.
+fn write<'c>(cx: &mut EmitCx<'c>, fb: &mut FunctionBuilder<'_>, w: &Write) -> BResult<()> {
+    let Some((h, test)) = super::alias::test(cx, fb, w)? else {
+        return write_plain(cx, fb, w);
+    };
+    let aliased: ArmFn<'_, EmitCx<'c>> = Box::new(move |fb, cx| {
+        super::alias::write(cx, fb, w, h)?;
+        Ok(ArmEnd::FallThrough(Vec::new()))
+    });
+    let plain: ArmFn<'_, EmitCx<'c>> = Box::new(move |fb, cx| {
+        write_plain(cx, fb, w)?;
+        Ok(ArmEnd::FallThrough(Vec::new()))
+    });
+    fb.if_(cx, test, aliased, Some(plain))?;
+    Ok(())
+}
+
+/// Write `w`: a padded plane's codes through its unsigned image where its handle names one
+/// ([`padded_test`]), else the texel as any other texture stores it.
+fn write_plain<'c>(cx: &mut EmitCx<'c>, fb: &mut FunctionBuilder<'_>, w: &Write) -> BResult<()> {
+    let Some(test) = padded_test(cx, fb, w.image)? else {
+        return write_as(cx, fb, w);
+    };
+    let mut raw = w.clone();
+    raw.extended = Some(crate::metal::format::ExtendedRange::Rg10X12);
+    let codes: ArmFn<'_, EmitCx<'c>> = Box::new(move |fb, cx| {
+        write_as(cx, fb, &raw)?;
+        Ok(ArmEnd::FallThrough(Vec::new()))
+    });
+    let plain: ArmFn<'_, EmitCx<'c>> = Box::new(move |fb, cx| {
+        write_as(cx, fb, w)?;
+        Ok(ArmEnd::FallThrough(Vec::new()))
+    });
+    fb.if_(cx, test, codes, Some(plain))?;
+    Ok(())
+}
+
+/// Write `w` through the image it names: under `w.extended`, a heap handle's unsigned image.
+fn write_as(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, w: &Write) -> BResult<()> {
+    let loaded = image_as(cx, fb, &w.image, w.level, w.extended.is_some())?;
+    write_texel(cx, fb, w, loaded)
+}
+
+/// Heap image `image` as its group declares it.
+pub(super) fn image_loaded(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    image_ref: &ImageRef,
+) -> BResult<Loaded> {
+    image(cx, fb, image_ref, None)
+}
+
+/// Write `w` through image `loaded`, whose declaration converts the texel.
+pub(super) fn write_texel(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    w: &Write,
+    loaded: Loaded,
+) -> BResult<()> {
     let Loaded {
-        decl,
-        img,
-        live,
-        within,
-        ..
-    } = image(cx, fb, &w.image, w.level)?;
+        decl, img, within, ..
+    } = loaded;
     let coord = coordinate(cx, fb, &decl, &w.at)?;
     // A two-plane 3D texture's write stores level 0's texel `(x, y)` of its first slice, and
     // nothing past the level's width or height or at another level ([`planes_volume`]).
@@ -1906,8 +1981,8 @@ fn write(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, w: &Write) -> BResul
     let mem = texel_memory(cx, fb, &w.image, w.coherent)?;
     if let Some((_, stored)) = volume {
         let mut cond = stored;
-        for c in [live, within].into_iter().flatten() {
-            cond = fb.binary(BinOp::LogicalAnd, cond, c)?;
+        if let Some(within) = within {
+            cond = fb.binary(BinOp::LogicalAnd, cond, within)?;
         }
         let then: ArmFn<'_, ()> = Box::new(move |fb, _| {
             fb.write(img, coord, texel, &ImageOperands::default(), mem)?;
@@ -1917,11 +1992,9 @@ fn write(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, w: &Write) -> BResul
         return Ok(());
     }
     if !w.guard {
-        // A write through the null heap element, or at a level the texture lacks, is dropped.
-        let cond = match (live, within) {
-            (None, None) => return fb.write(img, coord, texel, &ImageOperands::default(), mem),
-            (Some(c), None) | (None, Some(c)) => c,
-            (Some(a), Some(b)) => fb.binary(BinOp::LogicalAnd, a, b)?,
+        // A write at a level the texture lacks is dropped.
+        let Some(cond) = within else {
+            return fb.write(img, coord, texel, &ImageOperands::default(), mem);
         };
         let then: ArmFn<'_, ()> = Box::new(move |fb, _| {
             fb.write(img, coord, texel, &ImageOperands::default(), mem)?;
@@ -1934,9 +2007,6 @@ fn write(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, w: &Write) -> BResul
     let size = fb.query(ImageQuery::Size, img)?;
     let lt = fb.binary(BinOp::ULessThan, coord, size)?;
     let mut inb = if n == 1 { lt } else { fb.unary(UnOp::All, lt)? };
-    if let Some(live) = live {
-        inb = fb.binary(BinOp::LogicalAnd, inb, live)?;
-    }
     if let Some(within) = within {
         inb = fb.binary(BinOp::LogicalAnd, inb, within)?;
     }
@@ -1997,15 +2067,16 @@ fn umin(fb: &mut FunctionBuilder<'_>, a: SValue, b: SValue) -> BResult<SValue> {
 }
 
 /// The four-lane held texel of a slice element `v` of `lanes` lanes: the element's lanes, then 0
-/// in every later lane, alpha included, whatever the texture's format (measured: a 1-lane element
-/// is `(v, 0, 0, 0)`, a 2-lane one `(x, y, 0, 0)`, a 4-lane one the texel).
+/// in every later lane, alpha included, whatever the texture's format: a 1-lane element is
+/// `(v, 0, 0, 0)`, a 2-lane one `(x, y, 0, 0)`, a 4-lane one the texel. Metal leaves the channels
+/// past the element undefined (`super::slice`).
 fn slice_texel(fb: &mut FunctionBuilder<'_>, form: TexelForm, v: SValue) -> BResult<SValue> {
     let elem = match form.conv {
-        TexelConv::F32 | TexelConv::F16 => f32_ty(fb)?,
-        TexelConv::I32 | TexelConv::I16 { .. } => u32_ty(fb)?,
-        TexelConv::U64Words => u64_ty(fb)?,
+        TexelConv::F32 | TexelConv::F16 => fb.f32_ty()?,
+        TexelConv::I32 | TexelConv::I16 { .. } => fb.uint_ty(32)?,
+        TexelConv::U64Words => fb.uint_ty(64)?,
     };
-    let ty = vec(fb, elem, 4)?;
+    let ty = fb.vec_of(elem, 4)?;
     let zero = |fb: &mut FunctionBuilder<'_>| -> BResult<SValue> {
         let z = fb.module().constant(Constant::Null { ty: elem })?;
         fb.module().const_value(z)
@@ -2067,14 +2138,8 @@ fn slice<'c>(cx: &mut EmitCx<'c>, fb: &mut FunctionBuilder<'_>, s: &Slice) -> BR
 /// slice's share.
 fn slice_cells<'c>(cx: &mut EmitCx<'c>, fb: &mut FunctionBuilder<'_>, s: &Slice) -> BResult<()> {
     let Loaded {
-        decl,
-        img,
-        live,
-        within,
-        ..
+        decl, img, within, ..
     } = image(cx, fb, &s.image, s.level)?;
-    // A write through the null heap element, or at a level the texture lacks, is dropped.
-    let within = and_kept(fb, live, within)?;
     let origin = coordinate(cx, fb, &decl, &s.at)?;
     let (w, h) = imageblock::extent(fb)?;
     let (bw, bh) = match s.size {
@@ -2087,40 +2152,29 @@ fn slice_cells<'c>(cx: &mut EmitCx<'c>, fb: &mut FunctionBuilder<'_>, s: &Slice)
         None => (w, h),
     };
     let n = fb.binary(BinOp::IMul, bw, bh)?;
-    let u = u32_ty(fb)?;
+    let u = fb.uint_ty(32)?;
     let (first, step) = match s.cooperative {
         true => shares(cx, fb)?,
         false => (u32s(fb, 1, 0)?, u32s(fb, 1, 1)?),
     };
-    let var = fb.local_var(u, None)?;
-    let counter = fb.var_ptr(var)?;
-    fb.store(counter, first, MemAccess::default())?;
     let dims = coord_len(&decl);
     let s = *s;
     let mem = texel_memory(cx, fb, &s.image, None)?;
-    let body: LoopFn<'_, EmitCx<'c>> = Box::new(move |fb, cx, lc| {
-        let k = fb.load(counter, MemAccess::default())?;
-        let done = fb.binary(BinOp::UGreaterThanEqual, k, n)?;
-        let exit: ArmFn<'_, EmitCx<'c>> = Box::new(move |fb, _| {
-            lc.break_(fb)?;
-            Ok(ArmEnd::Exits)
-        });
-        fb.if_(cx, done, exit, None)?;
-        let next = fb.binary(BinOp::IAdd, k, step)?;
-        fb.store(counter, next, MemAccess::default())?;
+    fb.strided(cx, (first, step), n, move |fb, cx, k| {
         let x = fb.binary(BinOp::UMod, k, bw)?;
         let y = fb.binary(BinOp::UDiv, k, bw)?;
         let cell = imageblock::cell_offset(cx, fb, x, y, s.cell_bytes)?;
         let field = u32s(fb, 1, s.field)?;
         let off = fb.binary(BinOp::IAdd, cell, field)?;
-        let v = imageblock::load(cx, fb, s.leaf, s.contained, off)?;
+        let v = imageblock::load(cx, fb, s.leaf, off)?;
         let held = slice_texel(fb, s.texel, v)?;
         let form = TexelForm {
             conv: s.texel.conv,
             lanes: 4,
         };
         let texel = to_image(fb, &decl, (form, false), held)?;
-        let ty = vec(fb, u, dims)?;
+        let texel = saturated(cx, fb, &decl, (s.saturate, form), texel)?;
+        let ty = fb.vec_of(u, dims)?;
         let delta = if dims == 2 {
             fb.composite_construct(ty, &[x, y])?
         } else {
@@ -2129,7 +2183,7 @@ fn slice_cells<'c>(cx: &mut EmitCx<'c>, fb: &mut FunctionBuilder<'_>, s: &Slice)
         };
         let at = fb.binary(BinOp::IAdd, origin, delta)?;
         if !s.guard {
-            // A level the texture lacks drops the slice, as the null heap element does.
+            // A level the texture lacks drops the slice.
             let Some(within) = within else {
                 return fb.write(img, at, texel, &ImageOperands::default(), mem);
             };
@@ -2152,9 +2206,7 @@ fn slice_cells<'c>(cx: &mut EmitCx<'c>, fb: &mut FunctionBuilder<'_>, s: &Slice)
         });
         fb.if_(cx, inb, then, None)?;
         Ok(())
-    });
-    fb.loop_(cx, LoopSpec::default(), body)?;
-    Ok(())
+    })
 }
 
 /// A cooperative slice's first cell and step: the invocation's index in the threadgroup and the
@@ -2185,11 +2237,8 @@ fn query(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, q: &QueryOp) -> BRes
     // A size query at a level answers from the image's first level ([`level_extent`]): a storage
     // slot's first level view, a sampled image's level 0.
     let storage = decl_of(cx, &q.image).is_some_and(|d| d.usage == ImageUsage::Storage);
-    let Loaded {
-        decl, img, live, ..
-    } = image(cx, fb, &q.image, None)?;
-    let value = query_value(cx, fb, q, (&decl, img, storage))?;
-    live_or_zero(fb, live, value)
+    let Loaded { decl, img, .. } = image(cx, fb, &q.image, None)?;
+    query_value(cx, fb, q, (&decl, img, storage))
 }
 
 /// The value of query `q` of image `img` of `decl` (a storage image's where `storage`, its first
@@ -2239,8 +2288,18 @@ fn query_value(
             }
         }
         QueryKind::Size { component: c } => {
-            let s = size(fb)?;
-            let e = component(fb, s, c)?;
+            let pushed = match q.image {
+                ImageRef::Slot(index) => pushed_size(cx, fb, index)?,
+                ImageRef::Heap { .. } => None,
+            };
+            let e = match (pushed, c) {
+                (Some([width, _]), 0) => width,
+                (Some([_, height]), 1) => height,
+                _ => {
+                    let s = size(fb)?;
+                    component(fb, s, c)?
+                }
+            };
             match level {
                 Some(l) => level_extent(fb, e, l)?,
                 None => e,
@@ -2257,8 +2316,8 @@ fn query_value(
             }
         }
         QueryKind::Levels => {
-            // A slot's storage image's level count is the binder's; a heap element's is the sampled
-            // view's at its element.
+            // A slot's storage image's level count is the consumer's; a heap element's is the
+            // sampled view's at its element.
             let n = match storage {
                 true => match q.image {
                     ImageRef::Slot(index) => {
@@ -2304,6 +2363,27 @@ fn query_value(
     })
 }
 
+/// The width and height of the first level of the texture at slot `index`, from the slot's pushed
+/// word, where the function pushes it ([`super::push_sizes`]).
+pub(crate) fn pushed_size(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    index: u32,
+) -> BResult<Option<[SValue; 2]>> {
+    let texture = &cx.plan.families.texture;
+    let slot = match texture.sizes.contains(&index) {
+        true => texture.slots.get(&index).map(|s| s.slot),
+        false => None,
+    };
+    let Some(slot) = slot else { return Ok(None) };
+    let word = cx.push_field(fb, crate::pipeline::sym::PushField::TextureSize(slot))?;
+    let low = u32s(fb, 1, 0xffff)?;
+    let width = fb.binary(BinOp::BitwiseAnd, word, low)?;
+    let half = u32s(fb, 1, 16)?;
+    let height = fb.binary(BinOp::ShiftRightLogical, word, half)?;
+    Ok(Some([width, height]))
+}
+
 /// The extent Metal answers at level `l` of a texture whose first level's extent is `e`:
 /// `max(1, e >> (l & 255))`, at every level, past the texture's level count too, a shift of 32 or
 /// more answering 1. Measured on an Apple M3 Max under macOS 27.0.1: the width, height, and depth
@@ -2341,19 +2421,4 @@ fn volume_width(
         (_, None) => fb.query(ImageQuery::Size, img)?,
     };
     fb.composite_extract(size, &[0])
-}
-
-/// `fence`: the thread's texture writes become visible to its later reads.
-fn fence(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> BResult<()> {
-    let vulkan = memory_model(cx.plan) == BarrierModel::Vulkan;
-    fb.memory_barrier(
-        Scope::Device,
-        Semantics {
-            order: MemoryOrder::AcquireRelease,
-            image_memory: true,
-            make_available: vulkan,
-            make_visible: vulkan,
-            ..Semantics::RELAXED
-        },
-    )
 }

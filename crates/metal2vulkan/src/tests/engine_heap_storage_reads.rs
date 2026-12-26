@@ -11,9 +11,6 @@
 //! reads the class where one of their views lacks the bit is refused (`bind::heap::tier_read_gaps`).
 //! No GPU is used.
 
-use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
-
 use crate::bind::heap::tier_read_gaps;
 use crate::budget::Budget;
 use crate::device::metal::read_write_tier_formats;
@@ -22,36 +19,11 @@ use crate::device::{Device, DeviceDescription};
 use crate::error::{Capability, Error, Feature, Needs};
 use crate::library::Library;
 use crate::pipeline::sym::{ImageAccess, ImageHandleClass};
-use crate::pipeline::testing::{llvm_assemble, AssembleError};
+use crate::pipeline::testing::{device, llvm_assemble_text, HEADER};
 use crate::pipeline::{
     ComputePipeline, ComputePipelineDescriptor, FunctionDescriptor, StageSource,
 };
 use crate::vk;
-
-/// `text` assembled by `llvm-as`, or `None` (printed as skipped) where the tool is missing.
-fn assemble_text(name: &str, text: &str) -> Option<Vec<u8>> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!(
-        "m2v-binder-{}-{}-{name}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&dir).expect("scratch");
-    let ll = dir.join("k.ll");
-    std::fs::write(&ll, text).expect("write");
-    let r = llvm_assemble(&ll);
-    let _ = std::fs::remove_dir_all(&dir);
-    match r {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected {name}: {why}\n{text}"),
-    }
-}
-
-const HEADER: &str = "target datalayout = \"e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32\"\ntarget triple = \"air64_v28-apple-macosx26.0.0\"\n\n";
 
 /// Kernel `heap_rw_read` reads the `texture2d<float, read_write>` argument buffer 0 holds at
 /// `(gid, 0)` into buffer 1's `float4` at its index.
@@ -92,20 +64,14 @@ const IRIS: &str = "intel-irisxe-rplp-anv";
 
 /// The description of committed profile `stem`.
 fn description(stem: &str) -> DeviceDescription {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join(format!("../metal2vulkan-validation/profiles/{stem}.json"));
+    let path = metal2vulkan_devtools::profiles_dir().join(format!("{stem}.json"));
     let text = std::fs::read_to_string(path).expect("profile");
     DeviceDescription::from_khronos_json(&text, None).expect("description")
 }
 
-/// The device of committed profile `stem`.
-fn device(stem: &str) -> Device {
-    Device::from_queries(description(stem)).expect("device")
-}
-
-/// [`KERNEL`], assembled; `None` where `llvm-as` is missing (the test then skips visibly).
-fn kernel() -> Option<Vec<u8>> {
-    assemble_text("heap_storage_reads", &format!("{HEADER}{KERNEL}"))
+/// [`KERNEL`], assembled.
+fn kernel() -> Vec<u8> {
+    llvm_assemble_text(&format!("{HEADER}{KERNEL}"))
 }
 
 /// [`ENTRY`] of `bc`, compiled on `dev`.
@@ -136,9 +102,7 @@ fn storage_class() -> ImageHandleClass {
 /// route, and the read is refused naming the feature, as before.
 #[test]
 fn a_heap_storage_read_compiles_where_the_formats_bits_grant_it() {
-    let Some(bc) = kernel() else {
-        return;
-    };
+    let bc = kernel();
     let iris = device(IRIS);
     assert!(iris.profile().storage_reads_by_format_bits());
     let pipe = pipeline(&iris, &bc).unwrap_or_else(|e| panic!("{IRIS}: {e}"));
@@ -211,9 +175,7 @@ fn the_iris_xe_reads_every_tier_format_s_storage_class() {
 /// keeps its own). The committed profile compiles the kernel.
 #[test]
 fn a_tier_format_without_its_read_bit_is_refused() {
-    let Some(bc) = kernel() else {
-        return;
-    };
+    let bc = kernel();
     let iris = device(IRIS);
     pipeline(&iris, &bc).expect("the committed profile");
     let mut desc = description(IRIS);

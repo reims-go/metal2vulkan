@@ -8,15 +8,14 @@
 //!   function-constant values **as supplied** (by index and by name), the profile fingerprint
 //!   (policy included), the canonical lowering inputs ([`canonical_inputs`]), and, when the stage
 //!   links functions, each linked function's list, name, specialized name, specialization, AIR
-//!   hash, and constant values. A stage without linked functions keeps the key it had before
-//!   linking existed, and one
-//!   compiled without `emulated_simdgroups`,
-//!   `signed_color_attachments` or `multisampled` the key it had before those inputs existed. A stage that links dynamic libraries records each library
-//!   its imports are searched in, in order (install name and content hash), and the install name
-//!   not loaded; one that links none keeps its key.
+//!   hash, and constant values. A stage that links dynamic libraries records each library its
+//!   imports are searched in, in order (install name and content hash), and the install name not
+//!   loaded.
 //! - [`pipeline_key`] (`PipelineKey`): the profile fingerprint, each stage's `FunctionCompileKey`
 //!   in stage order, and every descriptor field the artifact depends on (its fixed-function
 //!   state included, since the artifact carries it).
+
+use std::sync::LazyLock;
 
 use sha2::{Digest, Sha256};
 
@@ -28,6 +27,7 @@ use crate::pipeline::descriptor::{
     StageInputDescriptor, StageSource, TessellationDescriptor, VertexAttributeDescriptor,
     VertexBufferLayoutDescriptor, VertexDescriptor,
 };
+use crate::pipeline::XrSrgbState;
 
 /// What a compile key records of one linked function: the list it is in, its name, the
 /// specialized name it was made under, whether it was made specialized, its AIR hash, and the
@@ -118,9 +118,10 @@ impl KeyHasher {
     }
 }
 
-/// `inputs` with an empty vertex-fetch projection written as none: a vertex function that reads
-/// no attribute compiles the same with or without a vertex descriptor; and the stage-input
-/// descriptor canonical (`StageInputDescriptor::canonical`).
+/// `inputs` with each field that says nothing at its default, so that inputs a function compiles
+/// the same under are one: an empty vertex-fetch projection is none (a vertex function that reads
+/// no attribute compiles the same with or without a vertex descriptor), and the stage-input
+/// descriptor is canonical (`StageInputDescriptor::canonical`).
 pub fn canonical_inputs(inputs: &LowerInputs) -> LowerInputs {
     let mut out = inputs.clone();
     if out
@@ -139,20 +140,49 @@ pub fn canonical_inputs(inputs: &LowerInputs) -> LowerInputs {
     // Only a tile function's threadgroup is the tile.
     out.threadgroup_size_matches_tile_size =
         inputs.threadgroup_size_matches_tile_size && inputs.tile_attachments.is_some();
+    // Read of no slot.
+    if out.xr_srgb_slots.is_empty() {
+        out.xr_srgb_state = XrSrgbState::default();
+    }
+    // Read of no texture but those held as their planes.
+    out.two_plane_srgb &= out.two_plane_handles || !out.two_plane_slots.is_empty();
     out
 }
 
-/// The encoding of the lowering inputs a key has hashed: the vertex-fetch projection and the
-/// storage-image choices, written as the derived `Debug` of
-/// `LoweringInputs` wrote them previously added a field. The maps and sets are canonical (ordered,
-/// of plain enums), so their `Debug` form is a total, deterministic encoding of them, as the
-/// profile fingerprint's is of the profile. Later fields are appended by [`function_key`] only when
-/// set.
-pub(crate) fn inputs_encoding(inputs: &LowerInputs) -> String {
-    format!(
-        "LoweringInputs {{ vertex_fetch: {:?}, storage_images: {:?} }}",
-        inputs.vertex_fetch, inputs.storage_images
-    )
+/// What a function's key records of the lowering inputs it is compiled under: their canonical form
+/// ([`canonical_inputs`]) as text, and whether they are a kernel's of OpenCL mode.
+pub struct InputsKey {
+    text: String,
+    open_cl_mode: bool,
+}
+
+impl InputsKey {
+    /// `inputs`' record.
+    pub fn of(inputs: &LowerInputs) -> InputsKey {
+        #[cfg(test)]
+        WRITTEN.with(|written| written.set(written.get() + 1));
+        InputsKey {
+            // `LoweringInputs` holds plain enums, integers and ordered maps and sets of them, so
+            // its derived `Debug` form is a total encoding of it, as the profile fingerprint's is
+            // of the profile.
+            text: format!("{:?}", canonical_inputs(inputs)),
+            open_cl_mode: inputs.open_cl_mode,
+        }
+    }
+
+    /// The default inputs' record, under which a render pipeline descriptor's key names each of
+    /// its stages: written once a process, since writing it is most of such a key's cost.
+    pub fn default_inputs() -> &'static InputsKey {
+        static DEFAULT: LazyLock<InputsKey> =
+            LazyLock::new(|| InputsKey::of(&LowerInputs::default()));
+        &DEFAULT
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The records of lowering inputs this thread wrote ([`InputsKey::of`]).
+    pub(crate) static WRITTEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Function-constant values as supplied, by index and by name.
@@ -179,310 +209,20 @@ pub fn function_key(
     entry: &str,
     consts: &FunctionConstantValues,
     profile: &Hash256,
-    inputs: &LowerInputs,
+    inputs: &InputsKey,
     (linked, dynamic): (&[LinkedKey<'_>], &DynamicKey<'_>),
 ) -> FunctionCompileKey {
     let mut h = KeyHasher::new(b"metal2vulkan/function-compile-key/v2");
     h.bytes(air_hash).bytes(entry.as_bytes());
     constants(&mut h, consts);
     h.bytes(profile);
-    let inputs = canonical_inputs(inputs);
-    h.bytes(inputs_encoding(&inputs).as_bytes());
-    // Appended only when set, so a function compiled without them keeps its key.
-    if inputs.emulated_simdgroups {
-        h.bytes(b"emulated-simdgroups");
-    }
-    // Appended only when set, canonical, in its derived `Debug` form (ordered maps of plain enums
-    // and integers, a total encoding as `inputs_encoding`'s).
-    if let Some(d) = &inputs.stage_input {
-        h.bytes(b"stage-input").bytes(format!("{d:?}").as_bytes());
-    }
-    // Appended only when set, as above.
-    if !inputs.signed_color_attachments.is_empty() {
-        h.bytes(b"signed-color-attachments")
-            .bytes(format!("{:?}", inputs.signed_color_attachments).as_bytes());
-    }
-    // Appended only when set, as above.
-    if let Some(t) = &inputs.tile_attachments {
-        h.bytes(b"tile-attachments")
-            .bytes(format!("{t:?}").as_bytes());
-    }
-    // Appended only when set.
-    if inputs.multisampled {
-        h.bytes(b"multisampled");
-    }
-    // Appended only when set, as `signed_color_attachments`.
-    if !inputs.extended_range.is_empty() {
-        h.bytes(b"extended-range")
-            .bytes(format!("{:?}", inputs.extended_range).as_bytes());
-    }
-    // Appended only when set, as `signed_color_attachments`.
-    if !inputs.extended_range_colors.is_empty() {
-        h.bytes(b"extended-range-colors")
-            .bytes(format!("{:?}", inputs.extended_range_colors).as_bytes());
-    }
-    // Appended only when set, as `signed_color_attachments`.
-    if !inputs.word_colors.is_empty() {
-        h.bytes(b"word-colors")
-            .bytes(format!("{:?}", inputs.word_colors).as_bytes());
-    }
-    // Appended only when set, as `signed_color_attachments`.
-    if !inputs.rotated_colors.is_empty() {
-        h.bytes(b"rotated-colors")
-            .bytes(format!("{:?}", inputs.rotated_colors).as_bytes());
-    }
-    // Appended only when set, as `signed_color_attachments`.
-    if !inputs.alpha_in_red_colors.is_empty() {
-        h.bytes(b"alpha-in-red-colors")
-            .bytes(format!("{:?}", inputs.alpha_in_red_colors).as_bytes());
-    }
-    // Appended only when set, as `signed_color_attachments`.
-    if !inputs.rotated_factors.is_empty() {
-        h.bytes(b"rotated-factors")
-            .bytes(format!("{:?}", inputs.rotated_factors).as_bytes());
-    }
-    // Appended only when set, as `signed_color_attachments`.
-    if !inputs.rotated_blends.is_empty() {
-        h.bytes(b"rotated-blends")
-            .bytes(format!("{:?}", inputs.rotated_blends).as_bytes());
-    }
-    // Appended only when set.
-    if inputs.viewport_index_varying {
-        h.bytes(b"viewport-index-varying");
-    }
-    // Appended only when set: canonical, so never 1, Metal's default.
-    if let Some(k) = inputs.max_call_stack_depth {
-        h.bytes(b"max-call-stack-depth").u64(u64::from(k));
-    }
-    // Appended only when set.
+    h.bytes(inputs.text.as_bytes());
+    // Each part only where it is present: its tag's length prefix keeps the encoding unambiguous.
+    // The form of a kernel of OpenCL mode has a version of its own: 2, where every slot past
+    // Metal's buffer table is reached at its address.
     if inputs.open_cl_mode {
-        h.bytes(b"open-cl-mode");
+        h.bytes(b"open-cl-mode").u64(2);
     }
-    // Appended only when set.
-    if inputs.flat_grid {
-        h.bytes(b"flat-grid");
-    }
-    // Appended only when set.
-    if inputs.call_threadgroups {
-        h.bytes(b"call-threadgroups");
-    }
-    // Appended only when set.
-    if inputs.render_target_array_index_varying {
-        h.bytes(b"render-target-array-index-varying");
-    }
-    // Appended only when set.
-    if inputs.primitive_id_varying {
-        h.bytes(b"primitive-id-varying");
-    }
-    // Appended only when set, with its index type.
-    if let Some(ty) = inputs.primitive_id_indices {
-        h.bytes(b"primitive-id-indices").u64(u64::from(ty.as_raw()));
-    }
-    // Appended only when set.
-    if inputs.quad_primitive_ids {
-        h.bytes(b"quad-primitive-ids");
-    }
-    // Appended only when set.
-    if inputs.private_list {
-        h.bytes(b"private-list");
-    }
-    // Appended only when set.
-    if inputs.indirect_range {
-        h.bytes(b"indirect-range");
-    }
-    // Appended only when set.
-    if let Some(d) = inputs.amplification_draws {
-        h.bytes(b"amplification-draws")
-            .u64(u64::from(d.layered))
-            .u64(u64::from(d.viewports));
-    }
-    // Appended only when set, in its derived `Debug` form (an ordered map of plain enums and
-    // integers, a total encoding as `inputs_encoding`'s).
-    if !inputs.color_writes.is_empty() {
-        h.bytes(b"color-writes")
-            .bytes(format!("{:?}", inputs.color_writes).as_bytes());
-    }
-    // Appended only when set, in its derived `Debug` form (an ordered set of byte keys, a total
-    // encoding as `inputs_encoding`'s).
-    if !inputs.primitive_varyings.is_empty() {
-        h.bytes(b"primitive-varyings")
-            .bytes(format!("{:?}", inputs.primitive_varyings).as_bytes());
-    }
-    // Appended only when set, in its derived `Debug` form (an ordered set of byte keys).
-    if !inputs.absent_varyings.is_empty() {
-        h.bytes(b"absent-varyings")
-            .bytes(format!("{:?}", inputs.absent_varyings).as_bytes());
-    }
-    // Appended only when set.
-    if inputs.folded_groups {
-        h.bytes(b"folded-groups");
-    }
-    // Appended only when set.
-    if inputs.partial_threadgroups {
-        h.bytes(b"partial-threadgroups");
-    }
-    // Appended only when set, in its derived `Debug` form (an ordered map of integers and plain
-    // enums, a total encoding as `inputs_encoding`'s).
-    if !inputs.zeroed_colors.is_empty() {
-        h.bytes(b"zeroed-colors")
-            .bytes(format!("{:?}", inputs.zeroed_colors).as_bytes());
-    }
-    if !inputs.dropped_colors.is_empty() {
-        h.bytes(b"dropped-colors")
-            .bytes(format!("{:?}", inputs.dropped_colors).as_bytes());
-    }
-    // Appended only when set.
-    if let Some(bytes) = inputs.kept_imageblock_bytes {
-        h.bytes(b"kept-imageblock-bytes")
-            .bytes(&bytes.to_le_bytes());
-    }
-    // Appended only when set.
-    if inputs.depth_clamp_range {
-        h.bytes(b"depth-clamp-range");
-    }
-    // Appended only when set.
-    if inputs.rotated_weights {
-        h.bytes(b"rotated-weights");
-    }
-    // Appended only when set.
-    if inputs.addressed_function_tables {
-        h.bytes(b"addressed-function-tables");
-    }
-    // Appended only when set, in its derived `Debug` form, as `dropped_colors` is.
-    if !inputs.unattached_colors.is_empty() {
-        h.bytes(b"unattached-colors")
-            .bytes(format!("{:?}", inputs.unattached_colors).as_bytes());
-    }
-    // Appended only when set; masks alike at every place of a quad as the one mask.
-    match inputs.sample_mask {
-        Some(m) if crate::pipeline::private_state::uniform(&m) => {
-            h.bytes(b"sample-mask").bytes(&m[0].to_le_bytes());
-        }
-        Some(m) => {
-            h.bytes(b"sample-masks");
-            for mask in m {
-                h.bytes(&mask.to_le_bytes());
-            }
-        }
-        None => {}
-    }
-    // Appended only when set.
-    if let Some(function) = inputs.alpha_test {
-        h.bytes(b"alpha-test")
-            .bytes(&function.as_raw().to_le_bytes());
-    }
-    // Appended only when set.
-    if inputs.depth_compare_clamp_mask != 0 {
-        h.bytes(b"depth-compare-clamp")
-            .bytes(&inputs.depth_compare_clamp_mask.to_le_bytes());
-    }
-    // Appended only when set.
-    if inputs.threadgroup_size_matches_tile_size {
-        h.bytes(b"threadgroup-size-matches-tile-size");
-    }
-    // Appended only when set: the default mode keeps every key.
-    if inputs.texture_write_rounding != crate::metal::TextureWriteRoundingMode::TowardZero {
-        h.bytes(b"texture-write-rounding-nearest-even");
-    }
-    // Appended only when set, in its derived `Debug` form (an ordered set of byte keys): a
-    // fragment function whose vertex function writes no varying it interpolates the same at
-    // every vertex keeps its key.
-    if !inputs.uniform_varyings.is_empty() {
-        h.bytes(b"uniform-varyings")
-            .bytes(format!("{:?}", inputs.uniform_varyings).as_bytes());
-    }
-    // Appended only when set, as `uniform_varyings` (an ordered map of byte keys to counts): a
-    // vertex function whose fragment function reads none of its varyings wider keeps its key.
-    if !inputs.widened_varyings.is_empty() {
-        h.bytes(b"widened-varyings")
-            .bytes(format!("{:?}", inputs.widened_varyings).as_bytes());
-    }
-    // Appended only when set, as `uniform_varyings` (an ordered set of attribute indices): a
-    // vertex function no per-instance attribute makes write a varying alike keeps its key.
-    if !inputs.instanced_attributes.is_empty() {
-        h.bytes(b"instanced-attributes")
-            .bytes(format!("{:?}", inputs.instanced_attributes).as_bytes());
-    }
-    // Appended only when set: a mesh function whose own payload arena holds its object
-    // function's keeps its key.
-    if let Some(bytes) = inputs.object_payload {
-        h.bytes(b"object-payload").u64(u64::from(bytes));
-    }
-    // Appended only when set.
-    if inputs.region_viewports {
-        h.bytes(b"region-viewports");
-    }
-    // Appended only when set.
-    if inputs.depth_range_fold {
-        h.bytes(b"depth-range-fold");
-    }
-    // Appended only when set.
-    if inputs.push_base != 0 {
-        h.bytes(b"push-base").u64(u64::from(inputs.push_base));
-    }
-    // Appended only when set, as `signed_color_attachments`: a function whose buffers are bound
-    // at their arguments' alignments keeps its key.
-    if !inputs.word_bound_buffers.is_empty() {
-        h.bytes(b"word-bound-buffers")
-            .bytes(format!("{:?}", inputs.word_bound_buffers).as_bytes());
-    }
-    // Appended only when set, as `signed_color_attachments`: a function lowered with every bound
-    // buffer a storage buffer keeps its key.
-    if inputs.uniform_constant_buffers {
-        h.bytes(b"uniform-constant-buffers");
-    }
-    // Appended only when set, as `signed_color_attachments`: a kernel whose constant buffers its
-    // uniform views hold keeps its key.
-    if !inputs.storage_constant_buffers.is_empty() {
-        h.bytes(b"storage-constant-buffers")
-            .bytes(format!("{:?}", inputs.storage_constant_buffers).as_bytes());
-    }
-    // Appended only when set, as `signed_color_attachments`: a fragment function whose fetched
-    // attachments are no 2D arrays keeps its key.
-    if !inputs.arrayed_fetches.is_empty() {
-        h.bytes(b"arrayed-fetches")
-            .bytes(format!("{:?}", inputs.arrayed_fetches).as_bytes());
-    }
-    // Appended only when set, as `signed_color_attachments`: a fragment function that writes no
-    // `BGR10_XR` or `BGRA10_XR` attachment keeps its key.
-    if !inputs.extended_unorm_colors.is_empty() {
-        h.bytes(b"extended-unorm-colors")
-            .bytes(format!("{:?}", inputs.extended_unorm_colors).as_bytes());
-    }
-    // Appended only when set, as `signed_color_attachments`: a function bound to no 4:2:2
-    // texture keeps its key.
-    if !inputs.chroma_pairs.is_empty() {
-        h.bytes(b"chroma-pairs")
-            .bytes(format!("{:?}", inputs.chroma_pairs).as_bytes());
-    }
-    // Appended only when set.
-    if inputs.chroma_handles {
-        h.bytes(b"chroma-handles");
-    }
-    // Appended only when set: a function bound to no texture held as its planes keeps its key.
-    if !inputs.two_plane_slots.is_empty() {
-        h.bytes(b"two-plane-slots")
-            .bytes(format!("{:?}", inputs.two_plane_slots).as_bytes());
-    }
-    // Appended only when set.
-    if inputs.two_plane_handles {
-        h.bytes(b"two-plane-handles");
-    }
-    // Appended only when set, as `signed_color_attachments`: a fragment function whose render pass
-    // takes no input attachment keeps its key.
-    if !inputs.input_attachments.is_empty() {
-        h.bytes(b"input-attachments")
-            .bytes(format!("{:?}", inputs.input_attachments).as_bytes());
-    }
-    if inputs.tile_image_attachments {
-        h.bytes(b"tile-image-attachments");
-    }
-    // Appended only when set: a function compiled without the rows form keeps its key.
-    if inputs.texture_rows {
-        h.bytes(b"texture-rows");
-    }
-    // Appended only when present, so a stage that links nothing keeps its key: the tag's length
-    // prefix keeps the encoding unambiguous.
     if !linked.is_empty() {
         h.bytes(b"linked-functions").u64(linked.len() as u64);
         for l in linked {
@@ -501,7 +241,6 @@ pub fn function_key(
             constants(&mut h, l.constants);
         }
     }
-    // Appended only when present, as above.
     if !dynamic.libraries.is_empty() || dynamic.unloaded.is_some() {
         h.bytes(b"dynamic-libraries")
             .u64(dynamic.libraries.len() as u64);

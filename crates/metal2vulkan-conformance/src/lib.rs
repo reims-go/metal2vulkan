@@ -43,17 +43,20 @@
 //! runs on its own thread and is answered within the wait bound, so no wait in a case can hang.
 
 pub mod allowance;
+pub mod api_probes;
 pub mod archives;
 pub mod argument_encoders;
 pub mod attribute_coding;
+pub mod authored_names;
 pub mod buffer_texture;
 pub mod case;
 pub mod cases;
-pub mod clocks;
+pub mod chain_probes;
 pub mod command_buffer_facts;
 pub mod compare;
 pub mod compute_descriptors;
 pub mod compute_pass;
+pub mod consumers_calls;
 pub mod degradation;
 mod descriptor_reads;
 pub mod device;
@@ -66,16 +69,25 @@ pub mod fence_orders;
 pub mod fixture;
 pub mod function_bindings;
 pub mod function_facts;
+pub mod gpu_fault;
+pub mod handler_probes;
 pub mod handler_waits;
 pub mod heap_query;
 pub mod host_detach;
 pub mod host_pages;
+pub mod host_writes;
 pub mod indirect_commands;
 pub mod known_gaps;
+pub mod lacked_features;
 pub mod library_facts;
+pub mod linked_runs;
+pub mod lost_writes;
 pub mod managed_naming;
 pub mod measured;
+pub mod memory_probes;
 pub mod mesh_descriptors;
+pub mod opencl_arguments;
+pub mod order_probes;
 pub mod pass_descriptors;
 pub mod pipeline_facts;
 pub mod pipeline_functions;
@@ -83,28 +95,39 @@ pub mod pipeline_handlers;
 pub mod pipeline_limits;
 pub mod pipeline_option_reflection;
 pub mod pipeline_options;
+pub mod program_probes;
+pub mod queue_orders;
 pub mod queue_slots;
 pub mod rate_map_space;
 pub mod record;
 pub mod recording;
+pub mod reflected_programs;
+pub mod refusals;
 pub mod render;
 pub mod render_descriptors;
+pub mod repeat;
 pub mod replay;
 pub mod report;
+pub mod residency;
+pub mod resource_probes;
 pub mod rt_side;
 pub mod run;
+pub mod scene;
 pub mod scheduled_handlers;
+pub mod shader_programs;
 pub mod shared_events;
 pub mod sparse_mapping;
 pub mod sparse_query;
 pub mod stability;
+pub mod steps;
 pub mod surface;
+pub mod surface_turns;
+pub mod table_draws;
 pub mod texture;
 pub mod texture_query;
 pub mod texture_views;
 pub mod tile_descriptors;
 pub mod tiled_textures;
-pub mod times;
 pub mod transcript;
 pub mod validated;
 pub mod values;
@@ -120,6 +143,12 @@ mod metal_surface;
 #[cfg(target_os = "macos")]
 pub mod metal_work;
 
+#[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+mod cut_work;
+#[cfg(all(test, target_os = "linux", any(m2v_gpu, m2v_cpu_icd)))]
+mod moved_blocks;
+#[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+mod second_process;
 #[cfg(test)]
 mod tests;
 
@@ -128,7 +157,6 @@ pub use case::{Case, Input, MetalSource, ReRecord, Side, Venue};
 pub use recording::{Recording, SUITE_VERSION};
 pub use replay::{replay, replay_against, Replayed};
 pub use report::Report;
-pub use times::{CallTimes, CaseTimes, TimeRecord};
 pub use transcript::{Node, Observed, Sites, Transcript, Value};
 pub use verdict::Verdict;
 

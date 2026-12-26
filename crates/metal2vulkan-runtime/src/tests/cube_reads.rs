@@ -16,20 +16,17 @@
 //! reads past the level's extent on each axis (inside level 0's), at face 6 and past, at the level
 //! count and past, at the cube count and past, and at `u32::MAX` on each operand: each Metal's
 //! out-of-bounds texel, zero with alpha 1 for a format without alpha, and zero for a depth.
-//!
-//! `llvm-as` assembles the kernels; without it the test skips visibly.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
-    use crate::tests::command::on_device::{each_device, finished};
-    use crate::tests::draw::on_device::Buffers;
-    use crate::tests::labels::Label;
+    use crate::tests::command::on_device::{each_device, ran};
+    use crate::tests::draw::on_device::{put, Buffers};
     use crate::{
         CommandQueue, ComputePipelineDescriptor, Device, DispatchType, FunctionDescriptor,
-        IndexClass, Library, PixelFormat, Region, StageSource, StorageMode, Texture,
-        TextureDescriptor, TextureType, TextureUsage,
+        IndexClass, Library, PixelFormat, StageSource, StorageMode, Texture, TextureDescriptor,
+        TextureType, TextureUsage,
     };
-    use metal2vulkan_devtools::{llvm_assemble_text, AssembleError};
+    use metal2vulkan_devtools::llvm_assemble_text;
 
     /// Level 0's side of every texture.
     const SIDE: u32 = 4;
@@ -196,8 +193,6 @@ declare { float, i8 } @air.read_depth_cube_array.f32(ptr addrspace(1), ptr addrs
     /// A texture's bytes and the words a read of each texel answers.
     struct Texels {
         format: PixelFormat,
-        /// Bytes a texel.
-        size: u32,
         /// The bytes of texel `(x, y)` of level `level` of layer `layer` (`6 · cube + face`).
         bytes: fn(u32, u32, u32, u32) -> Vec<u8>,
         /// The words Metal's read of that texel answers.
@@ -241,7 +236,6 @@ declare { float, i8 } @air.read_depth_cube_array.f32(ptr addrspace(1), ptr addrs
 
     const FLOAT: Texels = Texels {
         format: PixelFormat::RGBA32Float,
-        size: 16,
         bytes: |layer, level, x, y| {
             (float_texel(layer, level, x, y).iter())
                 .flat_map(|v| v.to_le_bytes())
@@ -253,7 +247,6 @@ declare { float, i8 } @air.read_depth_cube_array.f32(ptr addrspace(1), ptr addrs
 
     const UINT: Texels = Texels {
         format: PixelFormat::RGBA32Uint,
-        size: 16,
         bytes: |layer, level, x, y| {
             (uint_texel(layer, level, x, y).iter())
                 .flat_map(|v| v.to_le_bytes())
@@ -265,7 +258,6 @@ declare { float, i8 } @air.read_depth_cube_array.f32(ptr addrspace(1), ptr addrs
 
     const INT: Texels = Texels {
         format: PixelFormat::R32Sint,
-        size: 4,
         bytes: |layer, level, x, y| int_texel(layer, level, x, y).to_le_bytes().to_vec(),
         read: |layer, level, x, y| [int_texel(layer, level, x, y) as u32, 0, 0, 1],
         outside: [0, 0, 0, 1],
@@ -280,7 +272,6 @@ declare { float, i8 } @air.read_depth_cube_array.f32(ptr addrspace(1), ptr addrs
     /// A depth read answers the depth in its first word; the kernels store zero in the others.
     const DEPTH: Texels = Texels {
         format: PixelFormat::Depth32Float,
-        size: 4,
         bytes: |layer, level, x, y| depth(layer, level, x, y).to_le_bytes().to_vec(),
         read: |layer, level, x, y| [depth(layer, level, x, y).to_bits(), 0, 0, 0],
         outside: [0; 4],
@@ -289,7 +280,6 @@ declare { float, i8 } @air.read_depth_cube_array.f32(ptr addrspace(1), ptr addrs
     /// The sRGB texture's reads are compared with the 2D array's, not with these words.
     const SRGB: Texels = Texels {
         format: PixelFormat::RGBA8UnormSRGB,
-        size: 4,
         bytes: srgb_texel,
         read: |_, _, _, _| [0; 4],
         outside: [0; 4],
@@ -377,20 +367,7 @@ declare { float, i8 } @air.read_depth_cube_array.f32(ptr addrspace(1), ptr addrs
                 let bytes: Vec<u8> = (0..w)
                     .flat_map(|y| (0..w).flat_map(move |x| (texels.bytes)(slice, level, x, y)))
                     .collect();
-                let row = u64::from(w * texels.size);
-                let region = Region {
-                    origin: [0; 3],
-                    size: [w, w, 1],
-                };
-                (texture.replace_region(
-                    region,
-                    level,
-                    slice,
-                    crate::HostBytes::from(&bytes[..]),
-                    row,
-                    row * u64::from(w),
-                ))
-                .unwrap_or_else(|error| panic!("{name}: slice {slice}, level {level}: {error}"));
+                put(&texture, level, slice, &bytes);
             }
         }
         texture
@@ -429,9 +406,7 @@ declare { float, i8 } @air.read_depth_cube_array.f32(ptr addrspace(1), ptr addrs
         (encoder.dispatch_threadgroups([groups, 1, 1], [GROUP, 1, 1]))
             .unwrap_or_else(|error| panic!("{name}: {entry}: {error}"));
         encoder.end_encoding();
-        command_buffer.commit().expect("a commit");
-        finished(name, &command_buffer);
-        assert_eq!(command_buffer.error(), None, "{name}: {entry}");
+        ran(&format!("{name}: {entry}"), &command_buffer);
         let contents = out.contents().expect("a Shared buffer");
         // SAFETY: the dispatch that wrote the buffer completed, and its writes reach the host.
         let bytes = unsafe { std::slice::from_raw_parts(contents.as_ptr(), 16 * at.len() + 16) };
@@ -450,16 +425,9 @@ declare { float, i8 } @air.read_depth_cube_array.f32(ptr addrspace(1), ptr addrs
     /// 2D array's fetches of the same bytes, the out-of-bounds ones zero.
     #[test]
     fn every_device_reads_a_cube_by_face_as_its_texels() {
-        let bitcode = match llvm_assemble_text(KERNELS) {
-            Ok(bitcode) => bitcode,
-            Err(AssembleError::Missing(why)) => {
-                eprintln!("SKIPPED: {why}");
-                return;
-            }
-            Err(error) => panic!("cube_reads: {error:?}"),
-        };
+        let bitcode = llvm_assemble_text(KERNELS);
         let library = Library::from_air(&bitcode).expect("the library");
-        each_device(Label::CubeReads, |name, _, device| {
+        each_device(|name, _, device| {
             let _textures = (device.grant_indices(IndexClass::Texture, 1, 7))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             let mut buffers = Buffers::sized(&device, 1 << 20);

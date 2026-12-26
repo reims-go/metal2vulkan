@@ -29,7 +29,7 @@
 //! separate heap sampler (`lower::sampler`); a sampled cube group is a cube class when it is only
 //! sampled. A texture buffer group is a texel-buffer class: a uniform texel buffer array where its
 //! members are read only, a formatless storage texel buffer array where they are written, each of
-//! its numeric type. Heap cube reads, writes, and queries are not implemented yet.
+//! its numeric type. Reads, writes and atomics of a heap cube by its face are not implemented.
 //!
 //! **Slots** ([`SlotPlan`]). Every texture slot the function uses is declared once, as one
 //! `OpTypeImage` derived from the typed operand positions of the intrinsics that use it (the ABI
@@ -67,7 +67,7 @@
 //!
 //! **Reads through a sampler** (MSL 4.1 §6.13, [`Through`]). Metal 4.1's `read(sampler s, coord
 //! [, offset][, lod])` is addressed by `s`'s state: a constexpr sampler's fields, a runtime
-//! `[[sampler(n)]]`'s word (its pushed resource ID's, `SamplerWord::READ_STATE`'s fields), or an
+//! `[[sampler(n)]]`'s word (its pushed resource ID's), or an
 //! argument buffer's sampler's. Measured on an Apple M3 Max (macOS 27.0.1, Apple metal
 //! 32023.922, `-std=metal4.1`), each texel naming itself, over 2D (`RGBA32Float`, `RG32Float`,
 //! `R32Float`, `R32Uint`, `RGBA32Uint`, `RGBA32Sint`, `R8Unorm`, `A8Unorm`, `BGRA8Unorm`,
@@ -103,7 +103,7 @@
 //! **Storage levels**. A storage access reaches its view's base level only
 //! (`OpImageRead`/`OpImageWrite` take no `Lod`). A storage slot that is read or written at a level
 //! other than the constant 0 is declared as an array of `N` storage images, `N` the most levels a
-//! texture of its type can have on the device (`⌊log2 maxImageDimension⌋ + 1`), which the binder
+//! texture of its type can have on the device (`⌊log2 maxImageDimension⌋ + 1`), which the consumer
 //! fills with single-level views of the bound texture's levels and neutrals past them. Every access
 //! of such a slot indexes the array: by a constant level below `N` as is (the neutral where the
 //! texture lacks that level), else by the level clamped below the bound texture's level count
@@ -132,7 +132,9 @@
 //! - They are two variables of one binding. Every storage-image class is a variable of set 1's one
 //!   storage-image binding, and every storage texel-buffer class of its one storage texel-buffer
 //!   binding (`pipeline::link`'s identity set), as variables of one set and binding may be
-//!   ("DescriptorSet and Binding Assignment").
+//!   ("DescriptorSet and Binding Assignment"). Where the module writes through either, the
+//!   serializer decorates both `Aliased`, without which a consumer may take a read after the atomic
+//!   for the read before it (SPIR-V 2.18.2).
 //! - Each element holds its texture's own view: the consumer writes element `i` once, with the
 //!   storage view of the texture at index `i` in that texture's own format, so a group member of
 //!   another format (an `RGBA8Uint` texture beside the atomic's `R32Uint` one) is, through the
@@ -197,13 +199,15 @@
 //! (`slot::declare_heap`); only lane 0 of its result may be read.
 //!
 //! Not lowered yet (`Unsupported{Lowering(Texture), NotImplemented}`): reads and writes of a heap
-//! storage image at a level other than the constant 0, and read offsets.
+//! storage image at a level other than the constant 0.
 
+pub(crate) mod alias;
 mod alpha;
 mod atomic;
 pub(crate) mod chroma;
 mod cooperative;
 mod emit;
+
 pub(crate) mod extended_unorm;
 pub(crate) mod planes;
 mod rows;
@@ -212,22 +216,38 @@ mod slot;
 mod status;
 mod words;
 
+/// The marks of a handle to a padded plane (`docs/RESOURCE-ID.md`, "A heap handle's marks"), in a
+/// function lowered under `LoweringInputs::padded_handles`: the bit of the formats held as codes,
+/// and the word's blue border texels reading 1 at opaque black and 0 at opaque white, which no
+/// texture's word holds, as a channel that reads 1 at opaque black reads 1 at opaque white too.
+/// Neither plane has a blue channel, so its own word holds 0 there.
+pub(crate) const PADDED_MARK: u32 =
+    extended_unorm::HANDLE_EXTENDED | (0b010 << (HANDLE_WORD_SHIFT + 6));
+/// The bits [`PADDED_MARK`] is tested in: its own, the other blue border texels, and the 4:2:2
+/// mark, which a handle whose word's bits another kind of texture replaced holds.
+pub(crate) const PADDED_MASK: u32 =
+    extended_unorm::HANDLE_EXTENDED | chroma::HANDLE_CHROMA | (0b111 << (HANDLE_WORD_SHIFT + 6));
+/// The word's green border texel at opaque white in a handle: set for `RG10Unorm_X12`, clear for
+/// `R10Unorm_X6`.
+pub(crate) const PADDED_GREEN: u32 = 1 << (HANDLE_WORD_SHIFT + 5);
+
 pub use atomic::TexAtomic;
 pub(crate) use emit::{
-    dispatch, heap_element, identity_word, live_or_zero, rgb9e5_word, slot_image, with_word,
-    NullLeaf, SRGB_DECODE_WORDS,
+    dispatch, identity_id, identity_word, padded_image, padded_mark, pushed_size, rgb9e5_word,
+    sampled_heap_element, slot_image, with_word, HeapElement, NullLeaf, SRGB_DECODE_WORDS,
 };
-pub use emit::{emit, held_texel, to_image};
+pub use emit::{emit, held_texel};
 pub(crate) use slot::depth_comparison;
 pub use status::StatusUse;
 #[cfg(test)]
 pub(crate) use words::written_words;
-pub(crate) use words::{gate as words_gate, HANDLE_WORD, HANDLE_WORD_SHIFT};
+pub(crate) use words::{gate as words_gate, rg11b10f_word, HANDLE_WORD, HANDLE_WORD_SHIFT};
 
-use crate::lower::access::handle::HandleTarget;
+use crate::lower::access::handle::{heap_target, static_target, HandleTarget};
 use crate::memory::handles::{Candidate, HeapGroups};
 use crate::memory::leaf::Coherence;
-use crate::pipeline::lower_inputs::StorageImageClass;
+use crate::memory::provenance::HandleClass;
+use crate::pipeline::lower_inputs::{LoweringInputs, StorageImageClass};
 use crate::pipeline::sym::{ImageAccess, ImageHandleClass};
 #[cfg(test)]
 pub use slot::max_levels;
@@ -244,16 +264,18 @@ use crate::air::intrinsics::{
     AirIntrinsic, AtomicOp, Elem, ImageDim, ImageShape, Layout, Query, SamplerOp, Sign, TexOp,
     TexRole,
 };
-use crate::air::ir::{Callee, Const, Inst, InstId, InstKind, Value, ValueId};
+use crate::air::ir::{Callee, Const, Inst, InstId, InstKind, Users, Value, ValueId};
 use crate::budget::Meter;
-use crate::error::{Error, Feature, ImageblockCause, LowerFamily, Unsupported};
+use crate::error::{
+    invariant, Error, Feature, FormatCause, ImageblockCause, LowerFamily, Unsupported,
+};
 use crate::lower::arith::{FloatFmt, Form, Held};
 use crate::lower::emit::EmitCx;
 use crate::lower::sampler::Sampling;
 use crate::lower::select::{FamilyPlans, Plan, SelectCx};
 use crate::lower::strategy::FamilyStrategy;
 use crate::pipeline::artifact::PrecisionNote;
-use crate::pipeline::sym::{SlotClass, SlotRef};
+use crate::pipeline::sym::{PushField, SlotClass, SlotRef};
 use crate::spirv::builder::{FunctionBuilder, ModuleBuilder};
 use crate::spirv::error::BResult;
 use crate::spirv::ids::{DemoteTy, GlobalId, TypeId, Value as SValue};
@@ -301,6 +323,11 @@ impl TexelForm {
         }
     }
 
+    /// Whether this texel's lanes are `half`s.
+    pub fn is_half(self) -> bool {
+        self.conv == TexelConv::F16
+    }
+
     /// The estimated words of converting an image texel to this form ([`held_texel`]) beyond a
     /// strategy's base words: a `half`'s exact rounding.
     pub fn read_words(self) -> u32 {
@@ -337,6 +364,17 @@ impl ImageRef {
     }
 }
 
+/// Whether a `float` access of shape `shape` through a handle may reach a padded plane, a
+/// single-level 2D texture, in a function lowered for them (`LoweringInputs::padded_handles`).
+pub(crate) fn padded_shape(inputs: &LoweringInputs, shape: ImageShape) -> bool {
+    inputs.padded_handles && plain_2d(shape)
+}
+
+/// Whether `shape` is a plain 2D texture's.
+fn plain_2d(shape: ImageShape) -> bool {
+    shape.dim == ImageDim::D2 && !shape.array && !shape.ms && !shape.depth
+}
+
 /// A `read`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Read {
@@ -353,6 +391,9 @@ pub struct Read {
     pub texel: TexelForm,
     /// The result is `{T, i8}`, with this lowered type.
     pub result: DemoteTy,
+    /// The function reads a depth texture, whose value the device's texel is: a heap element's
+    /// image is declared one of any `float` format.
+    pub depth: bool,
     /// How an out-of-bounds read returns Metal's texel.
     pub check: ReadCheck,
     /// Where the shader selects the out-of-bounds texel (under [`ReadCheck::Shader`], or past a
@@ -370,6 +411,9 @@ pub struct Read {
     /// raw texel ([`extended_range::decode`](crate::lower::arith::extended_range::decode)), and
     /// selects Metal's out-of-bounds texel (zero, alpha the format's) in the shader.
     pub extended: Option<crate::metal::format::ExtendedRange>,
+    /// The handle may name a padded plane ([`padded_shape`]), whose codes one arm of the access
+    /// reaches.
+    pub padded: bool,
     /// A read of a texture of MSL's `memory_coherence_device` (`Texture::device_coherent`): its
     /// coherence, as a buffer's `*_coherent` access takes it ([`device_coherent`]), in place of
     /// the function's.
@@ -388,14 +432,22 @@ fn read_words(r: &Read) -> u32 {
         + if r.alpha { 12 } else { 0 }
         + if r.level_views { 48 } else { 0 }
         + if r.image.heap() { 32 } else { 0 }
+        + if r.padded {
+            // The format test, unsigned fetch, check and conversion in the second arm.
+            224 + crate::lower::arith::extended_range::DECODE_WORDS
+                + r.texel.read_words()
+                + r.through.map_or(0, Through::words)
+        } else {
+            0
+        }
         + r.through.map_or(0, Through::words)
         + match r.through {
             Some(t) if r.image.heap() && t.sampler.bordered() => 32,
             _ => 0,
         }
         + match r.texel.conv {
-            // A `float` sampled image's decode of an extended-range texture's codes.
-            TexelConv::F16 | TexelConv::F32 => extended_unorm::ARM_WORDS,
+            // A `float` sampled colour image's decode of an extended-range texture's codes.
+            TexelConv::F16 | TexelConv::F32 if !r.depth => extended_unorm::ARM_WORDS,
             _ => 0,
         }
         + if r.srgb_codes {
@@ -445,7 +497,7 @@ impl Through {
         let state = match self.sampler {
             ReadSampler::Constant { .. } => 0,
             ReadSampler::Slot(_) => 40,
-            ReadSampler::Heap(_) => 40 + crate::memory::handles::ENTRY_FIELD_WORDS,
+            ReadSampler::Heap(_) => 40 + crate::memory::handles::SAMPLER_FIELD_WORDS,
         };
         let border = if self.sampler.bordered() { 64 } else { 0 };
         96 + state + border
@@ -483,6 +535,12 @@ pub struct Write {
     /// The slot's variant binds a texture of this extended-range format: the write encodes the
     /// raw texel ([`extended_range::encode`](crate::lower::arith::extended_range::encode)).
     pub extended: Option<crate::metal::format::ExtendedRange>,
+    /// The handle may name a padded plane ([`padded_shape`]), whose codes one arm of the access
+    /// reaches.
+    pub padded: bool,
+    /// The handle may name a texture stored through a view of another format ([`alias`]), each form
+    /// of which one arm of the access reaches.
+    pub aliased: bool,
     /// The slot's storage class ([`storage_class`]): a converting one moves or encodes the
     /// written channels (`RotateArgb`'s rotation, `SrgbEncode`'s codes).
     pub class: StorageImageClass,
@@ -508,8 +566,8 @@ pub enum IntRange {
     Full,
     /// The width of each channel (red to alpha) of the format the slot's storage choice declares.
     Widths([u32; 4]),
-    /// A slot whose storage choice declares no format: the widths the binder pushes for the
-    /// bound texture (`PushField::TextureIntegerChannels`).
+    /// A slot whose storage choice declares no format: the widths the consumer pushes for the bound
+    /// texture (`PushField::TextureIntegerChannels`).
     SlotWord(SlotRef),
 }
 
@@ -820,11 +878,14 @@ impl TextureStrategy {
             TextureStrategy::Write(w) => {
                 96 + if w.guard { 48 } else { 0 }
                     + if w.image.heap() { 40 } else { 0 }
-                    + if w.extended.is_some() {
+                    + if w.padded {
+                        224 + crate::lower::arith::extended_range::ENCODE_WORDS
+                    } else if w.extended.is_some() {
                         crate::lower::arith::extended_range::ENCODE_WORDS
                     } else {
                         0
                     }
+                    + if w.aliased { alias::WRITE_WORDS } else { 0 }
                     // A two-plane 3D texture's first-slice coordinate and its test.
                     + if matches!(
                         w.extended,
@@ -843,7 +904,7 @@ impl TextureStrategy {
                     + if q.volume { 72 } else { 0 }
                     + if q.level.is_some() { 24 } else { 0 }
             }
-            TextureStrategy::Fence => 8,
+            TextureStrategy::Fence => 0,
             TextureStrategy::IsNull { .. } => 8,
             TextureStrategy::HeapIsNull { .. } => 12,
             TextureStrategy::Sampling(s) => s.words(),
@@ -893,6 +954,21 @@ pub struct TexturePlan {
     pub words: words::WordsPlan,
     /// The textures that are rows of their buffers the function's accesses reach (`rows`).
     pub rows: rows::RowsPlan,
+    /// The slots whose first level's size is pushed (`PushField::TextureSize`), set by
+    /// [`push_sizes`].
+    pub sizes: BTreeSet<u32>,
+    /// The function writes a `float` texture through a handle, which may be a padded plane, or one
+    /// stored through a view of another format (`StageInterface::handle_float_writes`).
+    pub handle_float_writes: bool,
+    /// Under `LoweringInputs::alias_handles`, the forms such a texture is stored in, each with its
+    /// pixel formats ([`alias`]), set by [`finish`].
+    pub aliases: Vec<(
+        crate::metal::format::StoredForm,
+        Vec<crate::metal::PixelFormat>,
+    )>,
+    /// The texture of a slot held as its planes may be of an `_sRGB` format
+    /// (`LoweringInputs::two_plane_srgb`).
+    pub srgb_planes: bool,
 }
 
 impl TexturePlan {
@@ -930,6 +1006,9 @@ pub struct Declared {
     /// The second-plane array, where the function reads a texture held as its planes
     /// (`planes::declare`).
     pub planes: Option<GlobalId>,
+    /// The sRGB curve's knots, where such a texture may be of an `_sRGB` format
+    /// (`planes::knots`).
+    pub knots: Option<GlobalId>,
     /// The arrays and routines of the texture buffers held as words (`words`).
     pub words: words::WordsDecl,
     /// The arrays of the textures that are rows of their buffers (`rows`).
@@ -974,15 +1053,19 @@ pub fn declare(
     // slot or through a handle, and the alpha planes of the color attachments it reads so
     // (`fragment::color`'s `PushField::FetchedPlane`).
     let slots = &plan.families.texture.slots;
-    let sampled = |index: u32| (plan.families.sampler.identity.keys()).any(|k| k.texture == index);
+    let samplers = &plan.families.sampler;
+    let sampled = |index: u32| samplers.sampled_slots().any(|(slot, _)| slot == index);
     if plan.families.access.heap_two_plane
         || (slots.iter()).any(|(&i, s)| s.two_plane && (s.decl.is_some() || sampled(i)))
         || !plan.families.fragment.plane_fetches.is_empty()
     {
         d.planes = Some(planes::declare(mb, plan.stage)?);
+        if plan.families.texture.srgb_planes || plan.families.access.heap_srgb_planes {
+            d.knots = Some(planes::knots(mb)?);
+        }
     }
     // And each sampled slot's class (`sampler::IdentitySampling`), which no read declares.
-    for i in plan.families.sampler.identity.values() {
+    for (_, i) in samplers.sampled_slots() {
         if let std::collections::btree_map::Entry::Vacant(e) = d.heap.entry(i.class) {
             e.insert(heap_array(mb, plan.stage, i.class, i.image)?);
         }
@@ -1002,11 +1085,15 @@ pub fn declare(
         }
     }
     for h in plan.families.texture.heap.values() {
-        let (Some(class), Some(decl)) = (h.class, h.decl) else {
+        let (Some(class), Some(decl)) = (h.class(), h.decl) else {
             continue;
         };
         // And the `R32` class a group's texture atomic goes through.
-        for (class, decl) in std::iter::once((class, decl)).chain(h.atomic) {
+        for (class, decl) in std::iter::once((class, decl))
+            .chain(h.atomic)
+            .chain(h.padded)
+            .chain(h.aliased)
+        {
             if d.heap.contains_key(&class) {
                 continue;
             }
@@ -1026,49 +1113,35 @@ pub fn declare(
             e.insert(heap_array(mb, plan.stage, class, decl)?);
         }
     }
+    // The texel-buffer arrays the texture buffers held as words and the textures that are rows of
+    // their buffers share, volatile where a storage texture buffer slot is.
+    let volatile = plan.families.texture.slots.values().any(|s| {
+        s.volatile
+            && s.decl.is_some_and(|d| {
+                d.dim == crate::spirv::ir::Dim::Buffer
+                    && d.usage == crate::spirv::ir::ImageUsage::Storage
+            })
+    });
+    let stage = plan.stage;
+    let mut array = |mb: &mut ModuleBuilder, class, decl| {
+        let g = heap_array(mb, stage, class, decl)?;
+        if volatile && volatile_decorated(plan) {
+            mb.volatile(g)?;
+        }
+        Ok(g)
+    };
     // The texture buffers held as words: the unsigned integer texel-buffer arrays and the
-    // routines. Their storage accesses take the function's coherence, and are volatile where a
-    // storage texture buffer slot is.
+    // routines. Their storage accesses take the function's coherence.
     let w = &plan.families.texture.words;
     if w.uniform || w.storage {
-        let volatile = plan.families.texture.slots.values().any(|s| {
-            s.volatile
-                && s.decl.is_some_and(|d| {
-                    d.dim == crate::spirv::ir::Dim::Buffer
-                        && d.usage == crate::spirv::ir::ImageUsage::Storage
-                })
-        });
         let coherence = crate::lower::sync::memory_model::coherence(plan);
-        let stage = plan.stage;
-        let mut array = |mb: &mut ModuleBuilder, class, decl| {
-            let g = heap_array(mb, stage, class, decl)?;
-            if volatile && volatile_decorated(plan) {
-                mb.volatile(g)?;
-            }
-            Ok(g)
-        };
         let operands = (coherence, volatile && !volatile_decorated(plan));
         d.words = words::declare(mb, w, &mut d.heap, &mut array, operands)?;
     }
     // The textures that are rows of their buffers: the texel-buffer arrays of their classes,
-    // shared with the texture buffers', volatile where a storage texture buffer slot is.
+    // shared with the texture buffers'.
     let r = &plan.families.texture.rows;
     if !(r.uniform.is_empty() && r.storage.is_empty()) {
-        let volatile = plan.families.texture.slots.values().any(|s| {
-            s.volatile
-                && s.decl.is_some_and(|d| {
-                    d.dim == crate::spirv::ir::Dim::Buffer
-                        && d.usage == crate::spirv::ir::ImageUsage::Storage
-                })
-        });
-        let stage = plan.stage;
-        let mut array = |mb: &mut ModuleBuilder, class, decl| {
-            let g = heap_array(mb, stage, class, decl)?;
-            if volatile && volatile_decorated(plan) {
-                mb.volatile(g)?;
-            }
-            Ok(g)
-        };
         d.rows = rows::declare(mb, r, &mut d.heap, &mut array, volatile)?;
     }
     Ok(d)
@@ -1117,6 +1190,9 @@ pub fn select_param(cx: &mut SelectCx<'_>, b: &ParamBinding) -> Result<(), Error
         };
         let chroma = cx.inputs.chroma_pairs.contains(&slot);
         let two_plane = cx.inputs.two_plane_slots.contains(&slot);
+        let xr_srgb = cx.inputs.xr_srgb_slots.contains(&slot);
+        let coded = !cx.inputs.no_extended_slots || two_plane || xr_srgb;
+        cx.families.texture.srgb_planes |= two_plane && cx.inputs.two_plane_srgb;
         cx.families
             .texture
             .slots
@@ -1124,6 +1200,8 @@ pub fn select_param(cx: &mut SelectCx<'_>, b: &ParamBinding) -> Result<(), Error
             .or_insert_with(|| SlotPlan {
                 chroma,
                 two_plane,
+                xr_srgb,
+                coded,
                 ..SlotPlan::new(slot, t.access)
             });
     }
@@ -1144,25 +1222,28 @@ pub fn param_value(
         {
             Candidate::Texture(first).handle()
         }
-        Some(_) => 0,
+        // An array's offsets count from slot 0, so that one is told from another.
+        Some((_, first, _)) => crate::memory::handles::array_offset(first),
         None => return Err(cx.fail(format!("parameter {} is no texture slot", b.param))),
     };
-    let c = fb.u32_const(v)?;
-    fb.module().const_value(c)
+    fb.u32_value(v)
 }
 
 /// How the `{T, i8}` status word of texture call `at` is observed ([`status::observed`]); `None`
 /// where it is not.
-fn status_use(cx: &mut SelectCx<'_>, at: InstId) -> Option<StatusUse> {
+fn status_use(
+    cx: &mut SelectCx<'_>,
+    at: InstId,
+    m: &mut Meter,
+) -> Result<Option<StatusUse>, Error> {
     if cx.families.texture.status_read.is_none() {
-        let observed = status::observed(cx, cx.body);
+        let users = Users::of(cx.body, m)?;
+        let observed = status::observed(cx, (cx.body, &users));
+        m.release(users.ledger_bytes());
         cx.families.texture.status_read = Some(observed);
     }
-    cx.families
-        .texture
-        .status_read
-        .as_ref()
-        .and_then(|s| s.get(&at).copied())
+    let observed = cx.families.texture.status_read.as_ref();
+    Ok(observed.and_then(|s| s.get(&at).copied()))
 }
 
 /// Record what a read, gather, or sample of `image`, of shape `shape`, with a `float` result that
@@ -1186,7 +1267,7 @@ pub(crate) fn float_texel_notes(
 }
 
 /// A read, sample, or gather of `image` (shape `shape`) with a `half` or `float` result, which an
-/// 8-bit sRGB format bound to it would decode (`metal::texel_format`): of a sampled color texture
+/// 8-bit sRGB format bound to it would decode: of a sampled color texture
 /// (not a texture buffer, a depth texture, or a storage slot), whose bound format is never known,
 /// the access reads the device's decode through its view, and the module records
 /// `PrecisionNote::SrgbTexelDecode`.
@@ -1212,16 +1293,6 @@ fn id(cx: &SelectCx<'_>, v: Value) -> Result<ValueId, Error> {
     cx.values
         .id(v)
         .ok_or_else(|| cx.invariant("a texture operand out of the value range"))
-}
-
-/// `v` as an integer constant, if it is one.
-fn const_int(cx: &SelectCx<'_>, v: Value) -> Option<u64> {
-    let Value::Const(c) = v else { return None };
-    match &cx.entry.module.consts().get(c)?.value {
-        Const::Int(u) => Some(*u),
-        Const::Null => Some(0),
-        _ => None,
-    }
 }
 
 /// Whether `v` is the zero constant (scalar or vector).
@@ -1321,10 +1392,16 @@ pub fn select(
         | TexOp::CalculateLod { .. } => {}
         // The null handle (`memory::handles`).
         TexOp::GetNull => return Ok(TextureStrategy::NullHandle),
-        // An image memory barrier: it names no image.
+        // "Ensures that writes to the texture by a thread become visible to subsequent reads from
+        // that texture by the same thread" (MSL 6.13.17). The write and the read go through one
+        // descriptor, a read's class and an atomic's other one of the same element decorated
+        // `Aliased`, so Vulkan's program order alone makes the write visible: X is location-ordered
+        // before Y where "AX == AY and RX == RY and X->Y", with no availability or visibility
+        // operation (Memory Model, "Location-Ordered", "Reference").
         TexOp::Fence => return Ok(TextureStrategy::Fence),
         // A block read canonicalization did not make reads (`canon::block_read`): its size is
-        // not a literal one Metal takes.
+        // not a literal one Metal takes, or it reads another texture than a 2D one through a
+        // sampler.
         TexOp::BlockRead => return Err(refuse()),
         TexOp::WriteImageblockSlice
         | TexOp::Read
@@ -1340,11 +1417,11 @@ pub fn select(
     // exposed, is not established, whatever the texture. One observed for its residency alone is
     // 0, resident (the module docs). The null texture's word is 0, as its texel is (the null arm,
     // Q7).
-    if status_use(cx, at) == Some(StatusUse::Other) {
+    if status_use(cx, at, m)? == Some(StatusUse::Other) {
         return Err(refuse());
     }
     let slice = t.op == TexOp::WriteImageblockSlice;
-    if let Some(handle) = crate::lower::access::handle::heap_target(cx, tex)? {
+    if let Some(handle) = heap_target(cx, tex, HandleClass::Texture)? {
         let group = heap_group(cx, tex, m)?;
         if slice {
             // A slice write to a heap element writes it as a heap write does.
@@ -1358,7 +1435,7 @@ pub fn select(
         }
         return select_image(cx, (at, inst), t, &ops, ImageRef::Heap { group, handle }, m);
     }
-    let target = crate::lower::access::handle::texture_target(cx, tex, m)?;
+    let target = static_target(cx, tex, HandleClass::Texture, m)?;
     // A slot bound in an extended-range format is read, written, and sampled (the sampler
     // family's selection); its imageblock slices are not built yet.
     if slice {
@@ -1375,7 +1452,7 @@ pub fn select(
         };
         for index in slots {
             if extended_range(cx, ImageRef::Slot(index))?.is_some() {
-                return Err(Unsupported::not_implemented(Feature::Format).into());
+                return Err(Unsupported::format_use(FormatCause::ExtendedRangeTexture).into());
             }
         }
     }
@@ -1434,18 +1511,24 @@ pub fn select(
     }
 }
 
-/// The heap group of heap texture handle `tex`, planned for its first use: the function's heap
-/// handles are grouped once (`memory::handles::HeapGroups`), metered by `m`.
-fn heap_group(cx: &mut SelectCx<'_>, tex: Value, m: &mut Meter) -> Result<u32, Error> {
+/// The groups of the function's heap texture handles, made once (`memory::handles::HeapGroups`),
+/// metered by `m`.
+pub(crate) fn heap_groups<'s>(
+    cx: &'s mut SelectCx<'_>,
+    m: &mut Meter,
+) -> Result<&'s HeapGroups, Error> {
     if cx.families.texture.heap_groups.is_none() {
         cx.families.texture.heap_groups =
             Some(HeapGroups::analyze(cx.entry, cx.body, cx.memory, m)?);
     }
-    let groups = cx
-        .families
-        .texture
-        .heap_groups
-        .as_ref()
+    (cx.families.texture.heap_groups.as_ref())
+        .ok_or_else(|| crate::error::invariant("heap handle groups"))
+}
+
+/// The heap group of heap texture handle `tex`, planned for its first use.
+fn heap_group(cx: &mut SelectCx<'_>, tex: Value, m: &mut Meter) -> Result<u32, Error> {
+    heap_groups(cx, m)?;
+    let groups = (cx.families.texture.heap_groups.as_ref())
         .ok_or_else(|| cx.invariant("heap handle groups"))?;
     let Value::Inst(i) = tex else {
         return Err(cx.invariant("a heap handle that is no instruction"));
@@ -1521,10 +1604,9 @@ pub(super) fn half_storage_facts(
 
 /// Where a write to texture `image` may store into a packed small float format (`RG11B10Float`;
 /// `RGB9E5Float` is written through its word alias, whose word is Metal's), as the clauses of
-/// [`stored_where`]: a heap element's where the stage's handles can name one
-/// (`bind::heap::NAN_SMALL`), a slot's whose storage choice declares one, and a slot's declared
-/// without a format where the texture bound there is of the small floats' class
-/// (`metal::texel_format::PackedTexels::SmallFloat`).
+/// [`stored_where`]: a heap element's where the stage's handles can name one, a slot's whose
+/// storage choice declares one, and a slot's declared without a format where the texture bound
+/// there is one.
 fn small_float_storage(cx: &SelectCx<'_>, image: ImageRef) -> Result<bool, Error> {
     stored_where(cx, image, |f| {
         f == crate::vk::Format::B10G11R11_UFLOAT_PACK32
@@ -1568,42 +1650,23 @@ fn stored_where(
 /// stores no NaN.
 pub(super) fn half_write_nans(cx: &mut SelectCx<'_>, image: ImageRef) -> Result<(), Error> {
     use crate::vk::NumericFormat as N;
-    // Whether the stored NaN is exact (`Exact`), the device's (`Device`), or the bound format's
-    // to decide (`Bound`).
-    #[derive(PartialEq)]
-    enum Stored {
-        Exact,
-        Device,
-        Bound,
-    }
-    let declared = |f: crate::vk::Format| -> Stored {
-        if f == crate::vk::Format::B10G11R11_UFLOAT_PACK32 {
-            return Stored::Device;
-        }
-        match f.block() {
-            Some(b) if !matches!(b.color, Some(N::Sfloat | N::Ufloat)) => Stored::Exact,
-            _ => Stored::Device,
-        }
-    };
-    let stored = match image {
+    // Whether the texture's format, known here, is one that stores no NaN of the device's.
+    let exact = match image {
         // An element of any family the stage's handles can name.
-        ImageRef::Heap { .. } => Stored::Device,
+        ImageRef::Heap { .. } => false,
         ImageRef::Slot(index) => {
             let slot = slot_of(cx, index)?.slot;
-            match cx.inputs.storage_images.get(&slot) {
-                Some(c) => match c.class {
-                    StorageImageClass::Identity if c.vk_format == crate::vk::Format::UNDEFINED => {
-                        Stored::Bound
-                    }
-                    StorageImageClass::Identity => declared(c.vk_format),
-                    _ => Stored::Exact,
-                },
-                None => Stored::Bound,
-            }
+            cx.inputs
+                .storage_images
+                .get(&slot)
+                .is_some_and(|c| match c.class {
+                    StorageImageClass::Identity => (c.vk_format.block())
+                        .is_some_and(|b| !matches!(b.color, Some(N::Sfloat | N::Ufloat))),
+                    _ => true,
+                })
         }
     };
-    // A bound format any family may name, which may hold a NaN the device stores as it likes.
-    if matches!(stored, Stored::Bound | Stored::Device) {
+    if !exact {
         cx.precision.insert(PrecisionNote::DeviceNanEncoding);
     }
     Ok(())
@@ -1750,9 +1813,8 @@ fn mode_rounded_write(
 /// Where a write to `image` left to the device's conversion may store a half-float texel, as the
 /// clauses of [`stored_where`]: a heap element's where the stage's handles can name a 16-bit float
 /// texture, a slot's whose storage choice declares a half-float format
-/// does, and a slot's declared without a format does where the texture bound there is of a
-/// half-float class (`BicubicTexels::HALF` without a packed field, which the small floats' class
-/// carries).
+/// does, and a slot's declared without a format does where the texture bound there has half-float
+/// channels.
 fn may_store_half(cx: &SelectCx<'_>, image: ImageRef) -> Result<bool, Error> {
     use crate::vk::Format as F;
     stored_where(cx, image, |f| {
@@ -1780,7 +1842,7 @@ pub(crate) fn storage_class(
 
 /// The extended-range format of texture slot `image`'s variant (`LoweringInputs::extended_range`),
 /// if it binds one: the function then reads and writes the bound texture's raw texels. A heap
-/// element is never one (the binder refuses such a member).
+/// element has no fixed format. A padded plane's handle selects its conversion at run time.
 pub(crate) fn extended_range(
     cx: &SelectCx<'_>,
     image: ImageRef,
@@ -1812,13 +1874,6 @@ fn observe(
     }
 }
 
-fn invariant(detail: &str) -> Error {
-    Error::Internal(crate::error::InternalError::new(
-        crate::error::InternalKind::Invariant,
-        detail,
-    ))
-}
-
 /// Whether `image` is a storage image, and whether it is write-only (a heap group's members
 /// say only sampled or storage).
 fn image_access(cx: &SelectCx<'_>, image: ImageRef) -> Result<(bool, bool), Error> {
@@ -1844,6 +1899,40 @@ fn heap_write_only(cx: &SelectCx<'_>, image: ImageRef) -> bool {
         .heap_groups
         .as_ref()
         .is_some_and(|g| g.write_only(group))
+}
+
+/// Note that the function reads the first level's width or height of texture `image`, of shape
+/// `shape`: a slot's is pushed where [`push_sizes`] finds it room, but for a 3D texture, whose
+/// depth no word holds beside them, and a texture buffer, whose width passes sixteen bits.
+pub(crate) fn reads_size(cx: &mut SelectCx<'_>, image: ImageRef, shape: ImageShape) {
+    if matches!(image, ImageRef::Slot(_)) && !matches!(shape.dim, ImageDim::D3 | ImageDim::Buffer) {
+        mark(cx, image, |u| u.size = true);
+    }
+}
+
+/// Push the size of each texture slot the function reads it of (`PushField::TextureSize`), once
+/// every other field is known: one word for each, where a query of the image makes some drivers
+/// name its type again. The words never make a function's fields spill into its parameter block,
+/// which costs each draw or dispatch a block and each reader a load: a function whose fields fit
+/// without them and not with them queries its images. One that spills anyway takes them there.
+pub(crate) fn push_sizes(cx: &mut SelectCx<'_>) {
+    let slots = &cx.families.texture.slots;
+    let asked: BTreeMap<u32, SlotRef> = (slots.iter())
+        .filter(|(_, s)| s.uses.size)
+        .map(|(&index, s)| (index, s.slot))
+        .collect();
+    if asked.is_empty() {
+        return;
+    }
+    let mut push = cx.push.clone();
+    push.extend(asked.values().map(|&slot| PushField::TextureSize(slot)));
+    let (base, window) = (crate::lower::push::base(cx), cx.profile.push_window());
+    let spills = |fields| crate::lower::push::spills(cx.stage, base, window, fields);
+    if spills(&push) && !spills(&cx.push) {
+        return;
+    }
+    cx.push = push;
+    cx.families.texture.sizes = asked.into_keys().collect();
 }
 
 /// Mark a use of `image`.
@@ -1885,7 +1974,7 @@ fn select_image(
         let whole = texel
             .is_none_or(|(f, _)| matches!(f.conv, TexelConv::F32 | TexelConv::F16) && f.lanes == 4);
         if !whole || shape.dim == ImageDim::Buffer || matches!(t.op, TexOp::Atomic(_)) {
-            return Err(Unsupported::not_implemented(Feature::Format).into());
+            return Err(Unsupported::format_use(FormatCause::ExtendedRangeTexture).into());
         }
         if matches!(t.op, TexOp::Read | TexOp::Write) {
             cx.families.arith.converts(form);
@@ -1894,7 +1983,7 @@ fn select_image(
     let s = select_image_op(cx, (at, inst), t, ops, (image, texel), m)?;
     let s = device_coherent(cx, t, s)?;
     let s = words::wrap(cx, (image, shape.dim), texel.map(|(_, c)| c), s)?;
-    rows::wrap(cx, (image, shape), texel.map(|(_, c)| c), s)
+    Ok(rows::wrap(cx, (image, shape), s))
 }
 
 /// `s`, the strategy of `t`, with the coherence of a read or write of a texture of MSL's
@@ -1987,7 +2076,7 @@ fn coord(cx: &SelectCx<'_>, ops: &Operands<'_>, shape: ImageShape) -> Result<Coo
 fn level_zero(cx: &SelectCx<'_>, ops: &Operands<'_>) -> Result<(), Error> {
     match ops.get(TexRole::Lod) {
         None => Ok(()),
-        Some(v) if const_int(cx, v) == Some(0) => Ok(()),
+        Some(v) if cx.entry.module.int(v) == Some(0) => Ok(()),
         Some(_) => Err(refuse()),
     }
 }
@@ -2003,7 +2092,7 @@ fn storage_level(
     let Some(v) = ops.get(TexRole::Lod) else {
         return Ok(None);
     };
-    let constant = const_int(cx, v);
+    let constant = cx.entry.module.int(v);
     if constant == Some(0) {
         return Ok(None);
     }
@@ -2031,7 +2120,7 @@ fn select_read(
 ) -> Result<Read, Error> {
     // The depth word's only observed value is 1; any other is not modelled.
     if let Some(w) = ops.get(TexRole::DepthWord) {
-        if const_int(cx, w) != Some(1) {
+        if cx.entry.module.int(w) != Some(1) {
             return Err(refuse());
         }
     }
@@ -2054,9 +2143,7 @@ fn select_read(
     // codes where its word names one (`AccessPlan::heap_extended`).
     let float = matches!(texel.conv, TexelConv::F16 | TexelConv::F32);
     if image.heap() && !storage && float && !shape.depth && shape.dim != ImageDim::Buffer {
-        cx.families.access.heap_extended = true;
-        cx.families.access.heap_chroma = cx.inputs.chroma_handles;
-        cx.families.access.heap_two_plane = cx.inputs.two_plane_handles;
+        cx.families.access.reads_float_handles(cx.inputs);
     }
     let level = if shape.ms || shape.dim == ImageDim::Buffer {
         level_zero(cx, ops)?;
@@ -2082,6 +2169,7 @@ fn select_read(
     // device's robustness.
     let cube_element =
         matches!(image, ImageRef::Slot(_)) && slot::samples_cube_element(storage, shape);
+    let padded = image.heap() && float && padded_shape(cx.inputs, shape);
     let check = match slot::read_check(cx, shape.dim == ImageDim::Buffer) {
         ReadCheck::Device if extended.is_some() || cube_element => ReadCheck::Shader,
         c => c,
@@ -2101,7 +2189,7 @@ fn select_read(
     let observed = (check == ReadCheck::Shader || level_views)
         && texel.lanes == 4
         && !matches!(texel.conv, TexelConv::U64Words)
-        && alpha_read(cx, at);
+        && alpha_read(cx, at, m)?;
     let alpha = match image {
         ImageRef::Slot(index) if observed => {
             if let Some(s) = cx.families.texture.slots.get_mut(&index) {
@@ -2160,11 +2248,13 @@ fn select_read(
         sample,
         texel,
         result,
+        depth: shape.depth,
         check,
         alpha,
         through,
         srgb_codes,
         extended,
+        padded,
         coherent: None,
     })
 }
@@ -2186,9 +2276,9 @@ fn read_through(
         None => None,
         Some(s) if read_sampler(cx, s) => None,
         Some(s) => {
-            let sampler = match crate::lower::access::handle::heap_sampler_target(cx, s)? {
+            let sampler = match heap_target(cx, s, HandleClass::Sampler)? {
                 Some(h) => ReadSampler::Heap(h),
-                None => match crate::lower::access::handle::sampler_target(cx, s, m)? {
+                None => match static_target(cx, s, HandleClass::Sampler, m)? {
                     HandleTarget::One(Candidate::Constexpr { global, .. }) => {
                         let Some((_, state)) =
                             cx.entry.static_samplers.iter().find(|(g, _)| *g == global)
@@ -2246,7 +2336,7 @@ fn constant_read_sampler(state: &crate::air::abi::SamplerState) -> ReadSampler {
 }
 
 /// Plan what read through a sampler `t` of `image` reads besides the image: a runtime slot's
-/// word (`RuntimeSlot::reads`), and where an index outside the level may read the border texel, a
+/// word, and where an index outside the level may read the border texel, a
 /// slot's border texels, which its resource ID's word holds (`emit::identity_id`), or a heap
 /// element's, which its resource ID's word holds and its handle then carries
 /// (`AccessPlan::heap_border`). A `ulong`
@@ -2258,9 +2348,8 @@ fn select_through(
     t: Through,
 ) -> Result<(), Error> {
     if let ReadSampler::Slot(n) = t.sampler {
-        match cx.families.sampler.slots.get_mut(&n) {
-            Some(s) => s.reads = true,
-            None => return Err(cx.invariant("an unplanned sampler slot")),
+        if !cx.families.sampler.slots.contains_key(&n) {
+            return Err(cx.invariant("an unplanned sampler slot"));
         }
     }
     if !t.sampler.bordered() {
@@ -2295,16 +2384,15 @@ fn read_sampler(cx: &SelectCx<'_>, v: Value) -> bool {
 }
 
 /// Whether the alpha of four-lane read `at` is observed ([`alpha::observed`]).
-fn alpha_read(cx: &mut SelectCx<'_>, at: InstId) -> bool {
+fn alpha_read(cx: &mut SelectCx<'_>, at: InstId, m: &mut Meter) -> Result<bool, Error> {
     if cx.families.texture.alpha_read.is_none() {
-        let observed = alpha::observed(cx, cx.body);
+        let users = Users::of(cx.body, m)?;
+        let observed = alpha::observed(cx, (cx.body, &users));
+        m.release(users.ledger_bytes());
         cx.families.texture.alpha_read = Some(observed);
     }
-    cx.families
-        .texture
-        .alpha_read
-        .as_ref()
-        .is_some_and(|s| s.contains(&at))
+    let observed = cx.families.texture.alpha_read.as_ref();
+    Ok(observed.is_some_and(|s| s.contains(&at)))
 }
 
 fn slot_of<'a>(cx: &'a SelectCx<'_>, index: u32) -> Result<&'a SlotPlan, Error> {
@@ -2330,6 +2418,12 @@ fn select_write(
         storage_level(cx, ops, image)?
     };
     slot::stage_stores(cx)?;
+    // A write a padded plane, or a texture stored through a view of another format, may take,
+    // whichever inputs the function is lowered under (`StageInterface::handle_float_writes`).
+    let float = matches!(texel.conv, TexelConv::F16 | TexelConv::F32);
+    let plane = image.heap() && float && plain_2d(shape);
+    cx.families.texture.handle_float_writes |=
+        image.heap() && float && shape.dim != ImageDim::Buffer;
     let value = ops
         .get(TexRole::Value)
         .ok_or_else(|| cx.invariant("a texture write without a value"))?;
@@ -2366,6 +2460,8 @@ fn select_write(
         texel,
         guard,
         extended,
+        padded: plane && cx.inputs.padded_handles,
+        aliased: float && alias::reached(cx.inputs, image, shape),
         class,
         saturate,
         half_up,
@@ -2375,10 +2471,11 @@ fn select_write(
 
 /// How a write of `texel` (the image's own class's form) to `image` saturates its lanes
 /// ([`IntRange`]): an integer texel's to the widths of the format the slot's storage choice
-/// declares, or, where it declares none, to those the binder pushes for the bound texture. A
+/// declares, or, where it declares none, to those the consumer pushes for the bound texture. A
 /// 16-bit lane, held extended to the word by the image's signedness, needs no saturation into a
 /// channel of 16 bits or more. A heap element's write is not saturated: its handle names no
-/// integer format's widths (the classes), so the device's conversion stores its out-of-range lanes.
+/// integer format's widths (the classes), so the device's conversion stores its out-of-range lanes
+/// (`PrecisionNote::DeviceColorConversion`).
 fn int_range(cx: &mut SelectCx<'_>, image: ImageRef, texel: TexelForm) -> Result<IntRange, Error> {
     let narrowest = match texel.conv {
         TexelConv::I32 => 32,
@@ -2386,6 +2483,7 @@ fn int_range(cx: &mut SelectCx<'_>, image: ImageRef, texel: TexelForm) -> Result
         _ => return Ok(IntRange::Full),
     };
     let ImageRef::Slot(index) = image else {
+        cx.precision.insert(PrecisionNote::DeviceColorConversion);
         return Ok(IntRange::Full);
     };
     let slot = slot_of(cx, index)?.slot;
@@ -2448,7 +2546,7 @@ fn select_query(
     let level = match kind {
         QueryKind::Size { .. } if !shape.ms && shape.dim != ImageDim::Buffer => {
             match ops.get(TexRole::Lod) {
-                Some(v) if const_int(cx, v) == Some(0) => None,
+                Some(v) if cx.entry.module.int(v) == Some(0) => None,
                 Some(_) if storage && image.heap() => return Err(refuse()),
                 Some(v) => Some(id(cx, v)?),
                 None if storage => None,
@@ -2470,6 +2568,9 @@ fn select_query(
             Some(crate::metal::format::ExtendedRange::Planes { .. })
         );
     mark(cx, image, |u| u.query = true);
+    if matches!(kind, QueryKind::Size { component: 0 | 1 }) {
+        reads_size(cx, image, shape);
+    }
     Ok(TextureStrategy::Query(QueryOp {
         image,
         kind,

@@ -2,12 +2,13 @@
 //! `air.struct_type_info` layout, as Metal's answers state them (the module docs list the rules
 //! and their measurements).
 
-use super::types::{array_element, data_type, texture};
+use super::types::{array_element, data_type, pointee_type, texture, NO_POINTEE};
 use super::{
-    ArrayType, Binding, BindingKind, BufferBinding, ObjectPayloadBinding, PointerType,
-    StructMember, StructType, TextureBinding, TextureReferenceType, ThreadgroupBinding, TypeDetail,
+    ArrayBody, Binding, BindingKind, BufferBinding, MemberBody, ObjectPayloadBinding, PointerBody,
+    StructBody, TextureBinding, TextureReferenceType, ThreadgroupBinding, TypeDetail,
 };
-use std::collections::BTreeSet;
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::air::abi::{
     AbiInt, AccelerationStructureKind, Access, AirAbi, ArgTypeInfo, BufferArg, EntryPoint,
@@ -15,13 +16,31 @@ use crate::air::abi::{
     StructInfo, StructRef,
 };
 use crate::air::error::{DiagName, Location};
-use crate::air::ir::{AddrSpace, FuncId, Module, Value};
+use crate::air::ir::{AddrSpace, FuncId, Module};
+use crate::budget::Meter;
 use crate::error::{Error, Feature, Unsupported};
 use crate::metal::{BindingAccess, BindingType, DataType};
 
-/// The least alignment Metal reports for a `constant` buffer binding, whatever its pointee's
-/// own alignment is (the measurement is stated where it is applied, in `buffer`).
+/// The least alignment Metal reports for a `constant` pointee, whatever its own alignment is (the
+/// measurement is [`pointer_align`]'s).
 const CONSTANT_ALIGNMENT: u64 = 4;
+
+/// The alignment Metal reports for a pointer into `space` to a pointee aligned to `natural`.
+///
+/// A `constant` pointer's has a floor of 4; a `device` pointer's is the pointee's own. Measured on
+/// an Apple M3 Max under Metal 27.0.1, over the four shapes that separate the two variables:
+/// `constant half&` answers 4 and `device half*` answers 2; `constant char&` answers 4 and `device
+/// char*` answers 1; and wrapping either scalar in a one-member struct changes neither answer, so
+/// it is the address space that decides and not the pointee's shape. Above the floor the natural
+/// value stands on both sides (`constant half3&` answers 8). An argument buffer's member answers as
+/// a binding does. The data **size** is never clamped: `constant char&` answers size 1 beside
+/// alignment 4.
+fn pointer_align(space: AddrSpace, natural: u64) -> u64 {
+    match space {
+        AddrSpace::Constant => natural.max(CONSTANT_ALIGNMENT),
+        _ => natural,
+    }
+}
 
 /// Whose answer a reflection gives. They differ in one measured respect: an argument buffer's
 /// array of textures, samplers, pointers or structs has its element size as its stride in a
@@ -106,19 +125,28 @@ pub(crate) fn specialization_decides_reads(abi: &AirAbi) -> bool {
 
 /// What an entry reads before its constants specialize it, which [`specialized_reads`] compares
 /// the specialized code with: the parameters its body's instructions name, and its control-point
-/// inputs, which specialization drops where the constants leave them unread. Empty where its module
-/// declares no function constant.
-#[derive(Clone, Debug, Default)]
+/// inputs, which specialization drops where the constants leave them unread, both empty where its
+/// module declares no function constant; and what it reads of the program's own bindings.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct UnspecializedReads {
     read: BTreeSet<u32>,
     control_points: Vec<ParamBinding>,
+    program_scope: Vec<ParamBinding>,
 }
 
 impl UnspecializedReads {
-    /// What entry `ep` of `module` (whose ABI is `abi`) reads before specialization.
-    pub(crate) fn of(module: &Module, abi: &AirAbi, ep: &EntryPoint) -> UnspecializedReads {
-        if !specialization_decides_reads(abi) {
-            return UnspecializedReads::default();
+    /// What entry `ep` of `decoded` reads before specialization.
+    pub(crate) fn of(
+        decoded: &crate::air::Decoded,
+        ep: &EntryPoint,
+        m: &mut Meter,
+    ) -> Result<UnspecializedReads, Error> {
+        let program_scope = program_scope(ep, &decoded.module, &decoded.abi, m)?;
+        if !specialization_decides_reads(&decoded.abi) {
+            return Ok(UnspecializedReads {
+                program_scope,
+                ..UnspecializedReads::default()
+            });
         }
         let control_points = ep
             .params
@@ -131,35 +159,72 @@ impl UnspecializedReads {
             })
             .cloned()
             .collect();
-        UnspecializedReads {
-            read: args_read(module, ep.func),
+        Ok(UnspecializedReads {
+            read: args_read(&decoded.module, ep.func),
             control_points,
-        }
+            program_scope,
+        })
     }
+}
+
+/// The bindings entry `ep` of `module` reads that the program names at its own scope
+/// (`constant T &constant b [[buffer(n)]];`), each as a parameter past its own. Metal lists them
+/// behind the entry's arguments, used, in a library's answer and in a pipeline's, one that names an
+/// argument's index too, by the symbols of their globals, and leaves out those the entry does not
+/// read (an M3 Max under macOS 27, `metadata-program-scope-*`).
+pub(crate) fn program_scope(
+    ep: &EntryPoint,
+    module: &Module,
+    abi: &AirAbi,
+    m: &mut Meter,
+) -> Result<Vec<ParamBinding>, Error> {
+    let read = crate::air::canon::program_scope(module, abi, ep, m)?;
+    let params = ep.params.iter().map(|p| p.param.saturating_add(1)).max();
+    Ok((read.into_iter().zip(params.unwrap_or(0)..))
+        .map(|(b, param)| ParamBinding {
+            param,
+            role: b.role.clone(),
+            unused: false,
+            predicate: None,
+            ty: b.ty.clone(),
+            name: b.name.clone(),
+        })
+        .collect())
+}
+
+/// Entry `ep` of `module` with [`program_scope`]'s bindings behind its arguments.
+pub(crate) fn with_program_scope<'a>(
+    mut ep: Cow<'a, EntryPoint>,
+    module: &Module,
+    abi: &AirAbi,
+    m: &mut Meter,
+) -> Result<Cow<'a, EntryPoint>, Error> {
+    let read = program_scope(&ep, module, abi, m)?;
+    if !read.is_empty() {
+        ep.to_mut().params.extend(read);
+    }
+    Ok(ep)
 }
 
 /// The parameters (by index) that the instructions of function `func`'s body in `module` name.
 fn args_read(module: &Module, func: FuncId) -> BTreeSet<u32> {
-    let mut read = BTreeSet::new();
-    if let Some(body) = module.func(func).and_then(|f| f.body.as_ref()) {
-        for inst in body.insts.values() {
-            inst.kind.for_each_value(|v| {
-                if let Value::Arg(a) = v {
-                    read.insert(a.raw());
-                }
-            });
-        }
-    }
-    read
+    let body = module.func(func).and_then(|f| f.body.as_ref());
+    body.map(|b| crate::lower::users::params_used(b))
+        .unwrap_or_default()
 }
 
 /// The specialized entry `spec`'s entry point, each argument its code read before specialization
 /// (`before`) and the specialized code never reads marked unused, as Metal answers them for a
 /// function made with constant values (see [`specialization_decides_reads`]); `spec.ep` itself
-/// where its module declares no constant. An argument the code never names either way keeps the
+/// where its module declares no constant and binds nothing at program scope. An argument the code never names either way keeps the
 /// AIR's answer: an explicit imageblock, which the code reaches through its intrinsics, is used
 /// (measured, fixture `reflection/leftovers`). Control points the constants leave unread, which
 /// specialization drops, are put back unused, as Metal lists their fields inactive.
+///
+/// Of the bindings read at program scope, the ones the entry's own code reads after specialization,
+/// and none that only its linked functions read, which Metal lists for no pipeline: its validation
+/// layer, which goes by the pipeline's reflection, calls a buffer bound for one alone unused (an M3
+/// Max under macOS 27).
 ///
 /// Refused (`Unsupported(Reflection)`): such control points with a field a constant gates, whose
 /// presence the dropped input no longer resolves.
@@ -168,9 +233,29 @@ pub(crate) fn specialized_reads(
     before: &UnspecializedReads,
 ) -> Result<EntryPoint, Error> {
     let mut ep = spec.ep.clone();
-    if !spec.function_constants {
-        return Ok(ep);
+    let (bound, own): (Vec<_>, Vec<_>) =
+        (ep.params.into_iter()).partition(|p| spec.bound_at_program_scope.contains(&p.param));
+    ep.params = own;
+    if spec.function_constants {
+        mark_dropped(&mut ep, spec, before)?;
     }
+    for global in &before.program_scope {
+        let is = |p: &ParamBinding| !p.unused && p.role == global.role && p.ty == global.ty;
+        if !spec.function_constants || bound.iter().chain(&ep.params).any(is) {
+            ep.params.push(global.clone());
+        }
+    }
+    Ok(ep)
+}
+
+/// Marks each argument of `ep`, the entry point of the specialized entry `spec`, that its code read
+/// before specialization (`before`) and reads no more, and puts back the control points that
+/// specialization dropped, unused.
+fn mark_dropped(
+    ep: &mut EntryPoint,
+    spec: &crate::air::Entry,
+    before: &UnspecializedReads,
+) -> Result<(), Error> {
     let read = args_read(&spec.module, spec.func);
     for p in ep
         .params
@@ -199,7 +284,7 @@ pub(crate) fn specialized_reads(
         let at = ep.params.partition_point(|p| p.param < unread.param);
         ep.params.insert(at, unread);
     }
-    Ok(ep)
+    Ok(())
 }
 
 /// The attribute indices (`[[attribute(n)]]`) entry `ep` reads: its vertex or stage inputs that
@@ -230,6 +315,27 @@ pub(crate) fn read_attributes(ep: &EntryPoint) -> Result<BTreeSet<u32>, Error> {
         }
     }
     Ok(out)
+}
+
+/// The structs a binding's pointer reaches: each layout once inside an argument buffer and once
+/// outside one, at its place among the binding's structs.
+#[derive(Default)]
+struct Reached {
+    list: Vec<(StructRef, bool)>,
+    places: BTreeMap<(StructRef, bool), u32>,
+}
+
+impl Reached {
+    /// The struct type of layout `r`, inside an argument buffer when `argument_buffer`.
+    fn place(&mut self, r: StructRef, argument_buffer: bool) -> TypeDetail {
+        let key = (r, argument_buffer);
+        let next = u32::try_from(self.list.len()).unwrap_or(u32::MAX);
+        let at = *self.places.entry(key).or_insert(next);
+        if at == next {
+            self.list.push(key);
+        }
+        TypeDetail::Struct(at)
+    }
 }
 
 struct Cx<'a> {
@@ -278,10 +384,12 @@ impl Cx<'_> {
             .ok_or_else(|| self.gap(Some(param), None))
     }
 
-    /// The size and alignment of a pointee.
+    /// The size and alignment of a pointee: 0 and 0 for `void`, of which AIR states neither, and
+    /// Metal answers both 0.
     fn size_align(&self, param: u32, ty: &ArgTypeInfo) -> Result<(u64, u64), Error> {
         match (ty.size, ty.align) {
             (Some(size), Some(align)) => Ok((u64::from(size), u64::from(align))),
+            (None, None) if self.type_name(param, ty)? == NO_POINTEE => Ok((0, 0)),
             _ => Err(self.gap(Some(param), ty.name.as_ref())),
         }
     }
@@ -432,35 +540,26 @@ impl Cx<'_> {
         argument_buffer: bool,
     ) -> Result<BufferBinding, Error> {
         let (size, natural) = self.size_align(arg, ty)?;
-        // A `constant` buffer's reported alignment has a floor of 4; a `device` buffer's is the
-        // pointee's own. Measured on an Apple M3 Max under Metal 27.0.1, over the four shapes that
-        // separate the two variables: `constant half&` answers 4 and `device half*` answers 2;
-        // `constant char&` answers 4 and `device char*` answers 1; and wrapping either scalar in a
-        // one-member struct changes neither answer, so it is the address space that decides and
-        // not the pointee's shape. Above the floor the natural value stands on both sides
-        // (`constant half3&` answers 8). The data **size** is never clamped: `constant char&`
-        // answers size 1 beside alignment 4.
-        let align = match b.space {
-            AddrSpace::Constant => natural.max(CONSTANT_ALIGNMENT),
-            _ => natural,
+        let align = pointer_align(b.space, natural);
+        let mut reached = Reached::default();
+        let (data_type, element) =
+            self.pointee(arg, ty, b.layout, argument_buffer, &mut reached)?;
+        let pointer = PointerBody {
+            element_type: data_type,
+            access: binding_access(b.access),
+            alignment: align,
+            data_size: size,
+            element_is_argument_buffer: argument_buffer,
+            element,
         };
-        let (data_type, detail) = self.pointee(arg, ty, b.layout, argument_buffer)?;
-        let struct_type = detail.struct_type().cloned();
-        let pointer = PointerType::new(
-            data_type,
-            binding_access(b.access),
-            align,
-            size,
-            argument_buffer,
-            detail,
-        );
-        Ok(BufferBinding::new(
-            align,
-            size,
-            data_type,
-            struct_type,
-            Some(pointer),
-        ))
+        // A struct's members name the structs below it, which join the list behind it: each is
+        // built once, however many members lead to it, so a struct that points to its own type
+        // ends the walk.
+        let mut structs = Vec::new();
+        while let Some(&(r, argument_buffer)) = reached.list.get(structs.len()) {
+            structs.push(self.struct_body(arg, r, argument_buffer, &mut reached)?);
+        }
+        Ok(BufferBinding::new(align, size, data_type, pointer, structs))
     }
 
     /// A pointee's data type and, for a struct, its members (an argument buffer's when
@@ -471,15 +570,14 @@ impl Cx<'_> {
         ty: &ArgTypeInfo,
         layout: Option<StructRef>,
         argument_buffer: bool,
+        reached: &mut Reached,
     ) -> Result<(DataType, TypeDetail), Error> {
         match layout {
-            Some(r) => Ok((
-                DataType::Struct,
-                TypeDetail::Struct(self.struct_type(arg, r, argument_buffer)?),
-            )),
+            Some(r) => Ok((DataType::Struct, reached.place(r, argument_buffer))),
             None => {
                 let name = self.type_name(arg, ty)?;
-                let dt = data_type(&name).ok_or_else(|| self.gap(Some(arg), ty.name.as_ref()))?;
+                let dt =
+                    pointee_type(&name).ok_or_else(|| self.gap(Some(arg), ty.name.as_ref()))?;
                 Ok((dt, TypeDetail::Plain))
             }
         }
@@ -492,19 +590,20 @@ impl Cx<'_> {
     }
 
     /// The `MTLStructType` of layout `r`, reached through parameter `arg`, inside an argument
-    /// buffer when `argument_buffer`.
-    fn struct_type(
+    /// buffer when `argument_buffer`; the structs its members name join `reached`.
+    fn struct_body(
         &self,
         arg: u32,
         r: StructRef,
         argument_buffer: bool,
-    ) -> Result<StructType, Error> {
+        reached: &mut Reached,
+    ) -> Result<StructBody, Error> {
         let info = self.layout(arg, r)?;
         let mut members = Vec::with_capacity(info.members.len());
         for m in &info.members {
-            members.push(self.member(arg, m, argument_buffer)?);
+            members.push(self.member(arg, m, argument_buffer, reached)?);
         }
-        Ok(StructType::new(members))
+        Ok(StructBody { members })
     }
 
     /// The argument ids one element of layout `r` takes: one past its last member's.
@@ -539,7 +638,13 @@ impl Cx<'_> {
 
     /// One `MTLStructMember` of a layout reached through parameter `arg`, an argument buffer's
     /// when `argument_buffer`.
-    fn member(&self, arg: u32, m: &Member, argument_buffer: bool) -> Result<StructMember, Error> {
+    fn member(
+        &self,
+        arg: u32,
+        m: &Member,
+        argument_buffer: bool,
+        reached: &mut Reached,
+    ) -> Result<MemberBody, Error> {
         let name = m.name.to_string();
         let offset = u64::from(m.offset);
         let type_name = m.type_name.to_string();
@@ -552,22 +657,31 @@ impl Cx<'_> {
             MemberKind::Plain if argument_buffer => Err(gap()),
             MemberKind::Plain => {
                 let (dt, detail) = match m.layout {
-                    Some(r) => (
-                        DataType::Struct,
-                        TypeDetail::Struct(self.struct_type(arg, r, false)?),
-                    ),
+                    Some(r) => (DataType::Struct, reached.place(r, false)),
                     None => (data_type(&type_name).ok_or_else(gap)?, TypeDetail::Plain),
                 };
                 let (dt, detail) = array_of(m, dt, detail, 0, u64::from(m.size));
-                Ok(StructMember::new(name, offset, dt, 0, detail))
+                Ok(MemberBody {
+                    name,
+                    offset,
+                    data_type: dt,
+                    argument_index: 0,
+                    detail,
+                })
             }
             MemberKind::IndirectStruct { first_id } => {
                 let r = m.layout.ok_or_else(gap)?;
-                let detail = TypeDetail::Struct(self.struct_type(arg, r, argument_buffer)?);
+                let detail = reached.place(r, argument_buffer);
                 let per = self.id_span(arg, r)?;
-                let stride = self.struct_array_stride(arg, r, u64::from(m.size), &m.type_name)?;
+                let stride = self.struct_array_stride(arg, r, u64::from(m.size))?;
                 let (dt, detail) = array_of(m, DataType::Struct, detail, per, stride);
-                Ok(StructMember::new(name, offset, dt, *first_id, detail))
+                Ok(MemberBody {
+                    name,
+                    offset,
+                    data_type: dt,
+                    argument_index: *first_id,
+                    detail,
+                })
             }
             MemberKind::Indirect(ia) => {
                 let (first, ids) = self.member_ids(arg, m, &ia.role)?;
@@ -589,16 +703,18 @@ impl Cx<'_> {
                     ParamRole::Sampler { .. } => (DataType::Sampler, TypeDetail::Plain),
                     ParamRole::Buffer(b) | ParamRole::ArgumentBuffer(b) => {
                         let nested = matches!(ia.role, ParamRole::ArgumentBuffer(_));
-                        let (size, align) = self.size_align(arg, &ia.ty)?;
-                        let (pointee, detail) = self.pointee(arg, &ia.ty, b.layout, nested)?;
-                        let pointer = PointerType::new(
-                            pointee,
-                            binding_access(b.access),
-                            align,
-                            size,
-                            nested,
-                            detail,
-                        );
+                        let (size, natural) = self.size_align(arg, &ia.ty)?;
+                        let align = pointer_align(b.space, natural);
+                        let (pointee, detail) =
+                            self.pointee(arg, &ia.ty, b.layout, nested, reached)?;
+                        let pointer = PointerBody {
+                            element_type: pointee,
+                            access: binding_access(b.access),
+                            alignment: align,
+                            data_size: size,
+                            element_is_argument_buffer: nested,
+                            element: detail,
+                        };
                         (DataType::Pointer, TypeDetail::Pointer(Box::new(pointer)))
                     }
                     ParamRole::IndirectConstant { .. } => {
@@ -615,10 +731,28 @@ impl Cx<'_> {
                     ParamRole::RenderPipelineState(_) => {
                         (DataType::RenderPipeline, TypeDetail::Plain)
                     }
-                    // A visible function table, likewise (the fixture `tables_in_arguments`).
+                    ParamRole::DepthStencilState(_) => {
+                        (DataType::DepthStencilState, TypeDetail::Plain)
+                    }
+                    // A visible function table, likewise (the fixture `tables_in_arguments`), and
+                    // what ray tracing takes (`ray_members`).
                     ParamRole::FunctionTable(_) => {
                         (DataType::VisibleFunctionTable, TypeDetail::Plain)
                     }
+                    ParamRole::IntersectionTable(_) => {
+                        (DataType::IntersectionFunctionTable, TypeDetail::Plain)
+                    }
+                    ParamRole::AccelerationStructure { kind, .. } => (
+                        match kind {
+                            AccelerationStructureKind::Instance => {
+                                DataType::InstanceAccelerationStructure
+                            }
+                            AccelerationStructureKind::Primitive => {
+                                DataType::PrimitiveAccelerationStructure
+                            }
+                        },
+                        TypeDetail::Plain,
+                    ),
                     _ => return Err(gap()),
                 };
                 // An `array<T, N>` of handles states its total size, and its length as its slot's
@@ -636,12 +770,24 @@ impl Cx<'_> {
                 let (dt, detail) = if m.array_len > 0 {
                     array_of(m, dt, detail, 1, stride)
                 } else if type_name.starts_with("array<") {
-                    let array = ArrayType::new(dt, ids, stride, 1, detail);
+                    let array = ArrayBody {
+                        element_type: dt,
+                        array_length: ids,
+                        stride,
+                        argument_index_stride: 1,
+                        element: detail,
+                    };
                     (DataType::Array, TypeDetail::Array(Box::new(array)))
                 } else {
                     (dt, detail)
                 };
-                Ok(StructMember::new(name, offset, dt, first, detail))
+                Ok(MemberBody {
+                    name,
+                    offset,
+                    data_type: dt,
+                    argument_index: first,
+                    detail,
+                })
             }
         }
     }
@@ -655,39 +801,39 @@ impl Cx<'_> {
         }
     }
 
-    /// The stride of an argument buffer's array of structs of layout `r` (type `ty`, reached
-    /// through parameter `arg`) of elements `element_size` bytes. A library's answer is the
-    /// element size. A pipeline's is 0 when every member of the struct is a resource (a texture,
-    /// sampler, pointer, ...), as for an array of resources, and the element size when a member
-    /// is a constant (argument_buffers' `pairs`, encoder_arrays' `a0` to `a4`, `a7` and `a8`,
-    /// encoders' `a8`, on an M3 Max and an M4). A pipeline's stride of a struct whose members are
-    /// no constant but hold a struct is unmeasured: refused.
-    fn struct_array_stride(
-        &self,
-        arg: u32,
-        r: StructRef,
-        element_size: u64,
-        ty: &DiagName,
-    ) -> Result<u64, Error> {
-        if matches!(self.channel, Channel::Library) {
-            return Ok(element_size);
-        }
-        let mut nested = false;
-        for m in &self.layout(arg, r)?.members {
-            match &m.kind {
-                MemberKind::Indirect(ia) => {
-                    if matches!(ia.role, ParamRole::IndirectConstant { .. }) {
-                        return Ok(element_size);
-                    }
-                }
-                MemberKind::IndirectStruct { .. } | MemberKind::Plain => nested = true,
-            }
-        }
-        if nested {
-            Err(self.gap(Some(arg), Some(ty)))
+    /// The stride of an argument buffer's array of structs of layout `r`, reached through parameter
+    /// `arg`, of elements `element_size` bytes. A library's answer is the element size. A
+    /// pipeline's is 0 when the struct holds resources alone (textures, samplers, pointers, ...),
+    /// as for an array of resources, and the element size when it holds a constant, in either case
+    /// through its members' structs too (argument_buffers' `pairs`, encoder_arrays' `a0` to `a4`,
+    /// `a7` and `a8`, encoders' `a8`, on an M3 Max and an M4; nested_members' arrays, on an M3
+    /// Max).
+    fn struct_array_stride(&self, arg: u32, r: StructRef, element_size: u64) -> Result<u64, Error> {
+        if matches!(self.channel, Channel::Library) || self.holds_constant(arg, r)? {
+            Ok(element_size)
         } else {
             Ok(0)
         }
+    }
+
+    /// Whether layout `r`, reached through parameter `arg`, holds a constant, itself or through a
+    /// member's struct. A pointer's pointee is no part of it.
+    fn holds_constant(&self, arg: u32, r: StructRef) -> Result<bool, Error> {
+        for m in &self.layout(arg, r)?.members {
+            let constant = match &m.kind {
+                MemberKind::Indirect(ia) => matches!(ia.role, ParamRole::IndirectConstant { .. }),
+                MemberKind::IndirectStruct { .. } => {
+                    let inner = m.layout.ok_or_else(|| self.gap(Some(arg), None))?;
+                    self.holds_constant(arg, inner)?
+                }
+                // A member without an argument index, which `member` refuses.
+                MemberKind::Plain => return Err(self.gap(Some(arg), Some(&m.type_name))),
+            };
+            if constant {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }
 
@@ -703,7 +849,13 @@ fn array_of(
     if m.array_len == 0 {
         return (dt, detail);
     }
-    let array = ArrayType::new(dt, m.array_len, stride, ids_per_element, detail);
+    let array = ArrayBody {
+        element_type: dt,
+        array_length: m.array_len,
+        stride,
+        argument_index_stride: ids_per_element,
+        element: detail,
+    };
     (DataType::Array, TypeDetail::Array(Box::new(array)))
 }
 

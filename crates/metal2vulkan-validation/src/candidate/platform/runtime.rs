@@ -31,9 +31,8 @@
 //! submission (`ComputePipelineState::prepare_dispatch`).
 //!
 //! The row records what the runtime answers: the state's precision notes and the runtime's
-//! fingerprint (`engine::runtime_fingerprint`). It records no SPIR-V, status, subgroup shape,
-//! module containment or artifact: the runtime keeps its modules to itself. Its census's
-//! strategies are the float reductions the case's AIR calls (`check::interface::float_reductions`),
+//! fingerprint (`engine::runtime_fingerprint`): the runtime keeps its modules to itself. Its
+//! census's strategies are the float reductions the case's AIR calls (`check::interface::float_reductions`),
 //! which bound `PrecisionNote::ReductionOrder` per operation, as the translator's census of the
 //! same operations does.
 //!
@@ -43,17 +42,16 @@
 //! at a 256-byte boundary of a Shared block of its own, between a front guard of the target's
 //! declared reach before it and a back guard of its reach after, each at least
 //! `guards::MIN_GUARD` bytes, filled with `GUARD_FILL` and read back through a buffer over the
-//! whole block once the dispatch has retired (`GuardCount::escaped`). The buffer is all the memory
-//! bound to the target, so it holds no byte past its end (`GuardCount::past_end` 0).
+//! whole block once the dispatch has retired.
 
 use super::runtime_restriction::{self, Layered};
 use super::{runtime_bounds, runtime_textures};
 use crate::candidate::device_facts::{ActiveTool, RECORDED_LAYERS};
 use crate::candidate::engine::argument_buffers::{self, FieldKey};
-use crate::candidate::engine::guards::{self, GuardCount, GuardReach, MIN_GUARD};
+use crate::candidate::engine::guards::{self, GuardReach, MIN_GUARD};
 use crate::candidate::engine::{
-    product_refusal, runtime_fingerprint, select_output, ComputeCase, ComputeOutput, ComputeRun,
-    RefusedOn, RunAttempt, RuntimeKernel,
+    product_refusal, runtime_fingerprint, select_range, ComputeCase, ComputeRun, FunctionOutput,
+    LinkedModule, RefusedOn, RunAttempt, RuntimeKernel,
 };
 use crate::case::out_of_bounds::OutOfBoundsResource;
 use crate::case::Stage;
@@ -64,9 +62,11 @@ use crate::gpu::wait::new_runtime::{wait_until_retired, Retired};
 use crate::gpu::wait::{with_submission_label, SubmissionBackend, SubmissionLabel};
 use crate::gpu::DeviceType;
 use crate::hash::sha256_bytes;
+use crate::library_module::ResolvedFunctionTable;
+use crate::literal::LiteralTexture;
 use crate::observation::TRANSLATOR_FINGERPRINT;
 use ash::vk;
-use metal2vulkan::library::Library;
+use metal2vulkan::library::{FunctionConstantValues, Library};
 use metal2vulkan::pipeline::{
     ComputePipelineDescriptor, FunctionDescriptor, LinkedFunction, NumberedSampler, StageSource,
 };
@@ -144,13 +144,39 @@ pub(crate) fn validated<T>(on: impl FnOnce() -> T) -> (T, Option<String>) {
     (value, layered.messages())
 }
 
-/// The validation layer over every instance this process makes while it lives: the layer's
-/// variables set ([`validate_process`]), its messages logged to the process's one log
-/// ([`validation_log`]), a log of an earlier run gone first, so the layer writes there whether it
-/// reads its variables at each instance or once. Dropped, it puts the variables back as they were
-/// and removes the log. One at a time in a process: the variables and the log are the process's.
+/// The validation layer's variables ([`validate_process`]) over every instance this process makes
+/// while it lives, dropped, back as they were. One at a time in a process: the variables are the
+/// process's.
+pub(super) struct LayerVariables(Vec<(&'static str, Option<std::ffi::OsString>)>);
+
+impl LayerVariables {
+    /// The variables set, the layer's messages logged to `log`.
+    pub(super) fn set(log: &Path) -> LayerVariables {
+        let before = (VALIDATION_VARIABLES.iter())
+            .map(|&name| (name, std::env::var_os(name)))
+            .collect();
+        validate_process(log);
+        LayerVariables(before)
+    }
+}
+
+impl Drop for LayerVariables {
+    fn drop(&mut self) {
+        for (name, value) in &self.0 {
+            match value {
+                Some(value) => std::env::set_var(name, value),
+                None => std::env::remove_var(name),
+            }
+        }
+    }
+}
+
+/// The validation layer over every instance this process makes while it lives
+/// ([`LayerVariables`]), its messages logged to the process's one log ([`validation_log`]), a log
+/// of an earlier run gone first, so the layer writes there whether it reads its variables at each
+/// instance or once. Dropped, it removes the log.
 pub(crate) struct LayerOn {
-    before: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    _variables: LayerVariables,
     log: PathBuf,
 }
 
@@ -158,11 +184,10 @@ impl LayerOn {
     pub(crate) fn on() -> LayerOn {
         let log = validation_log();
         let _ = std::fs::remove_file(&log);
-        let before = (VALIDATION_VARIABLES.iter())
-            .map(|&name| (name, std::env::var_os(name)))
-            .collect();
-        validate_process(&log);
-        LayerOn { before, log }
+        LayerOn {
+            _variables: LayerVariables::set(&log),
+            log,
+        }
     }
 
     /// The messages the layer has logged so far, if any.
@@ -174,12 +199,6 @@ impl LayerOn {
 
 impl Drop for LayerOn {
     fn drop(&mut self) {
-        for (name, value) in &self.before {
-            match value {
-                Some(value) => std::env::set_var(name, value),
-                None => std::env::remove_var(name),
-            }
-        }
         let _ = std::fs::remove_file(&self.log);
     }
 }
@@ -190,24 +209,6 @@ pub(super) fn validation_log() -> PathBuf {
         "metal2vulkan-validation-runtime-{}.log",
         std::process::id()
     ))
-}
-
-/// What `on` returns, every instance it makes under the validation layer with its messages logged
-/// to `log` ([`validate_process`]), the layer's variables put back as they were once `on` returns.
-pub(super) fn under_validation_variables<T>(log: &Path, on: impl FnOnce() -> T) -> T {
-    let before: Vec<_> = VALIDATION_VARIABLES
-        .iter()
-        .map(|&name| (name, std::env::var_os(name)))
-        .collect();
-    validate_process(log);
-    let value = on();
-    for (name, value) in before {
-        match value {
-            Some(value) => std::env::set_var(name, value),
-            None => std::env::remove_var(name),
-        }
-    }
-    value
 }
 
 /// Enable the validation layer for this process's next instance, through the loader's and the
@@ -263,11 +264,38 @@ pub(super) fn attempt_on(
         let refused_on = matches!(result, Err(ExecutorError::NotSupported(_))).then(|| RefusedOn {
             environment: environment.clone(),
             translator_fingerprint: runtime_fingerprint(),
-            artifact: None,
         });
         RunAttempt { result, refused_on }
     };
     layered.instance(|instance| opened(instance, device_type, executor, &layered, attempt))
+}
+
+/// `body` on the runtime's device of `device_type`, for a test that asks it for objects: opened and
+/// torn down as [`attempt_on`]'s, under no profile and under the validation layer ([`validated`]).
+/// `Err` where no such device opens, and where the layer logged a message.
+#[cfg(all(test, any(m2v_gpu, m2v_cpu_icd), target_os = "linux"))]
+pub(crate) fn on_runtime_device(
+    device_type: DeviceType,
+    body: impl FnOnce(&rt::Device),
+) -> Result<(), String> {
+    if device_type == DeviceType::Gpu {
+        crate::gpu::tripwire::refuse_if_tripped()?;
+    }
+    let executor = "runtime-objects";
+    let (opened, messages) = validated(|| {
+        let Ok(layered) = runtime_restriction::layered(device_type, executor)? else {
+            return Err("a profile restricts the device".into());
+        };
+        layered.instance(|instance| {
+            opened(instance, device_type, executor, &layered, |device, _, _| {
+                body(device)
+            })
+        })
+    });
+    match messages {
+        Some(messages) => Err(format!("{VALIDATION_LAYER} reported messages: {messages}")),
+        None => opened,
+    }
 }
 
 /// `body` on the runtime's device of `device_type` from `instance`, made under `layered`, with the
@@ -450,6 +478,81 @@ pub(super) fn runtime_error(what: &str, error: rt::Error) -> ExecutorError {
     }
 }
 
+/// The bytes `output` selects of what one function bound, once the work that wrote it has retired:
+/// a range of a buffer of its `buffers` or argument-buffer `members`, or a region of a texture of
+/// `bound`, read back as the oracle reads one, whose literal is in `textures` or
+/// `member_textures`.
+pub(super) fn observed(
+    output: FunctionOutput,
+    (buffers, members, bound): (
+        &BTreeMap<u32, Placed>,
+        &BTreeMap<FieldKey, Placed>,
+        &runtime_textures::Bound,
+    ),
+    (textures, member_textures): (
+        &BTreeMap<u32, LiteralTexture>,
+        &BTreeMap<FieldKey, LiteralTexture>,
+    ),
+) -> Result<Vec<u8>, ExecutorError> {
+    let absent = |what: &str| ExecutorError::Failed(format!("output {what} is not bound"));
+    let range = |what: String, placed: Option<&Placed>, offset, length| {
+        let bytes = placed.ok_or_else(|| absent(&what))?.bytes();
+        select_range(&bytes, offset, length, &what).map_err(ExecutorError::Failed)
+    };
+    let region = |what: String, made, literal, origin, dimensions| match (made, literal) {
+        (Some(made), Some(literal)) => {
+            runtime_textures::read_back(made, literal, origin, dimensions, runtime_error)
+        }
+        _ => Err(absent(&what)),
+    };
+    match output {
+        FunctionOutput::None => Ok(Vec::new()),
+        FunctionOutput::Buffer {
+            binding,
+            offset,
+            length,
+        } => {
+            let what = format!("buffer {binding}");
+            range(what, buffers.get(&binding), offset, length)
+        }
+        FunctionOutput::ArgumentBufferBuffer {
+            owner,
+            field_offset,
+            offset,
+            length,
+        } => {
+            let what = format!("argument-buffer buffer {owner}+{field_offset}");
+            range(what, members.get(&(owner, field_offset)), offset, length)
+        }
+        FunctionOutput::Texture {
+            binding,
+            origin,
+            dimensions,
+        } => region(
+            format!("texture {binding}"),
+            bound.textures.get(&binding),
+            textures.get(&binding),
+            origin,
+            dimensions,
+        ),
+        FunctionOutput::ArgumentBufferTexture {
+            owner,
+            field_offset,
+            origin,
+            dimensions,
+        } => {
+            let key = (owner, field_offset);
+            region(
+                format!("argument-buffer texture {owner}+{field_offset}"),
+                bound.members.get(&key),
+                member_textures.get(&key),
+                origin,
+                dimensions,
+            )
+        }
+    }
+}
+
 /// Make `case`'s pipeline state on `device`, bind its buffers, dispatch it once, wait, and read
 /// its output back.
 fn run(
@@ -493,7 +596,13 @@ fn run(
         case.creation_bound,
     )
     .map_err(ExecutorError::Failed)?;
-    let tables = function_tables(&state, case, kernel)?;
+    let tables = function_tables(
+        kernel.tables,
+        kernel.linked,
+        &case.constants,
+        |descriptor| state.new_visible_function_table(descriptor),
+        |function| state.function_handle(function),
+    )?;
     let members = case
         .argument_buffer_buffers
         .iter()
@@ -548,61 +657,13 @@ fn run(
     if levels > 0 {
         eprintln!("level fields: {case_id}: {levels} dispatches pushed a texture's level fields");
     }
-    // A texture output is read back as the oracle reads one; a run through the runtime binds no
-    // attachment.
-    let output = match case.output {
-        ComputeOutput::Texture {
-            binding,
-            origin,
-            dimensions,
-        } => {
-            let (Some(made), Some(texture)) =
-                (bound.textures.get(&binding), case.textures.get(&binding))
-            else {
-                return Err(ExecutorError::Failed(format!(
-                    "output texture {binding} is not bound"
-                )));
-            };
-            runtime_textures::read_back(made, texture, origin, dimensions, runtime_error)?
-        }
-        ComputeOutput::ArgumentBufferTexture {
-            owner,
-            field_offset,
-            origin,
-            dimensions,
-        } => {
-            let key = (owner, field_offset);
-            let (Some(made), Some(texture)) = (
-                bound.members.get(&key),
-                case.argument_buffer_textures.get(&key),
-            ) else {
-                return Err(ExecutorError::Failed(format!(
-                    "output argument-buffer texture {owner}+{field_offset} is not made"
-                )));
-            };
-            runtime_textures::read_back(made, texture, origin, dimensions, runtime_error)?
-        }
-        output => {
-            let finals = buffers
-                .iter()
-                .map(|(&index, placed)| (index, placed.bytes()))
-                .collect::<BTreeMap<u32, Vec<u8>>>();
-            let embedded = members
-                .iter()
-                .map(|(&key, placed)| (key, placed.bytes()))
-                .collect::<BTreeMap<FieldKey, Vec<u8>>>();
-            select_output(
-                output,
-                &finals,
-                &embedded,
-                &BTreeMap::new(),
-                &BTreeMap::new(),
-            )
-            .map_err(ExecutorError::Failed)?
-        }
-    };
+    let output = observed(
+        case.output,
+        (&buffers, &members, &bound),
+        (&case.textures, &case.argument_buffer_textures),
+    )?;
     // What the dispatch changed around each guarded target.
-    let escaped: BTreeMap<OutOfBoundsResource, GuardCount> = (buffers.iter())
+    let escaped: BTreeMap<OutOfBoundsResource, u64> = (buffers.iter())
         .filter_map(|(&index, placed)| {
             Some((guards::buffer_resource(case, index), placed.escaped()?))
         })
@@ -623,14 +684,12 @@ fn run(
         output,
         ModuleCensus {
             stage: Stage::Kernel,
-            subgroup: None,
             strategies: kernel
                 .reductions
                 .iter()
                 .map(|&name| name.to_owned())
                 .collect(),
             precision: state.precision_notes().into_iter().collect(),
-            containment: None,
         },
     );
     run.census.out_of_bounds = out_of_bounds.map(|facts| guards::with_escaped(facts, &escaped));
@@ -647,17 +706,14 @@ pub(super) fn ran(
 ) -> ComputeRun {
     let census = ExecutedCensus {
         out_of_bounds: None,
-        rate_map_pass: None,
         device: Some(execution_class(identity)),
         product: TRANSLATOR_FINGERPRINT.into(),
         restricted_to: identity.restricted_to.clone(),
         modules: vec![module],
-        artifact: None,
         output_words: None,
     };
     ComputeRun {
         output,
-        spv_sha256: None,
         translator_fingerprint: runtime_fingerprint(),
         environment: environment.clone(),
         comparison: census.comparison_class(),
@@ -690,34 +746,38 @@ pub(super) fn sampler_grant(device: &rt::Device) -> Result<rt::IndexGrant, Execu
         .map_err(|error| runtime_error("grant the sampler indices", error))
 }
 
-/// Each visible-function table `kernel` binds, by Metal buffer index, made of `state` as the
-/// Metal oracle makes it (`metal::platform::function_tables`): `newVisibleFunctionTableWithDescriptor:`
-/// of the table's size, and `setFunction:atIndex:` of each authored entry with the handle of its
-/// linked function, made with the case's constants as the state links it
-/// ([`descriptor`]); an entry the case does not author stays null. Each linked module is decoded
+/// Each of `tables`, by Metal buffer index, made of a pipeline state as the Metal oracle makes it
+/// (`metal::platform::function_tables`): `newVisibleFunctionTableWithDescriptor:` of the table's
+/// size (`new_table`), and `setFunction:atIndex:` of each authored entry with the handle of its
+/// linked function (`function_handle`), a function of `linked_modules` made with `constants` as the
+/// state links it; an entry the case does not author stays null. Each linked module is decoded
 /// once.
-fn function_tables(
-    state: &rt::ComputePipelineState,
-    case: &ComputeCase,
-    kernel: &RuntimeKernel<'_>,
+pub(super) fn function_tables(
+    tables: &[ResolvedFunctionTable],
+    linked_modules: &[LinkedModule],
+    constants: &FunctionConstantValues,
+    new_table: impl Fn(
+        &rt::VisibleFunctionTableDescriptor,
+    ) -> Result<rt::VisibleFunctionTable, rt::Error>,
+    function_handle: impl Fn(&LinkedFunction) -> Option<rt::FunctionHandle>,
 ) -> Result<Vec<(u32, rt::VisibleFunctionTable)>, ExecutorError> {
     let mut libraries: BTreeMap<&str, Library> = BTreeMap::new();
-    let mut tables = Vec::new();
-    for table in kernel.tables {
+    let mut bound = Vec::new();
+    for table in tables {
         let descriptor = rt::VisibleFunctionTableDescriptor::new(u64::from(table.size));
-        let made = (state.new_visible_function_table(&descriptor))
+        let made = new_table(&descriptor)
             .map_err(|error| runtime_error("a visible-function table", error))?;
         for entry in &table.entries {
             let sha = entry.module.module_sha256.as_str();
             let library = match libraries.entry(sha) {
                 std::collections::btree_map::Entry::Occupied(found) => found.into_mut(),
                 std::collections::btree_map::Entry::Vacant(slot) => {
-                    let module = (kernel.linked.iter())
+                    let module = (linked_modules.iter())
                         .find(|module| module.module_sha256 == sha)
                         .ok_or_else(|| {
                             ExecutorError::Failed(format!(
-                                "table {} entry {} names module {sha}, which the kernel does not \
-                                 link",
+                                "table {} entry {} names module {sha}, which the function does \
+                                 not link",
                                 table.binding, entry.index
                             ))
                         })?;
@@ -729,8 +789,8 @@ fn function_tables(
             };
             let function =
                 (library.function(&entry.function)).map_err(|error| product_refusal(&error))?;
-            let linked = LinkedFunction::new(function).with_constants(case.constants.clone());
-            let handle = state.function_handle(&linked).ok_or_else(|| {
+            let linked = LinkedFunction::new(function).with_constants(constants.clone());
+            let handle = function_handle(&linked).ok_or_else(|| {
                 ExecutorError::Failed(format!(
                     "the state answers no handle for linked function {}",
                     entry.function
@@ -739,9 +799,9 @@ fn function_tables(
             (made.set_function(Some(handle), entry.index))
                 .map_err(|error| runtime_error("a visible-function table's entry", error))?;
         }
-        tables.push((table.binding, made));
+        bound.push((table.binding, made));
     }
-    Ok(tables)
+    Ok(bound)
 }
 
 /// The case's `MTLComputePipelineDescriptor` as the Metal oracle makes it
@@ -947,20 +1007,16 @@ impl Placed {
         })
     }
 
-    /// What the work that named a guarded buffer changed around it: its guard bytes that no
-    /// longer hold [`GUARD_FILL`], and no byte past its end, which the buffer does not hold.
-    /// `None` for a buffer without guards.
-    pub(super) fn escaped(&self) -> Option<GuardCount> {
+    /// The guard bytes the work that named a guarded buffer changed: those that no longer hold
+    /// [`GUARD_FILL`]. `None` for a buffer without guards.
+    pub(super) fn escaped(&self) -> Option<u64> {
         let guard = self.guard.as_ref()?;
         let contents = guard.whole.contents()?;
         let length = guard.whole.length() as usize;
         // SAFETY: as in `within`; the work that named the guarded buffer has retired.
         let bytes = unsafe { std::slice::from_raw_parts(contents.as_ptr(), length) };
         let changed = |bytes: &[u8]| bytes.iter().filter(|&&byte| byte != GUARD_FILL).count();
-        Some(GuardCount {
-            escaped: (changed(&bytes[..guard.start]) + changed(&bytes[guard.end..])) as u64,
-            past_end: 0,
-        })
+        Some((changed(&bytes[..guard.start]) + changed(&bytes[guard.end..])) as u64)
     }
 
     /// Its bytes now.
@@ -1008,9 +1064,17 @@ fn dispatched(
                 .set_compute_pipeline_state(state)
                 .map_err(fail("the pipeline state"))?;
             for (&index, placed) in buffers {
-                encoder
-                    .set_buffer(Some(&placed.buffer), 0, index)
-                    .map_err(fail("a buffer"))?;
+                let buffer = Some(&placed.buffer);
+                match case.bound_strides.get(&index) {
+                    None => encoder.set_buffer(buffer, 0, index),
+                    Some(&stride) => encoder.set_buffer_with_attribute_stride(
+                        buffer,
+                        0,
+                        u64::from(stride),
+                        index,
+                    ),
+                }
+                .map_err(fail("a buffer"))?;
             }
             for (&index, texture) in &bound.textures {
                 encoder

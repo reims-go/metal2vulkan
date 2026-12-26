@@ -12,7 +12,7 @@ use crate::{metal, vk};
 fn keys_and_inputs_start_empty() {
     assert!(VariantKey::new().is_empty());
     let mut v = VariantKey::new();
-    v.rotated_weights = true;
+    v.emulated_simdgroups = true;
     assert!(!v.is_empty());
     assert_eq!(LoweringInputs::new(), LoweringInputs::default());
     let key = PipelineKey::new([0xab; 32]);
@@ -24,12 +24,11 @@ fn keys_and_inputs_start_empty() {
 fn stage_module_bytes_are_little_endian_words() {
     let m = StageModule {
         stage: vk::ShaderStage::COMPUTE,
-        entry_point: "main".into(),
+        entry_point: c"main",
         spirv: Arc::from(vec![0x0723_0203u32, 0x0001_0500]),
         specialization: SpecializationLayout::default(),
         required_subgroup_size: None,
         stage_flags: vk::PipelineShaderStageCreateFlags::empty(),
-        reconvergence: Reconvergence::Guaranteed,
         precision_notes: Vec::new(),
         strategies: StrategyCensus::default(),
         rounded_colors: Vec::new(),
@@ -37,6 +36,7 @@ fn stage_module_bytes_are_little_endian_words() {
         in_place_colors: Vec::new(),
         in_place_textures: Vec::new(),
         private_bytes: 0,
+        constant_data: None,
         stats: ModuleStats::default(),
     };
     assert_eq!(
@@ -51,9 +51,9 @@ mod serde_round_trips {
     use super::*;
     use std::collections::{BTreeMap, BTreeSet};
 
-    use crate::cache::{ArtifactError, SpecializationKey};
-    use crate::pipeline::facts::{Mechanism, RuntimeFact};
-    use crate::pipeline::sym::{SampledType, SlotClass, SlotRef, SpecKey, Stage, SyntheticBinding};
+    use crate::cache::ArtifactError;
+    use crate::pipeline::facts::RuntimeFact;
+    use crate::pipeline::sym::{SampledType, SlotClass, SlotRef, SpecKey, Stage};
 
     fn slot(stage: Stage, class: SlotClass, index: u32) -> SlotRef {
         SlotRef {
@@ -97,37 +97,18 @@ mod serde_round_trips {
         round_trip(&VariantKey {
             storage_images,
             emulated_simdgroups: true,
-            flat_grid: true,
-            call_threadgroups: true,
-            amplification_draws: Some(AmplificationDraws::new(true, false)),
-            folded_groups: true,
             partial_threadgroups: true,
             extended_range: BTreeMap::from([(
                 slot(Stage::Kernel, SlotClass::Texture, 5),
                 crate::metal::format::ExtendedRange::Bgra10 { srgb: true },
             )]),
-            zeroed_colors: BTreeMap::from([(1, metal::PixelFormat::RGBA8Unorm)]),
-            dropped_colors: BTreeSet::from([2]),
-            kept_imageblock_bytes: Some(8),
-            depth_clamp_range: true,
-            rotated_weights: true,
-            line_band: Some(crate::pipeline::BandPrimitive::Triangles),
-            addressed_function_tables: true,
-            primitive_id_indices: Some(metal::IndexType::UInt16),
-            quad_primitive_ids: true,
-            private_list: true,
             region_viewports: true,
             depth_range_fold: true,
-            input_attachments: true,
+            viewport_fold: true,
+            indirect_records: true,
+            pulled_attributes: true,
+            input_attachments: 8,
             tile_image_attachments: true,
-        });
-        round_trip(&SpecializationKey {
-            data: vec![1, 0, 0, 0],
-            entries: vec![vk::SpecializationMapEntry {
-                constant_id: 3,
-                offset: 0,
-                size: 4,
-            }],
         });
         round_trip(&ArtifactError::WrongDevice);
     }
@@ -172,115 +153,144 @@ mod serde_round_trips {
             viewport_index_varying: true,
             max_call_stack_depth: Some(8),
             open_cl_mode: true,
-            flat_grid: true,
-            call_threadgroups: true,
             render_target_array_index_varying: true,
             primitive_id_varying: true,
-            primitive_id_indices: Some(crate::metal::IndexType::UInt16),
-            quad_primitive_ids: true,
-            private_list: true,
             indirect_range: true,
-            color_writes: BTreeMap::from([
+            alias_handles: true,
+            command_strides: BTreeSet::from([0, 30]),
+            held_colors: BTreeMap::from([
                 (
                     0,
-                    [
-                        Some(ChannelWrite::Srgb),
-                        Some(ChannelWrite::Srgb),
-                        Some(ChannelWrite::Srgb),
-                        Some(ChannelWrite::Device),
-                    ],
-                ),
-                (
-                    1,
-                    [Some(ChannelWrite::Snorm {
-                        bits: 16,
-                        blended: true,
-                    }); 4],
+                    HeldColor {
+                        rules: [
+                            Some(ChannelWrite::Srgb),
+                            Some(ChannelWrite::Srgb),
+                            Some(ChannelWrite::Srgb),
+                            Some(ChannelWrite::Device),
+                        ],
+                        ..HeldColor::default()
+                    },
                 ),
                 (
                     2,
-                    [
-                        Some(ChannelWrite::FloatTowardZero {
-                            mantissa: 10,
-                            signed: true,
-                        }),
-                        None,
-                        None,
-                        None,
-                    ],
+                    HeldColor {
+                        rules: [
+                            Some(ChannelWrite::FloatTowardZero {
+                                mantissa: 10,
+                                signed: true,
+                            }),
+                            None,
+                            None,
+                            None,
+                        ],
+                        ..HeldColor::default()
+                    },
+                ),
+                (
+                    3,
+                    HeldColor {
+                        form: ColorForm::Raw(ExtendedRangeColor::new(
+                            crate::metal::format::ExtendedRange::Bgra10 { srgb: true },
+                            true,
+                        )),
+                        ..HeldColor::default()
+                    },
+                ),
+                (
+                    4,
+                    HeldColor {
+                        rules: [Some(ChannelWrite::Snorm {
+                            bits: 16,
+                            blended: true,
+                        }); 4],
+                        form: ColorForm::Rotated {
+                            alpha_in_red: true,
+                            inexact: true,
+                        },
+                        factors: Some([
+                            crate::pipeline::FactorLane::One,
+                            crate::pipeline::FactorLane::Output(3),
+                            crate::pipeline::FactorLane::Output(3),
+                            crate::pipeline::FactorLane::Zero,
+                        ]),
+                    },
+                ),
+                (
+                    5,
+                    HeldColor {
+                        form: ColorForm::Word(
+                            crate::metal::format::WordAttachment::layout(
+                                metal::PixelFormat::ABGR4Unorm,
+                            )
+                            .expect("a word layout"),
+                        ),
+                        ..HeldColor::default()
+                    },
+                ),
+                (
+                    6,
+                    HeldColor {
+                        form: ColorForm::Unorm(
+                            ExtendedUnormColor::new(metal::PixelFormat::BGRA10XR).with_blend(
+                                ExtendedUnormBlend::of(
+                                    &crate::pipeline::ColorAttachmentDescriptor::new(
+                                        metal::PixelFormat::BGRA10XR,
+                                    ),
+                                ),
+                            ),
+                        ),
+                        ..HeldColor::default()
+                    },
                 ),
             ]),
-            amplification_draws: Some(AmplificationDraws::new(false, true)),
             primitive_varyings: BTreeSet::from([
                 VaryingKey::user(b"weight"),
                 VaryingKey::viewport_index(),
             ]),
             absent_varyings: BTreeSet::from([VaryingKey::user(b"generated(5colorDv4_f)")]),
-            folded_groups: true,
             partial_threadgroups: true,
             extended_range: BTreeMap::from([(
                 slot(Stage::Fragment, SlotClass::Texture, 2),
                 crate::metal::format::ExtendedRange::Bgr10 { srgb: false },
             )]),
-            extended_range_colors: BTreeMap::from([(
-                4,
-                ExtendedRangeColor::new(
-                    crate::metal::format::ExtendedRange::Bgra10 { srgb: true },
-                    true,
-                ),
-            )]),
-            extended_unorm_colors: BTreeMap::from([(
-                6,
-                ExtendedUnormColor::new(metal::PixelFormat::BGRA10XR).with_blend(
-                    ExtendedUnormBlend::of(&crate::pipeline::ColorAttachmentDescriptor::new(
-                        metal::PixelFormat::BGRA10XR,
-                    )),
-                ),
-            )]),
-            word_colors: BTreeMap::from([(
-                5,
-                crate::metal::format::WordAttachment::layout(metal::PixelFormat::ABGR4Unorm)
-                    .expect("a word layout"),
-            )]),
-            zeroed_colors: BTreeMap::from([(2, metal::PixelFormat::RGBA32Sint)]),
-            dropped_colors: BTreeSet::from([3]),
-            kept_imageblock_bytes: Some(12),
-            depth_clamp_range: true,
-            rotated_weights: true,
-            addressed_function_tables: true,
             unattached_colors: BTreeSet::from([5, 7]),
             sample_mask: Some([0b1010, 0b0010, 0b1000, 0]),
             alpha_test: Some(metal::CompareFunction::GreaterEqual),
             depth_compare_clamp_mask: 0x8000_0005,
-            rotated_colors: BTreeSet::from([4]),
-            alpha_in_red_colors: BTreeSet::from([4]),
-            rotated_factors: BTreeMap::from([(
-                4,
-                [
-                    crate::pipeline::FactorLane::One,
-                    crate::pipeline::FactorLane::Output(3),
-                    crate::pipeline::FactorLane::Output(3),
-                    crate::pipeline::FactorLane::Zero,
-                ],
-            )]),
+            opaque_color: true,
             threadgroup_size_matches_tile_size: true,
-            rotated_blends: BTreeSet::from([4, 6]),
             texture_write_rounding: metal::TextureWriteRoundingMode::NearestEven,
             uniform_varyings: BTreeSet::from([VaryingKey::user(b"user(tint)")]),
             widened_varyings: BTreeMap::from([(VaryingKey::user(b"user(tint)"), 4)]),
             instanced_attributes: BTreeSet::from([1]),
             object_payload: Some(64),
+            unread_primitive_id: true,
             region_viewports: true,
             depth_range_fold: true,
+            viewport_fold: true,
+            indirect_records: true,
             push_base: 24,
             word_bound_buffers: BTreeSet::from([slot(Stage::Kernel, SlotClass::Buffer, 2)]),
+            stated_alignments: true,
             uniform_constant_buffers: true,
             storage_constant_buffers: BTreeSet::from([slot(Stage::Kernel, SlotClass::Buffer, 3)]),
             arrayed_fetches: BTreeSet::from([1]),
+            volume_fetches: BTreeSet::from([2]),
             chroma_pairs: BTreeSet::from([slot(Stage::Fragment, SlotClass::Texture, 2)]),
             chroma_handles: true,
             two_plane_slots: BTreeSet::from([slot(Stage::Fragment, SlotClass::Texture, 3)]),
             two_plane_handles: true,
+            two_plane_srgb: true,
+            xr_srgb_slots: BTreeSet::from([slot(Stage::Fragment, SlotClass::Texture, 4)]),
+            xr_srgb_state: crate::pipeline::XrSrgbState {
+                channels: true,
+                one_level: false,
+                samplers: crate::pipeline::XrSrgbSamplers::Common,
+            },
+            xr_srgb_handles: true,
+            padded_handles: true,
+            no_extended_slots: true,
+            no_extended_handles: true,
             input_attachments: BTreeMap::from([(0, SampledType::Float), (2, SampledType::Uint)]),
             tile_image_attachments: true,
             texture_rows: true,
@@ -300,19 +310,14 @@ mod serde_round_trips {
                         stages: vk::ShaderStageFlags::FRAGMENT,
                         source: BindingSource::Buffer(buffer(0)),
                         flags: vk::DescriptorBindingFlags::empty(),
-                        variables: 1,
                     },
                     DescriptorBinding {
                         binding: 1,
                         ty: vk::DescriptorType::STORAGE_BUFFER,
                         count: 1,
                         stages: vk::ShaderStageFlags::FRAGMENT,
-                        source: BindingSource::Synthetic {
-                            stage: Stage::Fragment,
-                            binding: SyntheticBinding::FunctionTableDirectory,
-                        },
+                        source: BindingSource::Buffer(buffer(1)),
                         flags: vk::DescriptorBindingFlags::empty(),
-                        variables: 1,
                     },
                 ],
                 flags: vk::DescriptorSetLayoutCreateFlags::empty(),
@@ -374,6 +379,7 @@ mod serde_round_trips {
             rasterization_samples: vk::SampleCountFlags::COUNT_4,
             alpha_to_coverage: true,
             alpha_to_one: false,
+            rotated_blend_color: true,
             rasterizer_discard: false,
             dynamic_states: vec![vk::DynamicState::VIEWPORT],
             max_vertex_amplification_count: 2,
@@ -389,8 +395,8 @@ mod serde_round_trips {
             vertex_writes_memory: true,
             writes_viewport_index: true,
             writes_point_size: true,
-            writes_depth: true,
             reads_barycentric_coord: true,
+            reads_flat_input: true,
             reads_primitive_id: true,
             interpolates_at_sample: true,
             fragment_writes_memory: true,
@@ -399,10 +405,6 @@ mod serde_round_trips {
             logic_op: Some(vk::LogicOp::EQUIVALENT),
             max_total_threads_per_object_threadgroup: Some(64),
             max_total_threads_per_mesh_threadgroup: Some(1024),
-            line_band: Some(crate::pipeline::LineBandState {
-                push_offset: 112,
-                primitive: crate::pipeline::BandPrimitive::Triangles,
-            }),
         });
         let mut slots = BTreeMap::new();
         slots.insert(
@@ -428,27 +430,15 @@ mod serde_round_trips {
         );
         slots.insert(
             slot(Stage::Fragment, SlotClass::Sampler, 0),
-            SlotInterface::Sampler(SamplerSlot {
-                compare: true,
-                coordinate_sensitive: true,
-            }),
+            SlotInterface::Sampler(SamplerSlot { compare: true }),
         );
         round_trip(&PipelineInterface {
             slots,
-            threadgroup: vec![ThreadgroupArgument {
-                stage: Stage::Kernel,
-                index: 0,
-                alignment: 16,
-            }],
             push: Vec::new(),
             reaches_command_buffers: true,
-            command_writes: CommandWrites {
-                operations: CommandWrites::DRAW | CommandWrites::RESET,
-                primitive_types: 0b1000,
-                kinds: CommandWrites::RENDER_COMMANDS,
-            },
             texture_writing_stages: vec![Stage::Vertex, Stage::Fragment],
             reads_unbound_resources: true,
+            unbound_reading_stages: vec![Stage::Fragment],
             writes_unbound_resources: false,
             unbound_storage_textures: false,
             reaches_unbound_handles: false,
@@ -470,18 +460,17 @@ mod serde_round_trips {
                 index: None,
             }],
             handle_float_images: true,
-            handle_image_writes: true,
+            handle_float_writes: true,
         });
         round_trip(&RuntimeDependency {
             fact: RuntimeFact::StorageTextureNumericType {
                 slot: slot(Stage::Kernel, SlotClass::Texture, 0),
             },
-            mechanism: Mechanism::Variant,
         });
         round_trip(&SpecializationLayout {
             constants: vec![SpecConstant {
                 id: 0,
-                key: SpecKey::SamplerMinLevel(slot(Stage::Fragment, SlotClass::Sampler, 1)),
+                key: SpecKey::TgLength(1),
                 size: 4,
                 default: 0,
             }],
@@ -500,7 +489,6 @@ mod serde_round_trips {
         );
         round_trip(&census);
         round_trip(&PrecisionNote::GradFromBias);
-        round_trip(&Reconvergence::ImplementationDefined);
     }
 
     /// An interface that does not state whether its functions reach a resource beyond their bound
@@ -616,7 +604,6 @@ fn descriptor_and_library_serde_round_trips() {
         name: "use_fog".into(),
         index: Some(3),
         ty: Some(metal::DataType::Bool),
-        raw_flag: Some(1),
     });
     round_trip(&FunctionCompileKey::new([9; 32]));
 }

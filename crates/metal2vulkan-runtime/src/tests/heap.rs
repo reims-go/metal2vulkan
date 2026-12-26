@@ -1,7 +1,7 @@
 //! Heap textures: under a device cfg, on every device of the cfg's kind, the heap size-and-align
-//! answer is the device's image's own size rounded to its buffer-image granularity; textures
-//! placed first-fit by that answer in one heap range of a Private block take no allocation and no
-//! texture block, and each keeps its own bytes; a texture may alias another; a placement past the
+//! answer is the device's image's own size rounded to its buffer-image granularity and to 256
+//! bytes; textures placed first-fit by that answer in one heap range of a Private block take no
+//! allocation and no texture block, and each keeps its own bytes; a texture may alias another; a placement past the
 //! heap's end, one off the image's alignment and a heap range past its block are refused; and
 //! every gauge reads zero after teardown. A Shared heap's textures are `sampling.rs`'s, and an
 //! exported block's heap `export.rs`'s. A compute encoder's `use_heap`
@@ -13,39 +13,27 @@
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
-    use crate::tests::command::on_device::each_device;
-    use crate::tests::labels::Label;
+    use crate::places::IMAGE_UNIT;
+    use crate::tests::command::on_device::{each_device, stocked, within};
+    use crate::tests::draw::on_device::{put, texels_of};
     use crate::texture::TextureObject;
     use crate::{
-        DispatchType, Error, HeapRange, IndexClass, MemoryClass, PixelFormat, Refusal, Region,
-        StorageMode, TextureDescriptor, TextureType, TextureUsage,
+        DispatchType, Error, HeapRange, IndexClass, MemoryClass, PixelFormat, Refusal, StorageMode,
+        TextureDescriptor, TextureType, TextureUsage,
     };
     use std::sync::Arc;
-    use std::thread;
-    use std::time::{Duration, Instant};
 
     const SIDE: u32 = 256;
     const MIB: u64 = 1 << 20;
 
-    fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(120);
-        while !done() {
-            assert!(Instant::now() < deadline, "timed out waiting for {what}");
-            thread::sleep(Duration::from_millis(1));
-        }
-    }
-
     #[test]
     fn every_device_places_heap_textures_at_the_consumer_s_offsets() {
-        each_device(Label::Heap, |name, _, device| {
+        each_device(|name, _, device| {
             let core = device.core();
             let counters = device.counters();
             let block = (device.take_block(MemoryClass::Private, MemoryClass::Private.block_len()))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
-            core.pool.await_internals();
-            wait_until("a wholly free unit in each class", || {
-                core.pool.stocked(MemoryClass::Private) && core.pool.stocked(MemoryClass::Shared)
-            });
+            let _stocked = stocked(core);
             let blocks = counters.gauges().blocks;
             let heap = HeapRange {
                 block: block.id,
@@ -58,10 +46,10 @@ mod on_device {
             d.storage_mode = StorageMode::Shared;
             let fit = (device.heap_texture_size_and_align(&d))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
-            let granularity = core.granularity.max(1);
+            let granularity = core.granularity.max(IMAGE_UNIT);
             assert!(
                 fit.align.is_power_of_two()
-                    && fit.align.is_multiple_of(granularity)
+                    && fit.align.is_multiple_of(core.granularity)
                     && fit.size.is_multiple_of(granularity)
                     && fit.size >= u64::from(SIDE * SIDE * 4),
                 "{name}: {fit:?}, granularity {granularity}"
@@ -89,27 +77,12 @@ mod on_device {
             );
 
             // Each keeps its own bytes.
-            let whole = Region {
-                origin: [0; 3],
-                size: [SIDE, SIDE, 1],
-            };
             let len = (SIDE * SIDE * 4) as usize;
-            let row = u64::from(SIDE * 4);
             for (at, texture) in textures.iter().enumerate() {
-                (texture.replace_region(
-                    whole,
-                    0,
-                    0,
-                    crate::HostBytes::from(&vec![at as u8 + 1; len][..]),
-                    row,
-                    0,
-                ))
-                .unwrap_or_else(|error| panic!("{name}: texture {at}: {error}"));
+                put(texture, 0, 0, &vec![at as u8 + 1; len][..]);
             }
             for (at, texture) in textures.iter().enumerate() {
-                let mut read = vec![0; len];
-                (texture.get_bytes(&mut read, row, len as u64, whole, 0, 0))
-                    .unwrap_or_else(|error| panic!("{name}: texture {at}: {error}"));
+                let read = texels_of(texture, 0, 0, len);
                 assert!(
                     read.iter().all(|&byte| byte == at as u8 + 1),
                     "{name}: texture {at} kept its bytes"
@@ -165,17 +138,14 @@ mod on_device {
     /// refusal is the indexed texture's: a placement off the image's alignment.
     #[test]
     fn every_device_places_a_texture_for_views_in_a_heap() {
-        each_device(Label::HeapViews, |name, _, device| {
+        each_device(|name, _, device| {
             let core = device.core();
             let counters = device.counters();
             let block = (device.take_block(MemoryClass::Private, MemoryClass::Private.block_len()))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             // The take left the class no wholly free unit: the block-maker thread makes the next,
             // which the gauge read below must not count.
-            core.pool.await_internals();
-            wait_until("a wholly free unit in each class", || {
-                core.pool.stocked(MemoryClass::Private) && core.pool.stocked(MemoryClass::Shared)
-            });
+            let _stocked = stocked(core);
             let heap = HeapRange {
                 block: block.id,
                 offset: MIB,
@@ -219,27 +189,17 @@ mod on_device {
                 Some(4096),
             ))
             .unwrap_or_else(|error| panic!("{name}: a view: {error}"));
-            let whole = Region {
-                origin: [0; 3],
-                size: [SIDE, SIDE, 1],
-            };
             let len = (SIDE * SIDE * 4) as usize;
-            let row = u64::from(SIDE * 4);
             let written: Vec<u8> = (0..len).map(|at| (at % 251) as u8).collect();
-            (view.replace_region(whole, 0, 0, crate::HostBytes::from(&written[..]), row, 0))
-                .unwrap_or_else(|error| panic!("{name}: a write through the view: {error}"));
-            let mut read = vec![0; len];
-            (texture.get_bytes(&mut read, row, len as u64, whole, 0, 0))
-                .unwrap_or_else(|error| panic!("{name}: a read of the texture: {error}"));
+            put(&view, 0, 0, &written);
+            let read = texels_of(&texture, 0, 0, len);
             assert!(
                 read == written,
                 "{name}: the texture reads the view's write"
             );
             let again: Vec<u8> = written.iter().map(|byte| byte ^ 0xa5).collect();
-            (texture.replace_region(whole, 0, 0, crate::HostBytes::from(&again[..]), row, 0))
-                .unwrap_or_else(|error| panic!("{name}: a write of the texture: {error}"));
-            (view.get_bytes(&mut read, row, len as u64, whole, 0, 0))
-                .unwrap_or_else(|error| panic!("{name}: a read through the view: {error}"));
+            put(&texture, 0, 0, &again);
+            let read = texels_of(&view, 0, 0, len);
             assert!(read == again, "{name}: the view reads the texture's write");
 
             // The heap rule's refusal.
@@ -265,7 +225,7 @@ mod on_device {
 
     #[test]
     fn every_device_holds_a_used_heap_until_its_command_buffer_retires() {
-        each_device(Label::UseHeap, |name, _, device| {
+        each_device(|name, _, device| {
             let block = (device.take_block(MemoryClass::Private, 1))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             let id = block.id;
@@ -302,7 +262,7 @@ mod on_device {
             command_buffer
                 .wait_until_completed()
                 .expect("a wait outside a scheduled handler");
-            wait_until("the command buffer to retire", || {
+            within("the command buffer to retire", || {
                 memory.strong_count() == 0
             });
             assert_eq!(command_buffer.error(), None, "{name}");

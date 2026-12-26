@@ -10,7 +10,7 @@
 use std::fmt;
 
 use super::id::{Arena, Sym, TypeId};
-use super::intern::FxHashMap;
+use super::intern::{tag, Index};
 use crate::budget::Meter;
 use crate::error::{Error, Feature, Limit, Unsupported};
 use crate::error::{InputError, InputErrorKind, Location, VerifyError};
@@ -215,7 +215,7 @@ impl fmt::Display for AddrSpace {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TypeTable {
     types: Arena<TypeId, Type>,
-    index: FxHashMap<Type, TypeId>,
+    index: Index<TypeId>,
     /// Whether each type is a pointer or an aggregate holding one ([`TypeTable::holds_pointer`]),
     /// by id: read from its children's at interning, which precede it.
     pointers: Arena<TypeId, bool>,
@@ -235,28 +235,46 @@ impl TypeTable {
         TypeTable::default()
     }
 
+    /// Intern the type of a function that returns `ret` and takes `params` alone.
+    pub(crate) fn function(
+        &mut self,
+        ret: TypeId,
+        params: &[TypeId],
+        meter: &mut Meter,
+    ) -> Result<TypeId, Error> {
+        let ty = Type::Function {
+            ret,
+            params: params.into(),
+            vararg: false,
+        };
+        self.intern(ty, meter)
+    }
+
     /// Intern `ty`, checking it is well formed: children exist, integer widths are 1..=64,
     /// vector elements are scalars, aggregate members are sized, and function signatures take
     /// and return value types. The table is capped at [`Limit::TypeCount`].
     pub fn intern(&mut self, ty: Type, meter: &mut Meter) -> Result<TypeId, Error> {
-        if let Some(&id) = self.index.get(&ty) {
+        let tag = tag(&ty);
+        if let Some(id) = self.index.find(tag, |id| self.types.get(id) == Some(&ty)) {
             return Ok(id);
         }
         self.check(&ty)?;
         meter.cap(Limit::TypeCount, self.types.len() as u64 + 1)?;
-        // Stored twice: once in the arena, once as the lookup key.
-        let payload = std::mem::size_of::<TypeId>().saturating_mul(ty.children().len());
-        meter.charge(payload.saturating_mul(2))?;
-        meter.charge(std::mem::size_of::<Type>())?;
+        let children = match &ty {
+            Type::Struct { fields, .. } => fields.len(),
+            Type::Function { params, .. } => params.len(),
+            _ => 0,
+        };
+        meter.charge(std::mem::size_of::<TypeId>().saturating_mul(children))?;
         let pointer = match &ty {
             Type::Ptr { .. } => true,
             Type::Struct { fields, .. } => fields.iter().any(|f| self.holds_pointer(*f)),
             Type::Array { elem, .. } | Type::Vector { elem, .. } => self.holds_pointer(*elem),
             _ => false,
         };
-        let id = self.types.push(ty.clone(), meter)?;
+        let id = self.types.push(ty, meter)?;
         self.pointers.push(pointer, meter)?;
-        self.index.insert(ty, id);
+        self.index.insert(tag, id, meter)?;
         Ok(id)
     }
 
@@ -301,7 +319,8 @@ impl TypeTable {
 
     /// The id of `ty` if it is interned.
     pub fn lookup(&self, ty: &Type) -> Option<TypeId> {
-        self.index.get(ty).copied()
+        self.index
+            .find(tag(ty), |id| self.types.get(id) == Some(ty))
     }
 
     /// The type at `id`.
@@ -309,9 +328,32 @@ impl TypeTable {
         self.types.get(id)
     }
 
+    /// The type of parameter `i` of function type `id`.
+    pub(crate) fn param(&self, id: TypeId, i: usize) -> Option<TypeId> {
+        match self.get(id)? {
+            Type::Function { params, .. } => params.get(i).copied(),
+            _ => None,
+        }
+    }
+
     /// Whether `id` is in range.
     pub fn contains(&self, id: TypeId) -> bool {
         self.types.contains(id)
+    }
+
+    /// The type the path `indices` selects inside aggregate `agg`: a struct's field, an array's
+    /// element within its length. `None` for an empty path or one that leaves the aggregate.
+    pub(crate) fn aggregate_leaf(&self, agg: TypeId, indices: &[u32]) -> Option<TypeId> {
+        if indices.is_empty() {
+            return None;
+        }
+        indices
+            .iter()
+            .try_fold(agg, |cur, &i| match self.get(cur)? {
+                Type::Struct { fields, .. } => fields.get(i as usize).copied(),
+                Type::Array { elem, len } if u64::from(i) < *len => Some(*elem),
+                _ => None,
+            })
     }
 
     /// The number of types.

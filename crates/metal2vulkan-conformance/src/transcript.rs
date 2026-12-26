@@ -63,6 +63,22 @@ impl Node {
         self.children.iter().find(|child| child.name == name)
     }
 
+    /// The first site, this one or one under it, whose value is a call's `Err`: its path below
+    /// this one, and the value.
+    pub fn first_error(&self) -> Option<(String, &Value)> {
+        if self.observed.value.is_error() {
+            return Some((String::new(), &self.observed.value));
+        }
+        self.children.iter().find_map(|child| {
+            let (below, value) = child.first_error()?;
+            let path = match below.is_empty() {
+                true => child.name.clone(),
+                false => format!("{}/{below}", child.name),
+            };
+            Some((path, value))
+        })
+    }
+
     /// The names this node holds more than one child under, each with how many it holds.
     ///
     /// A site's path is how the comparison finds the answer to hold it against, and [`Self::child`]
@@ -426,6 +442,53 @@ impl ByteLayout {
         }
     }
 
+    /// A buffer's first bytes as `rows` rows of `row_elements` `element`s, `row_pitch` bytes apart.
+    pub fn rows(
+        rows: u32,
+        element: Element,
+        row_elements: u32,
+        row_pitch: u32,
+        gaps: Gaps,
+    ) -> Self {
+        Self {
+            region: Region::Buffer {
+                offset: 0,
+                length: u64::from(rows * row_pitch),
+            },
+            element,
+            row_offset: 0,
+            row_elements,
+            row_pitch,
+            rows,
+            image_pitch: rows * row_pitch,
+            images: 1,
+            gaps,
+        }
+    }
+
+    /// The whole of level 0 of a one-sample 2D texture's `aspect`, `size` texels, as rows of
+    /// `row_elements` `element`s, `row_pitch` bytes apart.
+    pub fn image(
+        aspect: Aspect,
+        size: [u32; 2],
+        element: Element,
+        row_elements: u32,
+        row_pitch: u32,
+        gaps: Gaps,
+    ) -> Self {
+        Self {
+            region: Region::Texture {
+                level: 0,
+                slice: 0,
+                aspect,
+                sample: 0,
+                origin: [0, 0, 0],
+                size: [size[0], size[1], 1],
+            },
+            ..Self::rows(size[1], element, row_elements, row_pitch, gaps)
+        }
+    }
+
     /// The bytes the layout describes, at least.
     pub fn extent(&self) -> usize {
         let images = self.images.saturating_sub(1) as usize * self.image_pitch as usize;
@@ -572,14 +635,6 @@ impl Transcript {
         }
     }
 
-    /// What the venue lacks at `path`, where it lacks anything.
-    pub fn device_gap_at(&self, path: &str) -> Option<&str> {
-        self.device_gaps
-            .iter()
-            .find(|(site, _)| site == path)
-            .map(|(_, needs)| needs.as_str())
-    }
-
     /// Every degrade notice the transcript records, by code, with how many times it was
     /// announced: the `counts` child of each site [`Sites::notices`] emitted, wherever it sits in
     /// the tree.
@@ -665,6 +720,7 @@ impl Sites {
 
     /// Add `node`.
     pub fn push(&mut self, node: Node) {
+        crate::gpu_fault::passed(&node.name);
         self.nodes.push(node);
     }
 

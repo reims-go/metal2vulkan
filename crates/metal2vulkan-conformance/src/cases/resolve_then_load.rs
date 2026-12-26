@@ -14,6 +14,11 @@
 //! | `MTLStoreActionStoreAndMultisampleResolve` | stores and resolves into resolve A | the question: pass B loads the samples pass A kept |
 //! | `MTLStoreActionStore` | stores, no resolve | the control: the same load and the same reads after a plain store |
 //!
+//! The second case, `late-store-then-load`, states the same two cells with pass A's action left
+//! `MTLStoreActionUnknown` in the descriptor, resolve A set where the late action resolves, and the
+//! encoder's `setColorStoreAction:atIndex:` after the last draw: Metal answers as for the action
+//! stated at once (`tests::a_late_action_answers_as_one_stated_at_once`).
+//!
 //! # The pass pair
 //!
 //! Each cell runs one command buffer over its own 8 by 8 `RGBA16Float` attachment of four
@@ -64,8 +69,7 @@
 //! samples of the format refuses the target and the suite counts the case
 //! [`LacksFeature`](crate::verdict::Verdict::LacksFeature).
 
-use crate::allowance::Allowance;
-use crate::case::{call, made, Abort, Case, Failure, Handle, Input, MetalSource, Side};
+use crate::case::{call, made, Abort, Case, Handle, Input, MetalSource, Side};
 use crate::fixture::{Fixture, METAL_TEXT, RUNTIME_TEXT};
 use crate::recording::ShaderRef;
 use crate::render::{
@@ -77,9 +81,6 @@ use crate::transcript::{
 };
 use crate::values::StoreAction;
 use metal2vulkan::metal::{PixelFormat, PrimitiveType};
-
-/// The case's name: its recording's file name and its row in the report.
-const NAME: &str = "resolve-store-then-load";
 
 /// The owned fixture the resolve families share: the fullscreen triangle at vertex buffer 0's
 /// depth, and the fragment whose sample mask is fragment buffer 0's.
@@ -212,16 +213,23 @@ impl Handles {
 }
 
 /// Pass A: the clear, then a draw into each cell under its own index as the mask, stored by
-/// `store` (into resolve A where it resolves).
-fn pass_a(store: StoreAction, handles: Handles) -> RenderPass {
+/// `store` (into resolve A where it resolves), which a `late` pass states after its last draw.
+fn pass_a(store: StoreAction, handles: Handles, late: bool) -> RenderPass {
     let color = PassColor::cleared(handles.target, CLEAR);
-    let color = match store {
+    let mut color = match store {
         StoreAction::StoreAndMultisampleResolve => color.resolving(handles.resolve_a),
         store => color.stored(store),
     };
-    let steps = (1..GRID * GRID)
+    let mut steps: Vec<RenderStep> = (1..GRID * GRID)
         .flat_map(|at| masked_draw(handles.pipeline, at, at))
         .collect();
+    if late {
+        color.store = StoreAction::Unknown;
+        steps.push(RenderStep::ColorStoreAction {
+            action: store,
+            index: 0,
+        });
+    }
     RenderPass::clearing(vec![color]).drawing(steps)
 }
 
@@ -275,24 +283,14 @@ fn samples_layout() -> ByteLayout {
 /// The layout a resolve texture's read is compared under: one `half` a channel.
 fn resolve_layout() -> ByteLayout {
     let row_pitch = TEXEL * SIDE;
-    ByteLayout {
-        region: Region::Texture {
-            level: 0,
-            slice: 0,
-            aspect: Aspect::Color,
-            sample: 0,
-            origin: [0, 0, 0],
-            size: [SIDE, SIDE, 1],
-        },
-        element: Element::F16,
-        row_offset: 0,
-        row_elements: SIDE * 4,
+    ByteLayout::image(
+        Aspect::Color,
+        [SIDE, SIDE],
+        Element::F16,
+        SIDE * 4,
         row_pitch,
-        rows: SIDE,
-        image_pitch: RESOLVE_BYTES,
-        images: 1,
-        gaps: Gaps::Compared,
-    }
+        Gaps::Compared,
+    )
 }
 
 /// The shader references both texts of both fixtures give.
@@ -303,47 +301,39 @@ fn shader_refs() -> Result<Vec<ShaderRef>, String> {
         (READS, READ_SAMPLES.to_owned()),
     ] {
         let held = Fixture::new(fixture);
-        for extension in [RUNTIME_TEXT, METAL_TEXT] {
-            refs.push(ShaderRef {
-                fixture: format!("{fixture}{extension}"),
-                entry: entry.clone(),
-                source_sha256: crate::sha256_hex(held.text(extension)?.as_bytes()),
-            });
-        }
+        refs.extend(held.shaders(&[&entry])?);
     }
     Ok(refs)
 }
 
-/// A fixture that would not load, as the abort at `at`.
-fn not_read(at: &str, why: String) -> Abort {
-    Abort {
-        at: at.to_owned(),
-        failure: Failure::named("FixtureNotRead", why),
-    }
-}
-
-/// The module's one case.
+/// The module's two cases.
 pub fn all() -> Vec<Box<dyn Case>> {
-    vec![Box::new(ResolveThenLoad)]
+    vec![
+        Box::new(ResolveThenLoad {
+            name: "resolve-store-then-load",
+            late: false,
+        }),
+        Box::new(ResolveThenLoad {
+            name: "late-store-then-load",
+            late: true,
+        }),
+    ]
 }
 
 /// A resolving store and a plain one, each followed by a pass that loads the samples.
-pub struct ResolveThenLoad;
+pub struct ResolveThenLoad {
+    name: &'static str,
+    /// Whether pass A states its store action after its last draw.
+    late: bool,
+}
 
 impl Case for ResolveThenLoad {
     fn name(&self) -> &'static str {
-        NAME
+        self.name
     }
 
     fn metal_source(&self) -> MetalSource {
         MetalSource::Run
-    }
-
-    fn allowances(&self) -> Vec<Allowance> {
-        // One declaration, which loosens no value: a kernel the case runs holds SIMD-group access
-        // pairs, which the runtime's pipelines note on every device
-        // (`crate::replay::simdgroup_access_order_notice`).
-        vec![crate::replay::simdgroup_access_order_notice()]
     }
 
     fn record_runs(&self) -> u32 {
@@ -379,7 +369,7 @@ impl Case for ResolveThenLoad {
             let handles = Handles::fingerprint();
             inputs.push(Input::bytes(
                 format!("pass-a:{}", store_name(store)),
-                &pass_a(store, handles).words(),
+                &pass_a(store, handles, self.late).words(),
             ));
         }
         inputs.push(Input::bytes(
@@ -390,14 +380,8 @@ impl Case for ResolveThenLoad {
     }
 
     fn run(&self, side: &mut dyn Side, sites: &mut Sites) -> Result<(), Abort> {
-        let draws = Fixture::new(DRAWS)
-            .loaded()
-            .map_err(|why| not_read("library:draws", why))?;
-        let reads = Fixture::new(READS)
-            .loaded()
-            .map_err(|why| not_read("library:reads", why))?;
-        let draw_library = made(sites, "library:draws", side.library(&draws.source()))?;
-        let read_library = made(sites, "library:reads", side.library(&reads.source()))?;
+        let draw_library = Fixture::new(DRAWS).library(side, sites, "library:draws")?;
+        let read_library = Fixture::new(READS).library(side, sites, "library:reads")?;
         let states = colors();
         let pipeline = made(
             sites,
@@ -455,7 +439,7 @@ impl Case for ResolveThenLoad {
                 at: ReadAt::BASE,
             };
             let mut work = vec![
-                RenderWork::Pass(pass_a(store, handles)),
+                RenderWork::Pass(pass_a(store, handles, self.late)),
                 RenderWork::Pass(pass_b(handles)),
                 // The kernel binds its output at buffer 1; buffer 0 is bound to the same buffer
                 // and not read.
@@ -542,6 +526,34 @@ impl Case for ResolveThenLoad {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Metal's samples and resolves after a late store action are those of the action stated in
+    /// the descriptor.
+    #[test]
+    fn a_late_action_answers_as_one_stated_at_once() {
+        let Ok(late) = crate::recording::read("late-store-then-load") else {
+            println!("late-store-then-load: no recording in the tree yet");
+            return;
+        };
+        let once = crate::recording::read("resolve-store-then-load").expect("the recording");
+        let answer = |recording: &crate::recording::Recording, site: &str| {
+            let metal = recording.answers.first().expect("an answer");
+            let outcome = metal.outcomes.first().expect("an outcome");
+            let node = outcome.transcript.root.child(site);
+            node.map(|node| node.observed.value.clone())
+        };
+        for store in STORES {
+            for read in ["samples", "resolve-b"] {
+                let site = format!("{read}/{}", store_name(store));
+                let held = answer(&late, &site);
+                assert!(held.is_some(), "{site}");
+                assert_eq!(held, answer(&once, &site), "{site}");
+            }
+        }
+        let site = format!("resolve-a/{}", store_name(STORES[0]));
+        assert!(answer(&late, &site).is_some(), "{site}");
+        assert_eq!(answer(&late, &site), answer(&once, &site), "{site}");
+    }
 
     /// Pass A's sixteen cells state every sample mask of four samples, the empty one by drawing
     /// nothing, and pass B's mask names samples cell 0 left at the clear.

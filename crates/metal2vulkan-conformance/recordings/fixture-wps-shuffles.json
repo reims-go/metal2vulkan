@@ -1,0 +1,164 @@
+{
+  "format": 1,
+  "case": "fixture-wps-shuffles",
+  "suite_version": 1,
+  "shaders": [
+    {
+      "fixture": "wps_shuffles.ll",
+      "entry": "wps_uint_k8_s48",
+      "source_sha256": "c2530eb360aea122926595214247eff6c55d404a9b657f90b0353fd62b97f0ba"
+    },
+    {
+      "fixture": "wps_shuffles.air.ll",
+      "entry": "wps_uint_k8_s48",
+      "source_sha256": "50fd57fb932cb39a270539dc7c76716ed4aea606c9857d0ab5d158ef219691e1"
+    }
+  ],
+  "answers": [
+    {
+      "key": {
+        "chip": "apple-m3-max",
+        "os_version": "27.0.1",
+        "os_build": "26A434",
+        "metal_level": "27.0.1"
+      },
+      "provenance": "metal_run",
+      "device": "Apple M3 Max",
+      "runs": 3,
+      "outcomes": [
+        {
+          "runs": 3,
+          "transcript": {
+            "root": {
+              "name": "case",
+              "observed": {
+                "value": "absent"
+              },
+              "children": [
+                {
+                  "name": "inputs",
+                  "observed": {
+                    "value": "absent"
+                  },
+                  "children": [
+                    {
+                      "name": "air",
+                      "observed": {
+                        "value": "absent",
+                        "digest": {
+                          "kind": "sha256",
+                          "hex": "c2530eb360aea122926595214247eff6c55d404a9b657f90b0353fd62b97f0ba"
+                        }
+                      }
+                    },
+                    {
+                      "name": "air-typed",
+                      "observed": {
+                        "value": "absent",
+                        "digest": {
+                          "kind": "sha256",
+                          "hex": "50fd57fb932cb39a270539dc7c76716ed4aea606c9857d0ab5d158ef219691e1"
+                        }
+                      }
+                    },
+                    {
+                      "name": "8 words over 48 steps",
+                      "observed": {
+                        "value": "absent",
+                        "digest": {
+                          "kind": "sha256",
+                          "hex": "754b46875793359c0c27e51121d71566ca87760484c678da297896bce8dbf1c4"
+                        }
+                      }
+                    }
+                  ]
+                },
+                {
+                  "name": "library",
+                  "observed": {
+                    "value": {
+                      "variant": {
+                        "name": "Ok",
+                        "payload": "absent"
+                      }
+                    }
+                  }
+                },
+                {
+                  "name": "8 words over 48 steps",
+                  "observed": {
+                    "value": "absent"
+                  },
+                  "children": [
+                    {
+                      "name": "status",
+                      "observed": {
+                        "value": {
+                          "variant": {
+                            "name": "Completed",
+                            "payload": "absent"
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "name": "answer",
+                      "observed": {
+                        "value": {
+                          "bytes": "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"
+                        },
+                        "shape": {
+                          "bytes": {
+                            "region": {
+                              "buffer": {
+                                "offset": 0,
+                                "length": 2048
+                              }
+                            },
+                            "element": "u32",
+                            "row_offset": 0,
+                            "row_elements": 512,
+                            "row_pitch": 2048,
+                            "rows": 1,
+                            "image_pitch": 2048,
+                            "images": 1,
+                            "gaps": "ignored"
+                          }
+                        }
+                      }
+                    }
+                  ]
+                },
+                {
+                  "name": "notices",
+                  "observed": {
+                    "value": "absent"
+                  },
+                  "children": [
+                    {
+                      "name": "set",
+                      "observed": {
+                        "value": {
+                          "nothing": "announced_nothing"
+                        }
+                      }
+                    },
+                    {
+                      "name": "counts",
+                      "observed": {
+                        "value": {
+                          "fields": {}
+                        }
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        }
+      ],
+      "validated": "ran"
+    }
+  ]
+}

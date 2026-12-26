@@ -18,15 +18,17 @@
 //! - [`IoRole::RenderTargetArrayIndex`]: the `[[render_target_array_index]]` a vertex function
 //!   writes, as written, carried to a fragment function that reads it. A flat `uint` varying for
 //!   link, one key ([`VaryingKey::render_target_array_index`]) on both sides.
-//! - [`IoRole::PrimitiveId`]: Metal's `[[primitive_id]]` on a device that cannot declare a
-//!   fragment `PrimitiveId`, which the pipeline's vertex function computes for the primitive each
-//!   vertex provokes. A flat `uint` varying for link, one key ([`VaryingKey::primitive_id`]) on
-//!   both sides.
+//! - [`IoRole::PrimitiveId`]: Metal's `[[primitive_id]]` behind a post-tessellation vertex
+//!   function, which writes the patch's position in its draw. A flat `uint` varying for link, one
+//!   key ([`VaryingKey::primitive_id`]) on both sides.
+//! - [`IoRole::IndirectCommand`]: the indirect command a draw of a multi-draw over an indirect
+//!   command buffer's records is, which the vertex function hands its fragment function. A flat
+//!   `uint` varying for link, one key ([`VaryingKey::indirect_command`]) on both sides.
 //!
 //! The roles live in disjoint key namespaces ([`VaryingKey::user`], [`VaryingKey::attribute`],
 //! [`VaryingKey::color`], [`VaryingKey::viewport_index`],
 //! [`VaryingKey::render_target_array_index`],
-//! [`VaryingKey::primitive_id`]): the key bytes start with a namespace tag, so no AIR user key can collide with another role's key. Keys stay opaque to
+//! [`VaryingKey::primitive_id`], [`VaryingKey::indirect_command`]): the key bytes start with a namespace tag, so no AIR user key can collide with another role's key. Keys stay opaque to
 //! link; it reads the role here, never the bytes.
 //!
 //! Every interface variable is 32-bit (narrow varyings and `half` color outputs are widened at the
@@ -47,7 +49,7 @@ use std::collections::BTreeMap;
 use crate::error::{DescriptorError, Error};
 use crate::metal;
 use crate::pipeline::descriptor::StageInputDescriptor;
-use crate::pipeline::lower_inputs::{ChannelWrite, VertexFetch};
+use crate::pipeline::lower_inputs::{ColorForm, HeldColor, VertexFetch};
 use crate::pipeline::sym::{AirUserKey, VaryingKey};
 
 /// Key namespace tags (the first key byte).
@@ -57,6 +59,7 @@ const COLOR: u8 = 2;
 const VIEWPORT_INDEX: u8 = 3;
 const RENDER_TARGET_ARRAY_INDEX: u8 = 4;
 const PRIMITIVE_ID: u8 = 9;
+const INDIRECT_COMMAND: u8 = 10;
 
 impl VaryingKey {
     /// The key of the user varying with AIR user key `k` (vertex output and fragment input).
@@ -98,6 +101,12 @@ impl VaryingKey {
     /// `[[primitive_id]]` (`IoRole::PrimitiveId`).
     pub fn primitive_id() -> VaryingKey {
         VaryingKey(AirUserKey(vec![PRIMITIVE_ID].into()))
+    }
+
+    /// The key of the indirect command a vertex function hands its fragment function
+    /// (`IoRole::IndirectCommand`).
+    pub fn indirect_command() -> VaryingKey {
+        VaryingKey(AirUserKey(vec![INDIRECT_COMMAND].into()))
     }
 }
 
@@ -160,90 +169,42 @@ pub struct StageIo {
     /// sample reads the pixel's coverage in each of those runs ([`CoverageLoop`]).
     #[cfg_attr(feature = "serde", serde(default))]
     pub coverage_loop: CoverageLoop,
-    /// How the fragment function writes each color attachment whose format converts its float
-    /// output (`LoweringInputs::color_writes`), for every attachment it writes through an output
-    /// variable: link refuses a stage compiled for another map than the
+    /// How each color attachment the fragment function writes holds its output
+    /// (`LoweringInputs::held_colors`), by color index, as far as the function goes by it: the
+    /// rules, the second output's lanes and the form of one it writes a first output to, the
+    /// rotation of one it writes either output to, and the codes of an extended UNORM one it only
+    /// reads through the element pushed for it (`PushField::FetchedColor`), whose texel the read
+    /// decodes. An output variable to an attachment of another form than its own is declared as
+    /// the image holds it ([`StageIo::declared_type`]; the variable's `ty` stays the Metal
+    /// output's, which link checks against the attachment's format). Link gives the attachment its
+    /// image's format, mask and blend, and refuses a stage compiled for another map than the
     /// pipeline's (`NeedsInput(ColorWrites)`).
     #[cfg_attr(feature = "serde", serde(default))]
-    pub color_writes: BTreeMap<u32, [Option<ChannelWrite>; 4]>,
-    /// The `float` and `half` outputs the fragment function writes to the attachments of
-    /// `color_writes` through output variables, by color index ([`FloatColor`]). Link reads them
-    /// to note the device's conversion of each output under the pipeline's own attachment
+    pub held_colors: BTreeMap<u32, HeldColor>,
+    /// The `float` and `half` outputs of dual-source index 0 the fragment function writes, by color
+    /// index ([`FloatColor`]). Link reads them to note the device's conversion of each output under the pipeline's own attachment
     /// (`color_writes::conversion_notes`). Those notes are the pipeline's, outside the module that
     /// pipelines of other formats of the same words share.
     #[cfg_attr(feature = "serde", serde(default))]
     pub float_colors: BTreeMap<u32, FloatColor>,
-    /// The attachments among `color_writes` whose float writes the function rounds in the shader,
+    /// The attachments among `held_colors` whose float writes the function rounds in the shader,
     /// sorted: those with a half-float channel under `TextureWriteRoundingMode::NearestEven`
     /// (`color_writes::HALF_NEAREST`), which no device's conversion gives
     /// (`StageModule::rounded_colors`).
     #[cfg_attr(feature = "serde", serde(default))]
     pub rounded_colors: Vec<u32>,
-    /// The extended-range attachments the fragment function writes a `float` or `half` output
-    /// to through output variables of dual-source index 0
-    /// (`LoweringInputs::extended_range_colors`), by color index: each output variable there is
-    /// declared as the raw format's unsigned components and holds the raw texel Metal stores
-    /// ([`StageIo::declared_type`]; the variable's `ty` stays the Metal output's, which link checks
-    /// against the attachment's format), and link gives the attachment the raw format and refuses a
-    /// stage compiled for another map than the pipeline's (`NeedsInput(ColorWrites)`).
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub extended_range_colors: BTreeMap<u32, crate::pipeline::lower_inputs::ExtendedRangeColor>,
-    /// The `BGR10_XR`, `BGRA10_XR` and `RGB10A8_2P_XR10` attachments the fragment function writes a
-    /// `float` or `half` output to through output variables of dual-source index 0, or reads
-    /// through the element pushed for them (`PushField::FetchedColor`), whose texel the read
-    /// decodes (`LoweringInputs::extended_unorm_colors`), by color index: each output variable
-    /// there is declared as four 32-bit `float` components and holds the codes' fractions the
-    /// device stores ([`StageIo::declared_type`]; the variable's `ty` stays the Metal output's),
-    /// and link gives the attachment the UNORM image's format, Metal's mask on its channels and
-    /// the blend whose source the function corrected, and refuses a stage compiled for another map
-    /// than the pipeline's (`NeedsInput(ColorWrites)`).
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub extended_unorm_colors: BTreeMap<u32, crate::pipeline::lower_inputs::ExtendedUnormColor>,
-    /// The word attachments the fragment function writes a `float` or `half` output to through
-    /// output variables of dual-source index 0 (`LoweringInputs::word_colors`), by color index:
-    /// each output variable there is declared as the word's unsigned integer and holds the word
-    /// Metal stores ([`StageIo::declared_type`]; the variable's `ty` stays the Metal output's,
-    /// which link checks against the attachment's format), and link gives the attachment the
-    /// word's format and refuses a stage compiled for another map than the pipeline's
-    /// (`NeedsInput(ColorWrites)`).
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub word_colors: BTreeMap<u32, crate::metal::format::WordAttachment>,
     /// The input attachments the fragment function reads as `float` texels through the device's
     /// decode: a render pipeline whose attachment there has an 8-bit sRGB format records
     /// `PrecisionNote::SrgbTexelDecode` for the stage (`color_writes::pipeline_writes`), the
     /// device's sRGB decode standing for Metal's twelve-bit table.
     #[cfg_attr(feature = "serde", serde(default))]
     pub decoded_fetches: std::collections::BTreeSet<u32>,
-    /// The attachments held with their channels rotated (`LoweringInputs::rotated_colors`) that
-    /// the fragment function writes through an output variable of either dual-source index, by
-    /// color index: each such output stores Metal's channels rotated
-    /// (`metal::format::to_rotated_image`), so link gives the attachment its image's format, its
-    /// write mask rotated, and a blend only where the rotation leaves the blend Metal's, and
-    /// refuses a stage compiled for another set than the pipeline's (`NeedsInput(ColorWrites)`).
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub rotated_colors: std::collections::BTreeSet<u32>,
-    /// The attachments whose image holds Metal's alpha in red
-    /// (`LoweringInputs::alpha_in_red_colors`) that the fragment function writes through an output
-    /// variable of either dual-source index, or reads (`[[color(n)]]`) through an input
-    /// attachment, by color index: each such output holds Metal's alpha in
-    /// the image's alpha lane too, which alpha to coverage reads, and each read takes the image's
-    /// red as Metal's alpha. Link refuses a stage compiled for another set than the pipeline's
+    /// The function writes color 0's alpha as one, ahead of its own conversions
+    /// (`LoweringInputs::opaque_color`): link leaves Vulkan's alpha to one off, and refuses a stage
+    /// that does so where the pipeline does not, or the other way round
     /// (`NeedsInput(ColorWrites)`).
     #[cfg_attr(feature = "serde", serde(default))]
-    pub alpha_in_red_colors: std::collections::BTreeSet<u32>,
-    /// The second outputs the fragment function writes for attachments held with their channels
-    /// rotated (`LoweringInputs::rotated_factors`), by color index: those of the attachments it
-    /// writes through a first output, each with what it holds in each channel of the image. Link
-    /// blends the attachment through Vulkan's `SRC1` factors from it and refuses a stage compiled
-    /// for another map than the pipeline's (`NeedsInput(ColorWrites)`).
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub rotated_factors: BTreeMap<u32, [crate::pipeline::lower_inputs::FactorLane; 4]>,
-    /// The attachments held with their channels rotated whose blends not exact by construction
-    /// the function compiled under (`LoweringInputs::rotated_blends`), by color index: those
-    /// of the attachments it writes through a first output. Link refuses a stage compiled for
-    /// another set than the pipeline's (`NeedsInput(ColorWrites)`).
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub rotated_blends: std::collections::BTreeSet<u32>,
+    pub opaque_color: bool,
     /// The inputs the fragment function reads per primitive (`PerPrimitiveEXT`), sorted: those
     /// of the keys its mesh render pipeline's mesh function writes per primitive
     /// (`LoweringInputs::primitive_varyings`). Link refuses a fragment function whose list is not
@@ -345,8 +306,8 @@ pub struct StageIo {
     /// that cannot declare them (`Layer` needs `geometryShader` or `shaderOutputLayer`,
     /// `ViewportIndex` `multiViewport` or `shaderOutputViewportIndex`), sorted: compiled for a
     /// pipeline where no stage writes the index (neither under
-    /// `LoweringInputs::render_target_array_index_varying` or
-    /// `LoweringInputs::viewport_index_varying` nor under `LoweringInputs::amplification_draws`),
+    /// `LoweringInputs::render_target_array_index_varying` nor
+    /// `LoweringInputs::viewport_index_varying`),
     /// whose builtin would hold 0, which Metal's `[[render_target_array_index]]` and
     /// `[[viewport_array_index]]` read there too. Link counts each as a read of its builtin: one
     /// beside a vertex function that writes the index is `NeedsInput`, and `Layer` here makes the
@@ -354,6 +315,12 @@ pub struct StageIo {
     /// Empty for every other function.
     #[cfg_attr(feature = "serde", serde(default))]
     pub zero_indices: Vec<StageBuiltin>,
+    /// The fragment function reads Vulkan's `Layer` for its own fetches: at the layer the fragment
+    /// renders, of a colour of `LoweringInputs::arrayed_fetches`. Not among `builtins`, whose
+    /// `Layer` is Metal's `[[render_target_array_index]]`, but the pipeline declares `Layer` by it
+    /// ([`GraphicsState::declares_layer`](crate::pipeline::graphics::GraphicsState::declares_layer)).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub fetches_layer: bool,
     /// The vertex or mesh function's module states `agx.allow_mismatched_component_counts` as 1
     /// (`EntryPoint::mismatched_component_counts` of the AIR crate's `abi`), under which Metal
     /// makes a render pipeline whose fragment function reads one of the function's user
@@ -525,9 +492,9 @@ impl StageIo {
     }
 
     /// The type variable `v` is declared with: its `ty`, but for a color output of dual-source
-    /// index 0 to an attachment among `extended_range_colors` the raw texel's, the raw format's
-    /// unsigned 32-bit components, to one among `extended_unorm_colors` four 32-bit `float`
-    /// components, and to one among `word_colors` the word's, one unsigned 32-bit component.
+    /// index 0 to a [`ColorForm::Raw`] attachment the raw texel's, the raw format's unsigned
+    /// 32-bit components, to a [`ColorForm::Unorm`] one four 32-bit `float` components, and to a
+    /// [`ColorForm::Word`] one the word's, one unsigned 32-bit component.
     pub(crate) fn declared_type(&self, v: &IoVariable) -> IoType {
         let IoRole::Color {
             attachment,
@@ -536,31 +503,29 @@ impl StageIo {
         else {
             return v.ty;
         };
-        if self.word_colors.contains_key(&attachment) {
-            return IoType {
-                numeric: IoNumeric::Uint,
-                components: 1,
-                source_bits: 32,
-                bfloat: false,
-            };
+        let (numeric, components) = match self.held(attachment).form {
+            ColorForm::Word(_) => (IoNumeric::Uint, 1),
+            ColorForm::Unorm(_) => (IoNumeric::Float, 4),
+            ColorForm::Raw(e) => (IoNumeric::Uint, e.form.raw_components() as u8),
+            ColorForm::Own | ColorForm::Rotated { .. } => return v.ty,
+        };
+        IoType {
+            numeric,
+            components,
+            source_bits: 32,
+            bfloat: false,
         }
-        if self.extended_unorm_colors.contains_key(&attachment) {
-            return IoType {
-                numeric: IoNumeric::Float,
-                components: 4,
-                source_bits: 32,
-                bfloat: false,
-            };
-        }
-        match self.extended_range_colors.get(&attachment) {
-            Some(e) => IoType {
-                numeric: IoNumeric::Uint,
-                components: e.form.raw_components() as u8,
-                source_bits: 32,
-                bfloat: false,
-            },
-            None => v.ty,
-        }
+    }
+
+    /// How color attachment `color` holds what the function writes there: the default where
+    /// [`held_colors`](Self::held_colors) has no entry.
+    pub(crate) fn held(&self, color: u32) -> HeldColor {
+        self.held_colors.get(&color).copied().unwrap_or_default()
+    }
+
+    /// The entry of color attachment `color`, for the lowering to record what it goes by.
+    pub(crate) fn hold(&mut self, color: u32) -> &mut HeldColor {
+        self.held_colors.entry(color).or_default()
     }
 }
 
@@ -726,23 +691,21 @@ pub enum IoRole {
     /// ([`StageIo::primitive_inputs`]).
     PrimitiveVarying { user: AirUserKey },
     /// Metal's `[[primitive_id]]` carried from a vertex function to its fragment function: the
-    /// flat `uint` output of a vertex function compiled under
-    /// `LoweringInputs::primitive_id_varying`, and the input a fragment function reads as its
-    /// `[[primitive_id]]` on a device that cannot declare a fragment `PrimitiveId` (neither
-    /// `geometryShader` nor `tessellationShader`) or under that field. A plain vertex function
-    /// writes at each vertex the index of the primitive the vertex provokes: a flat input reads the
-    /// primitive's provoking vertex, its first in a pipeline of Vulkan's default provoking vertex
-    /// (the Vulkan specification's primitive topologies),
-    /// whose stream position is the primitive's own times its vertex count in a list and the
-    /// primitive's own in a strip, so the vertex writes its stream position over the draw's vertex
-    /// count per primitive (`PushField::VerticesPerPrimitive`): Metal's count of the draw's
-    /// primitives in each instance (Metal probes on the M3 Max, macOS 27.0.1).
+    /// flat `uint` output of a post-tessellation vertex function compiled under
+    /// `LoweringInputs::primitive_id_varying`, the patch's position in its draw, and the input a
+    /// fragment function reads as its `[[primitive_id]]` under that field or on a device that
+    /// cannot declare a fragment `PrimitiveId` (neither `geometryShader` nor
+    /// `tessellationShader`), where no plain vertex function writes it.
     PrimitiveId,
+    /// The indirect command a draw is, its index in its buffer: the flat `uint` output of a vertex function compiled under `LoweringInputs::indirect_records`, and the input
+    /// a fragment function compiled under it finds its command's record by. No Metal function
+    /// names it.
+    IndirectCommand,
 }
 
 impl IoRole {
     /// Whether the role is a varying: a user varying, a raw index a vertex function writes for its
-    /// fragment function, or the primitive ID. Link numbers these, and packs those a vertex
+    /// fragment function, the primitive ID, or the indirect command. Link numbers these, and packs those a vertex
     /// function writes.
     pub(crate) fn is_varying(&self) -> bool {
         matches!(
@@ -751,6 +714,7 @@ impl IoRole {
                 | IoRole::ViewportIndex
                 | IoRole::RenderTargetArrayIndex
                 | IoRole::PrimitiveId
+                | IoRole::IndirectCommand
         )
     }
 }
@@ -866,7 +830,7 @@ pub enum StageBuiltin {
     /// (`PushField::RenderTargetArrayLength`).
     Layer,
     /// `ViewportIndex` (a vertex output, or a fragment input). A vertex function stores it as 0
-    /// for an index at or past the draw's viewport count (`RuntimeFact::ViewportCount`).
+    /// for an index at or past the draw's viewport count (`PushField::ViewportCount`).
     ViewportIndex,
     // ---- Fragment ----
     FragCoord,

@@ -1,7 +1,9 @@
 //! The modules that move the bytes of a buffer to and from each sample of a multisample texture's
 //! depth or stencil aspect: Metal's `copyFromBuffer:...toTexture:...options:` and
 //! `copyFromTexture:...toBuffer:...options:` of a multisample texture, which Vulkan's copy
-//! commands do not take (a buffer copy's image is single-sample).
+//! commands do not take (a buffer copy's image is single-sample). The units of a 24-bit and a
+//! 32-bit float depth and of a colour texel are a consumer's own, for work with no Metal
+//! counterpart, as a save of a multisample texture's contents is.
 //!
 //! Metal's layout, as measured (Apple's documentation says nothing of a multisample copy): copy
 //! unit `i` of a row of the region (a stencil's byte, a 16-bit depth's two) is texel `i / n` of the
@@ -24,12 +26,14 @@
 //!   outside the region, a helper of a quad the region's edge cuts, reads the region's first unit
 //!   instead, so no invocation reads outside the region's bytes.
 
-use super::{k32, umin, ConvertedPlanes};
+use super::{advance, aligned, word, ConvertedPlanes};
 use crate::budget::{Budget, Meter};
 use crate::device::DeviceProfile;
 use crate::error::Error;
 use crate::lower::arith::color_write::half_rounded;
 use crate::lower::arith::{FloatFmt, Form, Held};
+use crate::lower::texture::planes::{texel, Held as PlanesHeld};
+use crate::metal::format::{ChromaSubsampling, YCbCrFormat, YCbCrMatrix, YCbCrRange, YCbCrReads};
 use crate::pipeline::sym::{
     HandleClass, ImageAccess, ImageDim, ImageHandleClass, PushField, ResourceKind, ResourceSlot,
     SampledType, Stage, StorageFormatClass, Symbol,
@@ -39,8 +43,8 @@ use crate::spirv::builder::{FunctionBuilder, ModuleBuilder};
 use crate::spirv::error::BResult;
 use crate::spirv::ids::{TypeId, Value};
 use crate::spirv::ir::{
-    BinOp, ConstBits, Constant, ConvOp, Dim, ExecMode, ExecModel, GlslOp, ImageOperands, ImageType,
-    ImageUsage, IoDir, MemAccess, StorageClass, Type, TypedModule,
+    BinOp, ConvOp, Dim, ExecMode, ExecModel, GlslOp, ImageOperands, ImageType, ImageUsage, IoDir,
+    MemAccess, StorageClass, Type, TypedModule,
 };
 
 /// The aspect a copy moves, and the unit it moves a sample of it as. Exhaustive: a runtime
@@ -52,6 +56,56 @@ pub enum SampleAspect {
     /// A 16-bit unsigned normalized depth: two bytes a sample, the depth's code `c`, the depth
     /// `c / 65535`.
     Depth16,
+    /// A 24-bit unsigned normalized depth: four bytes a sample, the depth's code `c` as a `u32`,
+    /// the depth `c / 16777215`.
+    Depth24,
+    /// A 32-bit float depth: four bytes a sample, the bits of the `float` a fetch reads.
+    Depth32,
+    /// A colour texel of an image of unsigned integers, as its bytes: the kernel reads the image
+    /// through an unsigned sampled view, and the draw writes one of that format at location 0, so
+    /// each byte is moved as it is, whatever format the image itself is of.
+    Color(TexelBytes),
+}
+
+/// The bytes of a colour texel ([`SampleAspect::Color`]), and the unsigned integer format whose
+/// lanes they are. Exhaustive: a runtime makes an image of each.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TexelBytes {
+    /// One byte, `R8_UINT`.
+    One,
+    /// Two, `R16_UINT`.
+    Two,
+    /// Four, `R32_UINT`.
+    Four,
+    /// Eight, `R32G32_UINT`.
+    Eight,
+    /// Sixteen, `R32G32B32A32_UINT`.
+    Sixteen,
+}
+
+impl TexelBytes {
+    /// The texel of `bytes` bytes; `None` where no texel of that many bytes is one of these.
+    pub fn of(bytes: u32) -> Option<TexelBytes> {
+        match bytes {
+            1 => Some(TexelBytes::One),
+            2 => Some(TexelBytes::Two),
+            4 => Some(TexelBytes::Four),
+            8 => Some(TexelBytes::Eight),
+            16 => Some(TexelBytes::Sixteen),
+            _ => None,
+        }
+    }
+
+    /// How many bytes it has.
+    pub fn bytes(self) -> u32 {
+        match self {
+            TexelBytes::One => 1,
+            TexelBytes::Two => 2,
+            TexelBytes::Four => 4,
+            TexelBytes::Eight => 8,
+            TexelBytes::Sixteen => 16,
+        }
+    }
 }
 
 impl SampleAspect {
@@ -60,6 +114,16 @@ impl SampleAspect {
         match self {
             SampleAspect::Stencil => 1,
             SampleAspect::Depth16 => 2,
+            SampleAspect::Depth24 | SampleAspect::Depth32 => 4,
+            SampleAspect::Color(texel) => texel.bytes(),
+        }
+    }
+
+    /// Whether a fetch of it gives unsigned integers, not `float`s.
+    fn unsigned(self) -> bool {
+        match self {
+            SampleAspect::Stencil | SampleAspect::Color(_) => true,
+            SampleAspect::Depth16 | SampleAspect::Depth24 | SampleAspect::Depth32 => false,
         }
     }
 }
@@ -71,6 +135,17 @@ pub enum SampleWrite {
     /// writes depth under the compare `ALWAYS`. A device that converts it to the code by rounding
     /// to nearest, as Vulkan says implementations should, or toward zero, stores `c`.
     Depth16,
+    /// A 24-bit depth's code `c` as `FragDepth`, the `float` nearest `c / 16777215`, for a draw as
+    /// [`SampleWrite::Depth16`]'s. That `float` is `c / 16777215` or less than half a code past
+    /// it, so a device that rounds to nearest, as Vulkan says implementations should, or toward
+    /// zero, stores `c`.
+    Depth24,
+    /// A 32-bit float depth's bits as `FragDepth`, for a draw as [`SampleWrite::Depth16`]'s with
+    /// the viewport's depth range `[0, 1]`: what a depth outside that range stores is the device's.
+    Depth32,
+    /// A colour texel's bytes as the lanes of location 0's unsigned integers, for a draw into an
+    /// attachment of the texel's format ([`TexelBytes`]), which stores each lane as it is.
+    Color(TexelBytes),
     /// A stencil's value as `FragStencilRefEXT` (`VK_EXT_shader_stencil_export`), for a draw that
     /// replaces the stencil under the compare `ALWAYS` with every bit written.
     StencilExport,
@@ -87,6 +162,9 @@ impl SampleWrite {
     pub fn aspect(self) -> SampleAspect {
         match self {
             SampleWrite::Depth16 => SampleAspect::Depth16,
+            SampleWrite::Depth24 => SampleAspect::Depth24,
+            SampleWrite::Depth32 => SampleAspect::Depth32,
+            SampleWrite::Color(texel) => SampleAspect::Color(texel),
             SampleWrite::StencilExport | SampleWrite::StencilBit => SampleAspect::Stencil,
         }
     }
@@ -168,9 +246,8 @@ pub enum YCbCrDraw {
     /// Metal's tile holds (`metal::format::ycbcr_renders`).
     StoreRgb84202pChroma,
     /// Loads `RGB8_420_2P`'s two planes (luma in set 1 binding 0 and chroma in set 2 binding 0,
-    /// both at the block's `u32` index, then the chroma plane's width and height) into its
-    /// `R16G16B16A16_SFLOAT` backing target as Metal reads such a texture
-    /// (`bind::ycbcr_convert`): `Location(0)` = `(Cr, Y, Cb, 1.0)`, each chroma code the four
+    /// both at the block's `u32` index) into its `R16G16B16A16_SFLOAT` backing target as Metal
+    /// reads such a texture (`bind::ycbcr_convert`): `Location(0)` = `(Cr, Y, Cb, 1.0)`, each chroma code the four
     /// nearest chroma texels weighted 9, 3, 3 and 1, the last pair standing for the one past the
     /// plane's edge, `C = (S + 8) >> 4`, over 255, each value rounded to the nearest `half`, ties
     /// to even, as Metal's tile holds a drawn value (`metal::format::ycbcr_renders`), so the
@@ -180,14 +257,15 @@ pub enum YCbCrDraw {
     /// `ycbcr-plane-targets-420-*load-beside-*`).
     LoadRgb84202p,
     /// Loads the two planes of a texture of a converted format (luma in set 1 binding 0 and
-    /// chroma in set 2 binding 0, both at the block's `u32` index, then the chroma plane's width
-    /// and height) into its `R16G16B16A16_SFLOAT` backing target as Metal reads such a texture
-    /// (`bind::ycbcr_convert`): each chroma code of a 4:2:0 layout the four nearest chroma texels
+    /// chroma in set 2 binding 0, both at the block's `u32` index) into its
+    /// `R16G16B16A16_SFLOAT` backing target as Metal reads such a texture (`bind::ycbcr_convert`): each chroma code of a 4:2:0 layout the four nearest chroma texels
     /// weighted 9, 3, 3 and 1, `C = (S + 8) >> 4`, of a 4:4:4 one the texel's own pair; each
     /// channel converted by the planes' range and matrix to a step of `1 / 2048`, which a `half`
     /// holds exactly: `Location(0)` = `(r, g, b, 1.0)`. Metal's tile holds those values where a
     /// loaded pass's draws write none (an Apple M3 Max, macOS 27.0.1: the conformance cases
-    /// `ycbcr-converted-targets-*-load-draw` and `-partial`).
+    /// `ycbcr-converted-targets-*-load-draw` and `-partial`). An `_sRGB` twin's channel is its read
+    /// decoded to a linear step of `1 / 8192`, rounded to the nearest `half`, a tie up (the cases
+    /// `ycbcr-converted-targets-*-srgb-load-draw`).
     LoadConverted(ConvertedPlanes),
 }
 
@@ -199,8 +277,31 @@ pub fn own_ycbcr_draw(draw: YCbCrDraw, profile: &DeviceProfile) -> Result<OwnDra
     })
 }
 
+/// The format of the planes `draw` loads, and the range and matrix a converted one's reads take
+/// (which codes read as they are take none of); `None` for a store.
+fn loaded(draw: YCbCrDraw) -> Option<(YCbCrFormat, (YCbCrRange, YCbCrMatrix))> {
+    let codes = |subsampling| YCbCrFormat {
+        bits: 8,
+        subsampling,
+        packed: false,
+        reads: YCbCrReads::Codes,
+    };
+    let unread = (YCbCrRange::Full, YCbCrMatrix::Bt601);
+    match draw {
+        YCbCrDraw::LoadRgb84442p => Some((codes(ChromaSubsampling::Chroma444), unread)),
+        YCbCrDraw::LoadRgb84202p => Some((codes(ChromaSubsampling::Chroma420), unread)),
+        YCbCrDraw::LoadConverted(planes) => {
+            Some((planes.layout.format(), (planes.range, planes.matrix)))
+        }
+        YCbCrDraw::StoreRgb84442p
+        | YCbCrDraw::StoreRgb84202pLuma
+        | YCbCrDraw::StoreRgb84202pChroma => None,
+    }
+}
+
 /// The fragment stage for [`YCbCrDraw`]: fetches at `ivec2(FragCoord.xy)` and maps between RGB
-/// and the two planes (`Y = G`, `Cb = B`, `Cr = R`). The 4:2:0 chroma store runs over the
+/// and the two planes (`Y = G`, `Cb = B`, `Cr = R`); a load reads the planes as a shader's own read
+/// of such a texture does (`lower::texture::planes::texel`). The 4:2:0 chroma store runs over the
 /// chroma plane, the other draws over the luma plane.
 pub(super) fn ycbcr_fragment(draw: YCbCrDraw) -> BResult<TypedModule> {
     let mut mb = ModuleBuilder::new();
@@ -245,21 +346,18 @@ pub(super) fn ycbcr_fragment(draw: YCbCrDraw) -> BResult<TypedModule> {
         StorageClass::UniformConstant,
         images,
     )?;
-    let planes_heap = match draw {
-        YCbCrDraw::LoadRgb84442p | YCbCrDraw::LoadRgb84202p | YCbCrDraw::LoadConverted(_) => {
-            Some(mb.resource(
-                ResourceSlot {
-                    stage: Stage::Fragment,
-                    kind: ResourceKind::Heap(HandleClass::SecondPlane(img_class)),
-                    index: 0,
-                },
-                StorageClass::UniformConstant,
-                images,
-            )?)
-        }
-        YCbCrDraw::StoreRgb84442p
-        | YCbCrDraw::StoreRgb84202pLuma
-        | YCbCrDraw::StoreRgb84202pChroma => None,
+    let load = loaded(draw);
+    let planes_heap = match load {
+        Some(_) => Some(mb.resource(
+            ResourceSlot {
+                stage: Stage::Fragment,
+                kind: ResourceKind::Heap(HandleClass::SecondPlane(img_class)),
+                index: 0,
+            },
+            StorageClass::UniformConstant,
+            images,
+        )?),
+        None => None,
     };
     let field = mb.push_member(PushField::ArgumentTableAddress, t.u64_, 0)?;
     let push = mb.push_global()?;
@@ -282,8 +380,8 @@ pub(super) fn ycbcr_fragment(draw: YCbCrDraw) -> BResult<TypedModule> {
     let fy = fb.composite_extract(coord, &[1])?;
     let x = fb.convert(ConvOp::ConvertFToU, fx, t.u32_)?;
     let y = fb.convert(ConvOp::ConvertFToU, fy, t.u32_)?;
-    let zero_u = k32(&mut fb, 0)?;
-    let one_u = k32(&mut fb, 1)?;
+    let zero_u = fb.u32_value(0)?;
+    let one_u = fb.u32_value(1)?;
     let zero_i = fb.convert(ConvOp::Bitcast, zero_u, t.i32_)?;
     let ops = ImageOperands {
         lod: Some(zero_i),
@@ -291,7 +389,7 @@ pub(super) fn ycbcr_fragment(draw: YCbCrDraw) -> BResult<TypedModule> {
     };
     let zero_f = f32_value(&mut fb, t.f32_, 0.0)?;
     let one_f = f32_value(&mut fb, t.f32_, 1.0)?;
-    let idx = word(&mut fb, &t, block, 0)?;
+    let idx = word(&mut fb, block, 0)?;
     let heap = fb.module().global_value(heap)?;
     let elem0 = fb.access_chain(heap, &[idx])?;
     let img0 = fb.load(elem0, MemAccess::default())?;
@@ -326,21 +424,6 @@ pub(super) fn ycbcr_fragment(draw: YCbCrDraw) -> BResult<TypedModule> {
             let out1 = fb.module().global_value(out1.expect("store has out1"))?;
             fb.store(out1, chroma, MemAccess::default())?;
         }
-        YCbCrDraw::LoadRgb84442p => {
-            let planes = fb
-                .module()
-                .global_value(planes_heap.expect("load has a second plane"))?;
-            let elem = fb.access_chain(planes, &[idx])?;
-            let img1 = fb.load(elem, MemAccess::default())?;
-            let luma = fetch(&mut fb, img0, x, y)?;
-            let chroma = fetch(&mut fb, img1, x, y)?;
-            let g = fb.composite_extract(luma, &[0])?;
-            let b = fb.composite_extract(chroma, &[0])?;
-            let r = fb.composite_extract(chroma, &[1])?;
-            let rgba = fb.composite_construct(vec4, &[r, g, b, one_f])?;
-            let rgba = half_rounded(&mut fb, lanes4, rgba)?;
-            fb.store(out0, rgba, MemAccess::default())?;
-        }
         YCbCrDraw::StoreRgb84202pLuma => {
             let texel = fetch(&mut fb, img0, x, y)?;
             let g = clamped(&mut fb, texel, 1)?;
@@ -372,7 +455,7 @@ pub(super) fn ycbcr_fragment(draw: YCbCrDraw) -> BResult<TypedModule> {
                 red = fb.binary(BinOp::IAdd, red, r)?;
                 blue = fb.binary(BinOp::IAdd, blue, b)?;
             }
-            let two = k32(&mut fb, 2)?;
+            let two = fb.u32_value(2)?;
             let mut mean = |sum: Value| -> BResult<Value> {
                 let sum = fb.binary(BinOp::IAdd, sum, two)?;
                 let c = fb.binary(BinOp::ShiftRightLogical, sum, two)?;
@@ -384,110 +467,23 @@ pub(super) fn ycbcr_fragment(draw: YCbCrDraw) -> BResult<TypedModule> {
             let chroma = fb.composite_construct(vec4, &[blue, red, zero_f, one_f])?;
             fb.store(out0, chroma, MemAccess::default())?;
         }
-        YCbCrDraw::LoadRgb84202p => {
-            let luma = fetch(&mut fb, img0, x, y)?;
-            let luma = fb.composite_extract(luma, &[0])?;
-            let chroma_w = word(&mut fb, &t, block, 4)?;
-            let chroma_h = word(&mut fb, &t, block, 8)?;
-            let planes_heap = fb
-                .module()
-                .global_value(planes_heap.expect("the load has the second plane heap"))?;
-            let elem1 = fb.access_chain(planes_heap, &[idx])?;
+        YCbCrDraw::LoadRgb84442p | YCbCrDraw::LoadRgb84202p | YCbCrDraw::LoadConverted(_) => {
+            let (f, conversion) = load.expect("a load has a format");
+            let planes = planes_heap.expect("a load has a second plane");
+            let planes = fb.module().global_value(planes)?;
+            let elem1 = fb.access_chain(planes, &[idx])?;
             let img1 = fb.load(elem1, MemAccess::default())?;
-            let [cx0, cx1] = nearer_and_farther(&mut fb, x, chroma_w)?;
-            let [cy0, cy1] = nearer_and_farther(&mut fb, y, chroma_h)?;
-            let scale = f32_value(&mut fb, t.f32_, 255.0)?;
-            // A unorm channel's 8-bit code.
-            let code = |fb: &mut FunctionBuilder<'_>, texel: Value, ch: u32| -> BResult<Value> {
-                let v = fb.composite_extract(texel, &[ch])?;
-                let v = fb.binary(BinOp::FMul, v, scale)?;
-                let v = fb.glsl(GlslOp::RoundEven, &[v])?;
-                fb.convert(ConvOp::ConvertFToU, v, t.u32_)
-            };
-            let (mut cb, mut cr) = (zero_u, zero_u);
-            for (cx, cy, weight) in [(cx0, cy0, 9), (cx1, cy0, 3), (cx0, cy1, 3), (cx1, cy1, 1)] {
-                let texel = fetch(&mut fb, img1, cx, cy)?;
-                let weight = k32(&mut fb, weight)?;
-                let b = code(&mut fb, texel, 0)?;
-                let r = code(&mut fb, texel, 1)?;
-                let b = fb.binary(BinOp::IMul, b, weight)?;
-                let r = fb.binary(BinOp::IMul, r, weight)?;
-                cb = fb.binary(BinOp::IAdd, cb, b)?;
-                cr = fb.binary(BinOp::IAdd, cr, r)?;
-            }
-            let eight = k32(&mut fb, 8)?;
-            let four = k32(&mut fb, 4)?;
-            // The rounded code over 255.
-            let mut filtered = |sum: Value| -> BResult<Value> {
-                let sum = fb.binary(BinOp::IAdd, sum, eight)?;
-                let c = fb.binary(BinOp::ShiftRightLogical, sum, four)?;
-                let c = fb.convert(ConvOp::ConvertUToF, c, t.f32_)?;
-                fb.binary(BinOp::FDiv, c, scale)
-            };
-            let cb = filtered(cb)?;
-            let cr = filtered(cr)?;
-            let rgba = fb.composite_construct(vec4, &[cr, luma, cb, one_f])?;
-            let rgba = half_rounded(&mut fb, lanes4, rgba)?;
-            fb.store(out0, rgba, MemAccess::default())?;
-        }
-        YCbCrDraw::LoadConverted(planes) => {
-            let bits = planes.layout.bits();
-            let planes_heap = fb
-                .module()
-                .global_value(planes_heap.expect("the load has the second plane heap"))?;
-            let elem1 = fb.access_chain(planes_heap, &[idx])?;
-            let img1 = fb.load(elem1, MemAccess::default())?;
-            // A unorm channel's code of `bits` bits: an 8-bit code's byte, a 10-bit code the high
-            // bits of its 16-bit word.
-            let (scale, down) = match bits {
-                8 => (255.0, 0),
-                _ => (65535.0, 16 - bits),
-            };
-            let scale = f32_value(&mut fb, t.f32_, scale)?;
-            let down = k32(&mut fb, down)?;
-            let code = |fb: &mut FunctionBuilder<'_>, texel: Value, ch: u32| -> BResult<Value> {
-                let v = fb.composite_extract(texel, &[ch])?;
-                let v = fb.binary(BinOp::FMul, v, scale)?;
-                let v = fb.glsl(GlslOp::RoundEven, &[v])?;
-                let v = fb.convert(ConvOp::ConvertFToU, v, t.u32_)?;
-                fb.binary(BinOp::ShiftRightLogical, v, down)
-            };
             let luma = fetch(&mut fb, img0, x, y)?;
-            let luma = code(&mut fb, luma, 0)?;
-            let (cb, cr) = match planes.layout.halved() {
-                false => {
-                    let chroma = fetch(&mut fb, img1, x, y)?;
-                    (code(&mut fb, chroma, 0)?, code(&mut fb, chroma, 1)?)
-                }
-                true => {
-                    let chroma_w = word(&mut fb, &t, block, 4)?;
-                    let chroma_h = word(&mut fb, &t, block, 8)?;
-                    let [cx0, cx1] = nearer_and_farther(&mut fb, x, chroma_w)?;
-                    let [cy0, cy1] = nearer_and_farther(&mut fb, y, chroma_h)?;
-                    let (mut cb, mut cr) = (zero_u, zero_u);
-                    for (cx, cy, weight) in
-                        [(cx0, cy0, 9), (cx1, cy0, 3), (cx0, cy1, 3), (cx1, cy1, 1)]
-                    {
-                        let texel = fetch(&mut fb, img1, cx, cy)?;
-                        let weight = k32(&mut fb, weight)?;
-                        let b = code(&mut fb, texel, 0)?;
-                        let r = code(&mut fb, texel, 1)?;
-                        let b = fb.binary(BinOp::IMul, b, weight)?;
-                        let r = fb.binary(BinOp::IMul, r, weight)?;
-                        cb = fb.binary(BinOp::IAdd, cb, b)?;
-                        cr = fb.binary(BinOp::IAdd, cr, r)?;
-                    }
-                    let eight = k32(&mut fb, 8)?;
-                    let four = k32(&mut fb, 4)?;
-                    let mut filtered = |sum: Value| -> BResult<Value> {
-                        let sum = fb.binary(BinOp::IAdd, sum, eight)?;
-                        fb.binary(BinOp::ShiftRightLogical, sum, four)
-                    };
-                    (filtered(cb)?, filtered(cr)?)
-                }
+            let uvec2 = fb.vec_of(t.u32_, 2)?;
+            let at = fb.composite_construct(uvec2, &[x, y])?;
+            let held = PlanesHeld::known(&mut fb, f, conversion)?;
+            let rgba = texel(&mut fb, &held, (luma, img1), at)?;
+            // A converted channel is a step of `1 / 2048` or a twin's rounded one, which a `half`
+            // holds.
+            let rgba = match f.reads == YCbCrReads::Codes {
+                true => half_rounded(&mut fb, lanes4, rgba)?,
+                false => rgba,
             };
-            let rgb = converted_rgb(&mut fb, &t, planes, [luma, cb, cr])?;
-            let rgba = fb.composite_construct(vec4, &[rgb[0], rgb[1], rgb[2], one_f])?;
             fb.store(out0, rgba, MemAccess::default())?;
         }
     }
@@ -495,97 +491,6 @@ pub(super) fn ycbcr_fragment(draw: YCbCrDraw) -> BResult<TypedModule> {
     let f = fb.finish()?;
     mb.entry(ExecModel::Fragment, f, Vec::new())?;
     mb.finalize()
-}
-
-/// The nearer chroma column (row) of luma column (row) `at`, unsigned, and the farther, each
-/// clamped to the chroma plane's `size` columns (rows): `at / 2`, and the one after it for an odd
-/// `at`, the one before it for an even one.
-fn nearer_and_farther(fb: &mut FunctionBuilder<'_>, at: Value, size: Value) -> BResult<[Value; 2]> {
-    let zero_u = k32(fb, 0)?;
-    let one_u = k32(fb, 1)?;
-    let near = fb.binary(BinOp::ShiftRightLogical, at, one_u)?;
-    let odd = fb.binary(BinOp::BitwiseAnd, at, one_u)?;
-    let odd = fb.binary(BinOp::INotEqual, odd, zero_u)?;
-    let last = fb.binary(BinOp::ISub, size, one_u)?;
-    let after = fb.binary(BinOp::IAdd, near, one_u)?;
-    let after = umin(fb, after, last)?;
-    let has_before = fb.binary(BinOp::UGreaterThan, near, zero_u)?;
-    let before = fb.binary(BinOp::ISub, near, one_u)?;
-    let before = fb.select(has_before, before, zero_u)?;
-    Ok([near, fb.select(odd, after, before)?])
-}
-
-/// The red, green and blue Metal reads of a texel of a converted format whose luma code and
-/// filtered chroma codes are `codes` (`u32`s of the layout's bits), as `float`s
-/// (`bind::ycbcr_convert`): `L` the luma term of the range, `Cb' = (Cb << u) - 512` and
-/// `Cr' = (Cr << u) - 512` with `u = 10 - b`, each channel
-/// `clamp((L + kb Cb' + kr Cr' + 2048) >> 12, 0, 2048) / 2048`.
-fn converted_rgb(
-    fb: &mut FunctionBuilder<'_>,
-    t: &Types,
-    planes: ConvertedPlanes,
-    [y, cb, cr]: [Value; 3],
-) -> BResult<[Value; 3]> {
-    use crate::metal::format::YCbCrRange;
-    let bits = planes.layout.bits();
-    let i32_const = |fb: &mut FunctionBuilder<'_>, v: i32| -> BResult<Value> {
-        let c = k32(fb, v as u32)?;
-        fb.convert(ConvOp::Bitcast, c, t.i32_)
-    };
-    let up = k32(fb, 10 - bits)?;
-    let signed = |fb: &mut FunctionBuilder<'_>, v: Value| fb.convert(ConvOp::Bitcast, v, t.i32_);
-    let luma = match planes.range {
-        YCbCrRange::Video => {
-            // `9576 ((Y << u) - 64)`.
-            let ten = fb.binary(BinOp::ShiftLeftLogical, y, up)?;
-            let ten = signed(fb, ten)?;
-            let sixty_four = i32_const(fb, 64)?;
-            let above = fb.binary(BinOp::ISub, ten, sixty_four)?;
-            let k = i32_const(fb, 9576)?;
-            fb.binary(BinOp::IMul, above, k)?
-        }
-        YCbCrRange::Full => {
-            // `256 ((32768 Y + m / 2) / m)`, `m = 2^b - 1`.
-            let m = (1u32 << bits) - 1;
-            let scaled = k32(fb, 32768)?;
-            let scaled = fb.binary(BinOp::IMul, y, scaled)?;
-            let half = k32(fb, m / 2)?;
-            let scaled = fb.binary(BinOp::IAdd, scaled, half)?;
-            let m = k32(fb, m)?;
-            let q = fb.binary(BinOp::UDiv, scaled, m)?;
-            let k = k32(fb, 256)?;
-            let l = fb.binary(BinOp::IMul, q, k)?;
-            signed(fb, l)?
-        }
-    };
-    let centred = |fb: &mut FunctionBuilder<'_>, c: Value| -> BResult<Value> {
-        let ten = fb.binary(BinOp::ShiftLeftLogical, c, up)?;
-        let ten = signed(fb, ten)?;
-        let middle = i32_const(fb, 512)?;
-        fb.binary(BinOp::ISub, ten, middle)
-    };
-    let cb = centred(fb, cb)?;
-    let cr = centred(fb, cr)?;
-    let round = i32_const(fb, 2048)?;
-    let twelve = i32_const(fb, 12)?;
-    let low = i32_const(fb, 0)?;
-    let scale = f32_value(fb, t.f32_, 1.0 / 2048.0)?;
-    let mut rgb = [luma; 3];
-    let coefficients = crate::bind::ycbcr_convert::coefficients(planes.range, planes.matrix);
-    for (channel, (kb, kr)) in rgb.iter_mut().zip(coefficients) {
-        let kb = i32_const(fb, kb)?;
-        let kr = i32_const(fb, kr)?;
-        let b = fb.binary(BinOp::IMul, kb, cb)?;
-        let r = fb.binary(BinOp::IMul, kr, cr)?;
-        let sum = fb.binary(BinOp::IAdd, luma, b)?;
-        let sum = fb.binary(BinOp::IAdd, sum, r)?;
-        let sum = fb.binary(BinOp::IAdd, sum, round)?;
-        let v = fb.binary(BinOp::ShiftRightArithmetic, sum, twelve)?;
-        let v = fb.glsl(GlslOp::SClamp, &[v, low, round])?;
-        let v = fb.convert(ConvOp::ConvertSToF, v, t.f32_)?;
-        *channel = fb.binary(BinOp::FMul, v, scale)?;
-    }
-    Ok(rgb)
 }
 
 /// The modules of the copy in that writes as `write` says, for a device of `profile`.
@@ -625,11 +530,11 @@ pub(super) fn verified(module: TypedModule, profile: &DeviceProfile) -> Result<V
 }
 
 /// The heap class of the kernel's image array of `aspect`: 2D multisample sampled images, arrayed
-/// where `arrayed`, unsigned for a stencil, float for a depth.
+/// where `arrayed`, unsigned for a stencil or a colour texel's bytes, float for a depth.
 fn heap_kind(aspect: SampleAspect, arrayed: bool) -> ResourceKind {
-    let sampled_type = match aspect {
-        SampleAspect::Stencil => SampledType::Uint,
-        SampleAspect::Depth16 => SampledType::Float,
+    let sampled_type = match aspect.unsigned() {
+        true => SampledType::Uint,
+        false => SampledType::Float,
     };
     ResourceKind::Heap(HandleClass::Image(ImageHandleClass {
         dim: ImageDim::D2,
@@ -644,11 +549,7 @@ fn heap_kind(aspect: SampleAspect, arrayed: bool) -> ResourceKind {
 
 /// The `float` constant `v`.
 pub(super) fn f32_value(fb: &mut FunctionBuilder<'_>, f32_: TypeId, v: f32) -> BResult<Value> {
-    let c = fb.module().constant(Constant::Scalar {
-        ty: f32_,
-        bits: ConstBits(u64::from(v.to_bits())),
-    })?;
-    fb.module().const_value(c)
+    fb.scalar_value(f32_, u64::from(v.to_bits()))
 }
 
 /// The common types.
@@ -669,33 +570,64 @@ pub(super) fn types(mb: &mut ModuleBuilder) -> BResult<Types> {
         u32_: mb.ty(int(32, false))?,
         u64_: mb.ty(int(64, false))?,
         i32_: mb.ty(int(32, true))?,
-        f32_: mb.ty(Type::Float { width: 32 })?,
+        f32_: mb.f32_ty()?,
     })
 }
 
-/// The block's `u32` at `offset`.
-pub(super) fn word(
-    fb: &mut FunctionBuilder<'_>,
-    t: &Types,
-    block: Value,
-    offset: u32,
-) -> BResult<Value> {
-    let at = match offset {
-        0 => block,
-        offset => {
-            let offset = crate::memory::roots::k64(fb, u64::from(offset))?;
-            fb.binary(BinOp::IAdd, block, offset)?
+/// The `u32` lane `lane` of the unit at device address `address`.
+fn lane_address(fb: &mut FunctionBuilder<'_>, address: Value, lane: u32) -> BResult<Value> {
+    match lane {
+        0 => Ok(address),
+        lane => {
+            let offset = fb.u32_value(4 * lane)?;
+            advance(fb, address, offset)
         }
-    };
-    let place = fb.device_place_read_only(at, t.u32_)?;
-    fb.load(place, aligned(4))
+    }
 }
 
-fn aligned(bytes: u32) -> MemAccess {
-    MemAccess {
-        aligned: Some(bytes),
-        ..MemAccess::default()
+/// Stores the low `bytes` bytes, at most four, of `first`, a `u32`, at device address `to`.
+fn store_low(
+    fb: &mut FunctionBuilder<'_>,
+    t: &Types,
+    to: Value,
+    first: Value,
+    bytes: u32,
+) -> BResult<()> {
+    let ty = match bytes {
+        1 => t.u8_,
+        2 => t.u16_,
+        _ => t.u32_,
+    };
+    let value = match bytes {
+        1 | 2 => fb.convert(ConvOp::UConvert, first, ty)?,
+        _ => first,
+    };
+    let to = fb.device_place(to, ty)?;
+    fb.store(to, value, aligned(bytes))
+}
+
+/// The `bytes` bytes at device address `from`, at most four, as a `u32`.
+fn load_low(fb: &mut FunctionBuilder<'_>, t: &Types, from: Value, bytes: u32) -> BResult<Value> {
+    let ty = match bytes {
+        1 => t.u8_,
+        2 => t.u16_,
+        _ => t.u32_,
+    };
+    let from = fb.device_place_read_only(from, ty)?;
+    let value = fb.load(from, aligned(bytes))?;
+    match bytes {
+        1 | 2 => fb.convert(ConvOp::UConvert, value, t.u32_),
+        _ => Ok(value),
     }
+}
+
+/// The code of an unsigned normalized depth of `steps` steps nearest `depth`, as a `u32`: exact
+/// from any fetch within half a code of `c / steps`.
+fn depth_code(fb: &mut FunctionBuilder<'_>, t: &Types, depth: Value, steps: f32) -> BResult<Value> {
+    let scale = f32_value(fb, t.f32_, steps)?;
+    let scaled = fb.binary(BinOp::FMul, depth, scale)?;
+    let code = fb.glsl(GlslOp::RoundEven, &[scaled])?;
+    fb.convert(ConvOp::ConvertFToU, code, t.u32_)
 }
 
 /// The block's address, from the push range.
@@ -704,20 +636,9 @@ pub(super) fn block_address(
     push: Value,
     member: u32,
 ) -> BResult<Value> {
-    let member = k32(fb, member)?;
+    let member = fb.u32_value(member)?;
     let at = fb.access_chain(push, &[member])?;
     fb.load(at, MemAccess::default())
-}
-
-/// `address + offset`, `offset` a `u32` widened.
-fn advance(
-    fb: &mut FunctionBuilder<'_>,
-    t: &Types,
-    address: Value,
-    offset: Value,
-) -> BResult<Value> {
-    let offset = fb.convert(ConvOp::UConvert, offset, t.u64_)?;
-    fb.binary(BinOp::IAdd, address, offset)
 }
 
 /// [`OwnKernel::SamplesToBytes`](super::OwnKernel::SamplesToBytes) of `aspect`, of an arrayed
@@ -734,9 +655,9 @@ pub(super) fn samples_to_bytes(aspect: SampleAspect, arrayed: bool) -> BResult<T
         len: 2 + u8::from(arrayed),
     })?;
     let void = mb.ty(Type::Void)?;
-    let sampled_type = match aspect {
-        SampleAspect::Stencil => t.u32_,
-        SampleAspect::Depth16 => t.f32_,
+    let sampled_type = match aspect.unsigned() {
+        true => t.u32_,
+        false => t.f32_,
     };
     let image = mb.ty(Type::Image(ImageType {
         sampled_type,
@@ -768,15 +689,15 @@ pub(super) fn samples_to_bytes(aspect: SampleAspect, arrayed: bool) -> BResult<T
     let block = block_address(&mut fb, push, field.index)?;
     let address_at = fb.device_place_read_only(block, t.u64_)?;
     let address = fb.load(address_at, aligned(8))?;
-    let row = word(&mut fb, &t, block, SampleBytes::ROW_AT)?;
-    let x0 = word(&mut fb, &t, block, SampleBytes::ORIGIN_AT)?;
-    let y0 = word(&mut fb, &t, block, SampleBytes::ORIGIN_AT + 4)?;
-    let width = word(&mut fb, &t, block, SampleBytes::WIDTH_AT)?;
-    let samples = word(&mut fb, &t, block, SampleBytes::SAMPLES_AT)?;
-    let index = word(&mut fb, &t, block, SampleBytes::TEXTURE_AT)?;
+    let row = word(&mut fb, block, SampleBytes::ROW_AT)?;
+    let x0 = word(&mut fb, block, SampleBytes::ORIGIN_AT)?;
+    let y0 = word(&mut fb, block, SampleBytes::ORIGIN_AT + 4)?;
+    let width = word(&mut fb, block, SampleBytes::WIDTH_AT)?;
+    let samples = word(&mut fb, block, SampleBytes::SAMPLES_AT)?;
+    let index = word(&mut fb, block, SampleBytes::TEXTURE_AT)?;
     let layer = match arrayed {
         true => {
-            let layer = word(&mut fb, &t, block, SampleBytes::LAYER_AT)?;
+            let layer = word(&mut fb, block, SampleBytes::LAYER_AT)?;
             Some(fb.convert(ConvOp::Bitcast, layer, t.i32_)?)
         }
         false => None,
@@ -808,27 +729,33 @@ pub(super) fn samples_to_bytes(aspect: SampleAspect, arrayed: bool) -> BResult<T
         };
         let texel = fb.fetch(image, coord, &ops)?;
         let first = fb.composite_extract(texel, &[0])?;
-        let unit = k32(fb, aspect.unit())?;
+        let unit = fb.u32_value(aspect.unit())?;
         let line = fb.binary(BinOp::IMul, y, row)?;
         let along = fb.binary(BinOp::IMul, i, unit)?;
         let offset = fb.binary(BinOp::IAdd, line, along)?;
-        let to = advance(fb, &t, address, offset)?;
+        let to = advance(fb, address, offset)?;
         match aspect {
-            SampleAspect::Stencil => {
-                let byte = fb.convert(ConvOp::UConvert, first, t.u8_)?;
-                let to = fb.device_place(to, t.u8_)?;
-                fb.store(to, byte, aligned(1))?;
-            }
+            SampleAspect::Stencil => store_low(fb, &t, to, first, 1)?,
             SampleAspect::Depth16 => {
-                // The code nearest the depth's `float`: exact from any fetch within half a code
-                // of `c / 65535`.
-                let scale = f32_value(fb, t.f32_, 65535.0)?;
-                let scaled = fb.binary(BinOp::FMul, first, scale)?;
-                let code = fb.glsl(GlslOp::RoundEven, &[scaled])?;
-                let code = fb.convert(ConvOp::ConvertFToU, code, t.u32_)?;
-                let code = fb.convert(ConvOp::UConvert, code, t.u16_)?;
-                let to = fb.device_place(to, t.u16_)?;
-                fb.store(to, code, aligned(2))?;
+                let code = depth_code(fb, &t, first, 65535.0)?;
+                store_low(fb, &t, to, code, 2)?;
+            }
+            SampleAspect::Depth24 => {
+                let code = depth_code(fb, &t, first, 16777215.0)?;
+                store_low(fb, &t, to, code, 4)?;
+            }
+            SampleAspect::Depth32 => {
+                let bits = fb.convert(ConvOp::Bitcast, first, t.u32_)?;
+                store_low(fb, &t, to, bits, 4)?;
+            }
+            SampleAspect::Color(texel_bytes) => {
+                let bytes = texel_bytes.bytes();
+                store_low(fb, &t, to, first, bytes.min(4))?;
+                for lane in 1..bytes / 4 {
+                    let value = fb.composite_extract(texel, &[lane])?;
+                    let to = lane_address(fb, to, lane)?;
+                    store_low(fb, &t, to, value, 4)?;
+                }
             }
         }
         Ok(ArmEnd::FallThrough(Vec::new()))
@@ -864,7 +791,7 @@ pub(super) fn triangle() -> BResult<TypedModule> {
     let vertex = fb.module().global_value(vertex)?;
     let vertex = fb.load(vertex, MemAccess::default())?;
     let vertex = fb.convert(ConvOp::Bitcast, vertex, t.u32_)?;
-    let one = k32(&mut fb, 1)?;
+    let one = fb.u32_value(1)?;
     let low = fb.binary(BinOp::BitwiseAnd, vertex, one)?;
     let high = fb.binary(BinOp::ShiftRightLogical, vertex, one)?;
     let four = f32_value(&mut fb, t.f32_, 4.0)?;
@@ -892,6 +819,8 @@ enum Output {
     Depth(crate::spirv::ids::GlobalId),
     Stencil(crate::spirv::ids::GlobalId),
     Bit,
+    /// A colour output of four `u32` lanes, and their vector's type.
+    Color(crate::spirv::ids::GlobalId, TypeId),
 }
 
 /// The fragment stage of `write`.
@@ -908,7 +837,7 @@ fn sample_writes(write: SampleWrite) -> BResult<TypedModule> {
     let frag_coord = mb.builtin(crate::spv::BuiltIn::FragCoord, IoDir::Input, vec4)?;
     let sample_id = mb.builtin(crate::spv::BuiltIn::SampleId, IoDir::Input, t.i32_)?;
     let output = match write {
-        SampleWrite::Depth16 => {
+        SampleWrite::Depth16 | SampleWrite::Depth24 | SampleWrite::Depth32 => {
             Output::Depth(mb.builtin(crate::spv::BuiltIn::FragDepth, IoDir::Output, t.f32_)?)
         }
         SampleWrite::StencilExport => Output::Stencil(mb.builtin(
@@ -917,18 +846,25 @@ fn sample_writes(write: SampleWrite) -> BResult<TypedModule> {
             t.i32_,
         )?),
         SampleWrite::StencilBit => Output::Bit,
+        SampleWrite::Color(_) => {
+            let lanes = mb.ty(Type::Vector {
+                elem: t.u32_,
+                len: 4,
+            })?;
+            Output::Color(mb.fixed_io(0, IoDir::Output, lanes, false)?, lanes)
+        }
     };
     let mut fb = mb.function(void)?;
     let push = fb.module().global_value(push)?;
     let block = block_address(&mut fb, push, field.index)?;
     let address_at = fb.device_place_read_only(block, t.u64_)?;
     let address = fb.load(address_at, aligned(8))?;
-    let row = word(&mut fb, &t, block, SampleBytes::ROW_AT)?;
-    let x0 = word(&mut fb, &t, block, SampleBytes::ORIGIN_AT)?;
-    let y0 = word(&mut fb, &t, block, SampleBytes::ORIGIN_AT + 4)?;
-    let samples = word(&mut fb, &t, block, SampleBytes::SAMPLES_AT)?;
-    let width = word(&mut fb, &t, block, SampleBytes::WIDTH_AT)?;
-    let height = word(&mut fb, &t, block, SampleBytes::HEIGHT_AT)?;
+    let row = word(&mut fb, block, SampleBytes::ROW_AT)?;
+    let x0 = word(&mut fb, block, SampleBytes::ORIGIN_AT)?;
+    let y0 = word(&mut fb, block, SampleBytes::ORIGIN_AT + 4)?;
+    let samples = word(&mut fb, block, SampleBytes::SAMPLES_AT)?;
+    let width = word(&mut fb, block, SampleBytes::WIDTH_AT)?;
+    let height = word(&mut fb, block, SampleBytes::HEIGHT_AT)?;
     let coord = fb.module().global_value(frag_coord)?;
     let coord = fb.load(coord, MemAccess::default())?;
     // A sample's `FragCoord` lies in its pixel: its integer part is the pixel's.
@@ -941,7 +877,7 @@ fn sample_writes(write: SampleWrite) -> BResult<TypedModule> {
     let s = fb.convert(ConvOp::Bitcast, s, t.u32_)?;
     let rx = fb.binary(BinOp::ISub, x, x0)?;
     let ry = fb.binary(BinOp::ISub, y, y0)?;
-    let unit_bytes = k32(&mut fb, write.aspect().unit())?;
+    let unit_bytes = fb.u32_value(write.aspect().unit())?;
     let along = fb.binary(BinOp::IMul, rx, samples)?;
     let along = fb.binary(BinOp::IAdd, along, s)?;
     let along = fb.binary(BinOp::IMul, along, unit_bytes)?;
@@ -953,31 +889,39 @@ fn sample_writes(write: SampleWrite) -> BResult<TypedModule> {
     let across = fb.binary(BinOp::ULessThan, rx, width)?;
     let down = fb.binary(BinOp::ULessThan, ry, height)?;
     let inside = fb.binary(BinOp::LogicalAnd, across, down)?;
-    let zero = k32(&mut fb, 0)?;
+    let zero = fb.u32_value(0)?;
     let offset = fb.select(inside, offset, zero)?;
-    let from = advance(&mut fb, &t, address, offset)?;
-    let unit = match write.aspect() {
-        SampleAspect::Stencil => {
-            let from = fb.device_place_read_only(from, t.u8_)?;
-            let byte = fb.load(from, aligned(1))?;
-            fb.convert(ConvOp::UConvert, byte, t.u32_)?
-        }
-        SampleAspect::Depth16 => {
-            let from = fb.device_place_read_only(from, t.u16_)?;
-            let code = fb.load(from, aligned(2))?;
-            fb.convert(ConvOp::UConvert, code, t.u32_)?
-        }
-    };
+    let from = advance(&mut fb, address, offset)?;
+    let unit = load_low(&mut fb, &t, from, write.aspect().unit().min(4))?;
     let mut modes = Vec::new();
     match output {
         Output::Depth(depth) => {
-            let code = fb.convert(ConvOp::ConvertUToF, unit, t.f32_)?;
-            let quarter = f32_value(&mut fb, t.f32_, 0.25)?;
-            let code = fb.binary(BinOp::FAdd, code, quarter)?;
-            let steps = f32_value(&mut fb, t.f32_, 65535.0)?;
-            let value = fb.binary(BinOp::FDiv, code, steps)?;
-            let one = f32_value(&mut fb, t.f32_, 1.0)?;
-            let value = fb.glsl(GlslOp::FMin, &[value, one])?;
+            let value = match write {
+                SampleWrite::Depth32 => fb.convert(ConvOp::Bitcast, unit, t.f32_)?,
+                SampleWrite::Depth24 => {
+                    // The `float` nearest `c / (2^24 - 1)`, with no division, whose rounding is
+                    // the device's: `x = c / 2^24` is exact, and `c / (2^24 - 1)` lies past it by
+                    // half a step of `x`'s `float` to one, so the nearest is the next one up.
+                    let code = fb.convert(ConvOp::ConvertUToF, unit, t.f32_)?;
+                    let step = f32_value(&mut fb, t.f32_, 1.0 / 16777216.0)?;
+                    let below = fb.binary(BinOp::FMul, code, step)?;
+                    let below = fb.convert(ConvOp::Bitcast, below, t.u32_)?;
+                    let one = fb.u32_value(1)?;
+                    let above = fb.binary(BinOp::IAdd, below, one)?;
+                    let set = fb.binary(BinOp::INotEqual, unit, zero)?;
+                    let bits = fb.select(set, above, zero)?;
+                    fb.convert(ConvOp::Bitcast, bits, t.f32_)?
+                }
+                _ => {
+                    let code = fb.convert(ConvOp::ConvertUToF, unit, t.f32_)?;
+                    let quarter = f32_value(&mut fb, t.f32_, 0.25)?;
+                    let code = fb.binary(BinOp::FAdd, code, quarter)?;
+                    let steps = f32_value(&mut fb, t.f32_, 65535.0)?;
+                    let value = fb.binary(BinOp::FDiv, code, steps)?;
+                    let one = f32_value(&mut fb, t.f32_, 1.0)?;
+                    fb.glsl(GlslOp::FMin, &[value, one])?
+                }
+            };
             let depth = fb.module().global_value(depth)?;
             fb.store(depth, value, MemAccess::default())?;
             modes.push(ExecMode::DepthReplacing);
@@ -988,12 +932,23 @@ fn sample_writes(write: SampleWrite) -> BResult<TypedModule> {
             fb.store(stencil, value, MemAccess::default())?;
             modes.push(ExecMode::StencilRefReplacing);
         }
+        Output::Color(color, lanes) => {
+            let mut values = [unit, zero, zero, zero];
+            let words = write.aspect().unit() / 4;
+            for lane in 1..words {
+                let from = lane_address(&mut fb, from, lane)?;
+                values[lane as usize] = load_low(&mut fb, &t, from, 4)?;
+            }
+            let value = fb.composite_construct(lanes, &values)?;
+            let color = fb.module().global_value(color)?;
+            fb.store(color, value, MemAccess::default())?;
+        }
         Output::Bit => {
-            let bit = word(&mut fb, &t, block, SampleBytes::BIT_AT)?;
-            let eight = k32(&mut fb, 8)?;
+            let bit = word(&mut fb, block, SampleBytes::BIT_AT)?;
+            let eight = fb.u32_value(8)?;
             let named = fb.binary(BinOp::ULessThan, bit, eight)?;
             let shifted = fb.binary(BinOp::ShiftRightLogical, unit, bit)?;
-            let one = k32(&mut fb, 1)?;
+            let one = fb.u32_value(1)?;
             let held = fb.binary(BinOp::BitwiseAnd, shifted, one)?;
             let clear = fb.binary(BinOp::IEqual, held, zero)?;
             let kill = fb.binary(BinOp::LogicalAnd, named, clear)?;

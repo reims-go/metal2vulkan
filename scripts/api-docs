@@ -7,7 +7,7 @@
 #
 # It is the ordinary rustdoc build of the library with every feature: the crate root shows the new
 # API's public module roots, `Budget`, and `CancelToken`, and hides the hidden crate-root
-# modules (`env_vars` and `repro`, which the binary uses). Hidden items and
+# modules (`env_vars`, `float16` and `repro`, which the binary uses). Hidden items and
 # submodules inside the roots stay hidden.
 # `crates/metal2vulkan/tests/api_surface.rs` keeps that set equal to the pinned surface table.
 #
@@ -33,6 +33,12 @@ esac
 prose=(crates/metal2vulkan-runtime/README.md docs/API.md docs/REPLAY-STREAM.md docs/VALIDATION.md)
 if grep -nE '\bm3-max-[0-9]+|\b[Jj]obs? [0-9]{3,}' "${prose[@]}" >&2; then
   echo "scripts/api-docs: a lab job id in the prose docs above; state the card, driver and OS" >&2
+  exit 1
+fi
+
+sources=(crates/metal2vulkan/src crates/metal2vulkan-air/src crates/metal2vulkan-runtime/src)
+if grep -rnE '\bm3-max-[0-9]+|\b[Jj]obs? [0-9]{3,}|\b(the binder|new core|old engine)\b' "${sources[@]}" >&2; then
+  echo "scripts/api-docs: the published crates' sources above name a lab job, or a part of an earlier design" >&2
   exit 1
 fi
 

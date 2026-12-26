@@ -13,22 +13,11 @@
 //!   `engine/multisample`, writing memory).
 //! - The alpha test is run by the fragment function, against the encoder's reference as a push
 //!   field; `Always` keeps the pipeline.
-//! - The logic operation leaves the normalized, sRGB and integer attachments unblended (unwritten
-//!   under a no-op), so copy and no-op draw on every device; the others take Vulkan's `logicOp`
-//!   where the device has it (lavapipe), and are refused where it does not (MoltenVK, lavapipe
-//!   with the feature off) and where Metal's operation is not built.
-//! - The sample coverage is Metal's masks by the window pixel's place in its quad, ANDed with the
-//!   sample mask: alike at every place the Vulkan mask, else applied by the fragment function from
-//!   its pixel.
-//! - A single-sampled attachment of a signed normalized format notes the minimum code Metal's
-//!   pass rewrites (`PrecisionNote::SnormMinimumKept`) on the fragment stage.
 //! - Each property not built refuses a value other than Metal's default `NotImplemented`, naming
 //!   it (the coverage at 8 samples, where Metal was not measured). A compute pipeline's `needs_custom_border_color_samplers`, which changes nothing, keeps
 //!   its key.
 //!
-//! `llvm-as` assembles the fixtures; a missing tool skips visibly. No GPU is used.
-
-use std::path::Path;
+//! No GPU is used.
 
 use crate::budget::Budget;
 use crate::device::{Device, DeviceDescription};
@@ -39,34 +28,14 @@ use crate::pipeline::descriptor::{
     ColorAttachmentDescriptor, ComputePipelineDescriptor, FunctionDescriptor, PrivateRenderState,
     RenderPipelineDescriptor, StageSource,
 };
-use crate::pipeline::testing::{engine_dir, llvm_assemble, AssembleError};
+use crate::pipeline::testing::{device, engine_dir, llvm_assemble, spirv_insts};
 use crate::pipeline::RenderPipeline;
 use crate::spirv::testing::check_words_valid;
 
 const STEMS: [&str; 2] = ["lavapipe", "moltenvk-m3"];
 
-fn fixture(stem: &str) -> Option<Library> {
-    match llvm_assemble(&engine_dir().join(format!("{stem}.ll"))) {
-        Ok(b) => Some(Library::from_air(&b).expect("library")),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected {stem}.ll: {why}"),
-    }
-}
-
-fn device(stem: &str) -> Device {
-    device_with(stem)
-}
-
-fn device_with(stem: &str) -> Device {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../metal2vulkan-validation/profiles")
-        .join(format!("{stem}.json"));
-    let text = std::fs::read_to_string(path).expect("profile");
-    let description = DeviceDescription::from_khronos_json(&text, None).expect("description");
-    Device::from_queries(description).expect("device")
+fn fixture(stem: &str) -> Library {
+    Library::from_air(&llvm_assemble(&engine_dir().join(format!("{stem}.ll")))).expect("library")
 }
 
 /// The fullscreen triangle drawn white into one `RGBA8Unorm` attachment at `samples`.
@@ -137,9 +106,7 @@ fn defaults_and_properties_that_change_nothing_keep_the_pipeline() {
         (0, u32::MAX)
     );
     assert_eq!(PrivateRenderState::default(), s);
-    let Some(lib) = fixture("rt6_render_state") else {
-        return;
-    };
+    let lib = fixture("rt6_render_state");
     for stem in STEMS {
         let dev = device(stem);
         for samples in [1, 4] {
@@ -173,9 +140,7 @@ fn defaults_and_properties_that_change_nothing_keep_the_pipeline() {
 
 #[test]
 fn the_sample_mask_is_its_bits_within_the_sample_count() {
-    let Some(lib) = fixture("rt6_render_state") else {
-        return;
-    };
+    let lib = fixture("rt6_render_state");
     let cases: [(u32, u64, Option<u32>); 6] = [
         (4, 0x5, Some(0x5)),
         (4, 0, Some(0)),
@@ -217,8 +182,8 @@ fn the_sample_mask_is_its_bits_within_the_sample_count() {
 /// The storage classes of the variables `words` decorates `BuiltIn SampleMask` (1 `Input`, 3
 /// `Output`), sorted.
 fn sample_mask_variables(words: &[u32]) -> Vec<u32> {
-    const DECORATE: u32 = 71;
-    const VARIABLE: u32 = 59;
+    const DECORATE: u32 = crate::spv::Op::Decorate as u32;
+    const VARIABLE: u32 = crate::spv::Op::Variable as u32;
     const BUILT_IN: u32 = 11;
     const SAMPLE_MASK: u32 = 20;
     let (mut ids, mut classes) = (Vec::new(), Vec::new());
@@ -240,14 +205,12 @@ fn sample_mask_variables(words: &[u32]) -> Vec<u32> {
 
 #[test]
 fn a_function_that_could_tell_applies_the_mask_itself() {
-    let (Some(lib), Some(rate), Some(multi), Some(early)) = (
+    let (lib, rate, multi, early) = (
         fixture("rt6_render_state"),
         fixture("sample_rate"),
         fixture("multisample"),
         fixture("cfb_depth_never"),
-    ) else {
-        return;
-    };
+    );
     let stage = |lib: &Library, name: &str| {
         StageSource::Function(FunctionDescriptor::new(
             lib.function(name).expect("function"),
@@ -335,15 +298,13 @@ fn a_function_that_could_tell_applies_the_mask_itself() {
 /// (the one mask, or the four masks packed a byte each where they differ between a quad's
 /// pixels) are among them.
 fn constants(words: &[u32]) -> Vec<u32> {
-    const CONSTANT: u32 = 43;
+    const CONSTANT: u32 = crate::spv::Op::Constant as u32;
     let mut out = Vec::new();
-    let mut i = 5;
-    while i < words.len() {
-        let (op, n) = (words[i] & 0xffff, (words[i] >> 16) as usize);
-        if op == CONSTANT && n == 4 {
-            out.push(words[i + 3]);
+    for inst in spirv_insts(words) {
+        let op = inst[0] & 0xffff;
+        if op == CONSTANT && inst.len() == 4 {
+            out.push(inst[3]);
         }
-        i += n.max(1);
     }
     out
 }
@@ -374,9 +335,7 @@ fn the_sample_coverage_is_applied_by_the_pixels_place_in_its_quad() {
     assert_eq!(coverage_masks(0.0295, 4), Some([0x1, 0, 0, 0]));
     assert_eq!(coverage_masks(0.029, 4), Some([0; 4]));
     assert_eq!(coverage_masks(0.5, 8), None);
-    let Some(lib) = fixture("rt6_render_state") else {
-        return;
-    };
+    let lib = fixture("rt6_render_state");
     for stem in STEMS {
         let dev = device(stem);
         for samples in [1, 4] {
@@ -466,9 +425,7 @@ fn the_sample_coverage_is_applied_by_the_pixels_place_in_its_quad() {
 #[test]
 fn each_property_not_built_refuses_a_value_other_than_metals_default() {
     use PrivateRenderField as F;
-    let Some(lib) = fixture("rt6_render_state") else {
-        return;
-    };
+    let lib = fixture("rt6_render_state");
     let cases: [(fn(&mut PrivateRenderState), PrivateRenderField); 2] = [
         (
             |p| {
@@ -525,9 +482,7 @@ fn each_property_not_built_refuses_a_value_other_than_metals_default() {
 fn a_snorm_attachment_notes_the_minimum_code_metal_s_pass_rewrites() {
     use crate::pipeline::artifact::PrecisionNote;
     use crate::vk::ShaderStage;
-    let Some(lib) = fixture("rt6_render_state") else {
-        return;
-    };
+    let lib = fixture("rt6_render_state");
     let with = |pf: PixelFormat, samples: u32| {
         let mut d = render(&lib, samples);
         d.color_attachments[0] = Some(ColorAttachmentDescriptor::new(pf));
@@ -572,9 +527,7 @@ fn a_snorm_attachment_notes_the_minimum_code_metal_s_pass_rewrites() {
 fn a_shared_exponent_attachment_notes_the_words_metal_s_pass_normalizes() {
     use crate::pipeline::artifact::PrecisionNote;
     use crate::vk::ShaderStage;
-    let Some(lib) = fixture("rt6_render_state") else {
-        return;
-    };
+    let lib = fixture("rt6_render_state");
     let with = |pf: PixelFormat, samples: u32| {
         let mut d = render(&lib, samples);
         d.color_attachments[0] = Some(ColorAttachmentDescriptor::new(pf));
@@ -638,9 +591,7 @@ fn the_logic_operation_draws_as_metal_s_or_is_refused() {
     use crate::error::{Attachment, Capability};
     use crate::metal::BlendFactor;
     use crate::vk;
-    let Some(lib) = fixture("rt6_render_state") else {
-        return;
-    };
+    let lib = fixture("rt6_render_state");
     let with = |pf: PixelFormat, blended: bool, op: Option<u64>| {
         let mut d = render(&lib, 1);
         let mut a = ColorAttachmentDescriptor::new(pf);
@@ -799,9 +750,7 @@ fn the_logic_operation_draws_as_metal_s_or_is_refused() {
 
 /// The device of profile `stem` with each feature of `features` off.
 fn device_without(stem: &str, features: &[&str]) -> Device {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../metal2vulkan-validation/profiles")
-        .join(format!("{stem}.json"));
+    let path = metal2vulkan_devtools::profiles_dir().join(format!("{stem}.json"));
     let mut text = std::fs::read_to_string(path).expect("profile");
     for f in features {
         let on = format!("\"{f}\": true");
@@ -823,6 +772,16 @@ fn native_logic(p: &RenderPipeline) -> bool {
     })
 }
 
+/// Whether the fragment stage of `p` notes a NaN test of the translation's own that a device may
+/// fold (`DevicePackConversion`).
+fn notes_own_nan_test(p: &RenderPipeline) -> bool {
+    p.stages.iter().any(|s| {
+        s.stage == crate::vk::ShaderStage::FRAGMENT
+            && s.precision_notes
+                .contains(&crate::pipeline::PrecisionNote::DevicePackConversion)
+    })
+}
+
 /// The private alpha test: the fragment function runs it at its returns, reading the encoder's
 /// reference as a push field for every function but `Never`, which kills every fragment; `Always`
 /// keeps the pipeline as without the test. The keys a consumer looks the pipeline up by name the
@@ -832,9 +791,7 @@ fn native_logic(p: &RenderPipeline) -> bool {
 fn the_alpha_test_runs_in_the_fragment_function() {
     use crate::metal::CompareFunction;
     use crate::pipeline::sym::{PushField, Stage};
-    let Some(lib) = fixture("rt6_render_state") else {
-        return;
-    };
+    let lib = fixture("rt6_render_state");
     let reads_reference = |p: &RenderPipeline| {
         p.interface.push.iter().any(|pl| {
             pl.stage == Stage::Fragment
@@ -854,6 +811,7 @@ fn the_alpha_test_runs_in_the_fragment_function() {
             .fragment_inputs
             .expect("fragment inputs");
         assert_eq!(untested.alpha_test, None, "{stem}");
+        assert!(!notes_own_nan_test(&base), "{stem}");
         for raw in 0..=7u64 {
             let what = format!("{stem} function {raw}");
             let mut d = render(&lib, 1);
@@ -883,6 +841,13 @@ fn the_alpha_test_runs_in_the_fragment_function() {
             assert_eq!(keys.pipeline, p.key, "{what}");
             let inputs = keys.fragment_inputs.expect("fragment inputs");
             assert_eq!(inputs.alpha_test, Some(function), "{what}");
+            // The function holds no float operation, so its entry lets a device assume no NaN,
+            // which the tested alpha's code takes as 0; `Never` reads no alpha.
+            assert_eq!(
+                notes_own_nan_test(&p),
+                function != CompareFunction::Never,
+                "{what}"
+            );
             let Some(StageSource::Function(f)) = &d.fragment else {
                 unreachable!("a function fragment stage")
             };
@@ -916,9 +881,7 @@ fn the_alpha_test_runs_in_the_fragment_function() {
 #[test]
 fn the_depth_compare_clamp_mask_clamps_its_samplers_references() {
     use crate::pipeline::stage_io::DepthCompares;
-    let Some(lib) = fixture("pdc_compare_clamp") else {
-        return;
-    };
+    let lib = fixture("pdc_compare_clamp");
     let pipeline = |fragment: &str, mask: u32| {
         let stage = |name: &str| {
             StageSource::Function(FunctionDescriptor::new(
@@ -959,6 +922,7 @@ fn the_depth_compare_clamp_mask_clamps_its_samplers_references() {
                 let d = pipeline(fragment, mask);
                 let p = compile(&dev, &d, &what);
                 assert_eq!(same_modules(&p, &base), clamped == 0, "{what}");
+                assert_eq!(notes_own_nan_test(&p), clamped != 0, "{what}");
                 for m in &p.stages {
                     check_words_valid(&m.spirv, &p.requirements, dev.profile())
                         .unwrap_or_else(|e| panic!("{what} {:?}: L3: {e}", m.stage));
@@ -1026,9 +990,7 @@ fn the_depth_compare_clamp_mask_clamps_its_samplers_references() {
 
 #[test]
 fn the_compute_custom_border_color_flag_keeps_the_pipeline() {
-    let Some(kernels) = fixture("a27_a4_atomic_load_only") else {
-        return;
-    };
+    let kernels = fixture("a27_a4_atomic_load_only");
     let f = kernels.function("a4_atomic_load_only").expect("kernel");
     let mut d = ComputePipelineDescriptor::new(StageSource::Function(FunctionDescriptor::new(f)));
     for stem in STEMS {
@@ -1043,4 +1005,68 @@ fn the_compute_custom_border_color_flag_keeps_the_pipeline() {
             .unwrap_or_else(|e| panic!("{stem}: {e}"));
         assert_eq!(kept.key, base.key, "{stem}");
     }
+}
+
+/// The private alpha test where a return cannot kill. In a function with a raster order group, whose
+/// body runs inside an interlock, the return records the failure for the entry to kill after the
+/// critical section, whether or not the function discards or writes a depth: `fragment_rog`'s
+/// functions of a `float4` color compile and validate on every committed profile that makes them
+/// without the test. A function that loops over its covered samples, where a kill would drop every
+/// sample's outputs, is refused (`PrivateRenderField::AlphaTest`).
+#[test]
+fn the_alpha_test_of_an_ordered_function_records_and_of_a_looping_one_is_refused() {
+    use crate::metal::CompareFunction;
+    use crate::pipeline::testing::{compile_with, link_and_validate, llvm_assemble_text};
+    use crate::pipeline::LoweringInputs;
+    use crate::spirv::testing::committed_profiles;
+    let ordered = llvm_assemble(&engine_dir().join("fragment_rog.ll"));
+    let looping = r#"target triple = "air64-apple-macosx14.0.0"
+
+define <4 x float> @looped(i32 %mask, i32 %sample) {
+  %m = uitofp i32 %mask to float
+  %s = uitofp i32 %sample to float
+  %a = insertelement <4 x float> zeroinitializer, float %m, i64 0
+  %b = insertelement <4 x float> %a, float %s, i64 3
+  ret <4 x float> %b
+}
+!air.fragment = !{!0}
+!air.language_version = !{!5}
+!0 = !{ptr @looped, !1, !2}
+!1 = !{!3}
+!2 = !{!4, !6}
+!3 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4", !"air.arg_name", !"out"}
+!4 = !{i32 0, !"air.sample_mask_in", !"air.arg_type_name", !"uint", !"air.arg_name", !"mask"}
+!5 = !{!"Metal", i32 4, i32 0, i32 0}
+!6 = !{i32 1, !"air.sample_id", !"air.arg_type_name", !"uint", !"air.arg_name", !"sample"}
+"#;
+    let looping = llvm_assemble_text(looping);
+    let (mut made, mut refusals) = (0, 0);
+    for (stem, p) in committed_profiles().expect("profiles") {
+        for function in [CompareFunction::GreaterEqual, CompareFunction::Never] {
+            for entry in ["rog_buffer", "rog_texture", "rog_output"] {
+                let what = format!("{entry} {function:?} on {stem}");
+                let mut inputs = LoweringInputs::new();
+                if compile_with(&ordered, entry, &p, &inputs).is_err() {
+                    continue;
+                }
+                inputs.alpha_test = Some(function);
+                let a = compile_with(&ordered, entry, &p, &inputs)
+                    .unwrap_or_else(|e| panic!("{what}: {e}"));
+                link_and_validate(&a, &p).unwrap_or_else(|e| panic!("{what}: {e}"));
+                made += 1;
+            }
+            let mut inputs = LoweringInputs::new();
+            inputs.multisampled = true;
+            if compile_with(&looping, "looped", &p, &inputs).is_err() {
+                continue;
+            }
+            inputs.alpha_test = Some(function);
+            match compile_with(&looping, "looped", &p, &inputs) {
+                Err(e) => assert_eq!(e, refused(PrivateRenderField::AlphaTest), "{stem}"),
+                Ok(_) => panic!("{stem}: the looping function took the test"),
+            }
+            refusals += 1;
+        }
+    }
+    assert!(made > 0 && refusals > 0, "{made} made, {refusals} refused");
 }

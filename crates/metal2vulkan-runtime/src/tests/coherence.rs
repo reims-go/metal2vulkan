@@ -2,8 +2,8 @@
 //! kind: the device holds a coherence state exactly where its Shared type, as it reads it, is not
 //! host-coherent, and makes no flush or invalidate where it holds none. Where it holds one (every
 //! device the floor opens through the refused device's view,
-//! `crate::tests::command::on_device::cached_types_incoherent`): the zero source is flushed at its
-//! make; a fill into a Shared buffer is flushed over the buffer's atoms before its submission, then
+//! `crate::tests::command::on_device::cached_types_incoherent`): the zero source, in the parameter
+//! ring's coherent type, is not flushed at its make; a fill into a Shared buffer is flushed over the buffer's atoms before its submission, then
 //! flushed and invalidated there before its status reads completed, and its bytes are the fill's; a
 //! fill into a Private buffer makes no call; the bytes a texture's `replace_region` stages are
 //! flushed once, and those its `get_bytes` reads flushed and invalidated once. Each call is counted
@@ -53,6 +53,9 @@
 //!   dispatch that calls through the table, and not settled;
 //! - a shared event's value a GPU signal raised: before `signaledValue` or a wait shows it, what
 //!   the command buffer in flight that signalled it may write is flushed and invalidated;
+//! - a command buffer's end, seen by `CommandBuffer::reached_end` before its status reads completed:
+//!   what it may write is flushed and invalidated before the first call that answers true returns,
+//!   and by no later one;
 //! - a glyph or tile upload's route, a blit of a sub-range of a 4 KiB Shared source the host
 //!   wrote, its rows no multiple of 64 bytes apart, into an R8 texture over a Shared buffer that
 //!   is also a render attachment: the source and the texture's buffer flushed before the
@@ -71,37 +74,34 @@
 //! finding its facts held: neither for draws that reach only their bound slots, reads for draws
 //! and dispatches that read a texture through an argument buffer, writes for dispatches that
 //! write the textures one holds.
-//!
-//! `llvm-as` assembles the kernels' fixtures; without it those tests skip visibly.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
     use crate::tests::blit::on_device::settled;
     use crate::tests::command::on_device::{
-        each_device, each_device_under_the_view, finished, on_each_device, shared_event, within,
-        PATIENCE,
+        dispatched_on, each_device, each_device_under_the_view, finished, on_each_device, ran,
+        shared_event, within, PATIENCE,
     };
     use crate::tests::copy_over::on_device::FILL;
     use crate::tests::draw::on_device as draw;
+    use crate::tests::draw::on_device::{bytes_of, fixture, put, texels_of};
     use crate::tests::import::on_device::{free, host_memory, releasing, wait_until};
-    use crate::tests::labels::Label;
     use crate::tests::layouts::{coherence_calls, Recording};
+    use crate::tests::skips::skipped;
     use crate::texture::TextureObject;
     use crate::{
         Buffer, BufferLayout, ClearColor, ColorAttachmentDescriptor, CommandBuffer,
         CommandBufferStatus, CommandQueue, ComputeCommandEncoder, ComputePipelineDescriptor,
         ComputePipelineState, CullMode, Device, DispatchType, Error, FunctionDescriptor,
-        FunctionHandle, HeapRange, HostBytes, IndexClass, Library, Limit, LinkedFunction,
-        LoadAction, MemoryClass, Metrics, PixelFormat, PrimitiveType, Region, RenderPassDescriptor,
+        FunctionHandle, HeapRange, IndexClass, Library, Limit, LinkedFunction, LoadAction,
+        MemoryClass, Metrics, PixelFormat, PrimitiveType, Region, RenderPassDescriptor,
         RenderPipelineDescriptor, Resource, ResourceUsage, SharedEvent, StageSource, StorageMode,
         Texture, TextureDescriptor, TexturePlace, TextureType, TextureUsage,
         VisibleFunctionTableDescriptor,
     };
     use metal2vulkan::bind::function_table_entry_offset;
     use metal2vulkan::pipeline::LinkedFunctions;
-    use metal2vulkan_devtools::{
-        engine_dir, fixtures_dir, llvm_assemble, llvm_assemble_text, AssembleError,
-    };
+    use metal2vulkan_devtools::{engine_dir, fixtures_dir, llvm_assemble_text};
     use std::sync::atomic::Ordering;
 
     /// From `before` to `after`: the flushes, their bytes, the invalidates, their bytes, the
@@ -221,13 +221,6 @@ mod on_device {
         atom.unwrap_or_else(|| panic!("{name}: the view built the coherence state"))
     }
 
-    /// `command_buffer` committed and complete with no error.
-    fn run(name: &str, command_buffer: &CommandBuffer) {
-        command_buffer.commit().expect("a commit");
-        finished(name, command_buffer);
-        assert_eq!(command_buffer.error(), None, "{name}");
-    }
-
     /// Writes `bytes` over the first bytes of `buffer`, which no command uses meanwhile.
     fn write(buffer: &Buffer, bytes: &[u8]) {
         assert!(bytes.len() as u64 <= buffer.length(), "the bytes fit");
@@ -237,14 +230,6 @@ mod on_device {
         unsafe {
             (contents.as_ptr()).copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
         }
-    }
-
-    /// The bytes of `buffer`, read once the work that wrote them completed.
-    fn bytes_of(buffer: &Buffer) -> Vec<u8> {
-        let contents = buffer.contents().expect("host bytes");
-        // SAFETY: the buffer is alive and holds its length's bytes, which no command writes
-        // meanwhile.
-        unsafe { std::slice::from_raw_parts(contents.as_ptr(), buffer.length() as usize) }.to_vec()
     }
 
     /// `len` bytes, the `i`th `seed + 7 i`.
@@ -264,18 +249,6 @@ mod on_device {
             .collect()
     }
 
-    /// The fixture `fixture`'s library, or None where `llvm-as` is missing.
-    fn library(fixture: &str) -> Option<Library> {
-        match llvm_assemble(&engine_dir().join(format!("{fixture}.ll"))) {
-            Ok(bitcode) => Some(Library::from_air(&bitcode).expect("the library")),
-            Err(AssembleError::Missing(why)) => {
-                eprintln!("SKIPPED: {why}");
-                None
-            }
-            Err(error) => panic!("{fixture}: {error:?}"),
-        }
-    }
-
     /// A command buffer of `queue` with one fill of `range` of `buffer` to `value`, committed and
     /// complete with no error.
     fn fill(
@@ -290,7 +263,7 @@ mod on_device {
         (encoder.fill_buffer(buffer, range, value))
             .unwrap_or_else(|error| panic!("{name}: {error}"));
         encoder.end_encoding();
-        run(name, &command_buffer);
+        ran(name, &command_buffer);
     }
 
     /// The calls of the zero source's make, then of a fill into a Shared buffer, of one into a
@@ -302,7 +275,9 @@ mod on_device {
         const LEN: u64 = 64;
         let counters = Seen { name, device };
         settled(device);
-        within("the zero source", || device.core().filler.get().is_some());
+        within("the zero source", || {
+            device.core().zero_source.get().is_some()
+        });
         let made = counters.metrics();
         println!(
             "coherence: {name}: atom {atom:?}; at the zero source's make: flushes {}, bytes {}",
@@ -340,18 +315,11 @@ mod on_device {
         // A texture with no index: only its copies reach it.
         let texture =
             (device.new_texture_for_views(&d)).unwrap_or_else(|error| panic!("{name}: {error}"));
-        let whole = Region {
-            origin: [0; 3],
-            size: [4, 4, 1],
-        };
         let texels: Vec<u8> = (0..64).collect();
         let before = counters.metrics();
-        (texture.replace_region(whole, 0, 0, HostBytes::from(&texels[..]), 16, 0))
-            .unwrap_or_else(|error| panic!("{name}: {error}"));
+        put(&texture, 0, 0, &texels);
         let replaced = counters.metrics();
-        let mut read = vec![0u8; 64];
-        (texture.get_bytes(&mut read, 16, 0, whole, 0, 0))
-            .unwrap_or_else(|error| panic!("{name}: {error}"));
+        let read = texels_of(&texture, 0, 0, 64);
         let staged_in = calls(&before, &replaced);
         let staged_out = calls(&replaced, &counters.metrics());
         println!(
@@ -362,12 +330,12 @@ mod on_device {
         assert!(bytes.iter().all(|&byte| byte == 0x5a), "{name}: the fill");
         assert_eq!(read, texels, "{name}: the texture's bytes");
         assert_eq!(into_private, [0; 9], "{name}: a fill into a Private buffer");
+        assert_eq!(
+            (made.shared_flushes, made.shared_invalidates),
+            (0, 0),
+            "{name}: the zero source's make, in a host-coherent type"
+        );
         let Some(atom) = atom else {
-            assert_eq!(
-                (made.shared_flushes, made.shared_invalidates),
-                (0, 0),
-                "{name}: the zero source's make, with no coherence state"
-            );
             for (work, calls) in [
                 ("a fill into a Shared buffer", into_shared),
                 ("replace_region", staged_in),
@@ -388,10 +356,6 @@ mod on_device {
             );
             return;
         };
-        assert!(
-            made.shared_flushes >= 1,
-            "{name}: the zero source was flushed at its make"
-        );
         // The buffer's bytes in its block, widened to whole atoms; a block starts at a multiple
         // of 64 KiB of its allocation.
         let widened = atoms(OFFSET, LEN, atom);
@@ -437,10 +401,6 @@ mod on_device {
             "{name}: get_bytes's settle, at the staging point, invalidating what it flushed"
         );
         let total = counters.metrics();
-        assert!(
-            made.shared_staging_flushed_bytes >= crate::fill::ZEROS,
-            "{name}: the zero source's flush, at the staging point: {made:?}"
-        );
         calls(&Metrics::default(), &total);
         let [flush, invalidate] = nanos(&Metrics::default(), &total);
         println!(
@@ -467,7 +427,7 @@ mod on_device {
         use ash::vk::MemoryPropertyFlags as F;
         let runtime = crate::tests::validation::instance(&[]);
         let (_, vk_instance) = runtime.raw();
-        on_each_device(Label::Coherence, &runtime, |name, _, device| {
+        on_each_device(&runtime, |name, _, device| {
             let physical = device.raw().physical_device;
             // SAFETY: the device's physical device is one of the instance's.
             let memory = unsafe { vk_instance.get_physical_device_memory_properties(physical) };
@@ -506,7 +466,7 @@ mod on_device {
         const LEN: u64 = 100;
         let runtime = crate::tests::validation::instance(&[]);
         let (_, vk_instance) = runtime.raw();
-        on_each_device(Label::CoherencePoints, &runtime, |name, _, device| {
+        on_each_device(&runtime, |name, _, device| {
             let physical = device.raw().physical_device;
             // SAFETY: the device's physical device is one of the instance's.
             let (memory, limits) = unsafe {
@@ -594,7 +554,7 @@ mod on_device {
     #[test]
     fn every_device_opened_under_the_view_flushes_and_invalidates_the_shared_memory_work_reaches() {
         let _recording = Recording::start();
-        each_device_under_the_view(Label::CoherenceUnderTheView, |name, _, device, _| {
+        each_device_under_the_view(|name, _, device, _| {
             let atom = (device.core().coherence.as_ref()).map(|coherence| coherence.atom);
             assert!(atom.is_some(), "{name}: the view built the coherence state");
             calls_of_the_work(name, &device, atom);
@@ -611,7 +571,7 @@ mod on_device {
     fn every_device_opened_under_the_view_flushes_a_texture_over_a_shared_buffer_and_its_view() {
         let _recording = Recording::start();
         const HEIGHT: u32 = 4;
-        each_device_under_the_view(Label::CoherenceOver, |name, _, device, _| {
+        each_device_under_the_view(|name, _, device, _| {
             let atom = atom(name, &device);
             let counters = Seen {
                 name,
@@ -625,7 +585,7 @@ mod on_device {
             let width = u32::try_from(row / 4).expect("a width");
             let mut d = TextureDescriptor::new(TextureType::Type2D, format, width, HEIGHT);
             d.usage = TextureUsage::SHADER_READ;
-            let _grant = (device.grant_indices(IndexClass::Texture, 4096, 6))
+            let _grant = (device.grant_indices(IndexClass::Texture, 4096, 4))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             let queue = device.new_command_queue(4).expect("a queue");
             let packed = row * u64::from(HEIGHT);
@@ -648,32 +608,19 @@ mod on_device {
                 (encoder.copy_from_texture_to_buffer(texture, at, size, &out, layout))
                     .unwrap_or_else(|error| panic!("{name}: {error}"));
                 encoder.end_encoding();
-                run(name, &command_buffer);
+                ran(name, &command_buffer);
                 calls(&before, &counters.metrics())
             };
             let mut indices = 4096..;
             let mut seeds = 1..;
-            for (form, pitch, replay) in [
-                ("in place", row, false),
-                ("an image of its own", row + align, false),
-                ("replayable allocation", row, true),
-            ] {
+            for (form, pitch) in [("in place", row), ("an image of its own", row + align)] {
                 let len = pitch * u64::from(HEIGHT);
-                let block = if replay {
-                    device.take_block(MemoryClass::Shared, len)
-                } else {
-                    device.take_local_block(MemoryClass::Shared, len)
-                }
-                .expect("a block");
+                let block = (device.take_block(MemoryClass::Shared, len)).expect("a block");
                 let buffer = (device.new_buffer(block.id, 0, len, None)).expect("a buffer");
                 let texture = (buffer.new_texture(&d, indices.next(), 0, pitch))
                     .unwrap_or_else(|error| panic!("{name}: {form}: {error}"));
                 let copied = texture.copied_over().is_some();
-                assert_eq!(
-                    copied,
-                    pitch != row || (replay && device.buffer_device_address_capture_replay()),
-                    "{name}: {form}"
-                );
+                assert_eq!(copied, pitch != row, "{name}: {form}");
                 let view = (texture.new_texture_view(
                     format,
                     TextureType::Type2D,
@@ -742,17 +689,12 @@ mod on_device {
     ) -> [u64; 9] {
         let counters = Seen { name, device };
         let before = counters.metrics();
-        let command_buffer = queue.command_buffer().expect("a command buffer");
-        let mut encoder =
-            (command_buffer.compute_command_encoder(DispatchType::Serial)).expect("an encoder");
-        encoder.set_compute_pipeline_state(state).expect("a state");
-        encoder.set_buffer(Some(held), 0, 0).expect("held");
-        encoder.set_buffer(Some(out), 0, 1).expect("out");
-        declare(&mut encoder);
-        (encoder.dispatch_threadgroups([2, 1, 1], [THREADS / 2, 1, 1]))
-            .unwrap_or_else(|error| panic!("{name}: {error}"));
-        encoder.end_encoding();
-        run(name, &command_buffer);
+        dispatched_on(name, queue, state, |encoder| {
+            encoder.set_buffer(Some(held), 0, 0)?;
+            encoder.set_buffer(Some(out), 0, 1)?;
+            declare(encoder);
+            encoder.dispatch_threadgroups([2, 1, 1], [THREADS / 2, 1, 1])
+        });
         calls(&before, &counters.metrics())
     }
 
@@ -765,10 +707,8 @@ mod on_device {
     #[test]
     fn every_device_opened_under_the_view_flushes_a_buffer_declared_with_use_resource() {
         let _recording = Recording::start();
-        let Some(library) = library("ab_pointers") else {
-            return;
-        };
-        each_device_under_the_view(Label::CoherenceUseResource, |name, _, device, _| {
+        let library = fixture("ab_pointers");
+        each_device_under_the_view(|name, _, device, _| {
             let atom = atom(name, &device);
             let state = ab_address(name, &device, &library);
             let queue = device.new_command_queue(4).expect("a queue");
@@ -826,10 +766,8 @@ mod on_device {
     #[test]
     fn every_device_opened_under_the_view_flushes_and_settles_a_shared_heap_named_by_use_heap() {
         let _recording = Recording::start();
-        let Some(library) = library("ab_pointers") else {
-            return;
-        };
-        each_device_under_the_view(Label::CoherenceUseHeap, |name, _, device, _| {
+        let library = fixture("ab_pointers");
+        each_device_under_the_view(|name, _, device, _| {
             let atom = atom(name, &device);
             let state = ab_address(name, &device, &library);
             let queue = device.new_command_queue(4).expect("a queue");
@@ -876,7 +814,7 @@ mod on_device {
     fn every_device_opened_under_the_view_flushes_a_blits_shared_source_before_its_submission() {
         let _recording = Recording::start();
         const LEN: u64 = 1000;
-        each_device_under_the_view(Label::CoherenceBlitSource, |name, _, device, _| {
+        each_device_under_the_view(|name, _, device, _| {
             let atom = atom(name, &device);
             let counters = Seen {
                 name,
@@ -895,7 +833,7 @@ mod on_device {
                 (encoder.copy_from_buffer_to_buffer(from, 0, to, 0, LEN))
                     .unwrap_or_else(|error| panic!("{name}: {error}"));
                 encoder.end_encoding();
-                run(name, &command_buffer);
+                ran(name, &command_buffer);
                 calls(&before, &counters.metrics())
             };
             let round = |host: &[u8]| {
@@ -937,12 +875,10 @@ mod on_device {
     fn every_device_opened_under_the_view_flushes_a_function_tables_words_before_a_call() {
         let _recording = Recording::start();
         const CALLS: u32 = 12;
-        let (Some(caller), Some(functions)) = (
-            library("visible_table_caller"),
-            library("visible_table_functions"),
-        ) else {
-            return;
-        };
+        let (caller, functions) = (
+            fixture("visible_table_caller"),
+            fixture("visible_table_functions"),
+        );
         let function = |name: &str| functions.function(name).expect(name);
         let linked = LinkedFunctions::new()
             .with_function(function("table_add"))
@@ -953,7 +889,7 @@ mod on_device {
         let descriptor = ComputePipelineDescriptor::new(StageSource::Function(
             FunctionDescriptor::new(kernel).with_linked(linked),
         ));
-        each_device_under_the_view(Label::CoherenceFunctionTable, |name, _, device, _| {
+        each_device_under_the_view(|name, _, device, _| {
             let atom = atom(name, &device);
             let counters = Seen {
                 name,
@@ -973,16 +909,11 @@ mod on_device {
             let dispatch = |entries: &[Option<FunctionHandle>]| {
                 (table.set_functions(entries, 0)).unwrap_or_else(|error| panic!("{name}: {error}"));
                 let before = counters.metrics();
-                let command_buffer = queue.command_buffer().expect("a command buffer");
-                let mut encoder = (command_buffer.compute_command_encoder(DispatchType::Serial))
-                    .expect("an encoder");
-                encoder.set_compute_pipeline_state(&state).expect("a state");
-                encoder.set_buffer(Some(&out), 0, 0).expect("out");
-                (encoder.set_visible_function_table(Some(&table), 1)).expect("the table");
-                (encoder.dispatch_threads([CALLS, 1, 1], [CALLS, 1, 1]))
-                    .unwrap_or_else(|error| panic!("{name}: {error}"));
-                encoder.end_encoding();
-                run(name, &command_buffer);
+                dispatched_on(name, &queue, &state, |encoder| {
+                    encoder.set_buffer(Some(&out), 0, 0)?;
+                    encoder.set_visible_function_table(Some(&table), 1)?;
+                    encoder.dispatch_threads([CALLS, 1, 1], [CALLS, 1, 1])
+                });
                 calls(&before, &counters.metrics())
             };
             // The first dispatch takes the first uses; the second, its entries swapped by the
@@ -1015,6 +946,84 @@ mod on_device {
         });
     }
 
+    /// Under the view, a fill of a Shared buffer whose end the host sees by
+    /// `CommandBuffer::reached_end`, the completion side held: the first call that answers true
+    /// flushes and invalidates the buffer over its atoms, once, and the host reads the fill's bytes;
+    /// calls after it, and one before the commit, make none. The completion settles the buffer once
+    /// more, and a byte the host wrote there in between stays.
+    #[test]
+    fn every_device_opened_under_the_view_settles_the_writes_once_as_an_end_is_seen() {
+        let _recording = Recording::start();
+        const OFFSET: u64 = 256;
+        const LEN: u64 = 64;
+        each_device_under_the_view(|name, _, device, _| {
+            let atom = atom(name, &device);
+            let counters = Seen {
+                name,
+                device: &device,
+            };
+            let queue = device.new_command_queue(4).expect("a queue");
+            let block = (device.take_block(MemoryClass::Shared, 1)).expect("a block");
+            let buffer = (device.new_buffer(block.id, OFFSET, LEN, Some(0))).expect("a buffer");
+            // The first fill, so the counted one meets no first use.
+            fill(name, &queue, &buffer, 0..LEN, 1);
+            let widened = atoms(block.offset + OFFSET, LEN, atom);
+            let before = counters.metrics();
+            let command_buffer = queue.command_buffer().expect("a command buffer");
+            let mut encoder = command_buffer.blit_command_encoder().expect("an encoder");
+            (encoder.fill_buffer(&buffer, 0..LEN, 0x47))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            encoder.end_encoding();
+            let uncommitted = command_buffer.reached_end();
+            let rounds = device.core().done.hold_rounds();
+            command_buffer.commit().expect("a commit");
+            within("the end", || command_buffer.reached_end());
+            let bytes = bytes_of(&buffer);
+            let first = counters.metrics();
+            let again = (0..3).all(|_| command_buffer.reached_end());
+            let second = counters.metrics();
+            let status = command_buffer.status();
+            write(&buffer, &[0x99]);
+            drop(rounds);
+            finished(name, &command_buffer);
+            let after = counters.metrics();
+            assert_eq!(command_buffer.error(), None, "{name}");
+            let [seen, asked, completed] =
+                [(&before, &first), (&first, &second), (&second, &after)]
+                    .map(|(from, to)| calls(from, to));
+            println!(
+                "coherence_end: {name}: to the end seen {seen:?}, asked again {asked:?}, to the \
+                 completion {completed:?}; the buffer {widened} bytes"
+            );
+            assert!(!uncommitted && again, "{name}: the answers around it");
+            assert_ne!(
+                status,
+                CommandBufferStatus::Completed,
+                "{name}: in flight when its end was seen"
+            );
+            assert_eq!(
+                seen,
+                one_submission(widened, widened),
+                "{name}: the submission's flush, then the settle before the end is told"
+            );
+            assert!(
+                bytes.iter().all(|&byte| byte == 0x47),
+                "{name}: the fill's bytes when the end is seen"
+            );
+            assert_eq!(asked, [0; 9], "{name}: a second true settles nothing");
+            assert_eq!(
+                completed,
+                [1, widened, 1, widened, 0, 0, widened, 0, 0],
+                "{name}: the completion's own settle"
+            );
+            let bytes = bytes_of(&buffer);
+            assert!(
+                bytes[0] == 0x99 && bytes[1..].iter().all(|&byte| byte == 0x47),
+                "{name}: the host's byte and the fill's, past the completion"
+            );
+        });
+    }
+
     /// How the host sees a shared event's value: its `signaledValue` reaching it, or a wait for
     /// it returning.
     type Sees = fn(&SharedEvent, u64);
@@ -1032,7 +1041,7 @@ mod on_device {
         let _recording = Recording::start();
         const OFFSET: u64 = 256;
         const LEN: u64 = 64;
-        each_device_under_the_view(Label::CoherenceEvent, |name, _, device, _| {
+        each_device_under_the_view(|name, _, device, _| {
             let atom = atom(name, &device);
             let counters = Seen {
                 name,
@@ -1142,7 +1151,7 @@ mod on_device {
         };
         const ORIGIN: [u32; 2] = [3, 2];
         const SIZE: [u32; 2] = [90, 12];
-        each_device_under_the_view(Label::CoherenceUpload, |name, _, device, _| {
+        each_device_under_the_view(|name, _, device, _| {
             let atom = atom(name, &device);
             let counters = Seen {
                 name,
@@ -1181,7 +1190,7 @@ mod on_device {
                 (encoder.copy_from_buffer(source, LAYOUT, size, &texture, to))
                     .unwrap_or_else(|error| panic!("{name}: {error}"));
                 encoder.end_encoding();
-                run(name, &command_buffer);
+                ran(name, &command_buffer);
                 calls(&before, &counters.metrics())
             };
             // The texture's buffer once the region took `host`'s rows: the zeros of its make
@@ -1227,7 +1236,7 @@ mod on_device {
             );
 
             let Some((_, alignment)) = device.core().imports.host.as_ref() else {
-                println!("coherence_upload: {name}: imports no host memory");
+                skipped(name, "imports no host memory");
                 return;
             };
             let imported = (AT + SOURCE).next_multiple_of(*alignment);
@@ -1240,7 +1249,7 @@ mod on_device {
                 Ok(import) => import,
                 Err(error @ Error::Limit(Limit::ImportType { .. })) => {
                     free(mapping);
-                    println!("coherence_upload: {name}: an import under the view: {error}");
+                    skipped(name, format_args!("an import under the view: {error}"));
                     return;
                 }
                 Err(error) => panic!("{name}: an import: {error}"),
@@ -1283,7 +1292,7 @@ mod on_device {
         const AT: u64 = 192;
         const LEN: u64 = 1000;
         const HEIGHT: u32 = 4;
-        each_device_under_the_view(Label::CoherenceWritten, |name, _, device, _| {
+        each_device_under_the_view(|name, _, device, _| {
             let atom = atom(name, &device);
             let counters = Seen {
                 name,
@@ -1303,7 +1312,7 @@ mod on_device {
             (encoder.copy_from_buffer_to_buffer(&filled, 0, &written, 0, LEN))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             encoder.end_encoding();
-            run(name, &command_buffer);
+            ran(name, &command_buffer);
             let copied = calls(&before, &counters.metrics());
             let into = atoms(shared.offset + AT, LEN, atom);
 
@@ -1335,7 +1344,7 @@ mod on_device {
             let encoder = (command_buffer.render_command_encoder(&pass))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             encoder.end_encoding();
-            run(name, &command_buffer);
+            ran(name, &command_buffer);
             let cleared = calls(&before, &counters.metrics());
             let over = atoms(block.offset, len, atom);
             println!(
@@ -1383,20 +1392,13 @@ mod on_device {
     fn every_device_opened_under_the_view_settles_the_buffer_under_a_texture_a_kernel_writes() {
         let _recording = Recording::start();
         const HEIGHT: u32 = 4;
-        let bitcode = match llvm_assemble_text(FILL) {
-            Ok(bitcode) => bitcode,
-            Err(AssembleError::Missing(why)) => {
-                eprintln!("SKIPPED: {why}");
-                return;
-            }
-            Err(error) => panic!("fill: {error:?}"),
-        };
+        let bitcode = llvm_assemble_text(FILL);
         let library = Library::from_air(&bitcode).expect("the library");
         let function = library.function("fill").expect("the kernel");
         let kernel = ComputePipelineDescriptor::new(StageSource::Function(
             FunctionDescriptor::new(function),
         ));
-        each_device_under_the_view(Label::CoherenceKernelOver, |name, _, device, _| {
+        each_device_under_the_view(|name, _, device, _| {
             let atom = atom(name, &device);
             let counters = Seen {
                 name,
@@ -1439,16 +1441,10 @@ mod on_device {
                 let dispatch = |host: &[u8]| {
                     write(&buffer, host);
                     let before = counters.metrics();
-                    let command_buffer = queue.command_buffer().expect("a command buffer");
-                    let mut encoder = (command_buffer
-                        .compute_command_encoder(DispatchType::Serial))
-                    .expect("an encoder");
-                    encoder.set_compute_pipeline_state(&fill).expect("a state");
-                    encoder.set_texture(Some(&texture), 0).expect("a texture");
-                    (encoder.dispatch_threads([width, HEIGHT, 1], [16, 1, 1]))
-                        .unwrap_or_else(|error| panic!("{name}: {form}: {error}"));
-                    encoder.end_encoding();
-                    run(name, &command_buffer);
+                    dispatched_on(name, &queue, &fill, |encoder| {
+                        encoder.set_texture(Some(&texture), 0)?;
+                        encoder.dispatch_threads([width, HEIGHT, 1], [16, 1, 1])
+                    });
                     calls(&before, &counters.metrics())
                 };
                 // The first dispatch takes the texture's first use; the second is counted.
@@ -1486,9 +1482,7 @@ mod on_device {
     fn every_device_opened_under_the_view_settles_the_buffer_under_a_texture_a_draw_writes() {
         let _recording = Recording::start();
         const HEIGHT: u32 = 4;
-        let Some(writes) = draw::library(&fixtures_dir().join("examples/lost_writes.ll")) else {
-            return;
-        };
+        let writes = draw::library(&fixtures_dir().join("examples/lost_writes.ll"));
         let function = |name| {
             StageSource::Function(FunctionDescriptor::new(
                 writes.function(name).expect("the function"),
@@ -1497,7 +1491,7 @@ mod on_device {
         let mut d = RenderPipelineDescriptor::new(function("lw_cover"));
         d.fragment = Some(function("lw_late_write"));
         d.color_attachments[0] = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA8Unorm));
-        each_device_under_the_view(Label::CoherenceRenderOver, |name, _, device, _| {
+        each_device_under_the_view(|name, _, device, _| {
             let atom = atom(name, &device);
             let counters = Seen {
                 name,
@@ -1560,7 +1554,7 @@ mod on_device {
                     ok(encoder.set_fragment_buffer(Some(&runs), 0, 0));
                     ok(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
                     encoder.end_encoding();
-                    run(name, &command_buffer);
+                    ran(name, &command_buffer);
                     calls(&before, &counters.metrics())
                 };
                 // The first draw takes the texture's first use; the second is counted.
@@ -1596,10 +1590,8 @@ mod on_device {
     #[test]
     fn every_device_opened_under_the_view_flushes_a_block_declared_read_and_settles_none_of_it() {
         let _recording = Recording::start();
-        let Some(library) = library("ab_pointers") else {
-            return;
-        };
-        each_device_under_the_view(Label::CoherenceReadBlock, |name, _, device, _| {
+        let library = fixture("ab_pointers");
+        each_device_under_the_view(|name, _, device, _| {
             let atom = atom(name, &device);
             let counters = Seen {
                 name,
@@ -1635,7 +1627,7 @@ mod on_device {
                     command_buffer.writes_unbound(),
                     "{name}: the declared block is written only by the conservative answer"
                 );
-                run(name, &command_buffer);
+                ran(name, &command_buffer);
                 calls(&before, &counters.metrics())
             };
             // The first dispatch takes the first uses; the second is counted.
@@ -1666,7 +1658,7 @@ mod on_device {
     fn every_device_opened_under_the_view_settles_a_heap_target_rendered_with_no_use_heap() {
         let _recording = Recording::start();
         const SIDE: u32 = 16;
-        each_device_under_the_view(Label::CoherenceHeapTarget, |name, _, device, _| {
+        each_device_under_the_view(|name, _, device, _| {
             let atom = atom(name, &device);
             let counters = Seen {
                 name,
@@ -1712,7 +1704,7 @@ mod on_device {
                     placed.is_some(),
                     "{name}: the pass writes the heap's block where the image lies in it"
                 );
-                run(name, &command_buffer);
+                ran(name, &command_buffer);
                 calls(&before, &counters.metrics())
             };
             // The first pass takes the texture's first use; the second is counted.
@@ -1752,7 +1744,7 @@ mod on_device {
     fn every_device_answers_which_shared_blocks_a_command_buffer_writes() {
         let _recording = Recording::start();
         let runtime = crate::tests::validation::instance(&[]);
-        on_each_device(Label::CoherenceWroteBlock, &runtime, |name, _, device| {
+        on_each_device(&runtime, |name, _, device| {
             let queue = device.new_command_queue(4).expect("a queue");
             let take = || (device.take_block(MemoryClass::Shared, 4096)).expect("a block");
             let (source, destination, read) = (take(), take(), take());
@@ -1782,7 +1774,7 @@ mod on_device {
                 command_buffer.wrote_block(destination.id),
                 "{name}: the blit's destination is written"
             );
-            run(name, &command_buffer);
+            ran(name, &command_buffer);
             assert!(
                 command_buffer.wrote_block(source.id)
                     && command_buffer.reads_unbound()
@@ -1819,7 +1811,7 @@ mod on_device {
                 device.has_unified_memory(),
                 "{name}: a Shared heap's render target writes its block where its image lies there"
             );
-            run(name, &command_buffer);
+            ran(name, &command_buffer);
         });
     }
 
@@ -1832,15 +1824,9 @@ mod on_device {
     /// textures an argument buffer holds. Nothing is committed.
     #[test]
     fn every_device_answers_whether_its_commands_reach_past_their_bound_slots() {
-        let Some(examples) = draw::examples() else {
-            return;
-        };
-        let Some(heap) = draw::library(&fixtures_dir().join("examples/heap_draws.ll")) else {
-            return;
-        };
-        let Some(writes) = draw::library(&engine_dir().join("a8r_buffers.ll")) else {
-            return;
-        };
+        let examples = draw::examples();
+        let heap = draw::library(&fixtures_dir().join("examples/heap_draws.ll"));
+        let writes = draw::library(&engine_dir().join("a8r_buffers.ll"));
         let colored = draw::descriptor(&examples, "colored_fragment", PixelFormat::RGBA8Unorm);
         let function = |name| {
             StageSource::Function(FunctionDescriptor::new(
@@ -1860,7 +1846,7 @@ mod on_device {
             kernel(&heap, "read_argument_kernel"),
             kernel(&writes, "a8r_held"),
         );
-        each_device(Label::CoherenceUnbound, |name, _, device| {
+        each_device(|name, _, device| {
             let ok = |result: Result<(), Error>| result.unwrap_or_else(|e| panic!("{name}: {e}"));
             let compute = |d: &ComputePipelineDescriptor| {
                 (device.new_compute_pipeline_state(d, |samplers| Ok(vec![0; samplers.len()])))

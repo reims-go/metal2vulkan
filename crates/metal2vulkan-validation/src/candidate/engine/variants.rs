@@ -26,7 +26,9 @@
 //!   texture's UNORM twin;
 //! - `word_bound_buffers`: buffer slots bound at a multiple of 4 below their argument's alignment;
 //! - `chroma_pairs` and `chroma_handles`: 4:2:2 textures at its slots or through handles;
-//! - `two_plane_slots` and `two_plane_handles`: textures Metal holds in two planes;
+//! - `two_plane_slots`, `two_plane_handles` and `two_plane_srgb`: textures Metal holds in two
+//!   planes;
+//! - `xr_srgb_slots` and `xr_srgb_handles`: `BGR10_XR_sRGB` textures;
 //! - `storage_constant_buffers`: constant-space slots bound where no uniform range holds them (a
 //!   buffer whose range passes `maxUniformBufferRange` or whose memory's length is not a multiple
 //!   of `CONSTANT_COPY_ALIGNMENT`, a `setBytes` copy past that range).
@@ -182,7 +184,10 @@ pub fn compile_kernel(
 /// (the least `maxPerStageUpdateAfterBindResources` among them is 1,000,000, against the 393,278
 /// it needs). The inputs a dispatch's bindings add are left at a state's defaults (the module
 /// doc lists them).
-fn state_inputs(device: &Device, descriptor: &ComputePipelineDescriptor) -> LoweringInputs {
+pub(crate) fn state_inputs(
+    device: &Device,
+    descriptor: &ComputePipelineDescriptor,
+) -> LoweringInputs {
     let mut inputs = descriptor.lowering_inputs();
     inputs.uniform_constant_buffers = device.profile().binds_constant_buffers();
     inputs
@@ -208,16 +213,9 @@ mod tests {
     #[test]
     fn a_partial_simdgroup_dispatch_compiles_the_emulated_form_of_its_grids_module() {
         use metal2vulkan::library::Library;
-        use metal2vulkan_devtools::{engine_dir, llvm_assemble, AssembleError};
+        use metal2vulkan_devtools::{engine_dir, llvm_assemble};
 
-        let bitcode = match llvm_assemble(&engine_dir().join("simd_ops.ll")) {
-            Ok(bitcode) => bitcode,
-            Err(AssembleError::Missing(why)) => {
-                eprintln!("SKIPPED: {why}");
-                return;
-            }
-            Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected simd_ops.ll: {why}"),
-        };
+        let bitcode = llvm_assemble(&engine_dir().join("simd_ops.ll"));
         let device = device("moltenvk-m3");
         let library = Library::from_air(&bitcode).unwrap();
         let function = FunctionDescriptor::new(library.function("simd_sum_k").unwrap());
@@ -266,21 +264,14 @@ mod tests {
     #[test]
     fn a_kernel_that_does_not_observe_its_partition_compiles_its_variant_for_every_grid() {
         use metal2vulkan::library::Library;
-        use metal2vulkan_devtools::{engine_dir, llvm_assemble, AssembleError};
+        use metal2vulkan_devtools::{engine_dir, llvm_assemble};
 
         // A kernel that stores to device memory, and an image-only one.
         for (fixture, entry) in [
             ("a4_index_word.ll", "a4_index_word"),
             ("a4_select_write.ll", "a4_select_write"),
         ] {
-            let bitcode = match llvm_assemble(&engine_dir().join(fixture)) {
-                Ok(bitcode) => bitcode,
-                Err(AssembleError::Missing(why)) => {
-                    eprintln!("SKIPPED: {why}");
-                    return;
-                }
-                Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected {fixture}: {why}"),
-            };
+            let bitcode = llvm_assemble(&engine_dir().join(fixture));
             let library = Library::from_air(&bitcode).unwrap();
             let function = FunctionDescriptor::new(library.function(entry).unwrap());
             let budget = Budget::standard();
@@ -339,19 +330,9 @@ mod tests {
         use metal2vulkan::device::KERNEL_BUFFER_BINDINGS;
         use metal2vulkan::library::Library;
         use metal2vulkan::vk::DescriptorType;
-        use metal2vulkan_devtools::{fixtures_dir, llvm_assemble, AssembleError};
+        use metal2vulkan_devtools::{fixtures_dir, llvm_assemble};
 
-        let bitcode = match llvm_assemble(&fixtures_dir().join("constant_views/constant_views.ll"))
-        {
-            Ok(bitcode) => bitcode,
-            Err(AssembleError::Missing(why)) => {
-                eprintln!("SKIPPED: {why}");
-                return;
-            }
-            Err(AssembleError::Rejected(why)) => {
-                panic!("llvm-as rejected constant_views.ll: {why}")
-            }
-        };
+        let bitcode = llvm_assemble(&fixtures_dir().join("constant_views/constant_views.ll"));
         let library = Library::from_air(&bitcode).unwrap();
         let function = FunctionDescriptor::new(library.function("cv_fields").unwrap());
         let budget = Budget::standard();
@@ -408,18 +389,9 @@ mod tests {
     fn a_stage_input_kernel_compiles_under_the_attributes_it_reads() {
         use crate::executor_contract::stage_inputs::implied_descriptor;
         use metal2vulkan::library::{FunctionConstantValues, Library};
-        use metal2vulkan_devtools::{engine_dir, llvm_assemble, AssembleError};
+        use metal2vulkan_devtools::{engine_dir, llvm_assemble};
 
-        let bitcode = match llvm_assemble(&engine_dir().join("kernel_stage_in.ll")) {
-            Ok(bitcode) => bitcode,
-            Err(AssembleError::Missing(why)) => {
-                eprintln!("SKIPPED: {why}");
-                return;
-            }
-            Err(AssembleError::Rejected(why)) => {
-                panic!("llvm-as rejected kernel_stage_in.ll: {why}")
-            }
-        };
+        let bitcode = llvm_assemble(&engine_dir().join("kernel_stage_in.ll"));
         let undefined = FunctionConstantValues::defaults();
         let mut stated = implied_descriptor(&bitcode, "stage_in_fetch", &undefined)
             .unwrap()

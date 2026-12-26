@@ -21,14 +21,12 @@
 //! (`DeviceProfile::binds_kernel_buffers`) runs both dispatches in that form, its pipeline's
 //! robust buffer access 2 containing them (`Metrics::bound_dispatches`); any other runs them at
 //! the target's checked device address (`Metrics::address_dispatches`). The test prints which.
-//!
-//! `llvm-as` assembles the fixture; without it the test skips visibly.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
+    use crate::tests::command::on_device::ran;
     use crate::tests::command::on_device::{each_device, Arena};
-    use crate::tests::draw::on_device::{library, run};
-    use crate::tests::labels::Label;
+    use crate::tests::draw::on_device::library;
     use crate::tests::no_constexpr_samplers;
     use crate::{Buffer, ComputePipelineDescriptor, DispatchType, FunctionDescriptor, StageSource};
     use metal2vulkan_devtools::fixtures_dir;
@@ -64,9 +62,7 @@ mod on_device {
 
     #[test]
     fn every_device_keeps_a_kernel_s_reaches_outside_its_buffer_from_its_neighbours() {
-        let Some(library) = library(&fixtures_dir().join("examples/pool_reach.ll")) else {
-            return;
-        };
+        let library = library(&fixtures_dir().join("examples/pool_reach.ll"));
         let function = library.function("pool_reach").expect("pool_reach");
         let descriptor = ComputePipelineDescriptor::new(StageSource::Function(
             FunctionDescriptor::new(function),
@@ -90,7 +86,7 @@ mod on_device {
             ),
             (16, &[(0, Some(4)), (59, Some(63)), (-5, None), (60, None)]),
         ];
-        each_device(Label::PoolReach, |name, _, device| {
+        each_device(|name, _, device| {
             let state = (device.new_compute_pipeline_state(&descriptor, no_constexpr_samplers))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             let bound = device.translator().profile().binds_kernel_buffers();
@@ -131,7 +127,7 @@ mod on_device {
                     .dispatch_threads([threads, 1, 1], [threads, 1, 1])
                     .unwrap_or_else(|error| panic!("{what}: {error}"));
                 encoder.end_encoding();
-                run(&what, &command_buffer);
+                ran(&what, &command_buffer);
                 let after_run = device.counters().metrics();
                 let grown = (
                     after_run.bound_dispatches - metrics.bound_dispatches,

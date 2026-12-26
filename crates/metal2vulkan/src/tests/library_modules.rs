@@ -3,8 +3,6 @@
 //! allocation, which every function over that module shares, and not its library, so it keeps no
 //! other module once the library is released and compiles as it did.
 
-use std::path::Path;
-
 use metal2vulkan_devtools::metallib::{
     core_image_metallib, metallib, metallib_linked, universal, wrap, MtlbFunction, MtlbLinkage,
     UniversalHeader,
@@ -12,11 +10,10 @@ use metal2vulkan_devtools::metallib::{
 
 use crate::air::container;
 use crate::budget::{Budget, Meter};
-use crate::device::{Device, DeviceDescription};
 use crate::library::{Function, FunctionConstantValues, Library, LibraryType};
 use crate::lower::select::LowerInputs;
 use crate::pipeline::compile::{compile_stage, InputsFrom};
-use crate::pipeline::testing::{fixtures_dir, llvm_assemble, AssembleError};
+use crate::pipeline::testing::{device, fixtures_dir, llvm_assemble};
 use crate::pipeline::{
     ComputePipelineDescriptor, DynamicLibraries, FunctionDescriptor, LinkedFunctions, StageSource,
 };
@@ -24,24 +21,9 @@ use crate::pipeline::{
 /// The CPU type of a universal file's AIR slice.
 const AIR_SLICE: u32 = 0x0100_0017;
 
-fn device() -> Device {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../metal2vulkan-validation/profiles/moltenvk-m3.json");
-    let text = std::fs::read_to_string(path).expect("profile");
-    let desc = DeviceDescription::from_khronos_json(&text, None).expect("description");
-    Device::from_queries(desc).expect("device")
-}
-
-/// The example `name`'s bitcode, or None where `llvm-as` is missing.
-fn module(name: &str) -> Option<Vec<u8>> {
-    match llvm_assemble(&fixtures_dir().join(format!("examples/{name}.ll"))) {
-        Ok(bitcode) => Some(bitcode),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected {name}.ll: {why}"),
-    }
+/// The example `name`'s bitcode.
+fn module(name: &str) -> Vec<u8> {
+    llvm_assemble(&fixtures_dir().join(format!("examples/{name}.ll")))
 }
 
 /// An entry of `name` and type `type_code` over `bitcode`.
@@ -56,9 +38,9 @@ fn entry<'a>(name: &'a str, type_code: u8, bitcode: &[u8]) -> MtlbFunction<'a> {
     }
 }
 
-/// The wrapped modules of `pool_reach` and `heap_samples`, or None where `llvm-as` is missing.
-fn modules() -> Option<(Vec<u8>, Vec<u8>)> {
-    Some((wrap(&module("pool_reach")?), wrap(&module("heap_samples")?)))
+/// The wrapped modules of `pool_reach` and `heap_samples`.
+fn modules() -> (Vec<u8>, Vec<u8>) {
+    (wrap(&module("pool_reach")), wrap(&module("heap_samples")))
 }
 
 /// `bytes()` equals the loaded input: of a metallib of two kernels over a module each; of a
@@ -67,9 +49,7 @@ fn modules() -> Option<(Vec<u8>, Vec<u8>)> {
 /// input is its AIR slice; and of a bare module. The content hash is the SHA-256 of those bytes.
 #[test]
 fn bytes_equal_the_loaded_input_for_every_form() {
-    let Some((reach, sample)) = modules() else {
-        return;
-    };
+    let (reach, sample) = modules();
     let plain = metallib(&[
         entry("pool_reach", 2, &reach),
         entry("hs_sample", 2, &sample),
@@ -114,10 +94,8 @@ fn bytes_equal_the_loaded_input_for_every_form() {
 /// the library's content hash, and compiles under the same key to the same module.
 #[test]
 fn a_function_holds_its_own_module_and_not_its_library() {
-    let Some((reach, sample)) = modules() else {
-        return;
-    };
-    let device = device();
+    let (reach, sample) = modules();
+    let device = device("moltenvk-m3");
     let plain = metallib(&[
         entry("pool_reach", 2, &reach),
         entry("hs_sample", 2, &sample),

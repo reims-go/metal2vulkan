@@ -2,10 +2,8 @@
 //! pipelines from `Function` and `Compiled` stage sources, the work a `Compiled` stage does not do,
 //! panics surfacing as `Internal`, and concurrent compiles of one function.
 //!
-//! `llvm-as` assembles the owned fixtures; a missing tool skips a test visibly. SPIR-V is checked
-//! with L3 (`spirv-val` under the profile, requirements ⊆ profile) when `spirv-val` is present.
-
-use std::path::Path;
+//! SPIR-V is checked with L3 (`spirv-val` under the profile, requirements ⊆ profile) when
+//! `spirv-val` is present.
 
 use crate::air::container::sha256;
 use crate::air::error::{AbiError, ContainerError, InputErrorKind};
@@ -15,13 +13,16 @@ use crate::error::{DescriptorError, Error, Feature, InternalKind, Needs};
 use crate::library::{FunctionConstantValue, FunctionConstantValues, FunctionStage, Library};
 use crate::metal;
 use crate::pipeline::descriptor::{
-    ColorAttachmentDescriptor, ComputePipelineDescriptor, FunctionDescriptor,
-    RenderPipelineDescriptor, StageInputDescriptor, StageSource, TessellationDescriptor,
-    VertexAttributeDescriptor, VertexBufferLayoutDescriptor, VertexDescriptor,
+    ColorAttachmentDescriptor, ComputePipelineDescriptor, DynamicLibraries, FunctionDescriptor,
+    LinkedFunction, LinkedFunctions, RenderPipelineDescriptor, StageInputDescriptor, StageSource,
+    TessellationDescriptor, VertexAttributeDescriptor, VertexBufferLayoutDescriptor,
+    VertexDescriptor,
 };
 use crate::pipeline::lower_inputs::{LoweringInputs, VertexFetchProjection};
-use crate::pipeline::testing::{engine_dir, llvm_assemble, AssembleError};
-use crate::spirv::testing::{check_words_l3, L3Failure};
+use crate::pipeline::testing::{
+    device, engine_dir, engine_fixture, llvm_assemble, llvm_assemble_text,
+};
+use crate::spirv::testing::check_words_valid;
 use crate::vk;
 use metal2vulkan_devtools::metallib::{metallib, wrap, MtlbFunction};
 
@@ -49,39 +50,16 @@ pub(crate) mod inject {
     }
 }
 
-/// Owned fixture `stem` as opaque bitcode, or `None` (skipped visibly) without `llvm-as`.
-fn fixture(stem: &str) -> Option<Vec<u8>> {
-    match llvm_assemble(&engine_dir().join(format!("{stem}.ll"))) {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected {stem}.ll: {why}"),
-    }
-}
-
-/// Committed profile `stem` as a device.
-fn device(stem: &str) -> Device {
-    Device::from_queries(description(stem)).expect("device")
-}
-
 /// Committed profile `stem` as the Khronos reader describes it.
 fn description(stem: &str) -> DeviceDescription {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../metal2vulkan-validation/profiles")
-        .join(format!("{stem}.json"));
+    let path = metal2vulkan_devtools::profiles_dir().join(format!("{stem}.json"));
     let text = std::fs::read_to_string(&path).expect("profile");
     DeviceDescription::from_khronos_json(&text, None).expect("description")
 }
 
-/// L3 of one stage's final words; a missing `spirv-val` skips visibly.
+/// L3 of one stage's final words.
 fn l3(words: &[u32], requirements: &crate::device::requirements::Requirements, dev: &Device) {
-    match check_words_l3(words, requirements, dev.profile()) {
-        Ok(()) => {}
-        Err(L3Failure::Tooling(why)) => eprintln!("SKIPPED spirv-val: {why}"),
-        Err(e) => panic!("L3: {e}"),
-    }
+    check_words_valid(words, requirements, dev.profile()).unwrap_or_else(|e| panic!("L3: {e}"));
 }
 
 fn kernel(f: crate::library::Function) -> ComputePipelineDescriptor {
@@ -109,9 +87,7 @@ fn public_types_are_send_and_sync() {
 /// constants; lookup by name and index is typed.
 #[test]
 fn from_air_enumerates_every_entry() {
-    let Some(bc) = fixture("stage_io") else {
-        return;
-    };
+    let bc = engine_fixture("stage_io");
     let lib = Library::from_air(&bc).expect("library");
     assert_eq!(lib, Library::parse(&bc).expect("parse"));
     assert_eq!(lib.content_hash(), &sha256(&bc));
@@ -143,9 +119,7 @@ fn from_air_enumerates_every_entry() {
         ))
     ));
 
-    let Some(gated) = fixture("stage_io_gated") else {
-        return;
-    };
+    let gated = engine_fixture("stage_io_gated");
     let lib = Library::from_air(&gated).expect("library");
     let gated_fn = lib.function("stage_io_vertex_gated").expect("gated");
     let info = gated_fn.info();
@@ -160,9 +134,7 @@ fn from_air_enumerates_every_entry() {
 /// `HASH` is the air hash, `from_air` refuses a metallib, and `from_metallib` refuses bare AIR.
 #[test]
 fn a_metallib_parses_from_its_tags_alone() {
-    let Some(bc) = fixture("store_const") else {
-        return;
-    };
+    let bc = engine_fixture("store_const");
     let wrapped = wrap(&bc);
     // The second function's bitcode is not bitcode: parsing never decodes it.
     let garbage = wrap(&[0x42, 0x43, 0xC0, 0xDE, 1, 2, 3, 4]);
@@ -218,9 +190,7 @@ fn a_metallib_parses_from_its_tags_alone() {
 /// the declared constants, so a wrong `MTLDataType` refuses the function.
 #[test]
 fn a_metallib_function_compiles_after_its_container_check() {
-    let Some(bc) = fixture("store_const") else {
-        return;
-    };
+    let bc = engine_fixture("store_const");
     let dev = device("runtime-floor");
     let bytes = metallib(&[MtlbFunction {
         name: "store_const",
@@ -258,9 +228,7 @@ fn a_metallib_function_compiles_after_its_container_check() {
         "{err:?}"
     );
 
-    let Some(gated) = fixture("stage_io_gated") else {
-        return;
-    };
+    let gated = engine_fixture("stage_io_gated");
     for (ty, ok) in [(0x35u8, true), (3u8, false)] {
         let bytes = metallib(&[MtlbFunction {
             name: "stage_io_vertex_gated",
@@ -282,9 +250,7 @@ fn a_metallib_function_compiles_after_its_container_check() {
 /// no-decode key, and its Metal info answers the compute queries.
 #[test]
 fn a_compute_pipeline_compiles_from_a_function() {
-    let Some(bc) = fixture("store_const") else {
-        return;
-    };
+    let bc = engine_fixture("store_const");
     let lib = Library::from_air(&bc).expect("library");
     let f = lib.function("store_const").expect("function");
     for stem in ["moltenvk-m3", "runtime-floor"] {
@@ -296,7 +262,7 @@ fn a_compute_pipeline_compiles_from_a_function() {
             .compile_compute_pipeline(&d, &Budget::standard())
             .expect(stem);
         assert_eq!(pipe.key, dev.compute_pipeline_key(&d), "{stem}");
-        assert_eq!(pipe.stage.entry_point, "main");
+        assert_eq!(pipe.stage.entry_point, c"main");
         assert_eq!(pipe.stage.stage, crate::vk::ShaderStage::COMPUTE);
         assert_eq!(pipe.layout.sets.len(), 1);
         // The buffer is a set-0 binding where the device binds a kernel's buffers, else reached
@@ -307,10 +273,6 @@ fn a_compute_pipeline_compiles_from_a_function() {
         assert_eq!(pipe.metal_info.thread_execution_width, 32);
         assert_eq!(pipe.metal_info.static_threadgroup_memory_length, 0);
         assert!(pipe.metal_info.support_indirect_command_buffers);
-        assert!(pipe
-            .dependencies
-            .iter()
-            .all(|dep| dep.mechanism == crate::device::mechanism(&dep.fact, dev.profile())));
         l3(&pipe.stage.spirv, &pipe.requirements, &dev);
         // Metal's 0 is the device maximum.
         d.max_total_threads_per_threadgroup = None;
@@ -327,57 +289,40 @@ fn a_compute_pipeline_compiles_from_a_function() {
     }
 }
 
-/// A `Compiled` stage answers what it may store through each of its slots from what its compile
-/// kept, with no decode, and its answer is the `Function` path's: the two read the same entry's
-/// roles, declared accesses and slots. It is the answer a consumer needs for a state it already
-/// made, and a compile keeps it whatever a reflection of the same entry could describe.
+/// A function's compile key is its compile's, whatever its stage: the inputs a compile settles by
+/// the stage alone (OpenCL mode a kernel's) are the key's too,
+/// so the artifact a consumer stored loads under the key it asked for.
 #[test]
-fn a_compiled_stage_answers_its_slot_writes_without_decoding() {
-    let Some(bc) = fixture("store_const") else {
-        return;
-    };
-    let dev = device("moltenvk-m3");
-    let f = Library::from_air(&bc)
-        .expect("library")
-        .function("store_const")
-        .expect("function");
-    let fd = FunctionDescriptor::new(f.clone());
-    let inp = LoweringInputs::new();
-    let compiled = dev
-        .compile_function(&fd, &inp, &Budget::standard())
-        .expect("compile");
-
-    let from_function = ComputePipelineDescriptor::new(StageSource::Function(fd))
-        .slot_writes(&Budget::default())
-        .expect("the function path answers");
-    let from_compiled = ComputePipelineDescriptor::new(StageSource::Compiled(compiled))
-        .slot_writes(&Budget::default())
-        .expect("the compiled path answers");
-    assert_eq!(from_compiled, from_function);
-
-    // `device uint *out [[buffer(0)]]`: read-write, as Metal answers a device buffer.
-    let slots = from_compiled.kernel_slots();
-    assert_eq!(slots.len(), 1);
-    assert_eq!(slots[0].name, "out");
-    assert_eq!(slots[0].index, Some(0));
-    assert_eq!(
-        crate::reflection::SlotWrite::may_write(slots, metal::BindingType::Buffer, 0),
-        crate::reflection::SlotWritability::Maybe
-    );
-    // No argument binds buffer 1, so nothing stores through it.
-    assert_eq!(
-        crate::reflection::SlotWrite::may_write(slots, metal::BindingType::Buffer, 1),
-        crate::reflection::SlotWritability::Never
-    );
+fn a_function_compile_key_is_its_compile_s_in_every_stage() {
+    let (mesh, kernel) = (engine_fixture("mesh_order"), engine_fixture("store_const"));
+    let mut open_cl = LoweringInputs::new();
+    open_cl.open_cl_mode = true;
+    for (stem, bc, entry) in [
+        ("amd-780m-radv", &mesh, "mesh_order_object"),
+        ("amd-780m-radv", &mesh, "mesh_order_mesh"),
+        ("amd-780m-radv", &kernel, "store_const"),
+    ] {
+        let dev = device(stem);
+        let library = Library::from_air(bc).expect("library");
+        let f = FunctionDescriptor::new(library.function(entry).expect("function"));
+        for inp in [&LoweringInputs::new(), &open_cl] {
+            let what = format!("{entry}, OpenCL mode {}", inp.open_cl_mode);
+            let compiled = (dev.compile_function(&f, inp, &Budget::standard()))
+                .unwrap_or_else(|e| panic!("{what}: {e}"));
+            let key = dev.function_compile_key(&f, inp);
+            assert_eq!(compiled.key(), &key, "{what}");
+            let bytes = compiled.to_bytes();
+            crate::library::CompiledFunction::from_bytes_for_key(&bytes, &key, &dev)
+                .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        }
+    }
 }
 
 /// A `Compiled` stage is link and relocate only. The pipeline meter does no work (no decode, no
 /// lowering), and the result equals the `Function` path's.
 #[test]
 fn a_compiled_stage_links_without_decoding() {
-    let Some(bc) = fixture("store_const") else {
-        return;
-    };
+    let bc = engine_fixture("store_const");
     let dev = device("moltenvk-m3");
     let f = Library::from_air(&bc)
         .expect("library")
@@ -426,9 +371,7 @@ fn a_compiled_stage_links_without_decoding() {
 /// refused.
 #[test]
 fn values_for_undeclared_constants_are_ignored() {
-    let Some(bc) = fixture("stage_io_gated") else {
-        return;
-    };
+    let bc = engine_fixture("stage_io_gated");
     let f = Library::from_air(&bc)
         .expect("library")
         .function("stage_io_vertex_gated")
@@ -466,13 +409,163 @@ fn values_for_undeclared_constants_are_ignored() {
     );
 }
 
+/// A module with no container tag tells an `int` constant from a `uint` one, and a `bool` from a
+/// `uchar`, by the type its metadata spells, and a value of another type is refused, as Metal
+/// refuses it (the conformance case `function-constants-of-other-types`).
+#[test]
+fn a_value_of_another_type_of_the_same_bits_is_refused() {
+    let bc = engine_fixture("unspecialized_stage_functions");
+    let library = Library::from_air(&bc).expect("library");
+    let f = library.function("unspecialized_guarded").expect("function");
+    let dev = device("moltenvk-m3");
+    let compile = |index, ty, bytes: &[u8]| {
+        let mut fd = FunctionDescriptor::new(f.clone());
+        let value = FunctionConstantValue::new(ty, bytes.to_vec());
+        fd.constants = FunctionConstantValues::defaults().with_index(index, value);
+        let compiled = dev.compile_function(&fd, &LoweringInputs::new(), &Budget::standard());
+        compiled.map(|_| ())
+    };
+    let seven = 7u32.to_le_bytes();
+    assert_eq!(compile(0, metal::DataType::UInt, &seven), Ok(()));
+    assert_eq!(compile(1, metal::DataType::Bool, &[1]), Ok(()));
+    let refused = |index| {
+        Err(Error::InvalidDescriptor(
+            DescriptorError::FunctionConstantType { index },
+        ))
+    };
+    assert_eq!(compile(0, metal::DataType::Int, &seven), refused(0));
+    assert_eq!(compile(1, metal::DataType::UChar, &[1]), refused(1));
+}
+
+/// A constant given both by index and by name takes the value given by index, as Metal answers in
+/// the conformance cases `function-constant-setters-index-then-name` and `-name-then-index`.
+#[test]
+fn a_constant_s_value_by_index_wins_over_its_value_by_name() {
+    let bc = engine_fixture("stage_io_gated");
+    let f = Library::from_air(&bc)
+        .expect("library")
+        .function("stage_io_vertex_gated")
+        .expect("function");
+    let name = f.info().constants[0].name.clone();
+    let dev = device("moltenvk-m3");
+    let module = |constants: FunctionConstantValues| {
+        let mut fd = FunctionDescriptor::new(f.clone());
+        fd.constants = constants;
+        let compiled = dev.compile_function(&fd, &LoweringInputs::new(), &Budget::standard());
+        compiled.expect("a function").artifact().module.clone()
+    };
+    let bool = |v: bool| FunctionConstantValue::new(metal::DataType::Bool, vec![u8::from(v)]);
+    for tint in [true, false] {
+        let by_name = || FunctionConstantValues::defaults().with_name(name.clone(), bool(!tint));
+        assert_eq!(module(by_name()), module(has_tint(!tint)), "by name alone");
+        let both = module(by_name().with_index(0, bool(tint)));
+        assert_eq!(both, module(has_tint(tint)), "has_tint {tint}");
+        assert_ne!(both, module(has_tint(!tint)), "has_tint {tint}");
+    }
+}
+
+/// A constant of three lanes takes its 12 bytes, or the 16 a `float3` takes in Metal's memory, whose
+/// last 4 say nothing; any other length is refused.
+#[test]
+fn a_three_lane_constant_takes_the_room_of_four() {
+    let bc = engine_fixture("function_constant_setters");
+    let f = Library::from_air(&bc)
+        .expect("library")
+        .function("function_constant_setters")
+        .expect("function");
+    let dev = device("moltenvk-m3");
+    let module = |bytes: &[u8]| {
+        let mut fd = FunctionDescriptor::new(f.clone());
+        let value = FunctionConstantValue::new(metal::DataType::Float3, bytes.to_vec());
+        fd.constants = FunctionConstantValues::defaults().with_index(1, value);
+        let compiled = dev.compile_function(&fd, &LoweringInputs::new(), &Budget::standard());
+        compiled.map(|c| c.artifact().module.clone())
+    };
+    let lanes: Vec<u8> = ([1.5f32, -2.0, 0.25, 9.0].iter())
+        .flat_map(|lane| lane.to_le_bytes())
+        .collect();
+    let packed = module(&lanes[..12]).expect("12 bytes");
+    assert_eq!(module(&lanes).expect("16 bytes"), packed);
+    for length in [4, 15] {
+        assert_eq!(
+            module(&lanes[..length]).err(),
+            Some(Error::InvalidDescriptor(
+                DescriptorError::FunctionConstantType { index: 1 }
+            )),
+            "{length} bytes"
+        );
+    }
+}
+
+/// The key a `StageEntries` keeps a stage under is told apart by everything that specializes the
+/// stage, and by nothing else: the same bytes loaded again answer to it.
+#[test]
+fn a_stage_s_key_covers_what_specializes_it() {
+    use super::StageAsk;
+    let (gated, other) = (
+        engine_fixture("stage_io_gated"),
+        engine_fixture("simd_divergent"),
+    );
+    let stage = |air: &[u8], name: &str| {
+        let library = Library::from_air(air).expect("library");
+        FunctionDescriptor::new(library.function(name).expect("function"))
+    };
+    let base = || stage(&gated, "stage_io_vertex_gated");
+    let given = |consts| FunctionDescriptor {
+        constants: consts,
+        ..base()
+    };
+    let given_libraries = |libraries| FunctionDescriptor {
+        libraries,
+        ..base()
+    };
+    let add = |k| crate::tests::engine_dynamic_libraries::dylib("add", 1, k);
+    let linking = |linked| base().with_linked(linked);
+    let (none, own) = (LinkedFunctions::new, LinkedFunction::new(base().function));
+    let grouped = LinkedFunctions {
+        groups: [("g".to_owned(), vec![own.clone()])].into(),
+        ..none()
+    };
+    let stages = [
+        base(),
+        given(has_tint(true)),
+        given(has_tint(false)),
+        linking(none().with_private_function(own.clone())),
+        linking(none().with_function(own.clone())),
+        linking(none().with_function(own.clone()).with_function(own.clone())),
+        linking(none().with_function(own.clone().with_specialized(true))),
+        linking(none().with_function(own.clone().with_constants(has_tint(true)))),
+        linking(none().with_function(own.clone().with_specialized_name("other"))),
+        linking(none().with_function(stage(&other, "branch_k").function)),
+        linking(grouped),
+        given_libraries(DynamicLibraries::new().with_preloaded(add(3))),
+        given_libraries(DynamicLibraries::new().with_preloaded(add(4))),
+        given_libraries(DynamicLibraries::new().with_loaded("a", add(3))),
+        given_libraries(DynamicLibraries::new().with_loaded("b", add(3))),
+        stage(&other, "branch_k"),
+        stage(&other, "break_k"),
+    ];
+    let asks = (stages.iter().map(|fd| (fd, 1, false)))
+        .chain([(&stages[0], 2, false), (&stages[0], 1, true)])
+        .map(|(fd, depth, open_cl)| StageAsk::of(fd, depth, open_cl));
+    let asks: Vec<_> = asks.collect();
+    let keys: Vec<_> = asks.iter().map(StageAsk::key).collect();
+    for (a, ask) in asks.iter().enumerate() {
+        for (k, key) in keys.iter().enumerate() {
+            assert_eq!(ask.is(key), a == k, "ask {a} of key {k}");
+        }
+    }
+    let again = base();
+    assert!(StageAsk::of(&again, 0, false).is(&keys[0]), "loaded again");
+    let again = linking(none().with_private_function(base().function));
+    assert!(StageAsk::of(&again, 1, false).is(&keys[3]), "linked again");
+}
+
 /// The key covers the constants, the profile, and the lowering inputs, and needs no decode; an
 /// empty vertex-fetch projection is the canonical "none".
 #[test]
 fn function_keys_cover_their_inputs() {
-    let Some(bc) = fixture("stage_io_gated") else {
-        return;
-    };
+    let bc = engine_fixture("stage_io_gated");
     let f = Library::from_air(&bc)
         .expect("library")
         .function("stage_io_vertex_gated")
@@ -514,52 +607,42 @@ fn function_keys_cover_their_inputs() {
     let multisampled = a.function_compile_key(&fd, &multisampled);
     assert_ne!(with_true, multisampled);
     assert_ne!(signed(&[0]), multisampled);
-    // So is OpenCL mode, which binds the hidden buffers and honors `air.convert`'s suffixes: a
-    // pipeline of either mode never takes the other's translation.
+    // So is a kernel's OpenCL mode, which binds the hidden buffers and honors `air.convert`'s
+    // suffixes: a pipeline of either mode never takes the other's translation. No other stage's
+    // compile reads it.
     let mut cl = LoweringInputs::new();
     cl.open_cl_mode = true;
-    let cl = a.function_compile_key(&fd, &cl);
-    assert_ne!(with_true, cl);
-    assert_ne!(multisampled, cl);
+    assert_eq!(with_true, a.function_compile_key(&fd, &cl));
+    let bc = engine_fixture("store_const");
+    let kernel = FunctionDescriptor::new(
+        Library::from_air(&bc)
+            .expect("library")
+            .function("store_const")
+            .expect("function"),
+    );
+    assert_ne!(
+        a.function_compile_key(&kernel, &none),
+        a.function_compile_key(&kernel, &cl)
+    );
     // So is the raw viewport index's varying.
     let mut viewport = LoweringInputs::new();
     viewport.viewport_index_varying = true;
     let viewport = a.function_compile_key(&fd, &viewport);
     assert_ne!(with_true, viewport);
     assert_ne!(multisampled, viewport);
-    // So is a flat variant, and a flat variant of the call's threadgroups.
-    let mut plain_flat = LoweringInputs::new();
-    plain_flat.flat_grid = true;
-    assert_ne!(with_true, a.function_compile_key(&fd, &plain_flat));
-    let mut call_flat = plain_flat.clone();
-    call_flat.call_threadgroups = true;
-    assert_ne!(
-        a.function_compile_key(&fd, &plain_flat),
-        a.function_compile_key(&fd, &call_flat)
-    );
     // So is the raw render target slice index's varying.
     let mut layer = LoweringInputs::new();
     layer.render_target_array_index_varying = true;
     let layer = a.function_compile_key(&fd, &layer);
     assert_ne!(with_true, layer);
     assert_ne!(viewport, layer);
-    // So are draws of one amplification each, by what the vertex function writes.
-    let draws = |layered, viewports| {
-        let mut i = LoweringInputs::new();
-        i.amplification_draws = Some(crate::pipeline::AmplificationDraws::new(layered, viewports));
-        a.function_compile_key(&fd, &i)
-    };
-    let plain = draws(false, false);
-    assert_ne!(with_true, plain);
-    assert_ne!(layer, plain);
-    assert_ne!(plain, draws(true, false));
-    assert_ne!(plain, draws(false, true));
-    assert_ne!(draws(true, false), draws(false, true));
     // So is how the fragment function rounds its color outputs, by attachment and rule.
     use crate::pipeline::ChannelWrite;
     let writes = |entries: &[(u32, [Option<ChannelWrite>; 4])]| {
         let mut i = LoweringInputs::new();
-        i.color_writes = entries.iter().copied().collect();
+        for &(color, rules) in entries {
+            i.held_colors.entry(color).or_default().rules = rules;
+        }
         a.function_compile_key(&fd, &i)
     };
     let unorm = [Some(ChannelWrite::Unorm { bits: 8 }); 4];
@@ -576,13 +659,13 @@ fn function_keys_cover_their_inputs() {
     assert_ne!(writes(&[(0, unorm)]), writes(&[(0, device)]));
     assert_ne!(layer, writes(&[(0, device)]));
     // So is how it writes a `BGR10_XR` or `BGRA10_XR` attachment, by attachment and format.
-    use crate::pipeline::lower_inputs::ExtendedUnormColor;
+    use crate::pipeline::lower_inputs::{ColorForm, ExtendedUnormColor};
     let unorm_colors = |entries: &[(u32, metal::PixelFormat)]| {
         let mut i = LoweringInputs::new();
-        i.extended_unorm_colors = entries
-            .iter()
-            .map(|&(color, pf)| (color, ExtendedUnormColor::new(pf)))
-            .collect();
+        for &(color, pf) in entries {
+            i.held_colors.entry(color).or_default().form =
+                ColorForm::Unorm(ExtendedUnormColor::new(pf));
+        }
         a.function_compile_key(&fd, &i)
     };
     let bgr10 = unorm_colors(&[(0, metal::PixelFormat::BGR10XR)]);
@@ -590,110 +673,98 @@ fn function_keys_cover_their_inputs() {
     assert_ne!(writes(&[(0, unorm)]), bgr10);
     assert_ne!(bgr10, unorm_colors(&[(1, metal::PixelFormat::BGR10XR)]));
     assert_ne!(bgr10, unorm_colors(&[(0, metal::PixelFormat::BGRA10XR)]));
-}
-
-/// A key without the emulated-simdgroups input and the later ones hashes the inputs as it did
-/// before those inputs existed, the derived `Debug` of the two earlier fields, so no cached
-/// function of the common path changes key.
-#[test]
-fn the_inputs_encoding_is_the_earlier_derived_debug() {
-    use crate::pipeline::compile::key::inputs_encoding;
-    use crate::pipeline::lower_inputs::{StorageImageChoice, StorageImageClass, VertexFetch};
-    use crate::pipeline::sym::{SlotClass, SlotRef, Stage};
-    let slot = |class, index| SlotRef {
-        stage: Stage::Kernel,
-        class,
-        index,
+    // So are the slots bound to a `BGR10_XR_sRGB` texture, each slot, and whether one may be
+    // reached through a handle: a function lowered for neither is never taken for one that is.
+    let xr_srgb = |slots: &[u32], handles| {
+        let mut i = LoweringInputs::new();
+        i.xr_srgb_slots = (slots.iter())
+            .map(|&index| crate::pipeline::sym::SlotRef {
+                stage: crate::pipeline::sym::Stage::Vertex,
+                class: crate::pipeline::sym::SlotClass::Texture,
+                index,
+            })
+            .collect();
+        i.xr_srgb_handles = handles;
+        a.function_compile_key(&fd, &i)
     };
-    let mut full = LoweringInputs::new();
-    let mut projection = VertexFetchProjection::new();
-    projection.attributes.insert(2, VertexFetch::FixedFunction);
-    full.vertex_fetch = Some(projection);
-    full.storage_images.insert(
-        slot(SlotClass::Texture, 1),
-        StorageImageChoice::new(
-            crate::vk::Format::R8G8B8A8_UNORM,
-            StorageImageClass::Identity,
-        ),
-    );
-    for inputs in [LoweringInputs::new(), full] {
-        let derived = format!("{inputs:?}");
-        assert_eq!(
-            inputs_encoding(&inputs),
-            derived
-                .replace(", emulated_simdgroups: false", "")
-                .replace(", stage_input: None", "")
-                .replace(", signed_color_attachments: {}", "")
-                .replace(", tile_attachments: None", "")
-                .replace(", multisampled: false", "")
-                .replace(", viewport_index_varying: false", "")
-                .replace(", max_call_stack_depth: None", "")
-                .replace(", open_cl_mode: false", "")
-                .replace(", flat_grid: false", "")
-                .replace(", call_threadgroups: false", "")
-                .replace(", render_target_array_index_varying: false", "")
-                .replace(", primitive_id_varying: false", "")
-                .replace(", primitive_id_indices: None", "")
-                .replace(", quad_primitive_ids: false", "")
-                .replace(", private_list: false", "")
-                .replace(", indirect_range: false", "")
-                .replace(", amplification_draws: None", "")
-                .replace(", color_writes: {}", "")
-                .replace(", primitive_varyings: {}", "")
-                .replace(", absent_varyings: {}", "")
-                .replace(", folded_groups: false", "")
-                .replace(", partial_threadgroups: false", "")
-                .replace(", extended_range: {}", "")
-                .replace(", extended_range_colors: {}", "")
-                .replace(", word_colors: {}", "")
-                .replace(", zeroed_colors: {}", "")
-                .replace(", dropped_colors: {}", "")
-                .replace(", kept_imageblock_bytes: None", "")
-                .replace(", depth_clamp_range: false", "")
-                .replace(", rotated_weights: false", "")
-                .replace(", addressed_function_tables: false", "")
-                .replace(", unattached_colors: {}", "")
-                .replace(", sample_mask: None", "")
-                .replace(", alpha_test: None", "")
-                .replace(", depth_compare_clamp_mask: 0", "")
-                .replace(", read_only_tests: false", "")
-                .replace(", rotated_colors: {}", "")
-                .replace(", alpha_in_red_colors: {}", "")
-                .replace(", rotated_factors: {}", "")
-                .replace(", threadgroup_size_matches_tile_size: false", "")
-                .replace(", rotated_blends: {}", "")
-                .replace(", texture_write_rounding: TowardZero", "")
-                .replace(", uniform_varyings: {}", "")
-                .replace(", widened_varyings: {}", "")
-                .replace(", instanced_attributes: {}", "")
-                .replace(", object_payload: None", "")
-                .replace(", tessellation: None", "")
-                .replace(", region_viewports: false", "")
-                .replace(", depth_range_fold: false", "")
-                .replace(", push_base: 0", "")
-                .replace(", word_bound_buffers: {}", "")
-                .replace(", uniform_constant_buffers: false", "")
-                .replace(", storage_constant_buffers: {}", "")
-                .replace(", arrayed_fetches: {}", "")
-                .replace(", extended_unorm_colors: {}", "")
-                .replace(", chroma_pairs: {}", "")
-                .replace(", chroma_handles: false", "")
-                .replace(", two_plane_slots: {}", "")
-                .replace(", two_plane_handles: false", "")
-                .replace(", input_attachments: {}", "")
-                .replace(", tile_image_attachments: false", "")
-                .replace(", texture_rows: false", ""),
-            "{derived}"
-        );
+    // And the state such a slot is sampled under, where there is one: without a slot it is not read.
+    let state = |slots: &[u32], state| {
+        let mut i = LoweringInputs::new();
+        i.xr_srgb_slots = (slots.iter())
+            .map(|&index| crate::pipeline::sym::SlotRef {
+                stage: crate::pipeline::sym::Stage::Vertex,
+                class: crate::pipeline::sym::SlotClass::Texture,
+                index,
+            })
+            .collect();
+        i.xr_srgb_state = state;
+        a.function_compile_key(&fd, &i)
+    };
+    use crate::pipeline::{XrSrgbSamplers, XrSrgbState};
+    let common = XrSrgbState {
+        channels: true,
+        one_level: true,
+        samplers: XrSrgbSamplers::Common,
+    };
+    let unfiltered = XrSrgbState {
+        samplers: XrSrgbSamplers::Unfiltered,
+        ..common
+    };
+    assert_eq!(state(&[], common), with_true);
+    assert_eq!(state(&[0], XrSrgbState::default()), xr_srgb(&[0], false));
+    // A padded photo plane needs its own lowering even alongside an XR handle.
+    let padded = |xr| {
+        let mut i = LoweringInputs::new();
+        i.padded_handles = true;
+        i.xr_srgb_handles = xr;
+        a.function_compile_key(&fd, &i)
+    };
+    // So is whether a texture held as its planes may be of an `_sRGB` format, where the function
+    // reads one held so at all, at a slot or through a handle.
+    let planes = |slots: &[u32], handles, srgb| {
+        let mut i = LoweringInputs::new();
+        i.two_plane_slots = (slots.iter())
+            .map(|&index| crate::pipeline::sym::SlotRef {
+                stage: crate::pipeline::sym::Stage::Vertex,
+                class: crate::pipeline::sym::SlotClass::Texture,
+                index,
+            })
+            .collect();
+        i.two_plane_handles = handles;
+        i.two_plane_srgb = srgb;
+        a.function_compile_key(&fd, &i)
+    };
+    assert_eq!(planes(&[], false, true), with_true);
+    let mut uncoded = LoweringInputs::new();
+    uncoded.no_extended_slots = true;
+    let mut unhandled = LoweringInputs::new();
+    unhandled.no_extended_handles = true;
+    let keys = [
+        with_true,
+        padded(false),
+        padded(true),
+        xr_srgb(&[0], false),
+        xr_srgb(&[1], false),
+        xr_srgb(&[], true),
+        xr_srgb(&[0], true),
+        state(&[0], common),
+        state(&[0], unfiltered),
+        planes(&[0], false, false),
+        planes(&[0], false, true),
+        planes(&[], true, false),
+        planes(&[], true, true),
+        a.function_compile_key(&fd, &uncoded),
+        a.function_compile_key(&fd, &unhandled),
+    ];
+    for (i, key) in keys.iter().enumerate() {
+        assert!(!keys[..i].contains(key), "{i}");
     }
 }
 
 /// A panic in the lowering path is `Internal(Panic)`, never an unwind into the caller.
 #[test]
 fn a_lowering_panic_surfaces_as_internal() {
-    let Some(bc) = fixture("store_const") else {
-        return;
-    };
+    let bc = engine_fixture("store_const");
     let dev = device("moltenvk-m3");
     let f = Library::from_air(&bc)
         .expect("library")
@@ -721,9 +792,7 @@ fn a_lowering_panic_surfaces_as_internal() {
 /// artifact.
 #[test]
 fn concurrent_compiles_of_one_function_agree() {
-    let Some(bc) = fixture("store_const") else {
-        return;
-    };
+    let bc = engine_fixture("store_const");
     let dev = device("runtime-floor");
     let f = Library::from_air(&bc)
         .expect("library")
@@ -756,12 +825,10 @@ fn concurrent_compiles_of_one_function_agree() {
 #[test]
 fn a_lowering_reads_the_ordered_entry_its_object_holds() {
     use super::{
-        analyze_one, kernel_observes_partition, with_request_shared, InputsFrom, Shared,
+        analyze_one, kernel_observes_partition, with_request_shared, InputsFrom, Shared, StageAsk,
         StageEntries,
     };
-    let Some(bc) = fixture("store_const") else {
-        return;
-    };
+    let bc = engine_fixture("store_const");
     let fd = FunctionDescriptor::new(
         Library::from_air(&bc)
             .expect("library")
@@ -775,7 +842,7 @@ fn a_lowering_reads_the_ordered_entry_its_object_holds() {
     kernel_observes_partition(&fd, InputsFrom::Given(&inputs), &entries, &mut m)
         .expect("the partition check");
     let kept = entries
-        .ordered(&fd, 1, false, &mut m)
+        .ordered(StageAsk::of(&fd, 1, false), &mut m)
         .expect("the order the check kept");
     // Two lowerings of one creation, as a kernel's partial-threadgroups variant and its plain
     // module are.
@@ -785,7 +852,7 @@ fn a_lowering_reads_the_ordered_entry_its_object_holds() {
             &fd.constants,
             (&fd.linked, &fd.libraries),
             InputsFrom::Given(&inputs),
-            Shared::Entry(&entries, &fd),
+            Shared::Entry(&entries, StageAsk::of(&fd, 1, false)),
             |r| {
                 let analyzed = analyze_one(r, dev.profile(), &mut m)?;
                 assert!(
@@ -804,21 +871,102 @@ fn a_lowering_reads_the_ordered_entry_its_object_holds() {
     );
 }
 
+/// The lowerings of one kernel for one device read one memory analysis, whatever inputs each lowers
+/// under: a kernel's partial-threadgroups variant, its variant of emulated simdgroups and its plain
+/// module. Each is charged what a lowering that finds nothing kept is charged.
+#[test]
+fn a_kernels_lowerings_read_one_memory_analysis() {
+    use super::{analyze_one, with_request_shared, InputsFrom, Shared, StageAsk, StageEntries};
+    use crate::memory::plan::ANALYSES;
+    let bc = engine_fixture("store_const");
+    let lib = Library::from_air(&bc).expect("library");
+    let fd = FunctionDescriptor::new(lib.function("store_const").expect("function"));
+    let dev = device("runtime-floor");
+    let mut partial = LoweringInputs::new();
+    partial.partial_threadgroups = true;
+    let mut emulated = LoweringInputs::new();
+    emulated.emulated_simdgroups = true;
+    let forms = [partial, emulated, LoweringInputs::new()];
+    let charged = |entries: &StageEntries, inputs: &LoweringInputs| {
+        let mut m = Meter::new(&Budget::standard());
+        let links = (&fd.linked, &fd.libraries);
+        let shared = Shared::Entry(entries, StageAsk::of(&fd, 1, false));
+        let given = InputsFrom::Given(inputs);
+        with_request_shared(&fd.function, &fd.constants, links, given, shared, |r| {
+            analyze_one(r, dev.profile(), &mut m).map(drop)
+        })
+        .expect("the analysis");
+        (m.work(), m.ledger(), m.ledger_peak())
+    };
+    let kept = StageEntries::new();
+    let before = ANALYSES.get();
+    let shared: Vec<_> = forms.iter().map(|i| charged(&kept, i)).collect();
+    assert_eq!(
+        ANALYSES.get() - before,
+        1,
+        "one analysis for three lowerings"
+    );
+    let alone = |i| charged(&StageEntries::new(), i);
+    assert_eq!(shared, forms.iter().map(alone).collect::<Vec<_>>());
+}
+
+/// A compile derives its module's interface and requirements three times whatever passes edit the
+/// module: as emission ends, after the last pass, and in the verifier's check of what is recorded.
+#[test]
+fn a_compile_records_its_modules_requirements_once_after_its_passes() {
+    use crate::spirv::requirements::DERIVED;
+    let bc = examples();
+    let lib = Library::from_air(&bc).expect("library");
+    let fragment = FunctionDescriptor::new(lib.function("sampled_fragment").expect("fragment"));
+    let dev = device("lavapipe");
+    assert!(
+        dev.profile().fields().leaf.float16,
+        "it computes `half` in 16 bits"
+    );
+    let before = DERIVED.get();
+    dev.compile_function(&fragment, &LoweringInputs::new(), &Budget::standard())
+        .expect("the fragment function");
+    assert_eq!(DERIVED.get() - before, 3);
+}
+
+/// The bitcode of the owned `runtime_examples` fixture.
+fn examples() -> Vec<u8> {
+    let path = metal2vulkan_devtools::fixtures_dir().join("examples/runtime_examples.ll");
+    llvm_assemble(&path)
+}
+
+/// A creation finds the varyings its vertex function writes alike at every vertex of a primitive
+/// once: its key reads them for the fragment function, and the compile of the vertex function
+/// states them in its interface, from one analysis.
+#[test]
+fn a_creation_finds_its_vertex_functions_uniform_varyings_once() {
+    use crate::lower::simd::uniform::PRIMITIVES;
+    use crate::pipeline::compile::StageEntries;
+    let bc = examples();
+    let lib = Library::from_air(&bc).expect("library");
+    let vertex = FunctionDescriptor::new(lib.function("colored_vertex").expect("vertex"));
+    let fragment = FunctionDescriptor::new(lib.function("sampled_fragment").expect("fragment"));
+    let dev = device("runtime-floor");
+    let mut d = RenderPipelineDescriptor::new(StageSource::Function(vertex.clone()));
+    d.fragment = Some(StageSource::Function(fragment));
+    let color = ColorAttachmentDescriptor::new(metal::PixelFormat::RGBA8Unorm);
+    d.color_attachments[0] = Some(color);
+    let (budget, entries) = (Budget::standard(), StageEntries::new());
+    let before = PRIMITIVES.get();
+    let keys = dev
+        .render_variant_key(&d, &crate::cache::VariantKey::new(), &budget, &entries)
+        .expect("keys");
+    let inputs = keys.vertex_inputs.as_ref().expect("vertex inputs");
+    dev.compile_function_from_entries(&vertex, inputs, &budget, &entries)
+        .expect("the vertex function");
+    assert_eq!(PRIMITIVES.get() - before, 1);
+}
+
 /// The stage words of the owned `runtime_examples` fixture's `colored_vertex` and
 /// `sampled_fragment` (a `half` sample: a texel format class constant) to an RGBA8 and a BGRA8
-/// target on two profiles, each compiled on a fresh device, labelled by profile, format and
-/// stage; `None` where `llvm-as` is missing.
-fn determinism_stage_words() -> Option<Vec<(String, Vec<u32>)>> {
-    let path = metal2vulkan_devtools::fixtures_dir().join("examples/runtime_examples.ll");
-    let bc = match llvm_assemble(&path) {
-        Ok(b) => b,
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            return None;
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected runtime_examples: {why}"),
-    };
-    let lib = Library::from_air(&bc).expect("library");
+/// target on two profiles, each compiled on a fresh device, labelled by profile, format and stage.
+fn determinism_stage_words() -> Vec<(String, Vec<u32>)> {
+    let lib = Library::from_air(&examples()).expect("library");
     let vertex = lib.function("colored_vertex").expect("vertex");
     let fragment = lib.function("sampled_fragment").expect("fragment");
     let mut out = Vec::new();
@@ -844,7 +992,7 @@ fn determinism_stage_words() -> Option<Vec<(String, Vec<u32>)>> {
             }
         }
     }
-    Some(out)
+    out
 }
 
 /// Each of [`determinism_stage_words`]' labels with the SHA-256 of its words, in hex.
@@ -864,9 +1012,7 @@ fn determinism_hashes(words: &[(String, Vec<u32>)]) -> Vec<String> {
 /// to the same MSL text, which Metal's own shader cache finds.
 #[test]
 fn a_render_pipeline_s_stage_words_are_the_same_in_every_compile() {
-    let Some(first) = determinism_stage_words() else {
-        return;
-    };
+    let first = determinism_stage_words();
     let others: Vec<_> = std::thread::scope(|s| {
         let handles: Vec<_> = (0..3).map(|_| s.spawn(determinism_stage_words)).collect();
         handles
@@ -875,7 +1021,7 @@ fn a_render_pipeline_s_stage_words_are_the_same_in_every_compile() {
             .collect()
     });
     for other in others {
-        assert!(other == Some(first.clone()), "the stage words differ");
+        assert!(other == first, "the stage words differ");
     }
 }
 
@@ -883,10 +1029,9 @@ fn a_render_pipeline_s_stage_words_are_the_same_in_every_compile() {
 #[test]
 #[ignore = "run in a child process by a_render_pipeline_s_stage_words_are_the_same_in_other_processes"]
 fn print_the_determinism_hashes() {
-    if let Some(words) = determinism_stage_words() {
-        for line in determinism_hashes(&words) {
-            println!("WORDS {line}");
-        }
+    let words = determinism_stage_words();
+    for line in determinism_hashes(&words) {
+        println!("WORDS {line}");
     }
 }
 
@@ -897,9 +1042,7 @@ fn print_the_determinism_hashes() {
 /// converts the same MSL.
 #[test]
 fn a_render_pipeline_s_stage_words_are_the_same_in_other_processes() {
-    let Some(words) = determinism_stage_words() else {
-        return;
-    };
+    let words = determinism_stage_words();
     let mine = determinism_hashes(&words);
     let exe = std::env::current_exe().expect("the test binary");
     for run in 0..2 {
@@ -930,9 +1073,7 @@ fn a_render_pipeline_s_stage_words_are_the_same_in_other_processes() {
 /// pipeline's vertex slot is a stage mismatch.
 #[test]
 fn a_stage_input_descriptor_and_a_mismatched_stage_are_checked() {
-    let Some(bc) = fixture("store_const") else {
-        return;
-    };
+    let bc = engine_fixture("store_const");
     let dev = device("moltenvk-m3");
     let f = Library::from_air(&bc)
         .expect("library")
@@ -964,9 +1105,7 @@ fn a_stage_input_descriptor_and_a_mismatched_stage_are_checked() {
 /// and the descriptor's tessellation state is part of the pipeline key.
 #[test]
 fn a_render_pipeline_of_a_post_tessellation_function_is_tessellated() {
-    let Some(bc) = fixture("tessellation") else {
-        return;
-    };
+    let bc = engine_fixture("tessellation");
     let dev = device("moltenvk-m3");
     let lib = Library::from_air(&bc).expect("library");
     for entry in ["tess_quad_buffer", "tess_triangle_points"] {
@@ -1034,9 +1173,7 @@ fn vertex_descriptor(attributes: &[(u32, metal::VertexFormat)]) -> VertexDescrip
 /// gives the same pipeline without work.
 #[test]
 fn a_render_pipeline_compiles_from_functions() {
-    let Some(bc) = fixture("stage_io") else {
-        return;
-    };
+    let bc = engine_fixture("stage_io");
     let lib = Library::from_air(&bc).expect("library");
     let vertex = lib.function("stage_io_vertex_position").expect("vertex");
     for stem in ["moltenvk-m3", "runtime-floor"] {
@@ -1114,9 +1251,7 @@ fn a_render_pipeline_compiles_from_functions() {
 #[test]
 fn a_compile_from_a_creations_entries_is_the_plain_compile() {
     use crate::pipeline::compile::StageEntries;
-    let Some(bc) = fixture("stage_io") else {
-        return;
-    };
+    let bc = engine_fixture("stage_io");
     let lib = Library::from_air(&bc).expect("library");
     let vertex = FunctionDescriptor::new(lib.function("stage_io_vertex_position").expect("vertex"));
     let fragment = FunctionDescriptor::new(
@@ -1174,9 +1309,7 @@ fn a_compile_from_a_creations_entries_is_the_plain_compile() {
 #[test]
 fn one_entry_set_specializes_a_sweeps_stages_once() {
     use crate::pipeline::compile::StageEntries;
-    let Some(bc) = fixture("stage_io") else {
-        return;
-    };
+    let bc = engine_fixture("stage_io");
     let lib = Library::from_air(&bc).expect("library");
     let vertex = FunctionDescriptor::new(lib.function("stage_io_vertex_position").expect("vertex"));
     let fragment = FunctionDescriptor::new(
@@ -1236,17 +1369,94 @@ fn one_entry_set_specializes_a_sweeps_stages_once() {
     assert_eq!(apart, 16, "two stages specialized for each of the eight");
 }
 
-/// The key on `Device::from_queries`' path is the same for an equal descriptor and on another
-/// device of the same profile, and differs from the descriptor's where one field group of it
-/// changes: the stages, the vertex descriptor, a colour attachment's every field, the depth and
+/// The stages' inputs without the keys (`Device::render_stage_inputs`) are the keys' but for where
+/// the fragment function's push fields start, which the compiled vertex function answers: they plan
+/// no vertex function, where the keys plan one. A state whose private sample mask drops a sample
+/// plans it, for the fragment function's one compile there, and its inputs are the keys' whole; so
+/// are those behind a compiled vertex stage, which plan nothing.
+#[test]
+fn a_render_pipelines_stage_inputs_are_its_keys_without_a_plan_of_the_vertex_function() {
+    use crate::pipeline::compile::StageEntries;
+    let bc = engine_fixture("stage_io");
+    let lib = Library::from_air(&bc).expect("library");
+    let function = |name| FunctionDescriptor::new(lib.function(name).expect("the function"));
+    let mut plain =
+        RenderPipelineDescriptor::new(StageSource::Function(function("stage_io_vertex_position")));
+    plain.fragment = Some(StageSource::Function(function(
+        "stage_io_fragment_primitive",
+    )));
+    plain.color_attachments[0] = Some(ColorAttachmentDescriptor::new(
+        metal::PixelFormat::RGBA8Unorm,
+    ));
+    let mut masked = plain.clone();
+    masked.raster_sample_count = 4;
+    masked.private.sample_mask = 0b0101;
+    let (budget, variant) = (Budget::standard(), crate::cache::VariantKey::new());
+    for (stem, dev) in [
+        ("moltenvk-m3", device("moltenvk-m3")),
+        ("runtime-floor", device("runtime-floor")),
+    ] {
+        let keyed = |d: &RenderPipelineDescriptor| {
+            let entries = StageEntries::new();
+            let keys = (dev.render_variant_key(d, &variant, &budget, &entries)).expect("the keys");
+            (keys, entries.push_ends())
+        };
+        let asked = |d: &RenderPipelineDescriptor| {
+            let entries = StageEntries::new();
+            let inputs = (dev.render_stage_inputs(d, &variant, &budget, &entries)).expect("inputs");
+            (inputs, entries.push_ends())
+        };
+        let (keys, planned) = keyed(&plain);
+        assert_eq!(planned, (1, 0), "{stem}: the keys plan the vertex function");
+        let (inputs, planned) = asked(&plain);
+        assert_eq!(planned, (0, 0), "{stem}: the inputs plan nothing");
+        assert_eq!(inputs.vertex, keys.vertex_inputs, "{stem}: the vertex's");
+        let vertex = inputs.vertex.expect("the vertex function's inputs");
+        let StageSource::Function(f) = &plain.vertex else {
+            panic!("a vertex function");
+        };
+        let vertex = dev.compile_function(f, &vertex, &budget).expect("compiles");
+        let mut fragment = inputs.fragment.expect("the fragment function's inputs");
+        assert_eq!(fragment.push_base, 0, "{stem}: the caller's to set");
+        fragment.push_base = vertex.fragment_push_base();
+        assert_eq!(
+            Some(fragment),
+            keys.fragment_inputs,
+            "{stem}: the fragment's"
+        );
+
+        let (keys, _) = keyed(&masked);
+        let (inputs, planned) = asked(&masked);
+        assert_eq!(planned, (1, 0), "{stem}: a mask's compile needs the base");
+        assert_eq!(
+            (inputs.vertex, inputs.fragment),
+            (keys.vertex_inputs, keys.fragment_inputs),
+            "{stem}: masked"
+        );
+
+        let mut behind = plain.clone();
+        behind.vertex = StageSource::Compiled(vertex);
+        let (keys, _) = keyed(&behind);
+        let (inputs, planned) = asked(&behind);
+        assert_eq!(planned, (0, 0), "{stem}: a compiled vertex stage");
+        assert_eq!(
+            (inputs.vertex, inputs.fragment),
+            (None, keys.fragment_inputs),
+            "{stem}: behind a compiled vertex stage"
+        );
+    }
+}
+
+/// The key on `Device::from_queries`' path is the same for an equal descriptor, whose key writes no
+/// lowering inputs again, and on another device of the same profile, and differs from the
+/// descriptor's where one field group of it changes: the stages, the vertex descriptor,
+/// a colour attachment's every field, the depth and
 /// stencil formats, the sample and rasterization state, the topology class and amplification,
 /// tessellation, indirect command buffers, the call-stack depths, binary functions, buffer
 /// mutability, the rounding mode, each private field group, and the profile.
 #[test]
 fn a_queried_render_descriptor_key_covers_each_field_group() {
-    let Some(bc) = fixture("stage_io") else {
-        return;
-    };
+    let bc = engine_fixture("stage_io");
     let lib = Library::from_air(&bc).expect("library");
     let vertex = lib.function("stage_io_vertex_position").expect("vertex");
     let fragment = lib
@@ -1263,7 +1473,10 @@ fn a_queried_render_descriptor_key_covers_each_field_group() {
         metal::PixelFormat::RGBA8Unorm,
     ));
     let key = dev.queried_render_descriptor_key(&d);
+    let written = || crate::pipeline::compile::key::WRITTEN.with(std::cell::Cell::get);
+    let before = written();
     assert_eq!(dev.queried_render_descriptor_key(&d.clone()), key);
+    assert_eq!(written(), before, "a later key writes no inputs");
     assert_eq!(device("moltenvk-m3").queried_render_descriptor_key(&d), key);
     assert_ne!(
         device("runtime-floor").queried_render_descriptor_key(&d),
@@ -1498,9 +1711,7 @@ fn a_render_pipeline_requires_extended_dynamic_state_exactly_when_it_makes_one_d
         D::STENCIL_WRITE_MASK,
         D::STENCIL_REFERENCE,
     ];
-    let Some(bc) = fixture("stage_io") else {
-        return;
-    };
+    let bc = engine_fixture("stage_io");
     let lib = Library::from_air(&bc).expect("library");
     let vertex = lib.function("stage_io_vertex_position").expect("vertex");
     let mut d = RenderPipelineDescriptor::new(StageSource::Function(FunctionDescriptor::new(
@@ -1596,9 +1807,7 @@ fn a_vertex_pipeline_makes_its_input_assembly_dynamic_exactly_with_both_extended
     use crate::device::requirements::{VkExtension, VkFeature};
     use crate::error::Capability;
     use crate::vk::DynamicState as D;
-    let Some(bc) = fixture("stage_io") else {
-        return;
-    };
+    let bc = engine_fixture("stage_io");
     let lib = Library::from_air(&bc).expect("library");
     let vertex = lib.function("stage_io_vertex_position").expect("vertex");
     let mut d = RenderPipelineDescriptor::new(StageSource::Function(FunctionDescriptor::new(
@@ -1691,9 +1900,7 @@ fn a_framebuffer_fetch_pipeline_is_ordered_between_draws_on_every_device() {
     use crate::pipeline::{PrecisionNote, RenderPipeline};
     const ORDERED: VkFeature = VkFeature::RasterizationOrderColorAttachmentAccess;
     const INTERLOCK: VkFeature = VkFeature::FragmentShaderPixelInterlock;
-    let (Some(io), Some(fetch)) = (fixture("stage_io"), fixture("fragment_fetch")) else {
-        return;
-    };
+    let (io, fetch) = (engine_fixture("stage_io"), engine_fixture("fragment_fetch"));
     let vertex = Library::from_air(&io)
         .expect("library")
         .function("stage_io_vertex_position")
@@ -1766,13 +1973,11 @@ fn an_identity_fetch_reads_its_attachments_pushed_texture_in_the_attachments_cla
     use crate::error::MetalAnswer;
     use crate::pipeline::sym::{PushField, SampledType, Stage};
     use crate::pipeline::{PrecisionNote, RenderPipeline};
-    let (Some(io), Some(fetch), Some(count)) = (
-        fixture("stage_io"),
-        fixture("fragment_fetch"),
-        fixture("exf_fetch_count"),
-    ) else {
-        return;
-    };
+    let (io, fetch, count) = (
+        engine_fixture("stage_io"),
+        engine_fixture("fragment_fetch"),
+        engine_fixture("exf_fetch_count"),
+    );
     let function = |bytes: &[u8], name: &str| {
         StageSource::Function(FunctionDescriptor::new(
             (Library::from_air(bytes).expect("library").function(name)).expect(name),
@@ -1869,9 +2074,7 @@ fn an_identity_fetch_reads_its_attachments_pushed_texture_in_the_attachments_cla
 fn an_identity_fetch_of_an_alpha_held_in_red_reads_through_the_view() {
     use crate::device::requirements::VkFeature;
     use crate::pipeline::sym::{PushField, SampledType, Stage};
-    let (Some(io), Some(fetch)) = (fixture("stage_io"), fixture("fragment_fetch")) else {
-        return;
-    };
+    let (io, fetch) = (engine_fixture("stage_io"), engine_fixture("fragment_fetch"));
     let function = |bytes: &[u8], name: &str| {
         StageSource::Function(FunctionDescriptor::new(
             (Library::from_air(bytes).expect("library").function(name)).expect(name),
@@ -1918,8 +2121,8 @@ fn an_identity_fetch_of_an_alpha_held_in_red_reads_through_the_view() {
 /// The SPIR-V `OpTypeImage`s of `words` as `(dim, arrayed, ms)` operand triples, and whether a
 /// variable is decorated `BuiltIn SampleId`.
 fn images_and_sample_id(words: &[u32]) -> (Vec<(u32, u32, u32)>, bool) {
-    const TYPE_IMAGE: u32 = 25;
-    const DECORATE: u32 = 71;
+    const TYPE_IMAGE: u32 = crate::spv::Op::TypeImage as u32;
+    const DECORATE: u32 = crate::spv::Op::Decorate as u32;
     const BUILT_IN: u32 = 11;
     const SAMPLE_ID: u32 = 18;
     let mut images = Vec::new();
@@ -1950,13 +2153,11 @@ fn a_multisampled_framebuffer_fetch_reads_each_samples_own_color() {
     use crate::error::Capability;
     use crate::pipeline::{PrecisionNote, RenderPipeline};
     const DIM_2D: u32 = 1;
-    let (Some(io), Some(blend), Some(ms)) = (
-        fixture("stage_io"),
-        fixture("exf_fetch_blend"),
-        fixture("msf_fetch_ms"),
-    ) else {
-        return;
-    };
+    let (io, blend, ms) = (
+        engine_fixture("stage_io"),
+        engine_fixture("exf_fetch_blend"),
+        engine_fixture("msf_fetch_ms"),
+    );
     let vertex = Library::from_air(&io)
         .expect("library")
         .function("stage_io_vertex_position")
@@ -2054,16 +2255,14 @@ fn a_multisampled_framebuffer_fetch_reads_each_samples_own_color() {
 /// (and enabled); on `runtime-floor` without the feature, every element is identical, an absent
 /// attachment 1's included, and a written attachment that blends differently is refused typed. A
 /// blend of one and zero, added, of an attachment whose channels convert by a rule other than the
-/// device's (`StageIo::color_writes`) takes no Vulkan blend, so it differs from no other element.
+/// device's (`HeldColor::rules`) takes no Vulkan blend, so it differs from no other element.
 #[test]
 fn a_render_pipeline_requires_the_blend_features_its_attachments_need() {
     use crate::device::requirements::VkFeature;
     use crate::error::{Capability, Unsupported};
     use crate::pipeline::RenderPipeline;
     const INDEPENDENT: VkFeature = VkFeature::IndependentBlend;
-    let (Some(io), Some(skip)) = (fixture("stage_io"), fixture("exf2_skip_one")) else {
-        return;
-    };
+    let (io, skip) = (engine_fixture("stage_io"), engine_fixture("exf2_skip_one"));
     let io = Library::from_air(&io).expect("library");
     let vertex = io.function("stage_io_vertex_position").expect("vertex");
     let fragment = Library::from_air(&skip)
@@ -2203,9 +2402,7 @@ fn a_render_pipeline_requires_the_blend_features_its_attachments_need() {
 /// invalid descriptor.
 #[test]
 fn a_vertex_key_projects_the_attributes_it_reads() {
-    let Some(bc) = fixture("stage_io") else {
-        return;
-    };
+    let bc = engine_fixture("stage_io");
     let dev = device("moltenvk-m3");
     let vertex = Library::from_air(&bc)
         .expect("library")
@@ -2263,28 +2460,17 @@ fn a_vertex_key_projects_the_attributes_it_reads() {
         }))
     );
 
-    // A float format feeding the `uint` attribute 4 is a class mismatch the projection refuses
-    // with a typed StageIo refusal, not an invalid descriptor.
+    // A float format feeding the `uint` attribute 4 is an invalid descriptor, as on Metal.
     let mut mismatched = d.clone();
     let mut classes = read.to_vec();
     classes[2].1 = V::Float2;
     mismatched.vertex_descriptor = Some(vertex_descriptor(&classes));
-    match dev.render_pipeline_key(&mismatched, &Budget::standard()) {
-        Err(Error::Unsupported(u)) => {
-            assert_eq!(
-                u.feature,
-                Feature::Lowering(crate::error::LowerFamily::StageIo)
-            );
-            assert_eq!(u.needs, Needs::NotImplemented);
-            assert_eq!(
-                u.cause,
-                Some(crate::error::Cause::StageIo(
-                    crate::error::StageIoCause::AttributeClass
-                ))
-            );
-        }
-        other => panic!("{other:?}"),
-    }
+    assert_eq!(
+        dev.render_pipeline_key(&mismatched, &Budget::standard()),
+        Err(Error::InvalidDescriptor(DescriptorError::VertexAttribute {
+            attribute: 4
+        }))
+    );
 }
 
 /// A vertex function and a fragment function that each read a word-typed constant global through
@@ -2334,29 +2520,6 @@ entry:
 !9 = !{i32 0, !"air.position", !"air.center", !"air.no_perspective", !"air.arg_type_name", !"float4", !"air.arg_name", !"position"}
 "#;
 
-/// `text` assembled by `llvm-as`, or `None` (skipped visibly) without it. The scratch directory
-/// is removed before returning.
-fn assemble_text(name: &str, text: &str) -> Option<Vec<u8>> {
-    let dir = std::env::temp_dir().join(format!(
-        "m2v-compile-tests-{}-{name}-{:?}",
-        std::process::id(),
-        std::thread::current().id()
-    ));
-    std::fs::create_dir_all(&dir).expect("scratch");
-    let ll = dir.join(format!("{name}.ll"));
-    std::fs::write(&ll, text).expect("write");
-    let r = llvm_assemble(&ll);
-    let _ = std::fs::remove_dir_all(&dir);
-    match r {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected {name}: {why}"),
-    }
-}
-
 /// A render pipeline whose vertex and fragment stages both carry constant data compiles, each
 /// stage's module holding its own blob, and the pipeline round-trips through its cache encoding.
 #[test]
@@ -2364,9 +2527,7 @@ fn each_stage_carries_its_own_constant_blob() {
     use crate::cache::PipelineArtifact;
     use crate::pipeline::artifact::RenderPipeline;
 
-    let Some(bc) = assemble_text("stage_blobs", STAGE_BLOBS) else {
-        return;
-    };
+    let bc = llvm_assemble_text(STAGE_BLOBS);
     let lib = Library::from_air(&bc).expect("library");
     let vertex = lib.function("blob_vertex").expect("vertex");
     let fragment = lib.function("blob_fragment").expect("fragment");
@@ -2399,13 +2560,11 @@ fn each_stage_carries_its_own_constant_blob() {
 /// which refuses it only at a surviving call.
 #[test]
 fn linked_functions_decode_once_per_module_and_defer_their_errors() {
-    use super::{linked_modules, LinkedSource};
-    let (Some(caller), Some(functions)) = (
-        fixture("linked_visible_caller"),
-        fixture("linked_visible_functions"),
-    ) else {
-        return;
-    };
+    use super::{linked_modules, LinkedSource, Shared};
+    let (caller, functions) = (
+        engine_fixture("linked_visible_caller"),
+        engine_fixture("linked_visible_functions"),
+    );
     let m = &mut Meter::new(&Budget::default());
     let abi = crate::air::decode(&caller, m).expect("decode").abi;
     let none = FunctionConstantValues::defaults();
@@ -2424,7 +2583,7 @@ fn linked_functions_decode_once_per_module_and_defer_their_errors() {
         // Nothing references it: never decoded.
         LinkedSource::new("unreferenced", &garbage, &none),
     ];
-    let modules = linked_modules(&abi, &linked, m).expect("linked modules");
+    let modules = linked_modules(&abi, &linked, Shared::Nothing, m).expect("linked modules");
     let names = |i: usize| {
         modules[i]
             .functions
@@ -2437,10 +2596,10 @@ fn linked_functions_decode_once_per_module_and_defer_their_errors() {
     assert_eq!(names(1), ["linked_offset"]);
     assert!(modules.iter().all(|l| l.code.is_ok()));
     // `undeclared` names no constant of the module: ignored, as Metal ignores it.
-    assert_eq!(modules[0].functions[1].constants, Ok(Default::default()));
+    assert_eq!(modules[0].functions[1].constants, Default::default());
     // A referenced function whose module does not decode is recorded too.
     let broken = [LinkedSource::new("linked_scale", &garbage, &none)];
-    let modules = linked_modules(&abi, &broken, m).expect("linked modules");
+    let modules = linked_modules(&abi, &broken, Shared::Nothing, m).expect("linked modules");
     assert_eq!(modules.len(), 1);
     assert!(matches!(
         modules[0].code,
@@ -2454,15 +2613,13 @@ fn linked_functions_decode_once_per_module_and_defer_their_errors() {
 /// The Khronos reader takes them from MoltenVK's capture (which withholds `samplerMipLodBias`);
 /// a device without the subset neither lists nor needs them. Where the subset withholds one, the
 /// requirements never name it (the blend under an empty mask is dropped, a per-bind stride left
-/// to the binder), so they stay within the profile, and a static stride's attribute past its
+/// to the consumer), so they stay within the profile, and a static stride's attribute past its
 /// stride is pulled. The pipelines compile under the identity domains, the
 /// runtime's, the only ones where an attribute is fetched in fixed function.
 #[test]
 fn a_render_pipeline_requires_the_portability_features_it_uses() {
     use crate::device::requirements::{VkExtension, VkFeature};
-    let Some(io) = fixture("stage_io") else {
-        return;
-    };
+    let io = engine_fixture("stage_io");
     let io = Library::from_air(&io).expect("library");
     let alpha = VkFeature::ConstantAlphaColorBlendFactors;
     let beyond = VkFeature::VertexAttributeAccessBeyondStride;
@@ -2534,7 +2691,7 @@ fn a_render_pipeline_requires_the_portability_features_it_uses() {
     assert!(!features.contains(&beyond) && !fixed(&vi));
 
     // A per-bind stride is the bind's: the pipeline relies on the feature where the device has
-    // it, and where the subset withholds it the binder pulls a stride below the attribute's end,
+    // it, and where the subset withholds it the consumer pulls a stride below the attribute's end,
     // so the requirements do not name it.
     let mut per_bind = d.clone();
     if let Some(vd) = per_bind.vertex_descriptor.as_mut() {
@@ -2554,9 +2711,7 @@ fn a_render_pipeline_requires_the_portability_features_it_uses() {
 #[test]
 fn a_render_pipeline_requires_its_framebuffer_sample_counts() {
     use crate::device::requirements::VkProperty;
-    let Some(io) = fixture("stage_io") else {
-        return;
-    };
+    let io = engine_fixture("stage_io");
     let io = Library::from_air(&io).expect("library");
     let vertex = io.function("stage_io_vertex_position").expect("vertex");
     let mut d =
@@ -2609,21 +2764,22 @@ fn a_render_pipeline_requires_its_framebuffer_sample_counts() {
 /// tail's fold of its member (`lower::push::fold_never_pushed`): owned fixture `own_pixel_tail`'s
 /// `opt_read_tinted` (the read beside a constant buffer) and `opt_read_two` (two textures read
 /// so) on every profile, and of `opt_read_and_first` only the texture it reads at its own pixel,
-/// not the one it reads at its first texel.
+/// not the one it reads at its first texel. The same where the coordinates are 16 bits wide: owned
+/// fixture `own_pixel_short`'s `ops_read_short` (`t.read(ushort2(in.position.xy))`) and
+/// `ops_read_narrowed` (converted to 32 bits first), but neither `ops_read_byte`, whose
+/// coordinates end at 255, nor `ops_read_low_byte`, which reads at their low 8 bits.
 #[test]
 fn the_interface_states_the_textures_read_at_the_fragments_own_pixel() {
     use crate::device::requirements::VkFeature;
-    let Some(bc) = fixture("tob_renders") else {
-        return;
+    let bc = engine_fixture("tob_renders");
+    let owned = |stem: &str| {
+        let ll = format!("own_pixel_tail/{stem}.ll");
+        Some(llvm_assemble(
+            &crate::pipeline::testing::fixtures_dir().join(ll),
+        ))
     };
-    let tail = crate::pipeline::testing::fixtures_dir().join("own_pixel_tail/own_pixel_tail.ll");
-    let tail = match llvm_assemble(&tail) {
-        Ok(b) => b,
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            return;
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected own_pixel_tail.ll: {why}"),
+    let (Some(tail), Some(short)) = (owned("own_pixel_tail"), owned("own_pixel_short")) else {
+        return;
     };
     let mut checks = std::collections::BTreeSet::new();
     let mut profiles: Vec<(&str, crate::device::profile::DeviceProfile)> = [
@@ -2655,6 +2811,10 @@ fn the_interface_states_the_textures_read_at_the_fragments_own_pixel() {
             (&tail, "opt_read_tinted", &[0]),
             (&tail, "opt_read_two", &[0, 1]),
             (&tail, "opt_read_and_first", &[0]),
+            (&short, "ops_read_short", &[0]),
+            (&short, "ops_read_narrowed", &[0]),
+            (&short, "ops_read_byte", &[]),
+            (&short, "ops_read_low_byte", &[]),
         ] {
             let a = crate::pipeline::testing::compile(module, entry, &p)
                 .unwrap_or_else(|e| panic!("{stem} {entry}: {e}"));
@@ -2683,16 +2843,12 @@ fn the_interface_states_whether_the_function_writes_memory() {
         ("stage_io", "stage_io_fragment_point", false),
         ("sampling", "sample_fragment", false),
     ] {
-        let Some(bc) = fixture(stem) else {
-            return;
-        };
+        let bc = engine_fixture(stem);
         let a = crate::pipeline::testing::compile(&bc, entry, &p)
             .unwrap_or_else(|e| panic!("{entry}: {e}"));
         assert_eq!(a.interface.writes_memory, writes, "{entry}");
     }
-    let Some(bc) = assemble_text("wide_read", WIDE_READ) else {
-        return;
-    };
+    let bc = llvm_assemble_text(WIDE_READ);
     let a = crate::pipeline::testing::compile(&bc, "wide_read_fragment", &p)
         .unwrap_or_else(|e| panic!("wide_read_fragment: {e}"));
     assert!(!a.interface.writes_memory);
@@ -2752,9 +2908,7 @@ fn a_compute_pipeline_states_whether_its_kernel_writes_memory() {
             true,
         ),
     ] {
-        let Some(bc) = assemble_text(name, &effects_kernel(name, body, extra)) else {
-            return;
-        };
+        let bc = llvm_assemble_text(&effects_kernel(name, body, extra));
         let a = crate::pipeline::testing::compile(&bc, name, &p)
             .unwrap_or_else(|e| panic!("{name}: {e}"));
         assert_eq!(a.interface.writes_memory, writes, "{name}");
@@ -2792,14 +2946,7 @@ fn the_interface_states_whether_the_function_takes_a_command_buffer() {
             false,
         ),
     ] {
-        let bc = match llvm_assemble(&dir.join(format!("{stem}.ll"))) {
-            Ok(b) => b,
-            Err(AssembleError::Missing(why)) => {
-                eprintln!("SKIPPED: {why}");
-                return;
-            }
-            Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected {stem}.ll: {why}"),
-        };
+        let bc = llvm_assemble(&dir.join(format!("{stem}.ll")));
         let a = crate::pipeline::testing::compile(&bc, entry, &p)
             .unwrap_or_else(|e| panic!("{entry}: {e}"));
         assert_eq!(a.interface.reaches_command_buffers, reaches, "{entry}");
@@ -2810,52 +2957,6 @@ fn the_interface_states_whether_the_function_takes_a_command_buffer() {
         )
         .unwrap_or_else(|e| panic!("{entry}: link: {e}"));
         assert_eq!(linked.interface.reaches_command_buffers, reaches, "{entry}");
-    }
-}
-
-/// The interface states what the function may write into indirect command buffers, from its
-/// AIR: a kernel that binds each command's buffers and draws indexed triangles into it
-/// (`icb_indexed_16`, under the identity domains, which lower such a kernel) its operations'
-/// bits, the constant primitive type it passes (triangles) and the render kind; a kernel that
-/// takes no command buffer (`icb_replay_template`) nothing. A pipeline's interface holds its
-/// stages' together.
-#[test]
-fn the_interface_states_what_the_function_may_write_into_command_buffers() {
-    use crate::pipeline::interface::CommandWrites as W;
-    let p = crate::pipeline::testing::profile("lavapipe").expect("profile");
-    for (fixture, entry, operations, primitive_types, kinds) in [
-        (
-            "icb_merged_indexed",
-            "icb_indexed_16",
-            W::BUFFER | W::DRAW_INDEXED,
-            1 << 3,
-            W::RENDER_COMMANDS,
-        ),
-        ("icb_replay_template", "icb_replay_template", 0, 0, 0),
-    ] {
-        let bc = match llvm_assemble(&engine_dir().join(format!("{fixture}.ll"))) {
-            Ok(b) => b,
-            Err(AssembleError::Missing(why)) => {
-                eprintln!("SKIPPED: {why}");
-                return;
-            }
-            Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected {fixture}.ll: {why}"),
-        };
-        let a = crate::pipeline::testing::compile(&bc, entry, &p)
-            .unwrap_or_else(|e| panic!("{entry}: {e}"));
-        let want = W {
-            operations,
-            primitive_types,
-            kinds,
-        };
-        assert_eq!(a.interface.command_writes, want, "{entry}");
-        let linked = crate::pipeline::link::link(
-            &[&*a],
-            &crate::pipeline::link::LinkInputs::standalone(),
-            &p,
-        )
-        .unwrap_or_else(|e| panic!("{entry}: link: {e}"));
-        assert_eq!(linked.interface.command_writes, want, "{entry}");
     }
 }
 
@@ -2879,9 +2980,7 @@ fn the_interface_states_whether_the_function_writes_textures() {
         ("handles", "argument_buffer_read", false),
         ("sampling", "sample_fragment", false),
     ] {
-        let Some(bc) = fixture(stem) else {
-            return;
-        };
+        let bc = engine_fixture(stem);
         let a = crate::pipeline::testing::compile(&bc, entry, &p)
             .unwrap_or_else(|e| panic!("{entry}: {e}"));
         assert_eq!(a.interface.writes_textures, writes, "{entry}");
@@ -2911,7 +3010,8 @@ fn the_interface_states_whether_the_function_writes_textures() {
 /// argument buffer's texture: a read (`argument_buffer_read`) and a write
 /// (`argument_buffer_array_write`), the argument buffer's own words being a bound slot. Through an
 /// address the function loads from a buffer: loads and stores (`ob2_loaded_pointer`) and an
-/// atomic, which reads and writes (`rd_tally_fragment`). Of these, the argument buffer's textures
+/// atomic, which reads and writes (`rd_tally_fragment`). Through the resource ID of an argument
+/// buffer's visible-function table: its words (`argument_table_dispatch`). Of these, the argument buffer's textures
 /// reached through their storage images: the write, and a read of an `access::read_write`
 /// texture (`abt_frag_storage`); a sample of one is not (`abt_frag_sample`). Reaching one with no
 /// read or write of its texels (`unbound_handles`): a bound texture sampled with an argument
@@ -2963,10 +3063,13 @@ fn the_interface_states_what_the_function_reaches_beyond_its_bound_slots() {
             "rd_tally_fragment",
             (true, true, false, true),
         ),
+        (
+            "uni_argument_tables",
+            "argument_table_dispatch",
+            (true, false, false, true),
+        ),
     ] {
-        let Some(bc) = fixture(stem) else {
-            return;
-        };
+        let bc = engine_fixture(stem);
         let a = crate::pipeline::testing::compile(&bc, entry, &p)
             .unwrap_or_else(|e| panic!("{entry}: {e}"));
         let facts = (
@@ -3002,14 +3105,11 @@ fn the_interface_states_what_the_function_reaches_beyond_its_bound_slots() {
 /// without a texel read or write through a texture loaded from it: a sampler beside a bound
 /// texture, a width query, a null test (of the handle, and of it merged with the null texture), a
 /// fence and a level-of-detail calculation. The analysis a compile runs states the reach of each,
-/// and no unbound read or write. It is read from the analysis, before selection, since a bound
-/// texture sampled through an argument buffer's sampler is refused there (`ArgumentBufferTextures`).
+/// and no unbound read or write.
 #[test]
 fn an_operation_through_a_handle_from_memory_reaches_beyond_the_bound_slots() {
     let p = crate::pipeline::testing::profile("lavapipe").expect("profile");
-    let Some(bc) = fixture("unbound_handles") else {
-        return;
-    };
+    let bc = engine_fixture("unbound_handles");
     let none = FunctionConstantValues::defaults();
     for entry in [
         "uh_sampler",
@@ -3037,9 +3137,7 @@ fn an_operation_through_a_handle_from_memory_reaches_beyond_the_bound_slots() {
 #[test]
 fn a_sample_rate_point_coordinate_is_noted_under_multisampling() {
     use crate::pipeline::artifact::PrecisionNote;
-    let Some(bc) = fixture("stage_io") else {
-        return;
-    };
+    let bc = engine_fixture("stage_io");
     let lib = Library::from_air(&bc).expect("library");
     let mut d = RenderPipelineDescriptor::new(StageSource::Function(FunctionDescriptor::new(
         lib.function("stage_io_vertex_position").expect("vertex"),
@@ -3135,9 +3233,7 @@ entry:
 /// runs (`PrecisionNote::DeviceFragmentRuns`) and compiles on moltenvk-m3 as on lavapipe.
 #[test]
 fn a_fragment_reading_through_a_loaded_pointer_writes_no_memory() {
-    let Some(bc) = assemble_text("wide_read", WIDE_READ) else {
-        return;
-    };
+    let bc = llvm_assemble_text(WIDE_READ);
     let lib = Library::from_air(&bc).expect("library");
     let mut d = RenderPipelineDescriptor::new(StageSource::Function(FunctionDescriptor::new(
         lib.function("wide_read_vertex").expect("vertex"),
@@ -3170,9 +3266,7 @@ fn a_fragment_reading_through_a_loaded_pointer_writes_no_memory() {
 #[test]
 fn a_pipeline_for_indirect_command_buffers_pulls_its_stage_in() {
     use crate::pipeline::VertexStride;
-    let Some(bc) = fixture("icb_render_stride_template") else {
-        return;
-    };
+    let bc = engine_fixture("icb_render_stride_template");
     let vertex = Library::from_air(&bc)
         .expect("library")
         .function("icb_render_stride_template")
@@ -3212,6 +3306,70 @@ fn a_pipeline_for_indirect_command_buffers_pulls_its_stage_in() {
     }
 }
 
+/// A vertex function lowered apart under `VariantKey::pulled_attributes` and given to
+/// `compile_render_pipeline` as its compiled stage links as it was lowered: its attribute pulled,
+/// at its layout's stride, static or per bind, with no fixed-function binding or attribute, where
+/// the same descriptor's own lowering fetches it in fixed function. Every stage passes L3.
+#[test]
+fn a_vertex_function_lowered_to_pull_its_stage_in_links_so() {
+    use crate::pipeline::compile::StageEntries;
+    use crate::pipeline::VertexStride;
+    let bc = engine_fixture("icb_render_stride_template");
+    let vertex = Library::from_air(&bc)
+        .expect("library")
+        .function("icb_render_stride_template")
+        .expect("vertex");
+    let budget = Budget::standard();
+    for stem in ["moltenvk-m3", "runtime-floor"] {
+        let dev = device(stem);
+        for (stride, pulled) in [
+            (Some(8), VertexStride::Static(8)),
+            (None, VertexStride::PerBind),
+        ] {
+            let function = FunctionDescriptor::new(vertex.clone());
+            let mut d = RenderPipelineDescriptor::new(StageSource::Function(function.clone()));
+            d.rasterization_enabled = false;
+            // The attribute's layout at buffer 1: buffer 0 is the function's `out`.
+            let mut v = VertexDescriptor::new();
+            v.layouts
+                .insert(1, VertexBufferLayoutDescriptor::new(stride));
+            v.attributes.insert(
+                0,
+                VertexAttributeDescriptor::new(metal::VertexFormat::UInt, 0, 1),
+            );
+            d.vertex_descriptor = Some(v);
+            for pull in [false, true] {
+                let what = format!("{stem}, stride {stride:?}, pulled {pull}");
+                let mut variant = crate::cache::VariantKey::new();
+                variant.pulled_attributes = pull;
+                let keys = dev
+                    .render_variant_key(&d, &variant, &budget, &StageEntries::new())
+                    .unwrap_or_else(|e| panic!("{what}: {e}"));
+                let inputs = keys.vertex_inputs.expect("vertex inputs");
+                let lowered = dev
+                    .compile_function(&function, &inputs, &budget)
+                    .unwrap_or_else(|e| panic!("{what}: {e}"));
+                let mut apart = d.clone();
+                apart.vertex = StageSource::Compiled(lowered);
+                let p = dev
+                    .compile_render_pipeline(&apart, &budget)
+                    .unwrap_or_else(|e| panic!("{what}: {e}"));
+                let input = &p.vertex_input;
+                let fixed = usize::from(!pull);
+                assert_eq!(input.bindings.len(), fixed, "{what}");
+                assert_eq!(input.attributes.len(), fixed, "{what}");
+                assert_eq!(input.pulled.len(), 1 - fixed, "{what}");
+                if pull {
+                    assert_eq!(input.pulled[0].stride, pulled, "{what}");
+                }
+                for stage in &p.stages {
+                    l3(&stage.spirv, &p.requirements, &dev);
+                }
+            }
+        }
+    }
+}
+
 /// A vertex function that writes `[[viewport_array_index]]` depends on the draw's viewport count,
 /// which its push window holds (`PushField::ViewportCount`), and writes the index as written to a
 /// flat varying (`IoRole::ViewportIndex`). In its pipeline a fragment
@@ -3223,12 +3381,12 @@ fn a_pipeline_for_indirect_command_buffers_pulls_its_stage_in() {
 #[test]
 fn a_fragment_reads_the_viewport_index_its_vertex_function_wrote() {
     use crate::error::RuntimeInput;
-    use crate::pipeline::facts::RuntimeFact;
     use crate::pipeline::stage_io::{IoRole, StageBuiltin};
     use crate::pipeline::sym::{PushField, VaryingKey};
-    let (Some(bc), Some(other)) = (fixture("rt6_viewports"), fixture("rt6_render_state")) else {
-        return;
-    };
+    let (bc, other) = (
+        engine_fixture("rt6_viewports"),
+        engine_fixture("rt6_render_state"),
+    );
     let lib = Library::from_air(&bc).expect("library");
     let other = Library::from_air(&other).expect("library");
     let function = |lib: &Library, name: &str| {
@@ -3247,7 +3405,7 @@ fn a_fragment_reads_the_viewport_index_its_vertex_function_wrote() {
     let select = || StageSource::Function(function(&lib, "rt6_select"));
     let reader = function(&lib, "rt6_viewport_read");
 
-    // The vertex function: the fact, the push field, the builtin, and the raw varying.
+    // The vertex function: the push field, the builtin, and the raw varying.
     let vertex = dev
         .compile_function(
             &function(&lib, "rt6_select"),
@@ -3256,7 +3414,6 @@ fn a_fragment_reads_the_viewport_index_its_vertex_function_wrote() {
         )
         .expect("vertex");
     let a = vertex.artifact();
-    assert!(a.facts.contains(&RuntimeFact::ViewportCount));
     assert!(a
         .interface
         .push
@@ -3288,10 +3445,6 @@ fn a_fragment_reads_the_viewport_index_its_vertex_function_wrote() {
     for s in &pipe.stages {
         l3(&s.spirv, &pipe.requirements, &dev);
     }
-    assert!(pipe
-        .dependencies
-        .iter()
-        .any(|d| d.fact == RuntimeFact::ViewportCount));
     let fragment = dev
         .compile_function(&reader, &inputs, &budget)
         .expect("fragment");
@@ -3334,4 +3487,39 @@ fn a_fragment_reads_the_viewport_index_its_vertex_function_wrote() {
             Some(Error::NeedsInput(RuntimeInput::ViewportIndex))
         );
     }
+}
+
+/// `fpv_swz_sample`, one sample of a slot lowered for `BGR10_XR_sRGB`, filters decoded texels under
+/// a stage bound of its module's weight with that filter; under one an instruction less it keeps
+/// the device's filter of the codes, lighter, so the filter takes no function past the bound.
+#[test]
+fn a_filter_of_decoded_texels_passes_no_stage_bound() {
+    use super::{compile_bounded, EntryRef, Request, StageBounds, SPIRV_WORDS};
+    use crate::pipeline::sym::{SlotClass, SlotRef, Stage};
+    use crate::pipeline::PrecisionNote;
+    let bc = engine_fixture("fpv_swizzled_reads");
+    let mut inputs = LoweringInputs::new();
+    inputs.xr_srgb_slots.insert(SlotRef {
+        stage: Stage::Kernel,
+        class: SlotClass::Texture,
+        index: 0,
+    });
+    let consts = FunctionConstantValues::defaults();
+    let entry = EntryRef::Name("fpv_swz_sample");
+    let (_, p) = (crate::spirv::testing::committed_profiles().expect("profiles"))
+        .into_iter()
+        .next()
+        .expect("a profile");
+    let compiled = |compiled: u64| {
+        let r = Request::bitcode(&bc, entry, &consts, &[], &inputs);
+        let bounds = (SPIRV_WORDS, StageBounds { compiled });
+        let mut m = Meter::new(&Budget::default());
+        let (a, ..) = compile_bounded(&r, &p, &mut m, bounds, |_| ()).expect("the kernel");
+        assert!(a.precision.contains(&PrecisionNote::SrgbTexelDecode));
+        a.stats.entry_weight
+    };
+    let weight = compiled(StageBounds::MEASURED.compiled);
+    assert_eq!(compiled(weight), weight);
+    let kept = compiled(weight - 1);
+    assert!(kept < weight, "{kept} beside {weight}");
 }

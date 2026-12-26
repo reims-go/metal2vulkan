@@ -1,10 +1,10 @@
 //! Color attachments a device renders through the view of their word
-//! (`metal::format::WordAttachment`, `LoweringInputs::word_colors`).
+//! (`metal::format::WordAttachment`, `ColorForm::Word`).
 //!
 //! - On the RTX 5080's profile, which samples `R5G5B5A1_UNORM_PACK16` and `R4G4B4A4_UNORM_PACK16`
 //!   but renders neither, a fragment function compiled for a pipeline with an `A1BGR5Unorm` or
 //!   `ABGR4Unorm` attachment (`rt6_fill_rgba32float`, `rt6_fill_rgba16float`) records the
-//!   attachment (`StageIo::word_colors`), keeps its interface variable's Metal type, declares the
+//!   attachment (`ColorForm::Word`), keeps its interface variable's Metal type, declares the
 //!   output variable as one `uint`, and links: the
 //!   attachment takes `R16_UINT`, a write of its one component under a full mask and of none under
 //!   an empty one, no blend, and both modules pass L3.
@@ -29,12 +29,8 @@
 //! The encode's and the blend's words are `lower::arith`'s tests'
 //! (`word_attachments_store_metals_words`, `a_packed_word_attachment_blend_stores_metals_words`).
 
-use std::collections::BTreeMap;
-
-use std::path::Path;
-
 use crate::budget::Budget;
-use crate::device::{Device, DeviceDescription};
+use crate::device::Device;
 use crate::error::{Error, Feature, Needs, RuntimeInput};
 use crate::library::Library;
 use crate::lower::select::LowerInputs;
@@ -45,11 +41,11 @@ use crate::pipeline::descriptor::{
     ColorAttachmentDescriptor, FunctionDescriptor, RenderPipelineDescriptor, StageSource,
 };
 use crate::pipeline::link::{link, LinkInputs, RenderLinkInputs};
+use crate::pipeline::lower_inputs::{ColorForm, HeldColor};
 use crate::pipeline::relocate::relocate;
 use crate::pipeline::stage_io::{IoNumeric, IoRole};
 use crate::pipeline::testing::{
-    compile, compile_with, description, engine_dir, fragment_inputs, llvm_assemble, profile,
-    AssembleError,
+    compile, compile_with, description, device, engine_dir, fragment_inputs, llvm_assemble, profile,
 };
 use crate::spirv::testing::{check_words_valid, spirv_dis};
 use crate::vk;
@@ -62,15 +58,8 @@ const SRGB: [PixelFormat; 2] = [PixelFormat::R8UnormSRGB, PixelFormat::RG8UnormS
 
 const ENTRIES: [&str; 2] = ["rt6_fill_rgba32float", "rt6_fill_rgba16float"];
 
-fn fixture() -> Option<Vec<u8>> {
-    match llvm_assemble(&engine_dir().join("rt6_samples.ll")) {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected rt6_samples.ll: {why}"),
-    }
+fn fixture() -> Vec<u8> {
+    llvm_assemble(&engine_dir().join("rt6_samples.ll"))
 }
 
 fn venue(stem: &str) -> crate::device::profile::DeviceProfile {
@@ -116,9 +105,7 @@ fn lacks_attachment(e: &Error) -> bool {
 /// format (the module docs).
 #[test]
 fn fragment_outputs_to_word_attachments_write_the_word() {
-    let Some(bc) = fixture() else {
-        return;
-    };
+    let bc = fixture();
     let nvidia = venue("nvidia-rtx5080-laptop");
     let rg8 = sampling_rg8_srgb().profile().clone();
     for pf in FORMATS.into_iter().chain(SRGB) {
@@ -154,18 +141,26 @@ fn fragment_outputs_to_word_attachments_write_the_word() {
                 // the device's lack of the format.
                 let kept = mask.intersection(channels);
                 if !kept.is_empty() && kept != channels {
-                    assert!(inputs.word_colors.is_empty(), "{what}");
+                    assert!(inputs.held(0).word().is_none(), "{what}");
                     let e = linked.expect_err(&what);
                     assert!(lacks_attachment(&e), "{what}: {e}");
                     continue;
                 }
                 let l = linked.unwrap_or_else(|e| panic!("{what}: link: {e}"));
                 assert_eq!(
-                    f.interface.io.word_colors,
-                    BTreeMap::from([(0, word)]),
+                    f.interface.io.held(0),
+                    HeldColor {
+                        form: ColorForm::Word(word),
+                        ..HeldColor::default()
+                    },
                     "{what}"
                 );
-                assert!(f.interface.io.color_writes.is_empty(), "{what}");
+                // The fills hold no float operation, so their entries let a device assume no NaN,
+                // which a packed channel stores as 0; an sRGB one's encode is the device's.
+                assert!(
+                    f.precision.contains(&PrecisionNote::DevicePackConversion),
+                    "{what}"
+                );
                 let color = f
                     .interface
                     .io
@@ -217,14 +212,52 @@ fn fragment_outputs_to_word_attachments_write_the_word() {
     }
 }
 
-/// The device of committed profile `stem`.
-fn device(stem: &str) -> Device {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../metal2vulkan-validation/profiles")
-        .join(format!("{stem}.json"));
-    let text = std::fs::read_to_string(path).expect("profile");
-    let desc = DeviceDescription::from_khronos_json(&text, None).expect("description");
-    Device::from_queries(desc).expect("device")
+/// Which formats each committed profile's device renders through a word: what the runtime's device
+/// tests of word targets run there. A format a device stops holding so is a row they no longer run,
+/// and no failure of theirs.
+#[test]
+fn each_committed_profile_holds_its_formats_as_words() {
+    use PixelFormat::{A1BGR5Unorm, ABGR4Unorm, BGRA4Unorm, R8UnormSRGB, RGB9E5Float};
+    let held = |stem: &str| -> &[PixelFormat] {
+        match stem {
+            "amd-780m-hawkpoint-radv" | "amd-780m-radv" | "amd-rdna2-apu-radv" => &[],
+            "gate-lavapipe" | "gate-lavapipe-x86_64" | "lavapipe" | "runtime-floor" => {
+                &[RGB9E5Float]
+            }
+            "intel-arl-anv"
+            | "intel-irisxe-anv"
+            | "intel-irisxe-rplp-anv"
+            | "intel-uhd770-rpls-anv" => &[RGB9E5Float, R8UnormSRGB],
+            "moltenvk-m3" => &[BGRA4Unorm],
+            "nvidia-pascal-linux" | "nvidia-rtx50-linux" => {
+                &[RGB9E5Float, A1BGR5Unorm, ABGR4Unorm, R8UnormSRGB]
+            }
+            "nvidia-rtx5080-laptop" => &[
+                RGB9E5Float,
+                A1BGR5Unorm,
+                ABGR4Unorm,
+                BGRA4Unorm,
+                R8UnormSRGB,
+            ],
+            _ => panic!("{stem}: a profile this table does not name"),
+        }
+    };
+    for (stem, p) in crate::spirv::testing::committed_profiles().expect("the profiles") {
+        let words: Vec<PixelFormat> = [
+            RGB9E5Float,
+            A1BGR5Unorm,
+            ABGR4Unorm,
+            BGRA4Unorm,
+            PixelFormat::B5G6R5Unorm,
+            PixelFormat::BGR5A1Unorm,
+            R8UnormSRGB,
+            PixelFormat::RG8UnormSRGB,
+        ]
+        .into_iter()
+        .filter(|&pf| WordAttachment::of(pf, &p).is_some())
+        .collect();
+        assert_eq!(words, held(&stem), "{stem}");
+    }
 }
 
 /// A word attachment written under a mask of some of its channels, or blended, is the device's
@@ -232,9 +265,7 @@ fn device(stem: &str) -> Device {
 /// module docs).
 #[test]
 fn masked_and_blended_word_attachments_are_the_devices_lack_of_the_format() {
-    let Some(bc) = fixture() else {
-        return;
-    };
+    let bc = fixture();
     let dev = device("nvidia-rtx5080-laptop");
     let library = Library::from_air(&bc).expect("library");
     let function = |name: &str| {
@@ -280,9 +311,7 @@ fn masked_and_blended_word_attachments_are_the_devices_lack_of_the_format() {
 /// into it under the full mask, unblended, is the device's lack of the format too.
 #[test]
 fn srgb_word_attachments_neither_merge_nor_blend() {
-    let Some(bc) = fixture() else {
-        return;
-    };
+    let bc = fixture();
     let library = Library::from_air(&bc).expect("library");
     let function = |name: &str| {
         StageSource::Function(FunctionDescriptor::new(
@@ -346,9 +375,7 @@ fn srgb_word_attachments_neither_merge_nor_blend() {
 /// module docs).
 #[test]
 fn an_rgb9e5_attachment_takes_a_float_outputs_word() {
-    let Some(bc) = fixture() else {
-        return;
-    };
+    let bc = fixture();
     let dev = device("nvidia-rtx5080-laptop");
     let library = Library::from_air(&bc).expect("library");
     let function = |name: &str| {
@@ -405,18 +432,11 @@ fn an_rgb9e5_attachment_takes_a_float_outputs_word() {
 
 /// The fixtures `half_word_outputs/half_word_outputs` (fast math), `half_word_outputs_safe`
 /// (without it) and `half_word_shapes`, assembled.
-fn half_word_fixture(name: &str) -> Option<Vec<u8>> {
+fn half_word_fixture(name: &str) -> Vec<u8> {
     let path = crate::pipeline::testing::fixtures_dir()
         .join("half_word_outputs")
         .join(format!("{name}.ll"));
-    match llvm_assemble(&path) {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected {name}.ll: {why}"),
-    }
+    llvm_assemble(&path)
 }
 
 /// A `half` output to an `RGB9E5Float` attachment on the 5080's device: where the output, or the
@@ -442,9 +462,7 @@ fn an_rgb9e5_attachment_rounds_a_converted_half_outputs_float() {
         ("half_word_shapes", "hwp_vertex", "hwp_gathered", false),
         ("half_word_shapes", "hwp_vertex", "hwp_shared", false),
     ] {
-        let Some(bc) = half_word_fixture(fixture) else {
-            return;
-        };
+        let bc = half_word_fixture(fixture);
         let library = Library::from_air(&bc).expect("library");
         let function = |name: &str| {
             StageSource::Function(FunctionDescriptor::new(
@@ -496,9 +514,7 @@ fn an_rgb9e5_attachment_rounds_a_converted_half_outputs_float() {
 /// not link; where the device renders the format, the attachment takes it (the module docs).
 #[test]
 fn word_attachments_refuse_blends_and_other_maps() {
-    let Some(bc) = fixture() else {
-        return;
-    };
+    let bc = fixture();
     let nvidia = venue("nvidia-rtx5080-laptop");
     let lavapipe = venue("lavapipe");
     for pf in FORMATS {
@@ -508,7 +524,7 @@ fn word_attachments_refuse_blends_and_other_maps() {
             let v = compile(&bc, "rt6_fill_vertex", &nvidia).expect("vertex");
             let r = pipeline_of(pf, ColorWriteMask::ALL, true);
             let inputs = fragment_inputs(&r, &nvidia);
-            assert!(inputs.word_colors.is_empty(), "{what}");
+            assert!(inputs.held(0).word().is_none(), "{what}");
             let f = compile_with(&bc, entry, &nvidia, &inputs)
                 .unwrap_or_else(|e| panic!("{what}: {e}"));
             let e = link(&[&v, &f], &render(&r), &nvidia).expect_err(&what);
@@ -525,7 +541,7 @@ fn word_attachments_refuse_blends_and_other_maps() {
             // A device that renders the format takes it.
             let v = compile(&bc, "rt6_fill_vertex", &lavapipe).expect("vertex");
             let inputs = fragment_inputs(&r, &lavapipe);
-            assert!(inputs.word_colors.is_empty(), "{what}");
+            assert!(inputs.held(0).word().is_none(), "{what}");
             let f = compile_with(&bc, entry, &lavapipe, &inputs)
                 .unwrap_or_else(|e| panic!("{what}: {e}"));
             let l = link(&[&v, &f], &render(&r), &lavapipe)

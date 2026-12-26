@@ -5,13 +5,13 @@ use std::cell::Cell;
 
 use super::codes;
 use super::tests::{
-    bitcode_kind, block, chars, decode, decode_compared, md_strings, mutate, stream, stream_v1,
-    unsupported_feature, verify_module_level, vst_name,
+    bitcode_kind, block, chars, decode, md_strings, mutate, stream, stream_v1, unsupported_feature,
+    verify_module_level, vst_name,
 };
 use super::ModuleTables;
 use crate::bitstream::writer::Writer;
 use crate::error::BitcodeError;
-use crate::error::{Error, Feature};
+use crate::error::{Error, Feature, InstructionForm};
 use crate::intrinsics::{LlvmIntrinsic, Template};
 use crate::ir::print::print;
 use crate::ir::{
@@ -288,22 +288,24 @@ fn every_instruction_family_decodes() {
     });
     let t = decode(&t).unwrap();
     let body = body_of(&t);
-    let kinds: Vec<_> = body.insts.values().map(|i| i.kind.opcode()).collect();
-    use crate::ir::Opcode::*;
-    assert_eq!(
-        kinds,
-        vec![
-            Alloca,
-            Load,
-            AtomicRmw,
-            CmpXchg,
-            ExtractValue,
-            Select,
-            Fence,
-            Gep,
-            Freeze,
-            Ret
-        ]
+    let kinds: Vec<_> = body.insts.values().map(|i| &i.kind).collect();
+    assert!(
+        matches!(
+            kinds[..],
+            [
+                InstKind::Alloca { .. },
+                InstKind::Load { .. },
+                InstKind::AtomicRmw { .. },
+                InstKind::CmpXchg { .. },
+                InstKind::ExtractValue { .. },
+                InstKind::Select { .. },
+                InstKind::Fence(_),
+                InstKind::Gep { .. },
+                InstKind::Freeze(_),
+                InstKind::Ret(_),
+            ]
+        ),
+        "{kinds:?}"
     );
     let cmpxchg = body.insts.get(InstId::new(3)).unwrap();
     assert!(matches!(
@@ -405,7 +407,13 @@ fn record_errors_are_typed() {
     };
 
     // Instructions outside the closed set, and codes LLVM does not define.
-    unsupported(replaced(8, (13, vec![])), Feature::Instruction { code: 13 });
+    unsupported(
+        replaced(8, (13, vec![])),
+        Feature::Instruction {
+            code: 13,
+            form: InstructionForm::Code,
+        },
+    );
     let e = replaced(8, (99, vec![])).unwrap_err();
     assert_eq!(
         bitcode_kind(&e),
@@ -853,10 +861,9 @@ fn debug_marker_calls_are_dropped_and_their_locations_checked() {
         let t = decode(&debug_marker_module(name, alloca)).unwrap();
         let module = verify_module_level(&t).unwrap();
         let body = body_of(&t);
-        let kinds: Vec<_> = body.insts.values().map(|i| i.kind.opcode()).collect();
-        assert_eq!(
-            kinds,
-            [crate::ir::Opcode::Alloca, crate::ir::Opcode::Ret],
+        let kinds: Vec<_> = body.insts.values().map(|i| &i.kind).collect();
+        assert!(
+            matches!(kinds[..], [InstKind::Alloca { .. }, InstKind::Ret(_)]),
             "{}",
             print(&module)
         );
@@ -874,212 +881,14 @@ fn debug_marker_calls_are_dropped_and_their_locations_checked() {
         let e = decode(&debug_marker_module(name, alloca)).unwrap_err();
         assert_eq!(
             unsupported_feature(&e),
-            Some(&Feature::Instruction { code: 34 }),
+            Some(&Feature::Instruction {
+                code: 34,
+                form: InstructionForm::LabelOrMetadata,
+            }),
             "{}: {e}",
             String::from_utf8_lossy(name)
         );
     }
-}
-
-/// How a module spells its `llvm.lifetime.*` declarations.
-#[derive(Clone, Copy)]
-enum Markers {
-    /// As LLVM 21 writes them, `void (i64, ptr)`, declared before the kernel.
-    SizedFirst,
-    /// As LLVM 22 onwards writes them, `void (ptr)`, declared after the kernel (where LLVM's
-    /// reader appends a re-mangled declaration).
-    UnsizedLast,
-}
-
-/// `@k(ptr %p, i64 %n)` storing `i64 8` to `%p` between `lifetime.start` and `lifetime.end` of
-/// `%p`, with the markers spelled as `markers` says. Types: 0 `i64`, 1 `void`, 2 `ptr`, then the
-/// kernel's `void (ptr, i64)` and the markers' type, in declaration order. With `taken`, `@k` also
-/// stores `lifetime.start`'s address to `%p`. The sized spelling's size is the stored `i64 8`, or
-/// with `own_size` a constant `i64 16` nothing else uses, numbered first (as LLVM 21 writes a size
-/// no instruction shares: its plane sorted by use count).
-fn marker_module(markers: Markers, taken: bool, own_size: bool) -> Vec<u8> {
-    const NAMES: &[u8] = b"kllvm.lifetime.start.p0llvm.lifetime.end.p0";
-    let kernel = (21, vec![0, 1, 2, 0]);
-    let (types, k_ty, marker_ty, order): (_, u64, u64, [usize; 3]) = match markers {
-        Markers::SizedFirst => (vec![kernel, (21, vec![0, 1, 0, 2])], 3, 4, [1, 2, 0]),
-        Markers::UnsizedLast => (vec![(21, vec![0, 1, 2]), kernel], 4, 3, [0, 1, 2]),
-    };
-    // Function records: (strtab offset, size, type, isproto) of k, start, end.
-    let records = [
-        (0, 1, k_ty, 0),
-        (1, 22, marker_ty, 1),
-        (23, 20, marker_ty, 1),
-    ];
-    // Each function's value id is its position in record order.
-    let value = |f: usize| order.iter().position(|&o| o == f).unwrap() as u64;
-    // Values 3 `%p` and 4 `%n`, then the local constants: `i64 16` when it is the size's own,
-    // then `i64 8`.
-    let own_size = own_size && matches!(markers, Markers::SizedFirst);
-    let mut consts = vec![(1, vec![0])];
-    if own_size {
-        consts.push((4, vec![32]));
-    }
-    consts.push((4, vec![16]));
-    let eight = if own_size { 6 } else { 5 };
-    let next = eight + 1;
-    let marker_call = |f: usize| {
-        let mut ops = vec![0, 1 << 15, marker_ty, rel(next, value(f))];
-        if let Markers::SizedFirst = markers {
-            ops.push(rel(next, 5));
-        }
-        ops.push(rel(next, 3));
-        (34, ops)
-    };
-    let mut body = vec![
-        (1, vec![1]),
-        marker_call(1),
-        (44, vec![rel(next, 3), rel(next, eight), 4, 0]),
-    ];
-    if taken {
-        body.push((44, vec![rel(next, 3), rel(next, value(1)), 4, 0]));
-    }
-    body.push(marker_call(2));
-    body.push((10, vec![]));
-    stream(2, 0, NAMES, |w| {
-        let mut t = vec![(1, vec![5]), (7, vec![64]), (2, vec![]), (25, vec![0])];
-        t.extend(types);
-        block(w, codes::TYPE_BLOCK, &t);
-        for f in order {
-            let (offset, size, ty, proto) = records[f];
-            w.unabbrev(8, &[offset, size, ty, 0, proto, 0, 0, 0, 0]);
-        }
-        // Values: the three functions, %p 3, %n 4, the local constants from 5.
-        w.enter(u64::from(codes::FUNCTION_BLOCK), 4);
-        let (first, rest) = body.split_first().unwrap();
-        w.unabbrev(first.0, &first.1);
-        block(w, codes::CONSTANTS_BLOCK, &consts);
-        for (code, ops) in rest {
-            w.unabbrev(*code, ops);
-        }
-        w.end();
-    })
-}
-
-/// Asked to (`DecodeOptions::drop_unused_markers`), decode removes the marker declarations no use
-/// survives, so the two spellings decode alike; a translation's decode leaves them, as pruning
-/// drops them anyway.
-#[test]
-fn unused_marker_declarations_decode_alike_however_llvm_spells_them() {
-    let sized = decode_compared(&marker_module(Markers::SizedFirst, false, false)).unwrap();
-    let unsized_ = decode_compared(&marker_module(Markers::UnsizedLast, false, false)).unwrap();
-    let text = |t: &ModuleTables| print(&verify_module_level(t).unwrap());
-    // Each spelling's own declarations, types, and address constants are gone, and what remains
-    // is numbered in its old order: the two decode to one module.
-    assert_eq!(text(&sized), text(&unsized_));
-    assert_eq!(sized.parts.types, unsized_.parts.types);
-    assert_eq!(sized.parts.consts, unsized_.parts.consts);
-    for t in [&sized, &unsized_] {
-        assert_eq!(t.parts.funcs.len(), 1);
-        assert!(!text(t).contains("lifetime"), "{}", text(t));
-        assert_eq!(t.defined, [FuncId::new(0)]);
-        // The kernel's value keeps its id; the markers' values have no constant.
-        let kept: Vec<_> = t.values.iter().take(3).map(|v| v.id.is_some()).collect();
-        let k = t.values.iter().position(|v| v.id.is_some()).unwrap();
-        assert_eq!(kept.iter().filter(|&&k| k).count(), 1);
-        assert_eq!(
-            t.parts.consts.get(t.values[k].id.unwrap()).unwrap().value,
-            Const::FuncAddr(FuncId::new(0))
-        );
-        // The markers' type (the second function type) has no IR type left.
-        assert_eq!(t.types.iter().filter(|b| b.ty.is_none()).count(), 1);
-    }
-    // The type table: i64, void, ptr, and the kernel's type.
-    assert_eq!(sized.parts.types.len(), 4);
-    // Without the option, both declarations stay (their calls are still dropped).
-    let plain = decode(&marker_module(Markers::SizedFirst, false, false)).unwrap();
-    assert_eq!(plain.parts.funcs.len(), 3);
-    assert!(plain.values.iter().all(|v| v.id.is_some()));
-}
-
-/// LLVM 21 writes `lifetime.*`'s size operand, LLVM 22 none, so a size no kept instruction uses
-/// is a constant only the older spelling has. Asked to, decode removes it with the calls: the
-/// spellings decode alike, and the constant after it takes its place. Without the option it
-/// stays; a size another instruction uses stays either way (the shared `i64 8` above).
-#[test]
-fn a_constant_only_dropped_marker_calls_named_goes_with_them() {
-    let own = marker_module(Markers::SizedFirst, false, true);
-    let sized = decode_compared(&own).unwrap();
-    let unsized_ = decode_compared(&marker_module(Markers::UnsizedLast, false, true)).unwrap();
-    let text = |t: &ModuleTables| print(&verify_module_level(t).unwrap());
-    assert_eq!(text(&sized), text(&unsized_));
-    assert_eq!(sized.parts.consts, unsized_.parts.consts);
-    assert_eq!(sized.parts.types, unsized_.parts.types);
-    let sixteen = |t: &ModuleTables| {
-        t.parts
-            .consts
-            .iter()
-            .any(|(_, c)| c.value == Const::Int(16))
-    };
-    assert!(!sixteen(&sized), "{}", text(&sized));
-    assert!(sixteen(&decode(&own).unwrap()));
-}
-
-/// `@k()` calling `llvm.assume(i1 true)` when `assumed`, else only returning. Types: 0 `void`, 1
-/// `void ()`, then with the call 2 `i1` and 3 `void (i1)`: `i1` only `true` and the marker use.
-fn assume_module(assumed: bool) -> Vec<u8> {
-    stream(2, 0, b"kllvm.assume", |w| {
-        let mut types = vec![
-            (1, vec![2 + 2 * u64::from(assumed)]),
-            (2, vec![]),
-            (21, vec![0, 0]),
-        ];
-        if assumed {
-            types.extend([(7, vec![1]), (21, vec![0, 0, 2])]);
-        }
-        block(w, codes::TYPE_BLOCK, &types);
-        w.unabbrev(8, &[0, 1, 1, 0, 0, 0, 0, 0, 0]);
-        if assumed {
-            w.unabbrev(8, &[1, 11, 3, 0, 1, 0, 0, 0, 0]);
-        }
-        // Values: `@k` 0, `@llvm.assume` 1, the local `i1 true` 2.
-        w.enter(u64::from(codes::FUNCTION_BLOCK), 4);
-        w.unabbrev(1, &[1]);
-        if assumed {
-            block(w, codes::CONSTANTS_BLOCK, &[(1, vec![2]), (4, vec![3])]);
-            w.unabbrev(34, &[0, 1 << 15, 3, rel(3, 1), rel(3, 2)]);
-        }
-        w.unabbrev(10, &[]);
-        w.end();
-    })
-}
-
-/// A type only a removed constant and the removed declaration used goes with them: the module
-/// with an `llvm.assume(i1 true)` decodes as the one without it.
-#[test]
-fn a_type_only_a_dropped_markers_operands_used_goes_with_them() {
-    let text = |t: &ModuleTables| print(&verify_module_level(t).unwrap());
-    let assumed = decode_compared(&assume_module(true)).unwrap();
-    let plain = decode_compared(&assume_module(false)).unwrap();
-    assert_eq!(text(&assumed), text(&plain));
-    assert_eq!(assumed.parts.types, plain.parts.types);
-    assert_eq!(assumed.parts.consts, plain.parts.consts);
-    assert_eq!(assumed.parts.funcs.len(), 1);
-    // Without the option the declaration, `i1 true`, and `i1` stay.
-    let kept = decode(&assume_module(true)).unwrap();
-    assert_eq!(kept.parts.funcs.len(), 2);
-    assert!(kept.parts.types.iter().any(|(_, t)| *t == Type::Int(1)));
-}
-
-#[test]
-fn a_marker_declaration_with_another_use_is_kept() {
-    let t = decode_compared(&marker_module(Markers::SizedFirst, true, false)).unwrap();
-    let text = print(&verify_module_level(&t).unwrap());
-    // `lifetime.start`'s address is stored, so its declaration stays; `lifetime.end` goes.
-    assert_eq!(t.parts.funcs.len(), 2, "{text}");
-    assert!(text.contains("llvm.lifetime.start.p0"), "{text}");
-    assert!(!text.contains("llvm.lifetime.end.p0"), "{text}");
-    // Both calls are still dropped.
-    let calls = body_of_named(&t, b"k")
-        .insts
-        .values()
-        .filter(|i| matches!(i.kind, InstKind::Call(_)))
-        .count();
-    assert_eq!(calls, 0);
 }
 
 fn body_of_named<'t>(t: &'t ModuleTables, name: &[u8]) -> &'t crate::ir::Body {
@@ -1093,21 +902,21 @@ fn body_of_named<'t>(t: &'t ModuleTables, name: &[u8]) -> &'t crate::ir::Body {
 
 const TYPED_STRTAB: &[u8] = b"kair.fast_fabs.f32";
 
-/// A typed-pointer module. Types: 0 `i32`, 1 `float`, 2 `void`, 3 `float addrspace(1)*`, 4 `%S =
-/// { i32, float addrspace(1)* }`, 5 `%S addrspace(1)*`, 6 `[4 x float]`, 7 `[4 x
-/// float] addrspace(1)*`, 8 `void (%S addrspace(1)*, [4 x float] addrspace(1)*, i32)`, 9 `float
-/// (float)`, 10 `float (float)*`, 11 `ptr addrspace(1)`, 12 `i32 addrspace(1)*`. Functions: `@k`
-/// (value 0, defined, its record naming type 8) and `@air.fast_fabs.f32` (value 1, declared, its
-/// record naming the pointer type 10, the oldest spelling). Module constants: value 2 `i32 0`,
-/// value 3 `i32 1`. The body of `@k(%s, %a, %i)` (values 4 to 6, then the local `i32 3`) is
-/// `records`.
+/// A typed-pointer module. Types: 0 `i32`, 1 `float`, 2 `void`, 3 `float addrspace(1)*`, 4 `%S = {
+/// i32, float addrspace(1)* }`, 5 `%S addrspace(1)*`, 6 `[4 x float]`, 7 `[4 x float]
+/// addrspace(1)*`, 8 `void (%S addrspace(1)*, [4 x float] addrspace(1)*, i32)`, 9 `float (float)`,
+/// 10 `float (float)*`, 11 `ptr addrspace(1)`, 12 `i32 addrspace(1)*`, 13 `float*`, 14 `[4 x
+/// float]*`. Functions: `@k` (value 0, defined, its record naming type 8) and `@air.fast_fabs.f32`
+/// (value 1, declared, its record naming the pointer type 10, the oldest spelling). Module
+/// constants: value 2 `i32 0`, value 3 `i32 1`. The body of `@k(%s, %a, %i)` (values 4 to 6, then
+/// the local `i32 3`) is `records`.
 fn typed_module(records: &[(u64, Vec<u64>)]) -> Vec<u8> {
     stream(2, 0, TYPED_STRTAB, |w| {
         block(
             w,
             codes::TYPE_BLOCK,
             &[
-                (1, vec![13]),
+                (1, vec![15]),
                 (7, vec![32]),
                 (3, vec![]),
                 (2, vec![]),
@@ -1121,6 +930,8 @@ fn typed_module(records: &[(u64, Vec<u64>)]) -> Vec<u8> {
                 (8, vec![9, 0]),
                 (25, vec![1]),
                 (8, vec![0, 1]),
+                (8, vec![1, 0]),
+                (8, vec![6, 0]),
             ],
         );
         w.unabbrev(8, &[0, 1, 8, 0, 0, 0, 0, 0, 0]);
@@ -1134,8 +945,9 @@ fn typed_module(records: &[(u64, Vec<u64>)]) -> Vec<u8> {
     })
 }
 
-/// The body of [`typed_module`]'s `@k`, with every `load`, `call` and inbounds `getelementptr`
-/// stating its type (`explicit`) or, as writers before LLVM 3.7 spell them, not:
+/// The body of [`typed_module`]'s `@k`, with every `load`, `call`, `getelementptr`, `alloca`,
+/// `store`, `atomicrmw` and `cmpxchg` in the spelling that states its type (`explicit`) or in that
+/// of writers before LLVM 3.7:
 ///
 /// ```text
 /// %8  = getelementptr inbounds %S, %S addrspace(1)* %s, i32 0, i32 1
@@ -1149,16 +961,39 @@ fn typed_module(records: &[(u64, Vec<u64>)]) -> Vec<u8> {
 /// store float %12, float addrspace(1)* %9, align 4
 /// store float %13, float addrspace(1)* %10, align 4
 /// store i32 %15, i32 addrspace(1)* %14, align 4
+/// %16 = alloca float, i32 1, align 4
+/// %17 = alloca [4 x float], i32 1, align 16
+/// store float %12, float* %16, align 4
+/// %18 = getelementptr [4 x float], [4 x float]* %17, i32 0, i32 %i
+/// %19 = load atomic float, float* %18 monotonic, align 4
+/// store atomic float %19, float* %16 monotonic, align 4
+/// %20 = atomicrmw add i32 addrspace(1)* %14, i32 %15 monotonic
+/// %21 = cmpxchg weak i32 addrspace(1)* %14, i32 %15, i32 %20 acq_rel acquire
 /// ret void
 /// ```
 fn typed_records(explicit: bool) -> Vec<(u64, Vec<u64>)> {
-    let gep = |next: u64, ty: u64, ops: &[u64]| -> (u64, Vec<u64>) {
+    let gep = |next: u64, inbounds: bool, ty: u64, ops: &[u64]| -> (u64, Vec<u64>) {
         let ops: Vec<u64> = ops.iter().map(|&id| rel(next, id)).collect();
-        if explicit {
-            (43, [vec![1, ty], ops].concat())
-        } else {
-            (30, ops)
+        match (explicit, inbounds) {
+            (true, _) => (43, [vec![u64::from(inbounds), ty], ops].concat()),
+            (false, true) => (30, ops),
+            (false, false) => (4, ops),
         }
+    };
+    // Of `ty`, whose pointer type is `ptr`: the count is the constant `i32 1`, by absolute id.
+    let alloca = |ty: u64, ptr: u64, align: u64| -> (u64, Vec<u64>) {
+        if explicit {
+            (19, vec![ty, 0, 3, (1 << 6) | align])
+        } else {
+            (19, vec![ptr, 0, 3, align])
+        }
+    };
+    // The same operands under either code, where no operand is a forward reference.
+    let code = |modern: u64, old: u64| if explicit { modern } else { old };
+    let atomic_load = if explicit {
+        vec![rel(19, 18), 1, 3, 0, 2, 1]
+    } else {
+        vec![rel(19, 18), 3, 0, 2, 1]
     };
     let load = |next: u64, ptr: u64, ty: u64| -> (u64, Vec<u64>) {
         if explicit {
@@ -1174,25 +1009,38 @@ fn typed_records(explicit: bool) -> Vec<(u64, Vec<u64>)> {
     };
     vec![
         (1, vec![1]),
-        gep(8, 4, &[4, 2, 3]),
+        gep(8, true, 4, &[4, 2, 3]),
         load(9, 8, 3),
-        gep(10, 6, &[5, 2, 6]),
+        gep(10, true, 6, &[5, 2, 6]),
         load(11, 10, 1),
         call,
         load(13, 9, 1),
         (3, vec![rel(14, 9), 12, 11]),
         load(15, 14, 0),
-        (44, vec![rel(16, 9), rel(16, 12), 3, 0]),
-        (44, vec![rel(16, 10), rel(16, 13), 3, 0]),
-        (44, vec![rel(16, 14), rel(16, 15), 3, 0]),
+        (code(44, 24), vec![rel(16, 9), rel(16, 12), 3, 0]),
+        (code(44, 24), vec![rel(16, 10), rel(16, 13), 3, 0]),
+        (code(44, 24), vec![rel(16, 14), rel(16, 15), 3, 0]),
+        alloca(1, 13, 3),
+        alloca(6, 14, 5),
+        (code(44, 24), vec![rel(18, 16), rel(18, 12), 3, 0]),
+        gep(18, false, 6, &[17, 2, 6]),
+        (41, atomic_load),
+        (code(45, 42), vec![rel(20, 16), rel(20, 19), 3, 0, 2, 1]),
+        (code(59, 38), vec![rel(20, 14), rel(20, 15), 1, 0, 2, 1]),
+        (
+            code(46, 37),
+            vec![rel(21, 14), rel(21, 15), rel(21, 20), 0, 5, 1, 3, 1],
+        ),
         (10, vec![]),
     ]
 }
 
-/// A typed-pointer `load`, `call` or inbounds `getelementptr` that states no type reads as the
-/// one that states its pointer operand's contained type, as LLVM's reader reads it: through a
-/// struct field and an array element, a loaded pointer, a cast, an argument, and a function
-/// whose record names a pointer to its type.
+/// A typed-pointer `load`, `load atomic`, `call`, `getelementptr`, `store`, `store atomic`,
+/// `atomicrmw` or `cmpxchg` that states no type reads as the one that states its pointer operand's
+/// contained type, as LLVM's reader reads it: through a struct field and an array element, a loaded
+/// pointer, a cast, an argument, an `alloca`, and a function whose record names a pointer to its
+/// type. An `alloca` whose record names the pointer type it yields reads as the one that names its
+/// pointee.
 #[test]
 fn typed_pointer_records_without_their_types_read_as_with_them() {
     let explicit = decode(&typed_module(&typed_records(true))).unwrap();
@@ -1228,11 +1076,11 @@ fn typed_pointer_records_without_their_types_read_as_with_them() {
         let e = r.unwrap_err();
         assert_eq!(bitcode_kind(&e), Some(&BitcodeError::BadType), "{e}");
     };
-    let unsupported = |r: Result<ModuleTables, Error>, code: u32| {
+    let unsupported = |r: Result<ModuleTables, Error>, code: u32, form: InstructionForm| {
         let e = r.unwrap_err();
         assert_eq!(
             unsupported_feature(&e),
-            Some(&Feature::Instruction { code }),
+            Some(&Feature::Instruction { code, form }),
             "{e}"
         );
     };
@@ -1242,9 +1090,89 @@ fn typed_pointer_records_without_their_types_read_as_with_them() {
     malformed(legacy(1, (30, vec![rel(8, 6), rel(8, 2)])), 30);
     // An opaque pointer contains no type: the load has none (LLVM: "Missing load type").
     bad_type(legacy(7, (3, vec![rel(14, 9), 11, 11])));
-    // The same spellings of `load atomic` and of a GEP that is not inbounds stay refused.
-    unsupported(legacy(4, (41, vec![rel(11, 10), 3, 0, 4, 1])), 41);
-    unsupported(legacy(1, (4, vec![rel(8, 4), rel(8, 2), rel(8, 3)])), 4);
+    // Each other old record as its modern one, alone in the modern module, so that every spelling
+    // has a case of its own.
+    let modern = |i: usize, record: (u64, Vec<u64>)| {
+        let mut r = typed_records(true);
+        r[i] = record;
+        decode(&typed_module(&r))
+    };
+    let old = typed_records(false);
+    for (i, code) in [
+        (4, 20),
+        (9, 24),
+        (12, 19),
+        (13, 19),
+        (15, 4),
+        (16, 41),
+        (17, 42),
+        (18, 38),
+        (19, 37),
+    ] {
+        assert_eq!(old[i].0, code, "record {i}");
+        assert_eq!(modern(i, old[i].clone()).unwrap(), explicit, "code {code}");
+    }
+    // A forward reference states its type before the pointer's pointee is read (`%18`, a `float*`),
+    // and one to the value states none in the old spelling (`%19`, a `float`).
+    for (new, old) in [
+        (
+            vec![rel(18, 18), 13, rel(18, 12), 3, 0],
+            vec![rel(18, 18), 13, rel(18, 12), 3, 0],
+        ),
+        (
+            vec![rel(18, 16), rel(18, 19), 1, 3, 0],
+            vec![rel(18, 16), rel(18, 19), 3, 0],
+        ),
+    ] {
+        assert_eq!(
+            modern(14, (24, old)).unwrap(),
+            modern(14, (44, new)).unwrap()
+        );
+    }
+
+    // An old `alloca` of a type that is not a typed pointer, and one with `inalloca` or
+    // `swifterror`.
+    bad_type(legacy(12, (19, vec![1, 0, 3, 3])));
+    bad_type(legacy(12, (19, vec![11, 0, 3, 3])));
+    unsupported(
+        legacy(12, (19, vec![13, 0, 3, (1 << 5) | 3])),
+        19,
+        InstructionForm::InAlloca,
+    );
+    unsupported(
+        legacy(12, (19, vec![13, 0, 3, (1 << 7) | 3])),
+        19,
+        InstructionForm::SwiftError,
+    );
+    // The others through a value that is not a pointer, a `load atomic` and a `store` through an
+    // opaque pointer, and a stored value that is not the pointee's type.
+    let i = |next: u64| rel(next, 6);
+    malformed(legacy(14, (24, vec![i(18), rel(18, 12), 3, 0])), 24);
+    malformed(legacy(15, (4, vec![i(18), rel(18, 2)])), 4);
+    malformed(legacy(16, (41, vec![i(19), 3, 0, 2, 1])), 41);
+    malformed(legacy(17, (42, vec![i(20), rel(20, 19), 3, 0, 2, 1])), 42);
+    malformed(legacy(18, (38, vec![i(20), i(20), 1, 0, 2, 1])), 38);
+    malformed(
+        legacy(19, (37, vec![i(21), i(21), i(21), 0, 5, 1, 3, 1])),
+        37,
+    );
+    bad_type(legacy(16, (41, vec![rel(19, 20), 11, 3, 0, 2, 1])));
+    bad_type(legacy(14, (24, vec![rel(18, 18), 11, rel(18, 12), 3, 0])));
+    let e = legacy(14, (24, vec![rel(18, 16), i(18), 3, 0])).unwrap_err();
+    assert_eq!(bitcode_kind(&e), Some(&BitcodeError::BadValueRef), "{e}");
+    // A `cmpxchg` of writers before LLVM 3.5, which yields the loaded value alone, and one longer
+    // than any.
+    let cmpxchg = |rest: &[u64]| {
+        let ops = [&[rel(21, 14), rel(21, 15), rel(21, 20)], rest].concat();
+        legacy(19, (37, ops))
+    };
+    unsupported(cmpxchg(&[0, 5, 1]), 37, InstructionForm::LoadedValueAlone);
+    unsupported(
+        cmpxchg(&[0, 5, 1, 3]),
+        37,
+        InstructionForm::LoadedValueAlone,
+    );
+    malformed(cmpxchg(&[0, 5, 1, 3, 1, 3]), 37);
 }
 
 /// [`prefix`]'s module with its metadata spelled as writers before LLVM 4.0 spell it: type 6
@@ -1514,6 +1442,7 @@ fn a_legacy_memory_intrinsic_states_its_alignment_on_its_pointers() {
         Callee::Llvm {
             op: LlvmIntrinsic::Memcpy {
                 volatile: false,
+                overlaps: false,
                 ..
             },
             ..

@@ -8,9 +8,7 @@
 use std::collections::BTreeSet;
 
 use crate::device::requirements::{VkFeature, VkProperty};
-use crate::error::{
-    Attachment, Capability, Error, Feature, InternalError, InternalKind, Unsupported,
-};
+use crate::error::{Attachment, Capability, Error, Feature, Unsupported};
 use crate::metal;
 use crate::pipeline::interface::PatchDomain;
 use crate::vk;
@@ -23,7 +21,9 @@ pub struct GraphicsState {
     /// The list topology of the descriptor's topology class (`PATCH_LIST` for tessellation). The
     /// topology is never dynamic state: the consumer creates the pipeline with the draw's topology
     /// within the class and the primitive restart Metal applies to it, both from
-    /// [`metal::state::input_assembly`].
+    /// [`metal::state::input_assembly`]. For a mesh render pipeline, which has no input assembly,
+    /// the list of what its mesh function emits: `POINT_LIST`, `LINE_LIST` or `TRIANGLE_LIST` for
+    /// `topology::point`, `line` or `triangle`.
     pub topology: vk::PrimitiveTopology,
     /// Color attachments by Metal index; `None` for an absent attachment. Past the last, the
     /// alpha plane of each `RGB10A8_2P_XR10` attachment, in index order
@@ -38,16 +38,22 @@ pub struct GraphicsState {
     pub rasterization_samples: vk::SampleCountFlags,
     /// The descriptor's `alphaToCoverageEnabled`, kept only where the fragment function has a
     /// four-component float first output at attachment 0 whose alpha it reads: without one Metal
-    /// leaves the coverage as rasterized, and Vulkan requires that output. The device covers by
-    /// its own algorithm: where it is not measured to cover as Metal does, the fragment stage
-    /// records `PrecisionNote::DeviceAlphaCoverage`.
+    /// leaves the coverage as rasterized, and Vulkan requires that output. The device covers by its
+    /// own algorithm, for which the fragment stage records `PrecisionNote::DeviceAlphaCoverage`.
     pub alpha_to_coverage: bool,
     /// The descriptor's `alphaToOneEnabled`, as
     /// `VkPipelineMultisampleStateCreateInfo::alphaToOneEnable`: both replace the fragment's
     /// alpha with one before the blend reads it and before the write mask decides what is stored,
     /// and neither changes the alpha [`alpha_to_coverage`](GraphicsState::alpha_to_coverage)
-    /// reads. The pipeline's requirements name `alphaToOne`.
+    /// reads. The pipeline's requirements name `alphaToOne`. False where the fragment function
+    /// writes color 0's alpha as one itself (`StageIo::opaque_color`).
     pub alpha_to_one: bool,
+    /// The consumer sets the blend constants (`vkCmdSetBlendConstants`) for this pipeline's draws as
+    /// Metal's blend color with its channels rotated: its alpha, red, green and blue. An attachment
+    /// whose image holds Metal's channels so (`ARGB8Unorm`) blends by the blend color's own
+    /// channels. `false` where they are Metal's red, green, blue and alpha.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub rotated_blend_color: bool,
     /// `rasterizationEnabled = NO`: the pipeline has no fragment stage and discards primitives.
     pub rasterizer_discard: bool,
     /// State the consumer must make dynamic (or turn into its own pipeline variants).
@@ -60,8 +66,8 @@ pub struct GraphicsState {
     pub max_vertex_amplification_count: u32,
     /// A stage declares `Layer`: the vertex function chooses its render target slice, or the
     /// fragment function reads it. Such a pipeline cannot be multiview
-    /// (`VUID-VkGraphicsPipelineCreateInfo-renderPass-06050`, `-06059`), so the binder refuses its
-    /// draws at an amplification count above 1.
+    /// (`VUID-VkGraphicsPipelineCreateInfo-renderPass-06050`, `-06059`), so its draws at an
+    /// amplification count above 1 are the consumer's to refuse.
     pub declares_layer: bool,
     /// The tessellation state of a pipeline whose vertex function is a post-tessellation vertex
     /// function; `None` otherwise. Such a pipeline's `topology` is `PATCH_LIST` (never dynamic) and
@@ -84,12 +90,6 @@ pub struct GraphicsState {
     /// one, and the runtime refuses it.
     #[cfg_attr(feature = "serde", serde(default))]
     pub writes_viewport_index: bool,
-    /// A render pipeline variant that draws its lines as bands of triangles
-    /// (`VariantKey::line_band`, `pipeline::link::band`): its `topology` is `PATCH_LIST` (never
-    /// dynamic), its stages the vertex stage, the band's synthesized tessellation control and
-    /// evaluation stages, then the fragment stage. `None` for every other pipeline.
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub line_band: Option<LineBandState>,
     /// The vertex function writes `[[point_size]]` (as its compiled function's
     /// `writes_point_size` answers; a post-tessellation vertex function's is dropped and
     /// answers `false`). Metal sizes a point
@@ -100,11 +100,6 @@ pub struct GraphicsState {
     /// through empty scissors).
     #[cfg_attr(feature = "serde", serde(default))]
     pub writes_point_size: bool,
-    /// Whether the fragment function writes its depth (`[[depth(...)]]`). A draw in depth clamp
-    /// mode through a range above 0 runs such a function's `LoweringInputs::depth_clamp_range`
-    /// variant where it can, as Metal stores a negative NaN depth as 0 past the range.
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub writes_depth: bool,
     /// Whether the fragment function reads `[[barycentric_coord]]`, perspective-correct or not
     /// and of any width (`float`, `float2`, `float3`), from the translated fragment stage's
     /// builtins (`BaryCoordKHR`, `BaryCoordNoPerspKHR`). Metal reads the weights at the pixel center (MSL 5.2.3.4), under a `centroid` or
@@ -114,6 +109,18 @@ pub struct GraphicsState {
     /// set, as it can where the fragment function reads a flat input.
     #[cfg_attr(feature = "serde", serde(default))]
     pub reads_barycentric_coord: bool,
+    /// Whether the fragment function reads a flat input: a user varying it declares `[[flat]]`,
+    /// which every fragment of a primitive reads from one vertex of it, Vulkan's provoking vertex.
+    /// `false` for a pipeline without a fragment function, and for a varying whose value the
+    /// choice of vertex cannot change: one the vertex function writes alike at every vertex of a
+    /// primitive, read flat for that (`LoweringInputs::uniform_varyings`), and a mesh function's
+    /// output per primitive. The `[[render_target_array_index]]` and `[[viewport_array_index]]`
+    /// of a primitive are one value at each of its vertices, as Metal requires, and do not count,
+    /// nor does `[[primitive_id]]`. A consumer that chooses the provoking vertex changes what a
+    /// draw shows where this or [`reads_barycentric_coord`](Self::reads_barycentric_coord) is set,
+    /// and nowhere else.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub reads_flat_input: bool,
     /// Whether the fragment function reads `[[primitive_id]]`: Vulkan's `PrimitiveId`, or the
     /// varying its vertex function computes it into on a device that cannot declare it
     /// (`IoRole::PrimitiveId`). `false` for a pipeline without a fragment function. A consumer
@@ -150,8 +157,6 @@ pub struct GraphicsState {
     /// - no output names it, or a function constant gates its output off;
     /// - a dual-source second output (`[[color(n), index(1)]]`) alone names it, which writes
     ///   nothing by itself;
-    /// - the pass the variant was compiled for lacks it (`LoweringInputs::dropped_colors`),
-    ///   where plain Metal drops the write;
     /// - the pipeline has no attachment there and the function was compiled for it
     ///   (`LoweringInputs::unattached_colors`), where Metal discards the write.
     ///
@@ -159,9 +164,7 @@ pub struct GraphicsState {
     /// all the same. An index the pipeline has no attachment for is set where a first output
     /// names it in a function compiled without that input, though Metal discards that write;
     /// `Device::compile_render_pipeline` compiles every `Function` fragment stage with it, so only
-    /// color 0 under alpha to coverage, whose alpha the coverage reads, stays set there. An
-    /// attachment the variant zeroes for a pass the pipeline lacks
-    /// (`LoweringInputs::zeroed_colors`) is set, since the stage writes zero to it. 0 for a
+    /// color 0 under alpha to coverage, whose alpha the coverage reads, stays set there. 0 for a
     /// pipeline without a fragment function. The attachment's write mask is separate:
     /// [`color_attachments`](GraphicsState::color_attachments) gives an attachment that no first
     /// output names an empty mask.
@@ -205,7 +208,7 @@ pub struct GraphicsState {
     pub max_total_threads_per_mesh_threadgroup: Option<u32>,
 }
 
-/// What a consumer and the binder need of a tessellation pipeline.
+/// What a consumer and the consumer need of a tessellation pipeline.
 ///
 /// Metal draws `patchCount` patches of `instanceCount` instances from `patchStart` and
 /// `baseInstance`; the pipeline draws each patch as one vertex of a `PATCH_LIST` of
@@ -248,72 +251,10 @@ pub struct TessellationState {
     /// from this offset.
     pub push_offset: u32,
     /// The descriptor's `tessellationControlPointIndexType`: other than `None`, the pipeline
-    /// draws indexed patches only (`DrawCall::IndexedPatches`), whose control-point index buffer
+    /// draws indexed patches only (`drawIndexedPatches`), whose control-point index buffer
     /// (`PushField::ControlPointIndexAddress`) its control stage reads; `None`, plain patches
     /// only.
     pub control_point_index_type: metal::TessellationControlPointIndexType,
-}
-
-/// What each patch of a render pipeline variant that draws bands is (`VariantKey::line_band`,
-/// `LineBandState::primitive`): Apple's `setLineWidth:` at a width the device's own lines do not
-/// draw.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub enum BandPrimitive {
-    /// A line: its two vertices, drawn as the parallelogram Metal draws for it.
-    Lines,
-    /// A triangle Metal draws in fill mode `Lines`: its three vertices, whose three edges are
-    /// each drawn as the parallelogram Metal draws for it.
-    Triangles,
-}
-
-impl BandPrimitive {
-    /// `VkPipelineTessellationStateCreateInfo::patchControlPoints`: the primitive's vertices.
-    pub fn patch_control_points(self) -> u32 {
-        match self {
-            BandPrimitive::Lines => 2,
-            BandPrimitive::Triangles => 3,
-        }
-    }
-}
-
-/// What a consumer and the binder need of a render pipeline variant that draws its lines, or its
-/// triangles' edges, as bands (`GraphicsState::line_band`): Apple's `setLineWidth:` at a width the
-/// device's own lines do not draw.
-///
-/// Draw each primitive as one patch of [`BandPrimitive::patch_control_points`] control points, its
-/// vertices in order, with primitive restart off: a line list or a triangle list as it is; a strip,
-/// a loop, a fan, Metal's private triangle types or a list under Apple's last provoking vertex as
-/// the list of its primitives the runtime writes. Draw in fill mode. Lines
-/// ([`BandPrimitive::Lines`]): the band's two triangles cover the parallelogram Metal draws for the
-/// line; draw them with no culling and with front face [`FRONT_FACE`](Self::FRONT_FACE), so they
-/// are front-facing as a line is, and without depth bias, which Metal does not apply to lines.
-/// Triangles ([`BandPrimitive::Triangles`]): the band's triangles cover the three parallelograms
-/// Metal draws for the edges, and face as the triangle does; draw them with the draw's own cull
-/// mode, front face and depth bias, which Metal applies to the triangle (its slope and largest
-/// depth's exponent; the device biases each band triangle by its own). Push the band's
-/// `[sx, sy, h, f]` (`f32`s; `PushField::LineBand`) at [`push_offset`](Self::push_offset) for
-/// stage `TESSELLATION_EVALUATION`: the half extent of the draw's Vulkan viewport 0, its height
-/// negative as a Y-flipped viewport's is, half the width in framebuffer pixels, and for triangles
-/// 1 where the draw's front face is `CLOCKWISE` and -1 where it is `COUNTER_CLOCKWISE` (0 for
-/// lines; the consumer writes it per draw). Create the pipeline in Vulkan's
-/// default tessellation domain origin, `UPPER_LEFT`.
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct LineBandState {
-    /// Byte offset of the evaluation stage's push range (`PipelineLayout::push_constants`, stage
-    /// `TESSELLATION_EVALUATION`, [`PUSH_BYTES`](Self::PUSH_BYTES)).
-    pub push_offset: u32,
-    /// What each patch is.
-    pub primitive: BandPrimitive,
-}
-
-impl LineBandState {
-    /// The push range's bytes: one `vec4`.
-    pub const PUSH_BYTES: u32 = crate::pipeline::link::band::LineBand::PUSH_BYTES;
-    /// The front face a draw of a band of lines sets, under which its triangles are front-facing.
-    pub const FRONT_FACE: vk::FrontFace = crate::pipeline::link::band::LineBand::FRONT_FACE;
 }
 
 impl GraphicsState {
@@ -332,6 +273,7 @@ impl GraphicsState {
             rasterization_samples,
             alpha_to_coverage: false,
             alpha_to_one: false,
+            rotated_blend_color: false,
             rasterizer_discard: false,
             dynamic_states: Vec::new(),
             max_vertex_amplification_count: 1,
@@ -339,10 +281,9 @@ impl GraphicsState {
             tessellation: None,
             vertex_writes_memory: false,
             writes_viewport_index: false,
-            line_band: None,
             writes_point_size: false,
-            writes_depth: false,
             reads_barycentric_coord: false,
+            reads_flat_input: false,
             reads_primitive_id: false,
             interpolates_at_sample: false,
             fragment_writes_memory: false,
@@ -543,12 +484,9 @@ fn dynamic_state_feature(state: vk::DynamicState) -> Result<Option<VkFeature>, E
         // dynamic only where the profile has it.
         D::PRIMITIVE_RESTART_ENABLE => Some(VkFeature::ExtendedDynamicState2),
         other => {
-            return Err(Error::Internal(InternalError::new(
-                InternalKind::Invariant,
-                format!(
-                    "dynamic state {} has no modelled requirement",
-                    other.as_raw()
-                ),
+            return Err(crate::error::invariant(format!(
+                "dynamic state {} has no modelled requirement",
+                other.as_raw()
             )))
         }
     })
@@ -600,6 +538,27 @@ pub struct BlendState {
 }
 
 impl BlendState {
+    /// Whether a factor reads the blend constants.
+    pub(crate) fn reads_constants(&self) -> bool {
+        use vk::BlendFactor as B;
+        [
+            self.src_color,
+            self.dst_color,
+            self.src_alpha,
+            self.dst_alpha,
+        ]
+        .into_iter()
+        .any(|f| {
+            matches!(
+                f,
+                B::CONSTANT_COLOR
+                    | B::ONE_MINUS_CONSTANT_COLOR
+                    | B::CONSTANT_ALPHA
+                    | B::ONE_MINUS_CONSTANT_ALPHA
+            )
+        })
+    }
+
     /// Whether a factor reads the fragment's second output (`[[color(n), index(1)]]`): dual-source
     /// blending.
     pub fn reads_second_output(&self) -> bool {

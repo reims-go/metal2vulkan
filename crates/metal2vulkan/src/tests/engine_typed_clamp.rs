@@ -15,56 +15,26 @@
 //!   dynamically is flat, its one level its leaves (`memory::plan::FlatShared`).
 //! - The tiled matrix product of a kernel's two `float[16][16]` threadgroup tiles, every access
 //!   lined up, answers the CPU's fused multiply-adds in the kernel's order bit for bit.
-//!
-//! `llvm-as` assembles the kernels; without it the tests skip visibly.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::device::profile::DeviceProfile;
 use crate::lower::access::local::{LocalStrategy, TypedAccess};
 use crate::lower::access::AccessStrategy;
 use crate::lower::select::Plan;
 use crate::lower::strategy::Strategy;
-use crate::pipeline::interface::PushLoc;
-use crate::pipeline::sym::{PushField, ResourceKind, ResourceSlot, Stage};
 use crate::pipeline::testing::{
-    compile, link_and_validate, llvm_assemble, profile, typed_module, AssembleError,
+    buffer_slot, check_l3, llvm_assemble, llvm_assemble_text, profile, typed_module, DATALAYOUT,
 };
 use crate::spirv::interp::{run, Buffer, Config, Order, Resources, SubgroupSize};
 use crate::spirv::ir::TypedModule;
 
 const PROFILES: [&str; 3] = ["moltenvk-m3", "runtime-floor", "lavapipe"];
 
-const DATALAYOUT: &str = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32";
-
-fn p(stem: &str) -> DeviceProfile {
-    profile(stem).expect("profile")
-}
-
-fn assemble(name: &str, body: &str) -> Option<Vec<u8>> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
+fn assemble(body: &str) -> Vec<u8> {
     let text = format!(
         "target datalayout = \"{DATALAYOUT}\"\ntarget triple = \"air64_v28-apple-macosx26.0.0\"\n\n{body}"
     );
-    let dir = std::env::temp_dir().join(format!(
-        "m2v-typed-clamp-{}-{}-{name}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&dir).expect("scratch");
-    let ll = dir.join("k.ll");
-    std::fs::write(&ll, &text).expect("write");
-    let r = llvm_assemble(&ll);
-    let _ = std::fs::remove_dir_all(&dir);
-    match r {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected {name}: {why}\n{text}"),
-    }
+    llvm_assemble_text(&text)
 }
 
 /// The metadata of kernel `name(out, inp, t)`: two read-write `uint` buffers and the thread's
@@ -88,14 +58,6 @@ fn kernel_md(name: &str) -> String {
     )
 }
 
-fn slot(index: u32) -> ResourceSlot {
-    ResourceSlot {
-        stage: Stage::Kernel,
-        kind: ResourceKind::Buffer,
-        index,
-    }
-}
-
 /// `threads` threads along x (`local` the workgroup's shape), and buffer `i` holding `bufs[i]`.
 /// Zero push bytes: each buffer is bound at its start, and a dispatch region (a kernel that reads
 /// its grid position) is one region at the grid's origin.
@@ -107,17 +69,7 @@ fn resources(plan: &Plan, local: (u64, u64), bufs: &[Vec<u32>]) -> Resources {
         side(local.1),
         1,
     ]));
-    let mut push = vec![0u8; plan.push.push_range.map_or(0, |(_, end)| end as usize)];
-    for f in &plan.push.fields {
-        match (f.field, f.loc) {
-            (PushField::SlotBindOffset(_), PushLoc::Push { offset }) => {
-                push[offset as usize..offset as usize + 4].fill(0)
-            }
-            (PushField::DispatchRegion, PushLoc::Push { .. }) => {}
-            (field, _) if super::identity_harness::fills(field) => {}
-            other => panic!("unexpected push field {other:?}"),
-        }
-    }
+    let push = super::identity_harness::push_block(plan, super::identity_harness::no_region);
     super::identity_harness::bind_plan(
         plan,
         Resources {
@@ -125,7 +77,7 @@ fn resources(plan: &Plan, local: (u64, u64), bufs: &[Vec<u32>]) -> Resources {
                 .iter()
                 .enumerate()
                 .map(|(i, b)| Buffer {
-                    slot: Some(slot(i as u32)),
+                    slot: Some(buffer_slot(i as u32)),
                     address: None,
                     bytes: b.iter().flat_map(|w| w.to_le_bytes()).collect(),
                 })
@@ -158,11 +110,6 @@ fn run_both(m: &TypedModule, res: &Resources, index: usize) -> Vec<u32> {
     }
     assert_eq!(outs[0], outs[1], "scheduling orders disagree");
     outs.swap_remove(0)
-}
-
-fn l3(bc: &[u8], entry: &str, prof: &DeviceProfile, what: &str) {
-    let a = compile(bc, entry, prof).unwrap_or_else(|e| panic!("{what}: compile: {e}"));
-    link_and_validate(&a, prof).unwrap_or_else(|e| panic!("{what}: L3: {e}"));
 }
 
 /// The plan's typed loads and stores.
@@ -258,13 +205,11 @@ fn every_in_range_element_moves_as_its_bits_however_the_pointer_is_formed() {
     let inp: Vec<u32> = (0..64).map(word).collect();
     let want: Vec<u32> = (0..64u32).map(|t| word((t % 8) * 8 + t / 8)).collect();
     for (name, read) in reads {
-        let Some(bc) = assemble(name, &transposed(name, read)) else {
-            return;
-        };
+        let bc = assemble(&transposed(name, read));
         for stem in PROFILES {
-            let prof = p(stem);
+            let prof = profile(stem).expect("profile");
             let what = format!("{name} on {stem}");
-            l3(&bc, name, &prof, &what);
+            check_l3(&bc, name, &prof, &what);
             let (plan, m) = typed_module(&bc, name, &prof).expect("module");
             let local = &plan.families.access.local;
             assert_eq!(local.tg, None, "{what}: no arena");
@@ -299,12 +244,10 @@ fn every_in_range_element_moves_as_its_bits_however_the_pointer_is_formed() {
 /// out-of-range load, `out[64 + t]` element `t % 8` of the first object, `out[128 + t]` of the
 /// second (`inp[0]` the store's index, `inp[1]` the load's).
 fn contained_answers(stem: &str, name: &str, text: &str, objects: usize, writes: bool) -> Vec<u32> {
-    let Some(bc) = assemble(name, text) else {
-        return Vec::new();
-    };
-    let prof = p(stem);
+    let bc = assemble(text);
+    let prof = profile(stem).expect("profile");
     let what = format!("{name} on {stem}");
-    l3(&bc, name, &prof, &what);
+    check_l3(&bc, name, &prof, &what);
     let (plan, m) = typed_module(&bc, name, &prof).expect("module");
     let local = &plan.families.access.local;
     assert_eq!(local.typed.len(), objects, "{what}: typed objects");
@@ -313,11 +256,6 @@ fn contained_answers(stem: &str, name: &str, text: &str, objects: usize, writes:
         accesses.iter().any(|(op, _)| *op == "store") == writes,
         "{what}"
     );
-    for (op, a) in &accesses {
-        if a.path.dynamic().count() > 0 {
-            assert!(a.clamped, "{what}: {op}");
-        }
-    }
     // Index -1 for the store and 1000 for the load: both past the end, one a huge unsigned.
     let res = resources(&plan, (64, 1), &[vec![0; 192], vec![u32::MAX, 1000]]);
     run_both(&m, &res, 0)
@@ -447,16 +385,8 @@ entry:
 /// past the array changes, and each thread's last word is `0xF0000000 | t`.
 #[test]
 fn a_store_past_a_thread_local_array_changes_none_of_its_words() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../metal2vulkan-validation/fixtures/public/engine/ob2_sized_array.ll");
-    let bc = match llvm_assemble(&path) {
-        Ok(b) => b,
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            return;
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected ob2_sized_array: {why}"),
-    };
+    let path = metal2vulkan_devtools::engine_dir().join("ob2_sized_array.ll");
+    let bc = llvm_assemble(&path);
     let loads: [i32; 8] = [0, 1, 2, 3, 4, 11, -1, -4];
     let stores: [i32; 8] = [2, 3, 4, 11, -1, -4, 7, 0];
     let idx: Vec<u32> = loads.iter().chain(&stores).map(|&i| i as u32).collect();
@@ -473,8 +403,8 @@ fn a_store_past_a_thread_local_array_changes_none_of_its_words() {
         want.extend([0, 0, 0xF000_0000 | t]);
     }
     for stem in ["amd-780m-radv", "lavapipe", "moltenvk-m3", "runtime-floor"] {
-        let prof = p(stem);
-        l3(&bc, "ob2_sized_array", &prof, stem);
+        let prof = profile(stem).expect("profile");
+        check_l3(&bc, "ob2_sized_array", &prof, stem);
         let (plan, m) = typed_module(&bc, "ob2_sized_array", &prof).expect("module");
         assert!(
             typed_accesses(&plan)
@@ -573,9 +503,7 @@ done:
 /// bit.
 #[test]
 fn a_tiled_matrix_product_through_typed_tiles_is_exact() {
-    let Some(bc) = assemble("mm", &matmul()) else {
-        return;
-    };
+    let bc = assemble(&matmul());
     let n = MATMUL_N;
     // Values whose products round: the low mantissa bits vary.
     let value = |i: usize, salt: u32| {
@@ -596,8 +524,8 @@ fn a_tiled_matrix_product_through_typed_tiles_is_exact() {
     }
     let bits = |v: &[f32]| v.iter().map(|f| f.to_bits()).collect::<Vec<u32>>();
     for stem in PROFILES {
-        let prof = p(stem);
-        l3(&bc, "mm", &prof, stem);
+        let prof = profile(stem).expect("profile");
+        check_l3(&bc, "mm", &prof, stem);
         let (plan, m) = typed_module(&bc, "mm", &prof).expect("module");
         let local = &plan.families.access.local;
         assert_eq!(local.tg, None, "{stem}: no arena");

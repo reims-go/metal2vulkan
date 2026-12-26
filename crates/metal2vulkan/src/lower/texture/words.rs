@@ -55,7 +55,7 @@
 //! half-float's finite value past the largest to the infinity, an `RG11B10Float` one's held at the
 //! largest) and an `RGB9E5Float` word's mantissas half up, as Metal's texture buffer does. An 8-bit
 //! sRGB colour channel is encoded by the MSL transfer through the device's `Pow` and
-//! `PackUnorm4x8`, and an extended-range texel by `extended_range::encode` (both
+//! `PackUnorm4x8`, and an extended-range texel by `extended_range::encode_by_transfer` (both
 //! `PrecisionNote::DevicePackConversion`).
 //!
 //! A texel of four or eight bytes is written with plain stores of its words. A texel of one or two
@@ -388,6 +388,14 @@ pub(super) fn declare(
             Some(g) => *g,
             None => {
                 let g = array(mb, class, decl)?;
+                // The storage array serves the words alone: no texture atomic goes through it,
+                // for its class would be declared by now. Whether a texture buffer is held as
+                // words is its own word's to say ([`held_test`]), the same for its reads and its
+                // writes, so the formatless array of the class never reaches an element this one
+                // does.
+                if storage {
+                    mb.apart(g);
+                }
                 heap.insert(class, g);
                 g
             }
@@ -459,11 +467,11 @@ fn element_word(
         ImageRef::Slot(index) => super::emit::identity_id(cx, fb, index),
         ImageRef::Heap { handle, .. } => {
             let h = cx.operand(fb, handle)?;
-            let mask = ku(fb, crate::pipeline::link::IDENTITY_TEXTURES - 1)?;
+            let mask = fb.u32_value(crate::pipeline::link::IDENTITY_TEXTURES - 1)?;
             let element = fb.binary(BinOp::BitwiseAnd, h, mask)?;
-            let shift = ku(fb, HANDLE_WORD_SHIFT)?;
+            let shift = fb.u32_value(HANDLE_WORD_SHIFT)?;
             let word = fb.binary(BinOp::ShiftRightLogical, h, shift)?;
-            let bits = ku(fb, HANDLE_WORD)?;
+            let bits = fb.u32_value(HANDLE_WORD)?;
             let word = fb.binary(BinOp::BitwiseAnd, word, bits)?;
             Ok((element, word))
         }
@@ -535,7 +543,7 @@ pub(super) fn emit(
                 }
                 None => v,
             };
-            let v = super::emit::with_word(cx, fb, &r.result, v, None)?;
+            let v = super::emit::with_word(cx, fb, &r.result, v)?;
             Ok(ArmEnd::FallThrough(vec![v]))
         }),
         (TextureStrategy::Write(wr), Some(f)) => Box::new(move |fb, cx| {
@@ -620,9 +628,9 @@ fn held_test(fb: &mut FunctionBuilder<'_>, word: SValue, codes: WordCodes) -> BR
     let mut bit = code_in(fb, code, codes.alone)?;
     let read_write_alone = codes.read_write & !codes.alone;
     if read_write_alone != 0 {
-        let flag = ku(fb, TextureWord::TEXEL_BUFFER_READ_WRITE)?;
+        let flag = fb.u32_value(TextureWord::TEXEL_BUFFER_READ_WRITE)?;
         let flag = fb.binary(BinOp::BitwiseAnd, word, flag)?;
-        let zero = ku(fb, 0)?;
+        let zero = fb.u32_value(0)?;
         let made = fb.binary(BinOp::INotEqual, flag, zero)?;
         let moved = code_in(fb, code, read_write_alone)?;
         let moved = fb.binary(BinOp::LogicalAnd, made, moved)?;
@@ -634,34 +642,34 @@ fn held_test(fb: &mut FunctionBuilder<'_>, word: SValue, codes: WordCodes) -> BR
 /// Whether word `word` (`u32`) is a texture buffer's of a word layout
 /// (`TextureWord::TEXEL_BUFFER_LAYOUT`).
 fn layout_test(fb: &mut FunctionBuilder<'_>, word: SValue) -> BResult<SValue> {
-    let flag = ku(fb, TextureWord::TEXEL_BUFFER_LAYOUT)?;
+    let flag = fb.u32_value(TextureWord::TEXEL_BUFFER_LAYOUT)?;
     let flag = fb.binary(BinOp::BitwiseAnd, word, flag)?;
-    let zero = ku(fb, 0)?;
+    let zero = fb.u32_value(0)?;
     fb.binary(BinOp::INotEqual, flag, zero)
 }
 
 /// The code field of word `word` (`u32`, `TextureWord::TEXEL_BUFFER_WORDS`), 0 to 63.
 fn code_of(fb: &mut FunctionBuilder<'_>, word: SValue) -> BResult<SValue> {
-    let shift = ku(fb, TextureWord::TEXEL_BUFFER_CODE_SHIFT)?;
+    let shift = fb.u32_value(TextureWord::TEXEL_BUFFER_CODE_SHIFT)?;
     let code = fb.binary(BinOp::ShiftRightLogical, word, shift)?;
-    let field = ku(fb, 63)?;
+    let field = fb.u32_value(63)?;
     fb.binary(BinOp::BitwiseAnd, code, field)
 }
 
 /// Whether bit `code` (`u32`, 0 to 63) of `mask` is set: of its low half below 32, of its high
 /// half from 32.
 fn code_in(fb: &mut FunctionBuilder<'_>, code: SValue, mask: u64) -> BResult<SValue> {
-    let thirty_two = ku(fb, 32)?;
+    let thirty_two = fb.u32_value(32)?;
     let low = fb.binary(BinOp::ULessThan, code, thirty_two)?;
-    let lo = ku(fb, mask as u32)?;
-    let hi = ku(fb, (mask >> 32) as u32)?;
+    let lo = fb.u32_value(mask as u32)?;
+    let hi = fb.u32_value((mask >> 32) as u32)?;
     let half = fb.select(low, lo, hi)?;
-    let place = ku(fb, 31)?;
+    let place = fb.u32_value(31)?;
     let at = fb.binary(BinOp::BitwiseAnd, code, place)?;
     let bit = fb.binary(BinOp::ShiftRightLogical, half, at)?;
-    let one = ku(fb, 1)?;
+    let one = fb.u32_value(1)?;
     let bit = fb.binary(BinOp::BitwiseAnd, bit, one)?;
-    let zero = ku(fb, 0)?;
+    let zero = fb.u32_value(0)?;
     fb.binary(BinOp::INotEqual, bit, zero)
 }
 
@@ -692,13 +700,13 @@ fn border_groups() -> Vec<(u32, u64)> {
 pub(super) fn border_texels(fb: &mut FunctionBuilder<'_>, word: SValue) -> BResult<SValue> {
     let groups = border_groups();
     let Some((&(most, _), rest)) = groups.split_last() else {
-        return ku(fb, 0);
+        return fb.u32_value(0);
     };
     let code = code_of(fb, word)?;
-    let mut bits = ku(fb, most)?;
+    let mut bits = fb.u32_value(most)?;
     for &(value, codes) in rest {
         let is = code_in(fb, code, codes)?;
-        let value = ku(fb, value)?;
+        let value = fb.u32_value(value)?;
         bits = fb.select(is, value, bits)?;
     }
     Ok(bits)
@@ -729,9 +737,9 @@ struct Fields {
 
 fn fields(fb: &mut FunctionBuilder<'_>, word: SValue) -> BResult<Fields> {
     let field = |fb: &mut FunctionBuilder<'_>, shift: u32, mask: u32| -> BResult<SValue> {
-        let s = ku(fb, shift)?;
+        let s = fb.u32_value(shift)?;
         let x = fb.binary(BinOp::ShiftRightLogical, word, s)?;
-        let m = ku(fb, mask)?;
+        let m = fb.u32_value(mask)?;
         fb.binary(BinOp::BitwiseAnd, x, m)
     };
     Ok(Fields {
@@ -747,7 +755,7 @@ fn width(fb: &mut FunctionBuilder<'_>, word: SValue, size: SValue) -> BResult<SV
     let f = fields(fb, word)?;
     let texels = fb.binary(BinOp::ShiftLeftLogical, size, f.log)?;
     let texels = fb.binary(BinOp::ShiftRightLogical, texels, f.wide)?;
-    let pad_mask = ku(fb, TextureWord::TEXEL_BUFFER_PADDING)?;
+    let pad_mask = fb.u32_value(TextureWord::TEXEL_BUFFER_PADDING)?;
     let pad = fb.binary(BinOp::BitwiseAnd, word, pad_mask)?;
     fb.binary(BinOp::ISub, texels, pad)
 }
@@ -798,6 +806,15 @@ fn prologue(
     })
 }
 
+/// The four-lane vector a texel of `class` is held in.
+fn texel_type(mb: &mut ModuleBuilder, class: TexelClass) -> BResult<TypeId> {
+    let elem = match class {
+        TexelClass::Float => mb.f32_ty()?,
+        _ => mb.uint_ty(32)?,
+    };
+    mb.ty(SType::Vector { elem, len: 4 })
+}
+
 /// Define the read routine of `class` through `array`, a case for each format of `codes`.
 fn define_read(
     mb: &mut ModuleBuilder,
@@ -805,17 +822,8 @@ fn define_read(
     array: Array,
     (coherence, volatile): (Coherence, bool),
 ) -> BResult<FuncId> {
-    let u = mb.ty(SType::Int {
-        width: 32,
-        signed: false,
-    })?;
-    let ret = match class {
-        TexelClass::Float => {
-            let f = mb.ty(SType::Float { width: 32 })?;
-            mb.ty(SType::Vector { elem: f, len: 4 })?
-        }
-        _ => mb.ty(SType::Vector { elem: u, len: 4 })?,
-    };
+    let u = mb.uint_ty(32)?;
+    let ret = texel_type(mb, class)?;
     let mut fb = mb.kept_routine(ret)?;
     let element = fb.param(u)?;
     let word = fb.param(u)?;
@@ -825,7 +833,7 @@ fn define_read(
     // The texel's words, each index clamped into the view so the access stays inside it (a nil
     // element is the null descriptor, which reads zero).
     let size = fb.query(ImageQuery::Size, p.img)?;
-    let one = ku(&mut fb, 1)?;
+    let one = fb.u32_value(1)?;
     let some = fb.glsl(GlslOp::UMax, &[size, one])?;
     let last = fb.binary(BinOp::ISub, some, one)?;
     let next = fb.binary(BinOp::IAdd, p.at, p.fields.wide)?;
@@ -843,7 +851,7 @@ fn define_read(
     let per = fb.binary(BinOp::ShiftLeftLogical, one, p.fields.log)?;
     let sub_mask = fb.binary(BinOp::ISub, per, one)?;
     let sub = fb.binary(BinOp::BitwiseAnd, x, sub_mask)?;
-    let five = ku(&mut fb, 5)?;
+    let five = fb.u32_value(5)?;
     let place_log = fb.binary(BinOp::ISub, five, p.fields.log)?;
     let place = fb.binary(BinOp::ShiftLeftLogical, sub, place_log)?;
     let t = fb.binary(BinOp::ShiftRightLogical, lo, place)?;
@@ -869,9 +877,9 @@ fn define_read(
     let Merged(m) = fb.switch_(&mut (), p.fields.code, cases, default)?;
     let texel = m.first().copied().unwrap_or(zero);
     // Metal's out-of-bounds texel: zero, alpha 1 for a format without alpha.
-    let alpha_bit = ku(&mut fb, TextureWord::OUT_OF_BOUNDS_ALPHA_ONE)?;
+    let alpha_bit = fb.u32_value(TextureWord::OUT_OF_BOUNDS_ALPHA_ONE)?;
     let alpha = fb.binary(BinOp::BitwiseAnd, word, alpha_bit)?;
-    let none = ku(&mut fb, 0)?;
+    let none = fb.u32_value(0)?;
     let one_alpha = fb.binary(BinOp::INotEqual, alpha, none)?;
     let (oob_zero, oob_one) = match class {
         TexelClass::Float => (zero, kf4(&mut fb, [0.0, 0.0, 0.0, 1.0])?),
@@ -891,17 +899,8 @@ fn define_write(
     array: Array,
     (coherence, volatile): (Coherence, bool),
 ) -> BResult<FuncId> {
-    let u = mb.ty(SType::Int {
-        width: 32,
-        signed: false,
-    })?;
-    let value = match class {
-        TexelClass::Float => {
-            let f = mb.ty(SType::Float { width: 32 })?;
-            mb.ty(SType::Vector { elem: f, len: 4 })?
-        }
-        _ => mb.ty(SType::Vector { elem: u, len: 4 })?,
-    };
+    let u = mb.uint_ty(32)?;
+    let value = texel_type(mb, class)?;
     let void = mb.ty(SType::Void)?;
     let mut fb = mb.kept_routine(void)?;
     let element = fb.param(u)?;
@@ -924,7 +923,7 @@ fn define_write(
             }),
         ));
     }
-    let zero = ku(&mut fb, 0)?;
+    let zero = fb.u32_value(0)?;
     let default: ArmFn<'_, ()> = Box::new(move |_, _| Ok(ArmEnd::FallThrough(vec![zero, zero])));
     let Merged(m) = fb.switch_(&mut (), p.fields.code, cases, default)?;
     let (lo, hi) = match m[..] {
@@ -950,24 +949,24 @@ fn define_write(
         });
         // A texel of one or two bytes: its bits cleared and set in its word by two atomics.
         let bits: ArmFn<'_, ()> = Box::new(move |fb, _| {
-            let one = ku(fb, 1)?;
+            let one = fb.u32_value(1)?;
             let per = fb.binary(BinOp::ShiftLeftLogical, one, log)?;
             let sub_mask = fb.binary(BinOp::ISub, per, one)?;
             let sub = fb.binary(BinOp::BitwiseAnd, x, sub_mask)?;
-            let five = ku(fb, 5)?;
+            let five = fb.u32_value(5)?;
             let place_log = fb.binary(BinOp::ISub, five, log)?;
             let place = fb.binary(BinOp::ShiftLeftLogical, sub, place_log)?;
             // The texel's bits, `0xffffffff >> (32 - (32 >> log))`, at its place.
-            let thirty_two = ku(fb, 32)?;
+            let thirty_two = fb.u32_value(32)?;
             let bits = fb.binary(BinOp::ShiftRightLogical, thirty_two, log)?;
             let unused = fb.binary(BinOp::ISub, thirty_two, bits)?;
-            let all = ku(fb, u32::MAX)?;
+            let all = fb.u32_value(u32::MAX)?;
             let mask = fb.binary(BinOp::ShiftRightLogical, all, unused)?;
             let mask = fb.binary(BinOp::ShiftLeftLogical, mask, place)?;
             let keep = fb.unary(UnOp::Not, mask)?;
             let set = fb.binary(BinOp::ShiftLeftLogical, lo, place)?;
             let set = fb.binary(BinOp::BitwiseAnd, set, mask)?;
-            let sample = ku(fb, 0)?;
+            let sample = fb.u32_value(0)?;
             let texel = fb.image_texel_pointer(ptr, at, sample)?;
             let sem = Semantics {
                 volatile,
@@ -1036,7 +1035,7 @@ fn read_texel(
             missing(fb, class, fields.map(|f| f.is_some()), v)
         }
         WordLayout::SharedExponent => {
-            let zero = ku(fb, 0)?;
+            let zero = fb.u32_value(0)?;
             let uv = uvec4(fb)?;
             let x = fb.composite_construct(uv, &[t, zero, zero, zero])?;
             let form = super::TexelForm {
@@ -1064,20 +1063,24 @@ fn read_texel(
 
 /// `h`, each lane of `v` (a `vec4` of `f32`) rounded to nearest even to a small float, with a lane
 /// that rounded to the infinity from a finite value held at its format's largest finite value
-/// (`largest`): an infinity stays, and a NaN is the quiet NaN still.
+/// (`largest`): an infinity stays, and a NaN is the quiet NaN still. Told on the bits, so no device
+/// may assume there is no infinity.
 fn held_finite(
     fb: &mut FunctionBuilder<'_>,
     v: SValue,
     h: SValue,
     largest: [f32; 4],
 ) -> BResult<SValue> {
-    let infinity = kf4(fb, [f32::INFINITY; 4])?;
-    let past = fb.binary(BinOp::FOrdEqual, h, infinity)?;
-    let was = fb.unary(UnOp::IsInf, v)?;
-    let finite = fb.unary(UnOp::LogicalNot, was)?;
+    let (uv, fv) = (uvec4(fb)?, fvec4(fb)?);
+    let v = fb.convert(ConvOp::Bitcast, v, uv)?;
+    let h = fb.convert(ConvOp::Bitcast, h, uv)?;
+    let infinity = ku4(fb, [f32::INFINITY.to_bits(); 4])?;
+    let past = fb.binary(BinOp::IEqual, h, infinity)?;
+    let finite = fb.binary(BinOp::INotEqual, v, infinity)?;
     let held = fb.binary(BinOp::LogicalAnd, past, finite)?;
-    let top = kf4(fb, largest)?;
-    fb.select(held, top, h)
+    let top = ku4(fb, largest.map(f32::to_bits))?;
+    let h = fb.select(held, top, h)?;
+    fb.convert(ConvOp::Bitcast, h, fv)
 }
 
 /// For the tests: the words `(lo, hi)` a write of `v` (a `vec4` of `f32`) stores in a texel of
@@ -1180,49 +1183,63 @@ fn write_texel(
         }
         WordLayout::SharedExponent => {
             let word = super::emit::rgb9e5_word(fb, v, half_up)?;
-            let zero = ku(fb, 0)?;
+            let zero = fb.u32_value(0)?;
             Ok((word, zero))
         }
         WordLayout::SmallFloats => {
-            let rule = |mantissa| match half_up {
-                true => ChannelWrite::FloatNearestEven {
-                    mantissa,
-                    signed: false,
-                },
-                false => ChannelWrite::FloatTowardZero {
-                    mantissa,
-                    signed: false,
-                },
-            };
-            let rg = crate::lower::arith::color_write::small_float(fb, f4, v, rule(6))?;
-            let b = crate::lower::arith::color_write::small_float(fb, f4, v, rule(5))?;
-            let h = fb.vector_shuffle(rg, b, &[0, 1, 6, 3])?;
-            // Metal's mode 2 holds a finite value past the largest at the largest (65024 for an
-            // 11-bit float, 64512 for a 10-bit one), where nearest even gives the infinity.
-            let h = match half_up {
-                true => held_finite(fb, v, h, [65024.0, 65024.0, 64512.0, 65024.0])?,
-                false => h,
-            };
-            let codes = small_float_bits(fb, h, [6, 6, 5, 6], [false; 4])?;
-            // Red's bits from bit 0, green's from 11, blue's from 22.
-            let field = |shift, bits| {
-                Some(TexelField {
-                    shift,
-                    bits,
-                    srgb: false,
-                })
-            };
-            placed(
-                fb,
-                [field(0, 11), field(11, 11), field(22, 10), None],
-                codes,
-            )
+            let word = rg11b10f_word(fb, v, half_up)?;
+            let zero = fb.u32_value(0)?;
+            Ok((word, zero))
         }
         WordLayout::Extended(form) => {
-            let raw = crate::lower::arith::extended_range::encode(fb, form, v)?;
+            let raw = crate::lower::arith::extended_range::encode_by_transfer(fb, form, v)?;
             extended_words(fb, form, raw)
         }
     }
+}
+
+/// The `RG11B10Float` word, a `u32`, of the red, green and blue of `v` (a `vec4` of `f32`): red's
+/// bits from bit 0, green's from 11, blue's from 22. Each channel is rounded toward zero or, where
+/// `nearest`, to nearest with ties to even, and a finite value past its float's largest finite
+/// value is held there (65024 for an 11-bit float, 64512 for a 10-bit one). A negative value is 0,
+/// an infinity the infinity and a NaN the quiet NaN of its fraction's top bit.
+pub(crate) fn rg11b10f_word(
+    fb: &mut FunctionBuilder<'_>,
+    v: SValue,
+    nearest: bool,
+) -> BResult<SValue> {
+    let f4 = Form {
+        held: Held::Float(FloatFmt::F32),
+        lanes: 4,
+    };
+    let rule = |mantissa| match nearest {
+        true => ChannelWrite::FloatNearestEven {
+            mantissa,
+            signed: false,
+        },
+        false => ChannelWrite::FloatTowardZero {
+            mantissa,
+            signed: false,
+        },
+    };
+    let rg = crate::lower::arith::color_write::small_float(fb, f4, v, rule(6))?;
+    let b = crate::lower::arith::color_write::small_float(fb, f4, v, rule(5))?;
+    let h = fb.vector_shuffle(rg, b, &[0, 1, 6, 3])?;
+    let h = match nearest {
+        true => held_finite(fb, v, h, [65024.0, 65024.0, 64512.0, 65024.0])?,
+        false => h,
+    };
+    let codes = small_float_bits(fb, h, [6, 6, 5, 6], [false; 4])?;
+    let field = |shift, bits| {
+        Some(TexelField {
+            shift,
+            bits,
+            srgb: false,
+        })
+    };
+    let fields = [field(0, 11), field(11, 11), field(22, 10), None];
+    let (word, _) = placed(fb, fields, codes)?;
+    Ok(word)
 }
 
 /// The words `(lo, hi)` of codes `c` (a `uvec4`, each code within its field) placed in `fields`.
@@ -1239,7 +1256,7 @@ fn placed(
         let code = match shift % 32 {
             0 => code,
             s => {
-                let s = ku(fb, s)?;
+                let s = fb.u32_value(s)?;
                 fb.binary(BinOp::ShiftLeftLogical, code, s)?
             }
         };
@@ -1249,7 +1266,7 @@ fn placed(
             Some(w) => fb.binary(BinOp::BitwiseOr, w, code)?,
         });
     }
-    let zero = ku(fb, 0)?;
+    let zero = fb.u32_value(0)?;
     Ok((lo.unwrap_or(zero), hi.unwrap_or(zero)))
 }
 
@@ -1285,11 +1302,11 @@ fn srgb_word(
     let word = match bytes {
         4 => word,
         n => {
-            let m = ku(fb, low_bits(8 * n))?;
+            let m = fb.u32_value(low_bits(8 * n))?;
             fb.binary(BinOp::BitwiseAnd, word, m)?
         }
     };
-    let zero = ku(fb, 0)?;
+    let zero = fb.u32_value(0)?;
     Ok((word, zero))
 }
 
@@ -1311,7 +1328,7 @@ fn extended_raw(
             fb.binary(BinOp::BitwiseAnd, w, m)
         }
         _ => {
-            let zero = ku(fb, 0)?;
+            let zero = fb.u32_value(0)?;
             fb.composite_construct(uv, &[t, zero, zero, zero])
         }
     }
@@ -1326,7 +1343,7 @@ fn extended_words(
     let lane = |fb: &mut FunctionBuilder<'_>, i: u32| fb.composite_extract(raw, &[i]);
     match form {
         ExtendedRange::Bgra10 { .. } => {
-            let sixteen = ku(fb, 16)?;
+            let sixteen = fb.u32_value(16)?;
             let word = |fb: &mut FunctionBuilder<'_>, i: u32| -> BResult<SValue> {
                 let low = lane(fb, i)?;
                 let high = lane(fb, i + 1)?;
@@ -1338,7 +1355,7 @@ fn extended_words(
             Ok((lo, hi))
         }
         _ => {
-            let zero = ku(fb, 0)?;
+            let zero = fb.u32_value(0)?;
             Ok((lane(fb, 0)?, zero))
         }
     }
@@ -1353,7 +1370,7 @@ fn field_codes(
     let mut lanes = Vec::with_capacity(4);
     for f in fields {
         let Some(f) = f else {
-            lanes.push(ku(fb, 0)?);
+            lanes.push(fb.u32_value(0)?);
             continue;
         };
         let shift = u32::from(f.shift);
@@ -1361,11 +1378,11 @@ fn field_codes(
         let x = match shift % 32 {
             0 => src,
             s => {
-                let s = ku(fb, s)?;
+                let s = fb.u32_value(s)?;
                 fb.binary(BinOp::ShiftRightLogical, src, s)?
             }
         };
-        let m = ku(fb, low_bits(u32::from(f.bits)))?;
+        let m = fb.u32_value(low_bits(u32::from(f.bits)))?;
         lanes.push(fb.binary(BinOp::BitwiseAnd, x, m)?);
     }
     let uv = uvec4(fb)?;
@@ -1580,15 +1597,8 @@ fn small_float_bits(
     fb.binary(BinOp::BitwiseOr, bits, sign)
 }
 
-fn u32_ty(fb: &mut FunctionBuilder<'_>) -> BResult<TypeId> {
-    fb.module().ty(SType::Int {
-        width: 32,
-        signed: false,
-    })
-}
-
 fn uvec4(fb: &mut FunctionBuilder<'_>) -> BResult<TypeId> {
-    let u = u32_ty(fb)?;
+    let u = fb.uint_ty(32)?;
     fb.module().ty(SType::Vector { elem: u, len: 4 })
 }
 
@@ -1601,14 +1611,8 @@ fn ivec4(fb: &mut FunctionBuilder<'_>) -> BResult<TypeId> {
 }
 
 fn fvec4(fb: &mut FunctionBuilder<'_>) -> BResult<TypeId> {
-    let f = fb.module().ty(SType::Float { width: 32 })?;
+    let f = fb.f32_ty()?;
     fb.module().ty(SType::Vector { elem: f, len: 4 })
-}
-
-/// The `u32` constant `v`.
-fn ku(fb: &mut FunctionBuilder<'_>, v: u32) -> BResult<SValue> {
-    let c = fb.u32_const(v)?;
-    fb.module().const_value(c)
 }
 
 /// The composite constant of type `ty` whose lanes are scalars of type `elem` with bits `bits`.
@@ -1619,10 +1623,7 @@ fn lanes(
 ) -> BResult<SValue> {
     let mut parts = Vec::with_capacity(4);
     for b in bits {
-        parts.push(fb.module().constant(Constant::Scalar {
-            ty: elem,
-            bits: ConstBits(b),
-        })?);
+        parts.push(fb.module().scalar_const(elem, b)?);
     }
     let c = fb.module().constant(Constant::Composite {
         ty,
@@ -1632,7 +1633,7 @@ fn lanes(
 }
 
 fn ku4(fb: &mut FunctionBuilder<'_>, v: [u32; 4]) -> BResult<SValue> {
-    let u = u32_ty(fb)?;
+    let u = fb.uint_ty(32)?;
     let t = uvec4(fb)?;
     lanes(fb, (t, u), v.map(u64::from))
 }
@@ -1647,7 +1648,7 @@ fn ki4(fb: &mut FunctionBuilder<'_>, v: [i64; 4]) -> BResult<SValue> {
 }
 
 fn kf4(fb: &mut FunctionBuilder<'_>, v: [f32; 4]) -> BResult<SValue> {
-    let f = fb.module().ty(SType::Float { width: 32 })?;
+    let f = fb.f32_ty()?;
     let t = fvec4(fb)?;
     lanes(fb, (t, f), v.map(|x| u64::from(x.to_bits())))
 }

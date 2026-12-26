@@ -12,24 +12,36 @@
 //!   is `DrawKind::FillMode`, the encoder's mode stays `Fill`, and the triangle over the whole
 //!   target fills it. Each edge crosses its pixels' diamonds off their centers and corners (a line
 //!   through texel centers ties at each diamond's corners, where lavapipe drew such a row not at
-//!   all, m3-max-62049), so the diamond-exit rule, Metal's, draws column 1 and row 6, and the test
-//!   holds exactly those, printing the target where a device draws otherwise. The corner where the
-//!   edges meet is not read: there the two lines' ends are each the device's.
+//!   all), so the diamond-exit rule, Metal's, draws column 1 and row 6, and the test holds exactly
+//!   those, printing the target where a device draws otherwise. The corner where the edges meet is
+//!   not read: there the two lines' ends are each the device's.
+//! - Under the fill mode of raw value 2 a triangle draws its vertices as points of one pixel where
+//!   the device has `fillModeNonSolid`, whatever `[[point_size]]` its function writes (`psp_point`,
+//!   engine `primitive_sizes_and_positions`), and fills where it does not.
+//! - A raster state is one word, on any host.
 //! - The first draw under each raster state makes one pipeline, a first-use wait of the raster
 //!   site; a later encoder's draw under the same state makes none.
+
+/// Every set of a pipeline state and every draw under a new one compares and copies a `Raster`: in
+/// four bytes it is one word, in five it is five fields, which took
+/// `every_device_sets_and_draws_with_a_four_two_two_texture_alive_within_the_instruction_budget`
+/// over its bar.
+#[test]
+fn a_raster_state_is_one_word() {
+    assert_eq!(std::mem::size_of::<crate::render::Raster>(), 4);
+}
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
     use crate::tests::blit::on_device::settled;
-    use crate::tests::command::on_device::each_device;
+    use crate::tests::command::on_device::{each_device, each_device_and_without, ran, Without};
     use crate::tests::draw::on_device::{
-        floats, forms, library, pass, read, run, state, target, texels, Buffers, BLACK, SIDE,
+        floats, forms, library, pass, read, state, target, texels, Buffers, BLACK, SIDE,
     };
-    use crate::tests::labels::Label;
     use crate::{
-        Buffer, ColorAttachmentDescriptor, DepthClipMode, DrawKind, Error, FunctionDescriptor, Gap,
-        PixelFormat, PrimitiveType, RenderPipelineDescriptor, StageSource, TextureUsage,
-        TriangleFillMode,
+        Buffer, ColorAttachmentDescriptor, CullMode, DepthClipMode, DrawKind, Error,
+        FunctionDescriptor, Gap, PixelFormat, PrimitiveType, RenderPipelineDescriptor, StageSource,
+        TextureUsage, TriangleFillMode, Winding,
     };
     use metal2vulkan::device::VkFeature;
     use metal2vulkan_devtools::engine_dir;
@@ -88,9 +100,7 @@ mod on_device {
 
     #[test]
     fn every_device_draws_clamped_and_edge_triangles_through_pipelines_made_at_first_use() {
-        let Some(library) = library(&engine_dir().join("cfb_sample_depth.ll")) else {
-            return;
-        };
+        let library = library(&engine_dir().join("cfb_sample_depth.ll"));
         let function = |name| {
             StageSource::Function(FunctionDescriptor::new(
                 library.function(name).expect("the function"),
@@ -99,7 +109,7 @@ mod on_device {
         let mut d = RenderPipelineDescriptor::new(function("cfb_depth_vertex"));
         d.fragment = Some(function("cfb_depth_white"));
         d.color_attachments[0] = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA8Unorm));
-        each_device(Label::Raster, |name, _, device| {
+        each_device(|name, _, device| {
             let state = state(name, &device, &d);
             let mut buffers = Buffers::new(&device);
             let near = buffers.of(&device, &triangle(-0.5));
@@ -131,7 +141,7 @@ mod on_device {
             // The upload that moves the new targets to their home layout, in a submission apart.
             let first = queue.command_buffer().expect("a command buffer");
             (first.record_for_test(&[], |_, _| {})).expect("a command buffer's commands");
-            run(name, &first);
+            ran(name, &first);
             let counters = device.counters();
             settled(&device);
             let before = counters.metrics();
@@ -153,7 +163,7 @@ mod on_device {
                 draw(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
                 encoder.end_encoding();
             }
-            run(name, &command_buffer);
+            ran(name, &command_buffer);
             let after = counters.metrics();
             let made = 1 + u64::from(non_solid);
             assert_eq!(
@@ -191,73 +201,106 @@ mod on_device {
     }
 
     /// The fill mode of raw value 2 (`TriangleFillMode::Points`), which no SDK header declares,
-    /// is taken on every device, with or without `fillModeNonSolid`, and draws what `Fill`
-    /// draws, through the same pipeline: the edge triangle fills columns 1 to 7 of rows 0 to 6
-    /// under either mode, and the second pass makes no pipeline and waits for none.
+    /// draws one pixel at each of a triangle's vertices where the device answers it
+    /// (`Device::supports_triangle_fill_mode`), whatever the size its vertex function writes (5
+    /// here) and its points still take, through one pipeline its first draw makes; a triangle the
+    /// cull mode drops draws none. On a view without `fillModeNonSolid` it is taken all the same
+    /// and draws what `Fill` does, with no pipeline made and no wait.
     #[test]
-    fn every_device_draws_the_fill_mode_of_raw_value_2_as_fill() {
-        let Some(library) = library(&engine_dir().join("cfb_sample_depth.ll")) else {
-            return;
-        };
+    fn every_device_draws_a_triangle_s_vertices_or_fills_it_under_raw_value_2() {
+        let library = library(&engine_dir().join("primitive_sizes_and_positions.ll"));
         let function = |name| {
             StageSource::Function(FunctionDescriptor::new(
                 library.function(name).expect("the function"),
             ))
         };
-        let mut d = RenderPipelineDescriptor::new(function("cfb_depth_vertex"));
-        d.fragment = Some(function("cfb_depth_white"));
+        let mut d = RenderPipelineDescriptor::new(function("psp_point"));
+        d.fragment = Some(function("psp_white"));
         d.color_attachments[0] = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA8Unorm));
-        each_device(Label::RawFillMode2, |name, _, device| {
+        each_device_and_without(Without::NonSolid, |name, _, device| {
+            let points = device.supports_triangle_fill_mode(TriangleFillMode::Points);
+            let lines = device.supports_triangle_fill_mode(TriangleFillMode::Lines);
+            assert!(device.supports_triangle_fill_mode(TriangleFillMode::Fill));
+            assert!(lines || !points, "{name}: one feature answers both");
             let state = state(name, &device, &d);
             let mut buffers = Buffers::new(&device);
-            let positions = buffers.of(&device, &edge_triangle(0.5));
+            // The centres of pixels (1, 1), (5, 1) and (1, 5), clockwise on the target.
+            let at = |pixel: f32| (pixel + 0.5) / (SIDE as f32 / 2.0) - 1.0;
+            let corner = |x, y| [at(x), -at(y), 0.5, 1.0];
+            let corners = [corner(1.0, 1.0), corner(5.0, 1.0), corner(1.0, 5.0)];
+            let positions = buffers.of(&device, &floats(corners.as_flattened()));
+            let size = buffers.of(&device, &floats(&[5.0]));
             let queue = device.new_command_queue(4).expect("a queue");
             let draw = |result: Result<(), Error>| result.unwrap_or_else(|e| panic!("{name}: {e}"));
-            let modes = [TriangleFillMode::Fill, TriangleFillMode::Points];
-            let colors: Vec<_> = (modes.iter())
-                .map(|_| {
-                    target(
-                        &device,
-                        PixelFormat::RGBA8Unorm,
-                        TextureUsage::RENDER_TARGET,
-                    )
-                })
-                .collect();
+            let (triangle, point) = (PrimitiveType::Triangle, PrimitiveType::Point);
+            let passes = [
+                (TriangleFillMode::Fill, triangle, CullMode::None),
+                (TriangleFillMode::Points, triangle, CullMode::None),
+                (TriangleFillMode::Points, triangle, CullMode::Back),
+                (TriangleFillMode::Points, triangle, CullMode::Front),
+                (TriangleFillMode::Points, point, CullMode::None),
+            ];
+            let colors = passes.map(|_| {
+                target(
+                    &device,
+                    PixelFormat::RGBA8Unorm,
+                    TextureUsage::RENDER_TARGET,
+                )
+            });
             let command_buffer = queue.command_buffer().expect("a command buffer");
             let counters = device.counters();
-            let mut between = None;
-            for (fill, color) in modes.iter().zip(&colors) {
+            let mut made = Vec::new();
+            for ((fill, primitive, cull), color) in passes.iter().zip(&colors) {
+                let before = counters.metrics();
                 let mut encoder = (command_buffer.render_command_encoder(&pass(color, None)))
                     .unwrap_or_else(|error| panic!("{name}: {error}"));
                 draw(encoder.set_render_pipeline_state(&state));
                 draw(encoder.set_vertex_buffer(Some(&positions), 0, 0));
+                draw(encoder.set_vertex_buffer(Some(&size), 0, 1));
+                encoder.set_front_facing_winding(Winding::Clockwise);
+                encoder.set_cull_mode(*cull);
                 draw(encoder.set_triangle_fill_mode(*fill));
-                draw(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
+                draw(encoder.draw_primitives(*primitive, 0, 3, 1, 0));
                 encoder.end_encoding();
-                if *fill == TriangleFillMode::Fill {
-                    between = Some(counters.metrics());
-                }
-            }
-            let before = between.expect("the Fill pass's metrics");
-            let after = counters.metrics();
-            assert_eq!(
-                (
+                let after = counters.metrics();
+                made.push((
                     after.pipelines_created - before.pipelines_created,
                     after.first_use_raster_waits - before.first_use_raster_waits,
-                ),
-                (0, 0),
-                "{name}: pipelines made and raster first-use waits of the raw value 2 pass"
+                ));
+            }
+            let once = (forms(&device), 1);
+            assert_eq!(
+                made[1..4],
+                [if points { once } else { (0, 0) }, (0, 0), (0, 0)],
+                "{name}: pipelines made and raster first-use waits of each triangle under the mode"
             );
-            run(name, &command_buffer);
-            let filled = texels(|x, y| match x >= 1 && y <= 6 {
-                true => WHITE,
-                false => BLACK,
+            ran(name, &command_buffer);
+            let filled = read(&colors[0], 4);
+            let dots = texels(|x, y| match (x, y) {
+                (1, 1) | (5, 1) | (1, 5) => WHITE,
+                _ => BLACK,
             });
-            assert_eq!(read(&colors[0], 4), filled, "{name}: Fill");
-            assert_eq!(read(&colors[1], 4), filled, "{name}: raw value 2");
+            let none = texels(|_, _| BLACK);
+            assert_ne!(filled, dots, "{name}: Fill");
+            let triangle = if points { &dots } else { &filled };
+            assert_eq!(&read(&colors[1], 4), triangle, "{name}: raw value 2");
+            assert_eq!(&read(&colors[2], 4), triangle, "{name}: back faces culled");
+            assert_eq!(read(&colors[3], 4), none, "{name}: front faces culled");
+            let sized = texels(|x, y| {
+                let near = |px: u32, py: u32| x.abs_diff(px) <= 2 && y.abs_diff(py) <= 2;
+                match near(1, 1) || near(5, 1) || near(1, 5) {
+                    true => WHITE,
+                    false => BLACK,
+                }
+            });
+            assert_eq!(read(&colors[4], 4), sized, "{name}: points of size 5");
             println!(
-                "{name}: the fill mode of raw value 2 taken and drawn as Fill, columns 1 to 7 of \
-                 rows 0 to 6, with no pipeline made for it"
+                "{name}: the fill mode of raw value 2 drawn as {}, pipelines and waits {made:?}",
+                if points {
+                    "points of one pixel"
+                } else {
+                    "Fill"
+                }
             );
         });
     }

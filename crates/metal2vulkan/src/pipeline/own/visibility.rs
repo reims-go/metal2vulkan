@@ -7,16 +7,12 @@
 //! [`VisibilityResults::ADD`] or [`VisibilityResults::OR`]). It adds the counts in a loop and
 //! stores the word once. No two records of one dispatch name one word.
 
-use super::k32;
-use crate::pipeline::sym::PushField;
+use super::{advance, aligned, field};
 use crate::spirv::builder::constructs::{ArmEnd, ArmFn, LoopFn, LoopSpec};
-use crate::spirv::builder::{FunctionBuilder, ModuleBuilder};
+use crate::spirv::builder::ModuleBuilder;
 use crate::spirv::error::BResult;
-use crate::spirv::ids::{TypeId, Value};
-use crate::spirv::ir::{
-    BinOp, ConstBits, Constant, ConvOp, ExecMode, ExecModel, IoDir, MemAccess, Type, TypedModule,
-    Unrolling,
-};
+use crate::spirv::ids::Value;
+use crate::spirv::ir::{BinOp, ExecMode, ExecModel, MemAccess, TypedModule, Unrolling};
 
 /// The parameter block of [`OwnKernel::VisibilityResults`](super::OwnKernel::VisibilityResults):
 /// records of [`RECORD`](Self::RECORD) bytes each, 8-byte aligned, record `r` at `RECORD * r`;
@@ -48,83 +44,15 @@ impl VisibilityResults {
     pub const OR: u32 = 3;
 }
 
-/// A `u64` constant.
-fn k64(fb: &mut FunctionBuilder<'_>, u64_: TypeId, v: u64) -> BResult<Value> {
-    let c = fb.module().constant(Constant::Scalar {
-        ty: u64_,
-        bits: ConstBits(v),
-    })?;
-    fb.module().const_value(c)
-}
-
-/// `address + offset`, `offset` a `u32` widened.
-fn advance(
-    fb: &mut FunctionBuilder<'_>,
-    u64_: TypeId,
-    address: Value,
-    offset: Value,
-) -> BResult<Value> {
-    let offset = fb.convert(ConvOp::UConvert, offset, u64_)?;
-    fb.binary(BinOp::IAdd, address, offset)
-}
-
-/// The `ty` at `offset` bytes past device address `address`, aligned to `bytes`, which nothing
-/// writes while the kernel runs.
-fn field(
-    fb: &mut FunctionBuilder<'_>,
-    (ty, bytes): (TypeId, u32),
-    address: Value,
-    offset: u32,
-) -> BResult<Value> {
-    let u64_ = fb.module().ty(Type::Int {
-        width: 64,
-        signed: false,
-    })?;
-    let at = match offset {
-        0 => address,
-        offset => {
-            let offset = k64(fb, u64_, u64::from(offset))?;
-            fb.binary(BinOp::IAdd, address, offset)?
-        }
-    };
-    let place = fb.device_place_read_only(at, ty)?;
-    fb.load(place, aligned(bytes))
-}
-
-fn aligned(bytes: u32) -> MemAccess {
-    MemAccess {
-        aligned: Some(bytes),
-        ..MemAccess::default()
-    }
-}
-
 /// [`OwnKernel::VisibilityResults`](super::OwnKernel::VisibilityResults).
 pub(super) fn visibility_results() -> BResult<TypedModule> {
     let mut mb = ModuleBuilder::new();
-    let u32_ = mb.ty(Type::Int {
-        width: 32,
-        signed: false,
-    })?;
-    let u64_ = mb.ty(Type::Int {
-        width: 64,
-        signed: false,
-    })?;
-    let uvec3 = mb.ty(Type::Vector { elem: u32_, len: 3 })?;
-    let void = mb.ty(Type::Void)?;
-    let member = mb.push_member(PushField::ArgumentTableAddress, u64_, 0)?;
-    let push = mb.push_global()?;
-    let group = mb.builtin(crate::spv::BuiltIn::WorkgroupId, IoDir::Input, uvec3)?;
-    let mut fb = mb.function(void)?;
-    let base = fb.module().global_value(push)?;
-    let index = k32(&mut fb, member.index)?;
-    let at = fb.access_chain(base, &[index])?;
-    let block = fb.load(at, MemAccess::default())?;
-    let group = fb.module().global_value(group)?;
-    let group = fb.load(group, MemAccess::default())?;
-    let r = fb.composite_extract(group, &[0])?;
-    let size = k32(&mut fb, VisibilityResults::RECORD)?;
+    let (mut fb, open) = super::open(&mut mb)?;
+    let (u32_, u64_, block) = (open.u32_, open.u64_, open.block);
+    let r = open.part(&mut fb)?;
+    let size = fb.u32_value(VisibilityResults::RECORD)?;
     let offset = fb.binary(BinOp::IMul, r, size)?;
-    let record = advance(&mut fb, u64_, block, offset)?;
+    let record = advance(&mut fb, block, offset)?;
     let word_at = field(&mut fb, (u64_, 8), record, VisibilityResults::WORD_AT)?;
     let counts = field(&mut fb, (u64_, 8), record, VisibilityResults::COUNTS_AT)?;
     let count = field(&mut fb, (u32_, 4), record, VisibilityResults::COUNT_AT)?;
@@ -132,8 +60,8 @@ pub(super) fn visibility_results() -> BResult<TypedModule> {
     // The sum of the counts: count `i` at `counts + 8 * i`.
     let [sum, i] = [fb.local_var(u64_, None)?, fb.local_var(u32_, None)?];
     let [sum, i] = [fb.var_ptr(sum)?, fb.var_ptr(i)?];
-    let zero = k64(&mut fb, u64_, 0)?;
-    let first = k32(&mut fb, 0)?;
+    let zero = fb.u64_value(0)?;
+    let first = fb.u32_value(0)?;
     fb.store(sum, zero, MemAccess::default())?;
     fb.store(i, first, MemAccess::default())?;
     let body: LoopFn<'_, ()> = Box::new(move |fb, cx, lc| {
@@ -144,15 +72,15 @@ pub(super) fn visibility_results() -> BResult<TypedModule> {
             Ok(ArmEnd::Exits)
         });
         fb.if_(cx, done, exit, None)?;
-        let eight = k32(fb, 8)?;
+        let eight = fb.u32_value(8)?;
         let bytes = fb.binary(BinOp::IMul, at, eight)?;
-        let place = advance(fb, u64_, counts, bytes)?;
+        let place = advance(fb, counts, bytes)?;
         let place = fb.device_place_read_only(place, u64_)?;
         let one = fb.load(place, aligned(8))?;
         let total = fb.load(sum, MemAccess::default())?;
         let total = fb.binary(BinOp::IAdd, total, one)?;
         fb.store(sum, total, MemAccess::default())?;
-        let next = k32(fb, 1)?;
+        let next = fb.u32_value(1)?;
         let next = fb.binary(BinOp::IAdd, at, next)?;
         fb.store(i, next, MemAccess::default())
     });
@@ -165,8 +93,8 @@ pub(super) fn visibility_results() -> BResult<TypedModule> {
     let word = fb.device_place(word_at, u64_)?;
     let old = fb.load(word, aligned(8))?;
     let added = fb.binary(BinOp::IAdd, old, sum)?;
-    let low = k64(&mut fb, u64_, 0xffff_ffff)?;
-    let high = k64(&mut fb, u64_, 0xffff_ffff_0000_0000)?;
+    let low = fb.u64_value(0xffff_ffff)?;
+    let high = fb.u64_value(0xffff_ffff_0000_0000)?;
     let low = fb.binary(BinOp::BitwiseAnd, added, low)?;
     let high = fb.binary(BinOp::BitwiseAnd, old, high)?;
     let added_low = fb.binary(BinOp::BitwiseOr, high, low)?;
@@ -177,7 +105,7 @@ pub(super) fn visibility_results() -> BResult<TypedModule> {
         VisibilityResults::ADD,
     ]
     .map(|code| -> BResult<Value> {
-        let code = k32(&mut fb, code)?;
+        let code = fb.u32_value(code)?;
         fb.binary(BinOp::IEqual, how, code)
     });
     let value = fb.select(add?, added, ored)?;

@@ -16,9 +16,6 @@ pub mod exit_status {
     /// A case with no current Metal observation to compare against
     /// (`needs_metal_qualification{...}`): qualify it on Metal first. Nothing ran.
     pub const NEEDS_METAL: i32 = 6;
-    /// A run recorded under a C3 venue whose device is unlike the venue's profile
-    /// (`venue_mismatch{...}`). Nothing was recorded, and a batch stops.
-    pub const VENUE_MISMATCH: i32 = 7;
 }
 
 /// Create a render row's pipeline on `device` from the binder layout its artifact carries, time
@@ -45,30 +42,18 @@ pub fn restrict_devices_to(stem: &str) -> Result<(), String> {
     platform::restrict_devices_to(stem)
 }
 
-/// Refuses committed profile `stem` as a restriction when the profiles layer cannot present it as
-/// the product reads it (a requirements document): what `restrict_devices_to` checks first, and a
-/// batch restricted to it checks before its first run, so no run is tried.
-pub fn check_presentable(stem: &str) -> Result<(), String> {
-    platform::check_presentable(stem)
+/// Refuses a `stem` that names no committed profile: what `restrict_devices_to` checks first, and
+/// a batch restricted to it checks before its first run, so no run is tried.
+pub fn check_committed(stem: &str) -> Result<(), String> {
+    platform::check_committed(stem)
 }
 
-/// The `VkFormatProperties3` supplement of a venue profile's `vulkaninfo --json` capture
+/// The `VkFormatProperties3` supplement of a device profile's `vulkaninfo --json` capture
 /// (`corpus-vulkan --capture-formats`): the identity of the device `device_type` selects, as a
-/// venue run selects it, and the three `VkFormatFeatureFlags2` masks of every format the pinned
+/// run selects it, and the three `VkFormatFeatureFlags2` masks of every format the pinned
 /// registry names that it exposes. Physical-device queries only.
 pub fn capture_formats(device_type: DeviceType) -> Result<serde_json::Value, String> {
     platform::capture_formats(device_type)
-}
-
-/// The runtime's device measurements (`corpus-vulkan --probe-runtime`): on the device `device_type`
-/// selects, as a venue run selects it, in a validated context of its own, host memory imported
-/// without a copy (`VK_EXT_external_memory_host`) and used by a dispatch, linear images over a
-/// buffer's memory (pitches, aliasing, and explicit layouts through
-/// `VK_EXT_image_drm_format_modifier`), and the fragment's depth (whether `FragCoord.z`, clamped to
-/// the viewport's range, is the depth the device's own test stores). The report is JSON. A GPU
-/// probe checks the hang tripwire first, as every device open does, and every wait is bounded.
-pub fn probe_runtime(device_type: DeviceType) -> Result<serde_json::Value, String> {
-    platform::probe_runtime(device_type)
 }
 
 /// The committed profile every Vulkan context this process opens is restricted to
@@ -124,18 +109,6 @@ mod platform {
         Err("device captures are supported only on Linux and macOS".into())
     }
 
-    pub fn probe_runtime(_device_type: DeviceType) -> Result<serde_json::Value, String> {
-        Err("device probes are supported only on Linux and macOS".into())
-    }
-
-    pub fn venue_check(
-        _device_type: DeviceType,
-        _venue: &crate::c3::VenueProfile,
-        _allowed: &[crate::c3::DeviceIdentity],
-    ) -> Result<crate::c3::VenueCheck, String> {
-        Err("candidate execution is supported only on Linux and macOS".into())
-    }
-
     pub fn create_acceptance_pipeline(
         _device: DeviceType,
         _pipeline: &metal2vulkan::pipeline::RenderPipeline,
@@ -186,7 +159,7 @@ mod platform {
         None
     }
 
-    pub fn check_presentable(_stem: &str) -> Result<(), String> {
+    pub fn check_committed(_stem: &str) -> Result<(), String> {
         Err("profile restriction is supported only on Linux and macOS".into())
     }
 

@@ -37,7 +37,7 @@
 //! `MTLDataType` is the vocabulary every reflected binding, struct member, array element and
 //! pointee uses to say what it holds, so an implementation that mis-reports one of its 97 values
 //! mis-describes a shader's interface to every consumer that reflects it. The five kernels above
-//! reach sixteen of those values between them. Ten more cases sweep it, each over a committed
+//! reach sixteen of those values between them. Twelve more cases sweep it, each over a committed
 //! fixture written for the reflection lane rather than a copy of one
 //! (`fixtures/public/reflection/`, reached by the `<directory>/<name>` form
 //! [`crate::fixture`] documents):
@@ -55,7 +55,18 @@
 //! - **`textures`' `reflection_textures`**, thirteen texture types across four component types,
 //!   which is where `textureDataType` is derived from a template parameter;
 //! - **`tables_in_arguments`' `reflection_tables_in_arguments`**, a visible function table and an
-//!   array of two inside an argument buffer.
+//!   array of two inside an argument buffer;
+//! - **`state_members`' `reflection_state_members`**, an argument buffer of what a kernel that
+//!   encodes indirect commands sets: a command buffer, a compute and a render pipeline state, and
+//!   a depth/stencil state alone and in an array;
+//! - **`void_buffers`' `reflection_void_buffers`**, buffers of no pointee type (`device void *`),
+//!   as arguments and as an argument buffer's members. MSL takes no array of buffers as an
+//!   argument of its own, so one is a member here;
+//! - **`nested_members`' `reflection_nested_members`**, arrays of structs that hold their
+//!   resources through another struct, pointers to `constant` types smaller than 4 bytes, atomics,
+//!   and threadgroup memory of no type;
+//! - **`ray_members`' `reflection_ray_members`**, an argument buffer that holds acceleration
+//!   structures and an intersection function table, taken by a kernel that traces no ray.
 //!
 //! ## What each swept value moves, and why none of it is vacuous
 //!
@@ -104,18 +115,12 @@
 //!
 //! ## The values this sweep does not reach
 //!
-//! - `MTLDataTypeNone`, which is what a getter answers for a type it has no name for, so no
-//!   well-formed declaration produces it;
 //! - the sixteen packed pixel types (`MTLDataTypeR8Unorm` through `MTLDataTypeRGB9E5Float`), which
 //!   a struct can state only as an imageblock member, and whose reflection a compute pipeline does
 //!   not answer — `function-bindings-imageblock` records what Metal does answer for a kernel's
 //!   imageblock, and it holds no struct type. Reaching them needs a render pipeline's tile
 //!   reflection, which `MTLArgument`'s deprecation puts out of this harness's reach (above);
-//! - `MTLDataTypeIntersectionFunctionTable`, `MTLDataTypePrimitiveAccelerationStructure` and
-//!   `MTLDataTypeInstanceAccelerationStructure`, ray tracing's, out of this project's scope;
-//! - `MTLDataTypeTensor`, Metal 4's, likewise;
-//! - `MTLDataTypeDepthStencilState`, which an argument buffer can hold only through MSL's
-//!   `depth_stencil_state`, a render-encoder type no compute kernel takes.
+//! - `MTLDataTypeTensor`, Metal 4's, out of this project's scope.
 //!
 //! # Why this family is safe
 //!
@@ -130,11 +135,11 @@
 //! enumeration is recorded as its Metal enumerator name beside its ordinal, so a difference reads
 //! `MTLDataTypeFloat2` against `MTLDataTypeFloat4` rather than 4 against 6.
 
-use crate::case::{Abort, Case, Failure, Input, MetalSource, Side};
-use crate::fixture::{Fixture, METAL_TEXT, RUNTIME_TEXT};
+use crate::case::{Abort, Case, Input, MetalSource, Side};
+use crate::fixture::Fixture;
 use crate::function_bindings::bindings_node;
 use crate::recording::ShaderRef;
-use crate::transcript::{Digest, Node, Observed, Sites};
+use crate::transcript::{Node, Observed, Sites};
 
 /// The site the reflection's answer sits at.
 const BINDINGS: &str = "bindings";
@@ -264,6 +269,38 @@ pub fn all() -> Vec<FunctionBindingsCase> {
             fixture: "reflection/tables_in_arguments",
             entry: "reflection_tables_in_arguments",
         },
+        // What a kernel sets as it encodes indirect commands, in one argument buffer: a command
+        // buffer, a compute and a render pipeline state, a depth/stencil state and an array of two,
+        // with a texture behind them whose index says what the array takes.
+        FunctionBindingsCase {
+            name: "function-bindings-state-members",
+            fixture: "reflection/state_members",
+            entry: "reflection_state_members",
+        },
+        // Buffers of no pointee type, `device void *` and `constant void *`, as arguments and as an
+        // argument buffer's members, where the AIR states neither a size nor an alignment.
+        FunctionBindingsCase {
+            name: "function-bindings-void-buffers",
+            fixture: "reflection/void_buffers",
+            entry: "reflection_void_buffers",
+        },
+        // Arrays of structs whose resources are one struct further in, with a constant among them
+        // and without, which is where a pipeline's `stride` is 0 or the element's size; pointers to
+        // a `constant` type smaller than 4 bytes, atomics, and threadgroup memory of no type.
+        FunctionBindingsCase {
+            name: "function-bindings-nested-members",
+            fixture: "reflection/nested_members",
+            entry: "reflection_nested_members",
+        },
+        // What ray tracing takes, held in an argument buffer by a kernel that traces no ray, as the
+        // kernels of a program that share one scene's argument buffer do: both kinds of
+        // acceleration structure, an array of two and an intersection function table, with a
+        // texture and a buffer behind them, which are what the kernel uses.
+        FunctionBindingsCase {
+            name: "function-bindings-ray-members",
+            fixture: "reflection/ray_members",
+            entry: "reflection_ray_members",
+        },
     ]
 }
 
@@ -287,42 +324,22 @@ impl Case for FunctionBindingsCase {
 
     fn shaders(&self) -> Result<Vec<ShaderRef>, String> {
         let fixture = self.loaded();
-        [RUNTIME_TEXT, METAL_TEXT]
-            .into_iter()
-            .map(|extension| {
-                Ok(ShaderRef {
-                    fixture: format!("{}{extension}", self.fixture),
-                    entry: self.entry.to_owned(),
-                    source_sha256: crate::sha256_hex(fixture.text(extension)?.as_bytes()),
-                })
-            })
-            .collect()
+        fixture.shaders(&[self.entry])
     }
 
     fn inputs(&self) -> Result<Vec<Input>, String> {
         let fixture = self.loaded();
-        Ok(vec![
-            Input {
-                name: "air".to_owned(),
-                digest: Digest::sha256(fixture.text(RUNTIME_TEXT)?.as_bytes()),
-            },
-            Input {
-                name: "air-typed".to_owned(),
-                digest: Digest::sha256(fixture.text(METAL_TEXT)?.as_bytes()),
-            },
+        let mut inputs = fixture.inputs()?;
+        inputs.extend([
             // The entry point is the whole of the rest of what the case feeds: the reflection is a
             // fact about one function of the library.
             Input::bytes("entry", self.entry.as_bytes()),
-        ])
+        ]);
+        Ok(inputs)
     }
 
     fn run(&self, side: &mut dyn Side, sites: &mut Sites) -> Result<(), Abort> {
-        let stop = |at: &str, why: String| Abort {
-            at: at.to_owned(),
-            failure: Failure::named("FixtureNotRead", why),
-        };
-        let loaded = self.loaded().loaded().map_err(|why| stop("library", why))?;
-        let library = crate::case::made(sites, "library", side.library(&loaded.source()))?;
+        let library = self.loaded().library(side, sites, "library")?;
         match side.compute_pipeline_bindings(library, self.entry) {
             Ok(bindings) => {
                 sites.push(bindings_node(BINDINGS, &bindings));

@@ -146,6 +146,38 @@ fn the_wait_before_a_free_is_not_part_of_the_free() {
     assert_eq!(counts(&counters), (2, 1, true));
 }
 
+/// While a take waits for the maker's allocation (`SubmitCalls::hurry`), that allocation goes on
+/// with the submit call its previous one met still inside the driver, one already waiting among
+/// them, and a free waits as before.
+#[test]
+fn an_allocation_a_take_waits_for_waits_for_no_submit_call() {
+    let counters = Counters::new();
+    let calls = Arc::new(SubmitCalls::new(counters.clone()));
+    let inside = calls.enter();
+    let maker = {
+        let calls = Arc::clone(&calls);
+        thread::spawn(move || {
+            make_ahead_here(Some(Arc::clone(&calls)));
+            maker_call(|| ());
+            maker_call(|| ());
+            maker_call(|| ());
+            calls.free(|| ());
+        })
+    };
+    until("the maker to wait before its second call", || {
+        calls.waiting() == 1
+    });
+    assert_eq!(counters.metrics().maker_memory_calls, 1);
+    let hurry = calls.hurry();
+    until("the maker to wait before its free", || {
+        counters.metrics().maker_memory_calls == 3 && calls.waiting() == 1
+    });
+    drop(inside);
+    maker.join().expect("the maker");
+    drop(hurry);
+    assert_eq!(counts(&counters), (4, 2, true));
+}
+
 /// A thread that makes no memory ahead of need, a consumer's take among them, waits for nothing
 /// around its calls, a submit call inside the driver or not, and counts none of them.
 #[test]
@@ -169,8 +201,9 @@ fn a_thread_that_makes_nothing_ahead_waits_for_nothing() {
 mod on_device {
     use super::HOLD;
     use crate::memory::{IDLE_AGE_NANOS, IDLE_EVENTS};
-    use crate::tests::command::on_device::{each_device, pass_events, within};
-    use crate::tests::labels::Label;
+    use crate::tests::command::on_device::{
+        each_device_with, idle_clock_held, pass_events, stocked, within,
+    };
     use crate::MemoryClass;
     use std::thread;
 
@@ -181,15 +214,12 @@ mod on_device {
     /// take gives back waits for nothing.
     #[test]
     fn every_devices_block_maker_waits_out_a_submit_call_inside_the_driver() {
-        each_device(Label::MakerYield, |name, _, device| {
+        each_device_with(idle_clock_held, |name, _, device| {
             let core = device.core();
             let counters = device.counters();
-            within("both classes stocked", || {
-                core.pool.stocked(MemoryClass::Shared) && core.pool.stocked(MemoryClass::Private)
-            });
             // The idle clock held: nothing is passed over before the test moves it on, and the
             // device is never quiet, however late this thread runs.
-            let clock = core.pool.hold_idle_clock();
+            let clock = stocked(core).clock;
             let made = counters.metrics();
             // Each class's first unit in the device's making, and the zero source and the ring's
             // first block on the block-maker thread.

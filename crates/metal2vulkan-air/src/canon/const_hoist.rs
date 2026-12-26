@@ -47,7 +47,7 @@ use crate::ir::{AddrSpace, BlockId, Body, Callee, CastOp, FuncId, Idx, InstId, I
 use crate::ir::{Layout, ModuleParts, Type, TypeId, TypeLayouts, TypeTable, Value};
 
 use super::pieces::gep_offset;
-use super::rewrite::{apply, filled, invariant, scoped, BodyEdit};
+use super::rewrite::{apply, entry_params, filled, scoped, BodyEdit};
 
 /// The address steps a load's address is followed through to its parameter.
 const STEPS: usize = 64;
@@ -56,19 +56,13 @@ const STEPS: usize = 64;
 /// entry's `bindings` bind, where nothing before it may write device memory, each marked
 /// speculative (the module docs).
 pub(super) fn expand(
-    body: Body,
+    mut body: Body,
     parts: &ModuleParts,
     func: FuncId,
     bindings: &[ParamBinding],
     m: &mut Meter,
 ) -> Result<Body, Error> {
-    let f = parts
-        .funcs
-        .get(func)
-        .ok_or_else(|| invariant("entry out of range"))?;
-    let Some(Type::Function { params: tys, .. }) = parts.types.get(f.ty) else {
-        return Err(invariant("the entry's type is not a function"));
-    };
+    let tys = entry_params(parts, func)?;
     let objects: BTreeMap<u32, u64> = bindings
         .iter()
         .filter_map(|b| reference(b, tys, &parts.types))
@@ -77,7 +71,7 @@ pub(super) fn expand(
         return Ok(body);
     }
     m.charge(objects.len() * std::mem::size_of::<(u32, u64)>() * 2)?;
-    let next = scoped(m, |m, held| {
+    let moved = scoped(m, |m, held| {
         let cx = Cx {
             body: &body,
             parts,
@@ -90,15 +84,14 @@ pub(super) fn expand(
             .map(|(&p, &size)| (p, size))
             .collect();
         let bytes = own.len() * std::mem::size_of::<(u32, u64)>() * 2;
-        m.charge(bytes)?;
-        *held = held.saturating_add(bytes);
+        m.hold::<u8>(held, bytes)?;
         let cx = Cx {
             objects: &own,
             ..cx
         };
         let moved = cx.moves(m, held)?;
         if moved.is_empty() {
-            return Ok(None);
+            return Ok(());
         }
         let mut edit = BodyEdit::keep_all(&body, m, held)?;
         // Each moved load runs where the program did not run it.
@@ -110,22 +103,16 @@ pub(super) fn expand(
             if let InstKind::Load { speculative, .. } = &mut kind {
                 *speculative = true;
                 let bytes = std::mem::size_of::<(InstId, InstKind)>() * 2;
-                m.charge(bytes)?;
-                *held = held.saturating_add(bytes);
+                m.hold::<u8>(held, bytes)?;
                 edit.rewrite.insert(id, kind);
             }
         }
         edit.moved = moved;
-        apply(&body, &edit, &|c| c, m).map(Some)
+        apply(&mut body, &edit, &|c| c, m)
     });
     m.release(objects.len() * std::mem::size_of::<(u32, u64)>() * 2);
-    match next? {
-        Some(next) => {
-            body.release(m);
-            Ok(next)
-        }
-        None => Ok(body),
-    }
+    moved?;
+    Ok(body)
 }
 
 /// The parameter `b` binds and the bytes of the object it references, where it is a constant
@@ -324,8 +311,7 @@ impl Cx<'_> {
                 for s in steps.into_iter().chain([id]) {
                     if moved.insert(s, entry).is_none() {
                         let bytes = std::mem::size_of::<(InstId, BlockId)>() * 2;
-                        m.charge(bytes)?;
-                        *held = held.saturating_add(bytes);
+                        m.hold::<u8>(held, bytes)?;
                     }
                 }
             }
@@ -410,11 +396,7 @@ impl Cx<'_> {
 
     /// The type of value `v`.
     fn value_ty(&self, v: Value) -> Option<TypeId> {
-        match v {
-            Value::Inst(i) => self.body.insts.get(i).map(|n| n.ty),
-            Value::Arg(a) => self.tys.get(a.index()).copied(),
-            Value::Const(k) => self.parts.consts.ty(k),
-        }
+        self.body.value_ty(&self.parts.consts, self.tys, v)
     }
 
     /// Whether pointer `v` points into memory of one thread or threadgroup, which no device
@@ -449,9 +431,9 @@ impl Cx<'_> {
                     | LlvmIntrinsic::Abs { .. }
                     | LlvmIntrinsic::Cttz { .. }
                     | LlvmIntrinsic::Ctlz { .. } => false,
-                    LlvmIntrinsic::Memset { dst, .. }
-                    | LlvmIntrinsic::Memcpy { dst, .. }
-                    | LlvmIntrinsic::Memmove { dst, .. } => !local_space(*dst),
+                    LlvmIntrinsic::Memset { dst, .. } | LlvmIntrinsic::Memcpy { dst, .. } => {
+                        !local_space(*dst)
+                    }
                     LlvmIntrinsic::Agx(_) => true,
                 },
                 _ => true,
@@ -476,10 +458,10 @@ fn reads_only(op: &AirIntrinsic) -> bool {
         AirIntrinsic::Math(_)
         | AirIntrinsic::Convert(_)
         | AirIntrinsic::Pack(_)
+        | AirIntrinsic::Interleave(_)
         | AirIntrinsic::BoolReduce(_)
         | AirIntrinsic::Group(_)
         | AirIntrinsic::IsUniform(_)
-        | AirIntrinsic::SimdgroupSize(_)
         | AirIntrinsic::GlobalBuiltin(_)
         | AirIntrinsic::WorkItem(_)
         | AirIntrinsic::Sampler(_) => true,

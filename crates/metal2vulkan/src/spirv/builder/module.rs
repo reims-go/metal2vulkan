@@ -4,18 +4,17 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::device::subgroup::SubgroupRequirement;
 use crate::pipeline::sym::{PushField, ResourceKind, ResourceSlot, SpecKey, VaryingKey};
-use crate::spirv::builder::constructs;
 use crate::spirv::builder::function::FunctionBuilder;
 use crate::spirv::dead::Offer;
 use crate::spirv::error::{
-    BResult, BuildError, ControlRule, Dangling, EntryRule, GlobalRule, LayoutViolation, TypeRule,
+    BResult, BuildError, ControlRule, Dangling, EntryRule, GlobalRule, TypeRule,
 };
 use crate::spirv::ids::{BlockId, ConstId, FuncId, GlobalId, TypeId, Value, VarId};
 use crate::spirv::ir::{
     Block, ConstBits, Constant, Consts, Decl, Dim, EntryPoint, ExecMode, ExecModel, Function,
     GlobalKind, GlobalVar, ImageType, ImageUsage, InstNode, IoDecor, IoDir, LayoutRule, LocalVar,
-    LoopMeta, MemberLayout, Merge, Phi, PushMember, Shape, SpecOp, StorageClass, StructLayout,
-    Terminator, Type, TypedModule, Types, ValueDef, ValueOrigin,
+    LoopMeta, Merge, Phi, PushMember, Shape, SpecOp, StorageClass, StructLayout, Terminator, Type,
+    TypedModule, Types, ValueDef, ValueOrigin,
 };
 use crate::spirv::requirements;
 
@@ -69,9 +68,6 @@ pub struct ModuleBuilder {
     invariant: BTreeSet<GlobalId>,
     /// User varyings decorated `PerPrimitiveEXT` (`ModuleBuilder::per_primitive`).
     per_primitive: BTreeSet<GlobalId>,
-    /// The module's `InterpolateAtOffset` offsets are Metal's moved by 7/16
-    /// (`ModuleBuilder::offsets_from_seven_sixteenths`).
-    offsets_from_seven_sixteenths: bool,
     /// Every storage buffer and storage image resource is decorated `Coherent`
     /// (`ModuleBuilder::coherent_resources`).
     coherent: bool,
@@ -79,6 +75,11 @@ pub struct ModuleBuilder {
     volatile: BTreeSet<GlobalId>,
     /// Buffer bindings whose memory nothing in the module writes (`ModuleBuilder::unwritten_buffer`).
     unwritten_buffers: BTreeSet<ResourceSlot>,
+    /// Buffer bindings whose memory no other binding or address reaches
+    /// (`ModuleBuilder::unaliased_buffer`).
+    unaliased_buffers: BTreeSet<ResourceSlot>,
+    /// Storage image arrays whose elements no other array reaches (`ModuleBuilder::apart`).
+    apart: BTreeSet<GlobalId>,
     /// The enabling capability lowering chose for a builtin whose registry offers alternatives
     /// (`requirements::builtin_enablers`).
     enabling: BTreeMap<GlobalId, crate::spv::Capability>,
@@ -135,7 +136,7 @@ pub struct ModuleBuilder {
     /// The 16-bit float (scalar or vector) each `OpFConvert` to 32 bits widens, by its result
     /// (`FunctionBuilder::convert`): a conversion of the result back to 16 bits is that float,
     /// exactly. A widening of a conversion from 32 bits is not listed: that pair is a rounding to
-    /// `half` (`lower::arith::narrow::rounds_by_conversion`), kept whole.
+    /// `half` (`lower::arith::narrow::HalfUse::rounds`), kept whole.
     pub(super) widened_halves: HashMap<Value, Value>,
     /// The result of every `OpFConvert` from 32 to 16 bits (`FunctionBuilder::convert`).
     pub(super) narrowed_floats: HashSet<Value>,
@@ -153,15 +154,15 @@ pub struct ModuleBuilder {
     pub(super) encodes: HashMap<(NarrowFmt, Value), (Value, BlockId, u32)>,
     /// How the lowering rounds an `f32` to `half` ([`ModuleBuilder::quantize_form`]).
     quantize_form: QuantizeForm,
-    /// Whether that rounding is the device's own rather than one measured to be Metal's
+    /// Whether that rounding is the device's own rather than one controlled to be Metal's
     /// ([`ModuleBuilder::native_half`]).
     native_half: bool,
     /// Whether a `half`'s NaN bits are the device's conversion's under the float controls
     /// ([`ModuleBuilder::native_half_nans`]).
     native_half_nans: bool,
-    /// Whether the module computes `half` under the 16-bit float controls
-    /// ([`ModuleBuilder::half_controls`]).
-    half_controls: bool,
+    /// Whether the module computes `half` on the device's 16-bit instructions
+    /// ([`ModuleBuilder::sixteen_bit_half`]).
+    sixteen_bit_half: bool,
 }
 
 /// How the lowering rounds an `f32` to `half` (`lower::arith::narrow`): the device's own
@@ -269,19 +270,19 @@ impl ModuleBuilder {
         self.native_half_nans
     }
 
-    /// Set whether the module computes `half` under the 16-bit float controls
-    /// (`lower::arith::narrow::half_controls`): a `half` `/` and `sqrt` are then the device's
+    /// Set whether the module computes `half` on the device's 16-bit instructions
+    /// (`lower::arith::narrow::half_in_16_bits`): a `half` `/` and `sqrt` are then the device's
     /// 16-bit instructions. Emission sets it from the profile; a builder that never sets it
     /// computes them in `f32`.
-    pub fn set_half_controls(&mut self, controls: bool) {
-        self.half_controls = controls;
+    pub fn set_sixteen_bit_half(&mut self, sixteen_bits: bool) {
+        self.sixteen_bit_half = sixteen_bits;
     }
 
-    /// Whether the module computes `half` under the 16-bit float controls
-    /// ([`ModuleBuilder::set_half_controls`]), whatever its [`QuantizeForm`]: a driver may fold
+    /// Whether the module computes `half` on the device's 16-bit instructions
+    /// ([`ModuleBuilder::set_sixteen_bit_half`]), whatever its [`QuantizeForm`]: a driver may fold
     /// the conversion's round trip yet keep its 16-bit instructions' rounding.
-    pub fn half_controls(&self) -> bool {
-        self.half_controls
+    pub fn sixteen_bit_half(&self) -> bool {
+        self.sixteen_bit_half
     }
 
     /// The heap bytes the builder holds, for the byte ledger: every input-scaled container's
@@ -320,8 +321,9 @@ impl ModuleBuilder {
             + vec_bytes(&self.decls)
             + tree_bytes(self.invariant.len(), std::mem::size_of::<GlobalId>())
             + tree_bytes(self.volatile.len(), std::mem::size_of::<GlobalId>())
+            + tree_bytes(self.apart.len(), std::mem::size_of::<GlobalId>())
             + tree_bytes(
-                self.unwritten_buffers.len(),
+                self.unwritten_buffers.len() + self.unaliased_buffers.len(),
                 std::mem::size_of::<ResourceSlot>(),
             )
             + tree_bytes(
@@ -398,6 +400,54 @@ impl ModuleBuilder {
             self.record_const(id, ty)?;
         }
         Ok(id)
+    }
+
+    /// Intern the unsigned integer of `width` bits.
+    pub(crate) fn uint_ty(&mut self, width: u8) -> BResult<TypeId> {
+        self.ty(Type::Int {
+            width,
+            signed: false,
+        })
+    }
+
+    /// Intern the 32-bit float.
+    pub(crate) fn f32_ty(&mut self) -> BResult<TypeId> {
+        self.ty(Type::Float { width: 32 })
+    }
+
+    /// `elem` itself when `n == 1`, else the vector of `n` of it.
+    pub(crate) fn vec_of(&mut self, elem: TypeId, n: u8) -> BResult<TypeId> {
+        if n == 1 {
+            Ok(elem)
+        } else {
+            self.ty(Type::Vector { elem, len: n })
+        }
+    }
+
+    /// Intern the scalar constant of type `ty` with `bits`.
+    pub(crate) fn scalar_const(&mut self, ty: TypeId, bits: u64) -> BResult<ConstId> {
+        self.constant(Constant::Scalar {
+            ty,
+            bits: ConstBits(bits),
+        })
+    }
+
+    /// Intern the unsigned 32-bit constant `v`.
+    pub(crate) fn u32_const(&mut self, v: u32) -> BResult<ConstId> {
+        let ty = self.uint_ty(32)?;
+        self.scalar_const(ty, u64::from(v))
+    }
+
+    /// The value of the scalar constant of type `ty` with `bits`.
+    pub(crate) fn scalar_value(&mut self, ty: TypeId, bits: u64) -> BResult<Value> {
+        let c = self.scalar_const(ty, bits)?;
+        self.const_value(c)
+    }
+
+    /// The value of the unsigned 32-bit constant `v`.
+    pub(crate) fn u32_value(&mut self, v: u32) -> BResult<Value> {
+        let c = self.u32_const(v)?;
+        self.const_value(c)
     }
 
     /// Declare the specialization constant `key` of scalar type `ty`.
@@ -637,12 +687,6 @@ impl ModuleBuilder {
                 StorageClass::PushConstant,
             )));
         }
-        if facts.matrix {
-            return Err(BuildError::Layout {
-                member: Some(self.push.len() as u32),
-                violation: LayoutViolation::MatrixStridePresence,
-            });
-        }
         let min = match self.push.last() {
             None => 0,
             Some(prev) => {
@@ -674,21 +718,14 @@ impl ModuleBuilder {
             return Err(BuildError::Global(GlobalRule::PushEmpty));
         }
         let members: Box<[TypeId]> = self.push.iter().map(|m| m.ty).collect();
-        let offsets: Box<[MemberLayout]> = self
-            .push
-            .iter()
-            .map(|m| MemberLayout {
-                offset: m.offset,
-                matrix_stride: None,
-            })
-            .collect();
+        let offsets: Box<[u32]> = self.push.iter().map(|m| m.offset).collect();
         let block = |rule| Type::Struct {
             members: members.clone(),
             layout: Some(StructLayout {
                 rule,
                 block: true,
                 non_writable: false,
-                members: offsets.clone(),
+                offsets: offsets.clone(),
             }),
         };
         let ty = match self.ty(block(LayoutRule::Std430)) {
@@ -802,15 +839,6 @@ impl ModuleBuilder {
         }
     }
 
-    /// Mark the module's `GLSL.std.450 InterpolateAtOffset` offsets as Metal's offsets moved by
-    /// 7/16, for a device whose instruction reads Metal's `interpolate_at_offset` at its offset
-    /// plus 7/16: the module then requires
-    /// `VkProperty::InterpolateAtOffsetFromSevenSixteenths`, where every other use of the
-    /// instruction requires `VkProperty::InterpolateAtOffsetCentered`.
-    pub fn offsets_from_seven_sixteenths(&mut self) {
-        self.offsets_from_seven_sixteenths = true;
-    }
-
     /// Decorate user varying `g` `PerPrimitiveEXT`: a mesh entry's primitive output, or a fragment
     /// input that reads one. A mesh entry's primitive builtins need no call: the serializer
     /// decorates them.
@@ -832,6 +860,20 @@ impl ModuleBuilder {
         self.unwritten_buffers.insert(sym);
     }
 
+    /// State that no other binding and no address reaches the memory bound at buffer binding `sym`
+    /// (its Metal argument is unaliased). The serializer leaves `Aliased` off its storage view where
+    /// the module has one of it (`spirv::serialize`).
+    pub fn unaliased_buffer(&mut self, sym: ResourceSlot) {
+        self.unaliased_buffers.insert(sym);
+    }
+
+    /// State that the module reaches no element of storage image array `global` through another of
+    /// its arrays too, whatever their formats: the serializer decorates neither `Aliased` for the
+    /// other's sake (`spirv::serialize`).
+    pub fn apart(&mut self, global: GlobalId) {
+        self.apart.insert(global);
+    }
+
     /// Decorate every storage buffer and storage image resource of the module `Coherent`, those
     /// declared later included: under the `GLSL450` memory model each access through them is
     /// made available and visible at device scope, which is what an ordered fragment-interlock
@@ -850,10 +892,7 @@ impl ModuleBuilder {
     /// model bans the decoration ([`ModuleBuilder::finalize`]).
     pub fn volatile(&mut self, g: GlobalId) -> BResult<()> {
         let gv = self.global(g)?;
-        let mut ty = gv.pointee;
-        if let Type::Array { elem, .. } | Type::RuntimeArray { elem, .. } = self.types.get(ty)? {
-            ty = *elem;
-        }
+        let ty = self.types.inside_arrays(gv.pointee)?;
         let storage = gv.class == StorageClass::UniformConstant
             && matches!(gv.kind, GlobalKind::Resource(_))
             && matches!(
@@ -915,15 +954,17 @@ impl ModuleBuilder {
                 Err(BuildError::Global(GlobalRule::BuiltInType(b)))
             };
         }
-        let arrayed = ((dir == IoDir::Output && mesh_arrayed(b))
-            || (dir == IoDir::Input && geometry_per_vertex(b)))
+        let array = mesh_array(b);
+        let arrayed = (array == Some(MeshArray::Vertex)
+            || (dir == IoDir::Output && array.is_some()))
             && match *self.types.get(ty)? {
                 Type::Array {
                     elem, stride: None, ..
                 } => self.builtin_shape_ok(shape, elem)?,
                 _ => false,
             };
-        if !arrayed && (mesh_only(b) || !self.builtin_shape_ok(shape, ty)?) {
+        let mesh_only = array.is_some() && !dirs.contains(&IoDir::Input);
+        if !arrayed && (mesh_only || !self.builtin_shape_ok(shape, ty)?) {
             return Err(BuildError::Global(GlobalRule::BuiltInType(b)));
         }
         let id = self.add_global(
@@ -1169,7 +1210,6 @@ impl ModuleBuilder {
                 })
             ))
         })?;
-        constructs::check_kills(&self.blocks, &entry)?;
         let mut functions = Vec::with_capacity(self.functions.len());
         for (i, d) in self.functions.into_iter().enumerate() {
             let fn_ty = d
@@ -1204,7 +1244,6 @@ impl ModuleBuilder {
             });
         }
         let loops = self.loops;
-        constructs::check_switches_at_use(&functions, &blocks, &self.switches_at_use)?;
         let view = requirements::ModuleView {
             types: &self.types,
             consts: &self.consts,
@@ -1215,7 +1254,6 @@ impl ModuleBuilder {
             entry: &entry,
             enabling: &self.enabling,
             per_primitive: &self.per_primitive,
-            offsets_from_seven_sixteenths: self.offsets_from_seven_sixteenths,
         };
         let interface = requirements::interface(&view)?;
         let subgroup = self.subgroup.unwrap_or(SubgroupRequirement::NONE);
@@ -1253,10 +1291,11 @@ impl ModuleBuilder {
             subgroup,
             invariant: self.invariant,
             per_primitive: self.per_primitive,
-            offsets_from_seven_sixteenths: self.offsets_from_seven_sixteenths,
             coherent,
             volatile: self.volatile,
             unwritten_buffers: self.unwritten_buffers,
+            unaliased_buffers: self.unaliased_buffers,
+            apart: self.apart,
             enabling: self.enabling,
             non_uniform: self.non_uniform,
             #[cfg(test)]
@@ -1284,7 +1323,7 @@ enum BuiltInShape {
     Int32Array,
 }
 
-/// The directions and shape of each builtin the new core declares. Stage legality is the
+/// The directions and shape of each builtin the translator declares. Stage legality is the
 /// verifier's.
 fn builtin_contract(b: crate::spv::BuiltIn) -> Option<(&'static [IoDir], BuiltInShape)> {
     use crate::spv::BuiltIn as B;
@@ -1334,64 +1373,39 @@ fn builtin_contract(b: crate::spv::BuiltIn) -> Option<(&'static [IoDir], BuiltIn
     })
 }
 
-/// Whether a geometry entry declares builtin input `b` as an array, one element per vertex of its
-/// input primitive (Vulkan's `gl_in`).
-pub(crate) fn geometry_per_vertex(b: crate::spv::BuiltIn) -> bool {
-    use crate::spv::BuiltIn as B;
-    matches!(
-        b,
-        B::Position | B::PointSize | B::ClipDistance | B::CullDistance
-    )
+/// What a mesh entry's builtin output is an array of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MeshArray {
+    /// One element per vertex. A geometry entry's input of the builtin is arrayed so too
+    /// (Vulkan's `gl_in`).
+    Vertex,
+    /// One element per primitive, and so decorated `PerPrimitiveEXT`
+    /// (VUID-PrimitiveId-PrimitiveId-07040, VUID-Layer-Layer-07039,
+    /// VUID-ViewportIndex-ViewportIndex-07060, VUID-CullPrimitiveEXT-CullPrimitiveEXT-07038).
+    Primitive,
+    /// The vertices of each primitive, which take no such decoration.
+    Indices,
 }
 
-/// Whether a mesh entry declares builtin output `b` as an array, one element per vertex or
-/// primitive.
-pub(crate) fn mesh_arrayed(b: crate::spv::BuiltIn) -> bool {
+/// What a mesh entry's builtin output `b` is an array of; `None` for a builtin it does not write.
+pub(crate) fn mesh_array(b: crate::spv::BuiltIn) -> Option<MeshArray> {
     use crate::spv::BuiltIn as B;
-    matches!(
-        b,
-        B::Position
-            | B::PointSize
-            | B::ClipDistance
-            | B::CullDistance
-            | B::PrimitiveId
-            | B::Layer
-            | B::ViewportIndex
-            | B::CullPrimitiveEXT
-            | B::PrimitivePointIndicesEXT
-            | B::PrimitiveLineIndicesEXT
-            | B::PrimitiveTriangleIndicesEXT
-    )
-}
-
-/// Whether builtin `b` exists only as a mesh entry's arrayed output.
-fn mesh_only(b: crate::spv::BuiltIn) -> bool {
-    use crate::spv::BuiltIn as B;
-    matches!(
-        b,
-        B::CullPrimitiveEXT
-            | B::PrimitivePointIndicesEXT
-            | B::PrimitiveLineIndicesEXT
-            | B::PrimitiveTriangleIndicesEXT
-    )
-}
-
-/// Whether a mesh entry's builtin output `b` is per primitive, and so decorated
-/// `PerPrimitiveEXT` (VUID-PrimitiveId-PrimitiveId-07040, VUID-Layer-Layer-07039,
-/// VUID-ViewportIndex-ViewportIndex-07060, VUID-CullPrimitiveEXT-CullPrimitiveEXT-07038).
-pub(crate) fn mesh_per_primitive(b: crate::spv::BuiltIn) -> bool {
-    use crate::spv::BuiltIn as B;
-    matches!(
-        b,
-        B::PrimitiveId | B::Layer | B::ViewportIndex | B::CullPrimitiveEXT
-    )
+    match b {
+        B::Position | B::PointSize | B::ClipDistance | B::CullDistance => Some(MeshArray::Vertex),
+        B::PrimitiveId | B::Layer | B::ViewportIndex | B::CullPrimitiveEXT => {
+            Some(MeshArray::Primitive)
+        }
+        B::PrimitivePointIndicesEXT
+        | B::PrimitiveLineIndicesEXT
+        | B::PrimitiveTriangleIndicesEXT => Some(MeshArray::Indices),
+        _ => None,
+    }
 }
 
 /// For an execution mode: its exclusivity group, its float width (if any), and the models that
 /// allow it. Two modes with the same (group, width) conflict.
 fn mode_contract(m: ExecMode) -> (u8, Option<u8>, &'static [ExecModel]) {
     const FRAG: &[ExecModel] = &[ExecModel::Fragment];
-    const COMP: &[ExecModel] = &[ExecModel::GLCompute];
     // The models that run in workgroups of a local size.
     const WORKGROUPS: &[ExecModel] =
         &[ExecModel::GLCompute, ExecModel::TaskEXT, ExecModel::MeshEXT];
@@ -1421,7 +1435,6 @@ fn mode_contract(m: ExecMode) -> (u8, Option<u8>, &'static [ExecModel]) {
         ExecMode::StencilRefReplacing => (4, None, FRAG),
         ExecMode::PixelInterlockOrdered => (5, None, FRAG),
         ExecMode::LocalSize { .. } => (6, None, WORKGROUPS),
-        ExecMode::DerivativeGroupLinear => (7, None, COMP),
         ExecMode::SignedZeroInfNanPreserve { width } => (9, Some(width), ALL),
         ExecMode::DenormPreserve { width } => (8, Some(width), ALL),
         ExecMode::RoundingModeRte { width } => (10, Some(width), ALL),
@@ -1453,12 +1466,8 @@ fn shared_resources(types: &Types, globals: &[GlobalVar]) -> BResult<BTreeSet<Gl
         let shared = match gv.class {
             StorageClass::StorageBuffer => true,
             StorageClass::UniformConstant => {
-                let mut ty = gv.pointee;
-                if let Type::Array { elem, .. } | Type::RuntimeArray { elem, .. } = types.get(ty)? {
-                    ty = *elem;
-                }
                 matches!(
-                    types.get(ty)?,
+                    types.get(types.inside_arrays(gv.pointee)?)?,
                     Type::Image(ImageType {
                         usage: ImageUsage::Storage,
                         dim,

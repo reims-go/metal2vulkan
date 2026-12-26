@@ -13,17 +13,15 @@
 //! from before the run.
 //!
 //! The body is a chain of `float` multiplies and adds, which the interpreter computes exactly.
-//! `llvm-as` assembles the module; without it the test skips visibly.
 
 use std::collections::BTreeMap;
 
 use super::engine_word_phases::identity_profiles;
 use crate::lower::dispatch::region_bytes;
 use crate::lower::select::Plan;
-use crate::pipeline::interface::PushLoc;
 use crate::pipeline::sym::{PushField, ResourceKind, ResourceSlot, Stage};
 use crate::pipeline::testing::{
-    compile_kept, link_and_validate, llvm_assemble, meter, profile, AssembleError, Scratch,
+    compile_kept, link_and_validate, llvm_assemble_text, meter, profile,
 };
 use crate::spirv::interp::{run, Buffer, Config, Resources};
 use crate::spirv::ir::TypedModule;
@@ -164,21 +162,9 @@ fn halves(i: usize) -> bool {
     ((i as u64).wrapping_mul(2_654_435_761) >> 16) & 1 == 1
 }
 
-/// The module assembled by `llvm-as`, or `None` (the test skips visibly) without it.
-fn assembled() -> Option<Vec<u8>> {
-    let scratch = Scratch::new("m2v-roll");
-    let dir = scratch.path();
-    let ll = dir.join("twice.ll");
-    std::fs::write(&ll, module()).expect("write");
-    let assembled = llvm_assemble(&ll);
-    match assembled {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(t)) => {
-            eprintln!("SKIPPED: {t}");
-            None
-        }
-        Err(AssembleError::Rejected(e)) => panic!("llvm-as rejected the module: {e}"),
-    }
+/// The module assembled by `llvm-as`.
+fn assembled() -> Vec<u8> {
+    llvm_assemble_text(&module())
 }
 
 /// Run `m` (planned as `plan`) over one buffer of `words`, returning the buffer's words after.
@@ -208,9 +194,7 @@ fn run_words(m: &TypedModule, plan: &Plan, words: &[u32], stem: &str) -> Vec<u32
 
 #[test]
 fn a_function_applied_twice_is_compiled_once_on_every_profile() {
-    let Some(bitcode) = assembled() else {
-        return;
-    };
+    let bitcode = assembled();
     let floor = profile("runtime-floor").expect("profile");
     let mvk = profile("moltenvk-m3").expect("profile");
     // Both compile the AIR inliner's two copies, and both roll them.
@@ -252,9 +236,7 @@ fn a_function_applied_twice_is_compiled_once_on_every_profile() {
 /// applications written out compute.
 #[test]
 fn a_chain_of_applications_and_one_by_lane_are_compiled_once_on_every_profile() {
-    let Some(bitcode) = assembled() else {
-        return;
-    };
+    let bitcode = assembled();
     let floor = profile("runtime-floor").expect("profile");
     let mvk = profile("moltenvk-m3").expect("profile");
     let chained = (1..=CHAIN).fold(X, |v, j| apply(v, j as f32));
@@ -312,19 +294,14 @@ const IDENTITY_BUFFER: u64 = 0x1_0000_0000;
 /// (`identity_harness::bind`) and the dispatch's region.
 fn run_identity(m: &TypedModule, plan: &Plan, words: &[u32], stem: &str) -> Vec<u32> {
     let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-    let mut push = vec![0u8; plan.push.push_range.map_or(0, |(_, end)| end as usize)];
-    for f in &plan.push.fields {
-        let PushLoc::Push { offset } = f.loc else {
-            panic!("{stem}: {f:?} spilled");
-        };
-        let o = offset as usize;
-        match f.field {
-            field if super::identity_harness::fills(field) => {}
-            PushField::DispatchRegion => push[o..o + 32]
-                .copy_from_slice(&region_bytes([0; 3], [1, 1, 1], [1, 1, 1]).expect("packs")),
-            _ => panic!("{stem}: unexpected push field {f:?}"),
-        }
-    }
+    let push = super::identity_harness::push_block(plan, |field| match field {
+        PushField::DispatchRegion => Some(
+            region_bytes([0; 3], [1, 1, 1], [1, 1, 1])
+                .expect("packs")
+                .to_vec(),
+        ),
+        _ => None,
+    });
     let res = Resources {
         buffers: vec![Buffer {
             slot: Some(ResourceSlot {
@@ -358,9 +335,7 @@ fn run_identity(m: &TypedModule, plan: &Plan, words: &[u32], stem: &str) -> Vec<
 /// and the module's `OpIAddCarry` count, which shows the slot reached at its address.
 #[test]
 fn a_function_that_reads_its_buffer_first_is_compiled_once_under_the_identity_domains() {
-    let Some(bitcode) = assembled() else {
-        return;
-    };
+    let bitcode = assembled();
     let h = 0.5f32;
     let want: Vec<u32> = std::iter::once(h)
         .chain([1.0f32, 2.0, 3.0].map(|c| apply(X + c + h, c)))

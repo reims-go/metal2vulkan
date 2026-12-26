@@ -1,4 +1,4 @@
-//! A fragment function whose group operations read other lanes (`floor`'s `QUAD_CONTROL`), under a
+//! A fragment function whose group operations read other lanes (`floor`'s `REPORTED`), under a
 //! device cfg on every device of the cfg's kind: where device creation enabled
 //! `VK_KHR_shader_quad_control`, the translator's profile has `shaderQuadControl`, the state is
 //! made and the draw answers Metal's values; elsewhere creation refuses the state, naming
@@ -33,27 +33,26 @@
 //!
 //! `fragment_quad_bitwise` drawn over the whole of a 7 by 7 target reads the helpers of the quads
 //! the target cuts, past its last column and row.
-//!
-//! `llvm-as` assembles the functions; without it the test skips visibly.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
     use crate::tests::command::on_device::each_device;
+    use crate::tests::command::on_device::ran;
     use crate::tests::draw::on_device::{
-        descriptor, examples, floats, library, pass, read, run, target, vertices, Buffers,
-        CONSTEXPR, SIDE,
+        descriptor, examples, floats, library, pass, put, read, target, texels_of, vertices,
+        Buffers, CONSTEXPR, SIDE,
     };
-    use crate::tests::labels::Label;
+    use crate::tests::skips::skipped;
     use crate::tests::spirv_instructions;
     use crate::{
         Device, Error, FunctionDescriptor, IndexClass, Library, NumberedSampler, PixelFormat,
-        PrimitiveType, Region, RenderPipelineDescriptor, RenderPipelineState, StageSource,
-        StorageMode, TextureDescriptor, TextureType, TextureUsage,
+        PrimitiveType, RenderPipelineDescriptor, RenderPipelineState, StageSource, StorageMode,
+        TextureDescriptor, TextureType, TextureUsage,
     };
     use metal2vulkan::device::VkFeature;
     use metal2vulkan::error::Feature;
     use metal2vulkan::Budget;
-    use metal2vulkan_devtools::{engine_dir, llvm_assemble_text, AssembleError};
+    use metal2vulkan_devtools::{engine_dir, llvm_assemble_text};
 
     /// SPIR-V's `OpEntryPoint`, `OpLoopMerge`, `OpImageSampleImplicitLod`, `OpReturn`,
     /// `OpReturnValue`, `OpGroupNonUniformBallot`, `OpGroupNonUniformQuadAllKHR` and
@@ -392,7 +391,7 @@ declare i32 @air.quad_shuffle_rotate_down.u.i32(i32, i16)
         ok(encoder.set_vertex_buffer(Some(&colors), 0, 1));
         ok(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
         encoder.end_encoding();
-        run(name, &command_buffer);
+        ran(name, &command_buffer);
         read(&color, 16)
     }
 
@@ -495,27 +494,14 @@ declare i32 @air.quad_shuffle_rotate_down.u.i32(i32, i16)
     /// terminology is the same", and `quad_active_threads_mask` "sets the bits that represent
     /// active threads to 1". These functions neither return nor discard before their calls, so
     /// every helper is executing at each.
-    fn quad_readers(
-        test: Label,
-        functions: &[(&str, &[&str])],
-        stage: impl Fn(&str, &str, &[u32]),
-    ) {
-        let readers = match llvm_assemble_text(QUAD_READERS) {
-            Ok(bitcode) => Library::from_air(&bitcode).expect("the library"),
-            Err(AssembleError::Missing(why)) => {
-                eprintln!("SKIPPED: {why}");
-                return;
-            }
-            Err(error) => panic!("{test}: {error:?}"),
-        };
-        let Some(examples) = examples() else {
-            return;
-        };
-        each_device(test, |name, _, device| {
+    fn quad_readers(functions: &[(&str, &[&str])], stage: impl Fn(&str, &str, &[u32])) {
+        let readers = Library::from_air(&llvm_assemble_text(QUAD_READERS)).expect("the library");
+        let examples = examples();
+        each_device(|name, _, device| {
             if !(device.core().translator.profile().enabled().features)
                 .contains(&VkFeature::ShaderQuadControl)
             {
-                println!("{test}: {name}: no quad control; not made");
+                skipped(name, "no quad control");
                 return;
             }
             let mut wrong = Vec::new();
@@ -554,7 +540,7 @@ declare i32 @air.quad_shuffle_rotate_down.u.i32(i32, i16)
                     }
                     for (op, t) in ops.iter().zip(tallies) {
                         println!(
-                            "{test}: {name}: {op} drawn over {side}: {} of {} pixels wrong, {} \
+                            "{name}: {op} drawn over {side}: {} of {} pixels wrong, {} \
                              of them the answer with the helpers left out",
                             t.wrong, t.read, t.left_out
                         );
@@ -572,18 +558,14 @@ declare i32 @air.quad_shuffle_rotate_down.u.i32(i32, i16)
     /// quad's helpers, as Metal's do; elsewhere the state is refused naming the feature.
     #[test]
     fn every_device_runs_quads_whole_where_it_offers_quad_control() {
-        let (Some(examples), Some(quads)) =
-            (examples(), library(&engine_dir().join("gsm2_quad_ops.ll")))
-        else {
-            return;
-        };
+        let (examples, quads) = (examples(), library(&engine_dir().join("gsm2_quad_ops.ll")));
         let mut d = descriptor(&examples, "colored_fragment", PixelFormat::RGBA32Uint);
         d.fragment = Some(StageSource::Function(FunctionDescriptor::new(
             quads
                 .function("fragment_quad_bitwise")
                 .expect("the function"),
         )));
-        each_device(Label::QuadControl, |name, _, device| {
+        each_device(|name, _, device| {
             // The translator's profile has the feature only where device creation enabled its
             // extension.
             let listed = (device.extensions().iter())
@@ -638,26 +620,17 @@ declare i32 @air.quad_shuffle_rotate_down.u.i32(i32, i16)
     /// answers.
     #[test]
     fn every_device_votes_over_its_quads_helpers() {
-        let fragment = match llvm_assemble_text(QUAD_VOTES) {
-            Ok(bitcode) => Library::from_air(&bitcode).expect("the library"),
-            Err(AssembleError::Missing(why)) => {
-                eprintln!("SKIPPED: {why}");
-                return;
-            }
-            Err(error) => panic!("quad_votes: {error:?}"),
-        };
-        let Some(examples) = examples() else {
-            return;
-        };
+        let fragment = Library::from_air(&llvm_assemble_text(QUAD_VOTES)).expect("the library");
+        let examples = examples();
         let mut d = descriptor(&examples, "colored_fragment", PixelFormat::RGBA32Uint);
         d.fragment = Some(StageSource::Function(FunctionDescriptor::new(
             fragment.function("quad_votes").expect("the function"),
         )));
-        each_device(Label::QuadVotes, |name, _, device| {
+        each_device(|name, _, device| {
             if !(device.core().translator.profile().enabled().features)
                 .contains(&VkFeature::ShaderQuadControl)
             {
-                println!("quad_votes: {name}: no quad control; not made");
+                skipped(name, "no quad control");
                 return;
             }
             // The votes are the quad vote instructions, which Vulkan runs over the quad's helpers
@@ -703,29 +676,20 @@ declare i32 @air.quad_shuffle_rotate_down.u.i32(i32, i16)
     #[test]
     fn every_device_makes_a_quad_sum_after_a_return_before_a_sampling_loop() {
         let examples = examples();
-        let fragment = match llvm_assemble_text(QUAD_SUM_AFTER_A_RETURN) {
-            Ok(bitcode) => Library::from_air(&bitcode).expect("the library"),
-            Err(AssembleError::Missing(why)) => {
-                eprintln!("SKIPPED: {why}");
-                return;
-            }
-            Err(error) => panic!("quad_sum_after_a_return: {error:?}"),
-        };
-        let Some(examples) = examples else {
-            return;
-        };
+        let fragment =
+            Library::from_air(&llvm_assemble_text(QUAD_SUM_AFTER_A_RETURN)).expect("the library");
         let mut d = descriptor(&examples, "colored_fragment", PixelFormat::RGBA32Float);
         d.fragment = Some(StageSource::Function(FunctionDescriptor::new(
             fragment
                 .function("quad_sum_after_a_return")
                 .expect("the function"),
         )));
-        each_device(Label::QuadSumAfterAReturn, |name, _, device| {
+        each_device(|name, _, device| {
             let core = device.core();
             if !(core.translator.profile().enabled().features)
                 .contains(&VkFeature::ShaderQuadControl)
             {
-                println!("quad_sum_after_a_return: {name}: no quad control; not made");
+                skipped(name, "no quad control");
                 return;
             }
             let ops = fragment_ops(name, &device, &d);
@@ -769,20 +733,7 @@ declare i32 @air.quad_shuffle_rotate_down.u.i32(i32, i16)
                 .flat_map(|_| 0..SIDE)
                 .flat_map(|x| [x, 0, 0, 0].into_iter().flat_map(half))
                 .collect();
-            let whole = Region {
-                origin: [0; 3],
-                size: [SIDE, SIDE, 1],
-            };
-            let row = u64::from(SIDE * 8);
-            (source.replace_region(
-                whole,
-                0,
-                0,
-                crate::HostBytes::from(&bytes[..]),
-                row,
-                row * u64::from(SIDE),
-            ))
-            .unwrap_or_else(|error| panic!("{name}: {error}"));
+            put(&source, 0, 0, &bytes);
             let mut buffers = Buffers::new(&device);
             let (positions, colors) = vertices(&device, &mut buffers);
             let trips = buffers.of(&device, &TRIPS.to_le_bytes());
@@ -803,7 +754,7 @@ declare i32 @air.quad_shuffle_rotate_down.u.i32(i32, i16)
             draw(encoder.set_fragment_buffer(Some(&trips), 0, 0));
             draw(encoder.draw_primitives(PrimitiveType::Triangle, 3, 3, 1, 0));
             encoder.end_encoding();
-            run(name, &command_buffer);
+            ran(name, &command_buffer);
             let texels = read(&color, 16);
             for y in 0..SIDE {
                 for x in 0..SIDE {
@@ -838,20 +789,16 @@ declare i32 @air.quad_shuffle_rotate_down.u.i32(i32, i16)
     /// part.
     #[test]
     fn every_device_s_quad_masks_and_scans_count_their_quads_helpers() {
-        quad_readers(
-            Label::QuadMasksAndScans,
-            &MASKS_AND_SCANS,
-            |name, function, ops| {
-                assert!(
-                    !ops.contains(&OP_BALLOT),
-                    "{name}: {function}'s fragment stage holds a ballot"
-                );
-                let votes = ops.iter().filter(|&&o| o == OP_QUAD_ANY).count();
-                let divergent = function.ends_with("_divergent");
-                assert_eq!(votes > 0, divergent, "{name}: {function}'s quad votes");
-                println!("quad_masks_and_scans: {name}: {function} holds {votes} quad vote(s)");
-            },
-        );
+        quad_readers(&MASKS_AND_SCANS, |name, function, ops| {
+            assert!(
+                !ops.contains(&OP_BALLOT),
+                "{name}: {function}'s fragment stage holds a ballot"
+            );
+            let votes = ops.iter().filter(|&&o| o == OP_QUAD_ANY).count();
+            let divergent = function.ends_with("_divergent");
+            assert_eq!(votes > 0, divergent, "{name}: {function}'s quad votes");
+            println!("quad_masks_and_scans: {name}: {function} holds {votes} quad vote(s)");
+        });
     }
 
     /// A fragment's quad shuffles and broadcast by lane read the helper of a quad the triangle
@@ -860,7 +807,7 @@ declare i32 @air.quad_shuffle_rotate_down.u.i32(i32, i16)
     /// helpers in every entry (section 9.31).
     #[test]
     fn every_device_s_quad_shuffles_read_their_quads_helpers() {
-        quad_readers(Label::QuadShuffles, &SHUFFLES, |name, function, ops| {
+        quad_readers(&SHUFFLES, |name, function, ops| {
             assert!(
                 !ops.contains(&OP_BALLOT),
                 "{name}: {function}'s fragment stage holds a ballot"
@@ -883,22 +830,18 @@ declare i32 @air.quad_shuffle_rotate_down.u.i32(i32, i16)
     /// quad's AND, OR and XOR of the four pixels' words, those past the target included.
     #[test]
     fn every_device_reads_the_helpers_of_a_quad_its_target_cuts() {
-        let (Some(examples), Some(quads)) =
-            (examples(), library(&engine_dir().join("gsm2_quad_ops.ll")))
-        else {
-            return;
-        };
+        let (examples, quads) = (examples(), library(&engine_dir().join("gsm2_quad_ops.ll")));
         let mut d = descriptor(&examples, "colored_fragment", PixelFormat::RGBA32Uint);
         d.fragment = Some(StageSource::Function(FunctionDescriptor::new(
             quads
                 .function("fragment_quad_bitwise")
                 .expect("the function"),
         )));
-        each_device(Label::QuadTargetCut, |name, _, device| {
+        each_device(|name, _, device| {
             if !(device.core().translator.profile().enabled().features)
                 .contains(&VkFeature::ShaderQuadControl)
             {
-                println!("quad_target_cut: {name}: no quad control; not made");
+                skipped(name, "no quad control");
                 return;
             }
             let state = (device.new_render_pipeline_state(&d, crate::tests::no_constexpr_samplers))
@@ -924,16 +867,10 @@ declare i32 @air.quad_shuffle_rotate_down.u.i32(i32, i16)
             ok(encoder.set_vertex_buffer(Some(&colors), 0, 1));
             ok(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
             encoder.end_encoding();
-            run(name, &command_buffer);
+            ran(name, &command_buffer);
             let row = CUT as usize * 16;
             let bytes = row * CUT as usize;
-            let mut texels = vec![0; bytes];
-            let region = Region {
-                origin: [0; 3],
-                size: [CUT, CUT, 1],
-            };
-            (color.get_bytes(&mut texels, row as u64, bytes as u64, region, 0, 0))
-                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let texels = texels_of(&color, 0, 0, bytes);
             let mut past = 0;
             for y in 0..CUT {
                 for x in 0..CUT {

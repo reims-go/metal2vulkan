@@ -31,15 +31,8 @@ impl DeviceExtension {
     /// `vkGetPhysicalDeviceFeatures2` fills it, offers them. Where it does, device creation chains
     /// `wanted` as it is.
     ///
-    /// `T` is a structure the floor's features do not already chain: not
-    /// `VkPhysicalDeviceVulkan11Features`, `12`, `13`,
-    /// `VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR`,
-    /// `VkPhysicalDeviceShaderSubgroupUniformControlFlowFeaturesKHR`,
-    /// `VkPhysicalDeviceShaderQuadControlFeaturesKHR`,
-    /// `VkPhysicalDeviceFragmentShaderInterlockFeaturesEXT`,
-    /// `VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR`,
-    /// `VkPhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT` or
-    /// `VkPhysicalDeviceVertexAttributeDivisorFeaturesKHR`.
+    /// `T` is none of the structures of [`Features`](crate::floor::Features), which device creation
+    /// chains itself.
     pub fn with_features<T>(name: &CStr, wanted: T, needs: fn(&T) -> bool) -> DeviceExtension
     where
         T: vk::ExtendsPhysicalDeviceFeatures2
@@ -61,6 +54,24 @@ impl DeviceExtension {
         &self.name
     }
 }
+
+/// The extensions a consumer may enable that only number a present, wait for one
+/// (`VkPresentIdKHR`, `vkWaitForPresentKHR` and their second forms: structures of
+/// `VkPresentInfoKHR`, of a surface's capabilities and of device creation, and a swapchain's flags)
+/// or add a present mode (`VK_PRESENT_MODE_FIFO_LATEST_READY_KHR`, with one device feature, under
+/// its two names).
+/// None adds anything to SPIR-V, to a pipeline or to its cache, so the digest of a device's enables
+/// leaves them out ([`crate::device::enables_digest`]), and a stage kept without them serves a device
+/// with them. The list takes no extension that a consumer enabled before it was listed: that would
+/// give every kept stage of its devices a new key.
+pub(crate) const PRESENTING: [&CStr; 6] = [
+    ash::khr::present_id::NAME,
+    ash::khr::present_wait::NAME,
+    c"VK_KHR_present_id2",
+    c"VK_KHR_present_wait2",
+    c"VK_KHR_present_mode_fifo_latest_ready",
+    c"VK_EXT_present_mode_fifo_latest_ready",
+];
 
 /// No Metal counterpart: a Vulkan feature the consumer needs for its own raw Vulkan work on the
 /// runtime's device, such as a two-plane image it imports and samples itself.
@@ -141,7 +152,7 @@ impl<T: vk::ExtendsDeviceCreateInfo> Link for T {
 pub(crate) unsafe fn choose(
     instance: &ash::Instance,
     physical: vk::PhysicalDevice,
-    listed: &[vk::ExtensionProperties],
+    listed: &[CString],
     floor: &[&CStr],
     asked: &[DeviceExtension],
 ) -> (Vec<CString>, Vec<Box<dyn Link>>) {
@@ -149,10 +160,9 @@ pub(crate) unsafe fn choose(
     let mut links = Vec::new();
     for extension in asked {
         let name = extension.name.as_c_str();
-        let offered = listed
-            .iter()
-            .any(|properties| properties.extension_name_as_c_str() == Ok(name));
-        if !offered || names.iter().any(|enabled| enabled.as_c_str() == name) {
+        if !listed.contains(&extension.name)
+            || names.iter().any(|enabled| enabled.as_c_str() == name)
+        {
             continue;
         }
         if let Some(features) = &extension.features {

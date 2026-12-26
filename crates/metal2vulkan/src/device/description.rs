@@ -43,12 +43,7 @@ pub struct DeviceDescription {
     pub limits: Limits,
     pub subgroup: SubgroupProperties,
     pub float_controls: FloatControls,
-    /// `filterMinmaxSingleComponentFormats`.
-    pub filter_minmax_single_component_formats: bool,
     pub formats: FormatSupport,
-    /// `rgba4OpaqueBlackSwizzled` (`VkPhysicalDeviceMaintenance10PropertiesKHR`): false where the
-    /// device does not report it.
-    pub rgba4_opaque_black_swizzled: bool,
     /// The device lists `VK_KHR_format_feature_flags2`, which, like Vulkan 1.3, reports
     /// `VkFormatProperties3` ([`DeviceDescription::has_format_feature_flags2`]): a fact of the
     /// query, which an enable set that leaves the extension out keeps. Enabled, the extension is
@@ -104,9 +99,7 @@ impl DeviceDescription {
             limits: Limits::default(),
             subgroup: SubgroupProperties::default(),
             float_controls: FloatControls::default(),
-            filter_minmax_single_component_formats: false,
             formats: FormatSupport::default(),
-            rgba4_opaque_black_swizzled: false,
             khr_format_feature_flags2: false,
             allocation: AllocationLimits::default(),
         }
@@ -263,7 +256,7 @@ impl FormatProperties {
     }
 
     /// Whether these properties support `usage`. Image usages read optimal tiling (the tiling the
-    /// binder creates images with); vertex and texel-buffer usages read buffer features. The
+    /// consumer creates images with); vertex and texel-buffer usages read buffer features. The
     /// without-format usages read the bits as reported; the profile adds what the specification
     /// implies for them.
     pub fn supports(&self, usage: FormatUsage) -> bool {

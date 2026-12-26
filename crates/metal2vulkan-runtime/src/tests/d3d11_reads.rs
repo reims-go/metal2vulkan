@@ -49,19 +49,18 @@
 //!
 //! `examples/runtime_examples`' `own_pixel_fragment` reads the attachment at the fragment's own
 //! pixel, `first_texel_fragment` at its first texel, and `colored_fragment` writes the vertices'
-//! colour. `llvm-as` assembles them; without it the tests skip visibly.
+//! colour.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
     use crate::hazard::HeapId;
     use crate::memory;
+    use crate::surface::{OwnedImage, OwnedMemory};
     use crate::tests::blit::on_device::settled;
     use crate::tests::command::on_device::each_device;
-    use crate::tests::draw::on_device::{
-        descriptor, examples, floats, library, run, state, Buffers,
-    };
-    use crate::tests::labels::Label;
-    use crate::texture::{Backing, SurfaceImage, TextureObject};
+    use crate::tests::command::on_device::ran;
+    use crate::tests::draw::on_device::{descriptor, examples, floats, library, state, Buffers};
+    use crate::texture::{SurfaceImage, TextureObject};
     use crate::{
         BufferLayout, ColorAttachmentDescriptor, CommandQueue, Device, Error, FunctionDescriptor,
         IndexClass, LoadAction, Metrics, PixelFormat, PrimitiveType, RenderPassDescriptor,
@@ -196,7 +195,6 @@ mod on_device {
             )
         }
         .unwrap_or_else(|error| panic!("{name}: the memory: {error}"));
-        core.counters.surface_imported(needs.size);
         // SAFETY: the memory is the image's dedicated allocation, of a type its requirements
         // list.
         unsafe { device_vk.bind_image_memory(image, memory, 0) }
@@ -226,10 +224,12 @@ mod on_device {
             unsafe { device.cmd_pipeline_barrier2(command, &dependency) };
         }))
         .unwrap_or_else(|error| panic!("{name}: the move to the general layout: {error}"));
-        run(name, &made_by_d3d11);
+        ran(name, &made_by_d3d11);
         let made = SurfaceImage {
-            image,
-            backing: Backing::Import(memory, needs.size),
+            // SAFETY: the image is the device's, and nothing but this holds it.
+            image: unsafe { OwnedImage::new(device_vk, image) },
+            // SAFETY: the memory is the device's, held by nothing else, and the image is bound to it.
+            import: Some(unsafe { OwnedMemory::import(core, memory, needs.size) }),
             bytes: needs.size,
             usage,
             format,
@@ -238,7 +238,6 @@ mod on_device {
             d3d11: true,
             family: vk::QUEUE_FAMILY_EXTERNAL,
             linear_attachment: false,
-            laid: None,
         };
         (device.surface_texture(&d, None, made, HeapId::unit(core), None))
             .unwrap_or_else(|error| panic!("{name}: the plane's texture: {error}"))
@@ -253,11 +252,9 @@ mod on_device {
     /// every texel the first colour plus the second, its submission handing the plane over.
     #[test]
     fn every_device_reads_a_direct3d_11_plane_its_pass_renders_through_its_shadow() {
-        let Some(library) = examples() else {
-            return;
-        };
-        each_device(Label::D3d11Reads, |name, _, device| {
-            let looped = device.core().feedback_loop;
+        let library = examples();
+        each_device(|name, _, device| {
+            let looped = device.core().capabilities.feedback_loop;
             // An index for each case's view: a plane in each form.
             (device.grant_indices(IndexClass::Texture, 4096, 4))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
@@ -342,7 +339,7 @@ mod on_device {
                     draw(encoder.set_render_pipeline_state(&reading));
                     draw(encoder.draw_primitives(PrimitiveType::Triangle, 6, 3, 1, 0));
                     encoder.end_encoding();
-                    run(&case, &command_buffer);
+                    ran(&case, &command_buffer);
                     let after = counters.metrics();
                     let loop_reads = after.attachment_loop_reads - before.attachment_loop_reads;
                     let copies = after.attachment_read_copies - before.attachment_read_copies;
@@ -388,7 +385,7 @@ mod on_device {
                     ))
                     .unwrap_or_else(|error| panic!("{case}: the read: {error}"));
                     blit.end_encoding();
-                    run(&case, &read);
+                    ran(&case, &read);
                     let bytes = (row * plane.height) as usize;
                     let contents = out.contents().expect("Shared");
                     // SAFETY: the buffer holds `OUT` bytes, past `bytes`, and no command writes it.
@@ -422,10 +419,8 @@ mod on_device {
     /// waits for the next one). Three copies, 160 bytes.
     #[test]
     fn every_device_parts_the_bytes_it_copies_into_a_direct3d_11_planes_shadow() {
-        let Some(library) = examples() else {
-            return;
-        };
-        each_device(Label::D3d11CopySplit, |name, _, device| {
+        let library = examples();
+        each_device(|name, _, device| {
             let plane = &PLANES[0];
             (device.grant_indices(IndexClass::Texture, 4096, 1))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
@@ -478,7 +473,7 @@ mod on_device {
             draw(encoder.set_render_pipeline_state(&first));
             draw(encoder.draw_primitives(PrimitiveType::Triangle, 9, 3, 1, 0));
             encoder.end_encoding();
-            run(name, &command_buffer);
+            ran(name, &command_buffer);
             let after = counters.metrics();
             let grown = |field: fn(&Metrics) -> u64| field(&after) - field(&before);
             let parted = [
@@ -534,11 +529,9 @@ mod on_device {
     /// and every other texel the clear's 0.
     #[test]
     fn after_a_barrier_a_planes_shadow_copies_what_was_rendered_after_its_copy_there() {
-        let Some(library) = examples() else {
-            return;
-        };
-        each_device(Label::D3d11RenderedSince, |name, _, device| {
-            let looped = device.core().feedback_loop;
+        let library = examples();
+        each_device(|name, _, device| {
+            let looped = device.core().capabilities.feedback_loop;
             let plane = &PLANES[0];
             (device.grant_indices(IndexClass::Texture, 4096, 2))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
@@ -611,7 +604,7 @@ mod on_device {
                 encoder.set_scissor_rect(scissor(0, 0, 4, 4));
                 draw(encoder.draw_primitives(PrimitiveType::Triangle, 9, 3, 1, 0));
                 encoder.end_encoding();
-                run(&case, &command_buffer);
+                ran(&case, &command_buffer);
                 let after = counters.metrics();
                 let grown = |field: fn(&Metrics) -> u64| field(&after) - field(&before);
                 let counts = [
@@ -662,7 +655,7 @@ mod on_device {
                 ))
                 .unwrap_or_else(|error| panic!("{case}: the read: {error}"));
                 blit.end_encoding();
-                run(&case, &read);
+                ran(&case, &read);
                 let contents = out.contents().expect("Shared");
                 let bytes = (row * plane.height) as usize;
                 // SAFETY: the buffer holds `OUT` bytes, past `bytes`, and no command writes it.
@@ -702,10 +695,8 @@ mod on_device {
     /// nothing. Two copies, 48 bytes, all at the fragment's own pixel.
     #[test]
     fn every_device_copies_two_own_pixel_reads_of_one_area_after_a_whole_level_draw_once() {
-        let Some(library) = examples() else {
-            return;
-        };
-        each_device(Label::D3d11PartialReads, |name, _, device| {
+        let library = examples();
+        each_device(|name, _, device| {
             let plane = &PLANES[0];
             (device.grant_indices(IndexClass::Texture, 4096, 1))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
@@ -754,7 +745,7 @@ mod on_device {
             draw(encoder.draw_primitives(PrimitiveType::Triangle, 6, 3, 1, 0));
             draw(encoder.draw_primitives(PrimitiveType::Triangle, 9, 3, 1, 0));
             encoder.end_encoding();
-            run(name, &command_buffer);
+            ran(name, &command_buffer);
             let after = counters.metrics();
             let grown = |field: fn(&Metrics) -> u64| field(&after) - field(&before);
             let parted = [
@@ -802,9 +793,7 @@ mod on_device {
     /// other, the copy is the whole level, 128 bytes.
     #[test]
     fn every_device_counts_a_tailed_fragments_read_of_its_own_pixel_as_its_own() {
-        let Some(tail) = library(&fixtures_dir().join("own_pixel_tail/own_pixel_tail.ll")) else {
-            return;
-        };
+        let tail = library(&fixtures_dir().join("own_pixel_tail/own_pixel_tail.ll"));
         let function = |name| {
             StageSource::Function(FunctionDescriptor::new(
                 tail.function(name).expect("the function"),
@@ -814,7 +803,7 @@ mod on_device {
         let mut d = RenderPipelineDescriptor::new(function("opt_vertex"));
         d.fragment = Some(function("opt_read_tinted"));
         d.color_attachments[0] = Some(ColorAttachmentDescriptor::new(plane.view));
-        each_device(Label::D3d11TailOwnPixel, |name, _, device| {
+        each_device(|name, _, device| {
             (device.grant_indices(IndexClass::Texture, 4096, 1))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             let mut buffers = Buffers::new(&device);
@@ -852,7 +841,7 @@ mod on_device {
             draw(encoder.set_render_pipeline_state(&reading));
             draw(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
             encoder.end_encoding();
-            run(name, &command_buffer);
+            ran(name, &command_buffer);
             let after = counters.metrics();
             let grown = |field: fn(&Metrics) -> u64| field(&after) - field(&before);
             let parted = [

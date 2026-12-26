@@ -1,6 +1,6 @@
 //! The two-plane formats held as their planes (`metal::format::plane_formats`: `YCBCR10_420_2P`,
-//! `YCBCR8_420_2P`, `RGB8_420_2P`, `RGB8_444_2P`, `YCBCR8_444_2P`): a function's reads, samples
-//! and gathers of such a texture, its texels read from its two planes as Metal reads them.
+//! `RGB10_420_2P`, `YCBCR8_420_2P`, `RGB8_420_2P`, `RGB8_444_2P`, `YCBCR8_444_2P`): a function's
+//! reads, samples and gathers of the texture read its texels from both planes as Metal does.
 //! And `RGB10A8_2P_XR10`, whose own image is its color plane and whose second plane
 //! (`metal::format::second_plane`, an
 //! `R8Unorm` image read with its byte in every lane) its alpha: at the same sites a texel's alpha
@@ -13,7 +13,7 @@
 //! size, the element of the sampled-image array at its index, and its chroma plane (a Cb and then
 //! a Cr code a texel) at half the size rounded up for a 4:2:0 format and at the texture's size for
 //! a 4:4:4 one, the element of the second-plane array at the same index ([`declare`]): `R16Unorm`
-//! and `RG16Unorm` for `YCBCR10_420_2P`, each code the high 10 bits of its 16-bit word, and
+//! and `RG16Unorm` for the 10-bit formats, each code the high 10 bits of its 16-bit word, and
 //! `R8Unorm` and `RG8Unorm` for the 8-bit formats, a byte a code. The
 //! texture's resource ID's word carries the surface's range and matrix
 //! (`TextureWord::YCBCR_FULL_RANGE`, `TextureWord::YCBCR_MATRIX`), which a converted format reads.
@@ -23,8 +23,8 @@
 //! each clamped to the plane, `C = (S + 8) >> 4` (on an axis the plane does not halve, the texel's
 //! own pair). A `YCBCR*` format then converts in integers by the range and matrix, the codes
 //! counted as 10-bit, each channel `v / 2048`, alpha 1; an `RGB*_2P` format reads the codes
-//! themselves, red `Cr`, green `Y` and blue `Cb`, each `code / 255`, alpha 1, whatever the range
-//! and matrix.
+//! themselves, red `Cr`, green `Y` and blue `Cb`, each `code / 255` or `code / 1023` for 8 or
+//! 10 bits, alpha 1, whatever the range and matrix.
 //!
 //! **A read** ([`read`]) and a pixel fetch compute it exactly: the luma fetch the access makes,
 //! four chroma fetches, the codes of the device's values (a byte's `floor(255 v + 1/2)`, a 16-bit
@@ -74,7 +74,7 @@
 //! beside the device's sample at the fragment's implicit level ([`with_alpha`]), and at every other
 //! access in a branch taken only for that format ([`alpha_branched`]).
 
-use crate::bind::ycbcr_convert::coefficients;
+use crate::bind::ycbcr_convert::{coefficients, srgb_knots};
 use crate::lower::emit::EmitCx;
 use crate::metal::format::{
     plane_formats, ycbcr_format, YCbCrFormat, YCbCrMatrix, YCbCrRange, YCbCrReads,
@@ -90,7 +90,7 @@ use crate::spirv::builder::{FunctionBuilder, ModuleBuilder};
 use crate::spirv::error::BResult;
 use crate::spirv::ids::{GlobalId, Value as SValue};
 use crate::spirv::ir::{
-    BinOp, ConstBits, Constant, ConvOp, GlslOp, ImageOperands, ImageQuery, MemAccess, StorageClass,
+    BinOp, Constant, ConvOp, GlslOp, ImageOperands, ImageQuery, MemAccess, StorageClass,
     Type as SType, UnOp,
 };
 
@@ -140,12 +140,28 @@ pub(crate) const HANDLE_COLUMNS_WHOLE: u32 = 1 << (HANDLE_WORD_SHIFT + 5);
 /// the word's bit 6.
 pub(crate) const HANDLE_CODES: u32 = 1 << (HANDLE_WORD_SHIFT + 6);
 
+/// A shape bit: the texels go through the sRGB curve (the `_sRGB` twins), in a function lowered
+/// under `LoweringInputs::two_plane_srgb`. The place of the word's bit 7.
+pub(crate) const HANDLE_ENCODED: u32 = 1 << (HANDLE_WORD_SHIFT + 7);
+
 /// The marks of an `RGB10A8_2P_XR10` texture's handle: [`HANDLE_PLANES`] with the extended-range
 /// mark, which `extended_unorm::handle_marks` sets where the function maps extended-range codes;
-/// the handle keeps its word's bits 0-12. Its reader tests these two bits alone.
+/// the handle keeps its word's bits 0-12. Its reader is [`alpha_reader`].
 pub(crate) const ALPHA_MARKS: u32 = HANDLE_PLANES | super::extended_unorm::HANDLE_EXTENDED;
 
-/// The shape bits, which with [`HANDLE_KIND`] tell the formats held as their planes apart.
+/// The value `(mask, marks)` of an `RGB10A8_2P_XR10` texture's handle: the handle is of it where
+/// `h & mask == marks`. The two marks alone, which no other handle carries together; in a function
+/// lowered under `LoweringInputs::xr_srgb_handles` (`srgb`), where `BGR10_XR_sRGB`'s carries both
+/// (`extended_unorm::HANDLE_SRGB`), with [`HANDLE_PLANES_YCBCR`] clear: the format has alpha.
+pub(crate) const fn alpha_reader(srgb: bool) -> (u32, u32) {
+    match srgb {
+        true => (HANDLE_KIND, ALPHA_MARKS),
+        false => (ALPHA_MARKS, ALPHA_MARKS),
+    }
+}
+
+/// The shape bits, which with [`HANDLE_KIND`] tell the formats held as their planes apart: these
+/// and, in a function lowered under `LoweringInputs::two_plane_srgb`, [`HANDLE_ENCODED`].
 pub(crate) const HANDLE_SHAPE: u32 =
     HANDLE_EIGHT | HANDLE_ROWS_WHOLE | HANDLE_COLUMNS_WHOLE | HANDLE_CODES;
 
@@ -153,6 +169,10 @@ const _: () = assert!(
     HANDLE_SHAPE & (HANDLE_WORD << HANDLE_WORD_SHIFT) == HANDLE_SHAPE
         && HANDLE_SHAPE & (HANDLE_KIND | HANDLE_FULL_RANGE | 0b11 << HANDLE_MATRIX_SHIFT) == 0
         && HANDLE_SHAPE.count_ones() == 4
+        && HANDLE_ENCODED & (HANDLE_WORD << HANDLE_WORD_SHIFT) == HANDLE_ENCODED
+        && HANDLE_ENCODED
+            & (HANDLE_SHAPE | HANDLE_KIND | HANDLE_FULL_RANGE | 0b11 << HANDLE_MATRIX_SHIFT)
+            == 0
 );
 
 const _: () = assert!(
@@ -197,27 +217,11 @@ pub(crate) fn declare(mb: &mut ModuleBuilder, stage: Stage) -> BResult<GlobalId>
     )
 }
 
-fn u32_ty(fb: &mut FunctionBuilder<'_>) -> BResult<crate::spirv::ids::TypeId> {
-    fb.module().ty(SType::Int {
-        width: 32,
-        signed: false,
-    })
-}
-
 fn i32_ty(fb: &mut FunctionBuilder<'_>) -> BResult<crate::spirv::ids::TypeId> {
     fb.module().ty(SType::Int {
         width: 32,
         signed: true,
     })
-}
-
-fn f32_ty(fb: &mut FunctionBuilder<'_>) -> BResult<crate::spirv::ids::TypeId> {
-    fb.module().ty(SType::Float { width: 32 })
-}
-
-fn ku(fb: &mut FunctionBuilder<'_>, v: u32) -> BResult<SValue> {
-    let c = fb.u32_const(v)?;
-    fb.module().const_value(c)
 }
 
 /// A constant of `n` lanes (a scalar for 1) of type `elem`, each lane's bits `bits[lane]`.
@@ -228,10 +232,7 @@ fn lanes(
 ) -> BResult<SValue> {
     let mut parts = Vec::with_capacity(bits.len());
     for &b in bits {
-        parts.push(fb.module().constant(Constant::Scalar {
-            ty: elem,
-            bits: ConstBits(b),
-        })?);
+        parts.push(fb.module().scalar_const(elem, b)?);
     }
     let c = match parts[..] {
         [one] => one,
@@ -334,9 +335,71 @@ pub(crate) struct Held {
     matrix: SValue,
     formats: Vec<(YCbCrFormat, SValue)>,
     alpha: SValue,
+    /// Where a format may be an `_sRGB` twin, the sRGB curve's knots ([`knots`]).
+    knots: Option<SValue>,
+    /// The texel is what Metal's tile holds of it, each channel a `half`
+    /// ([`encoded_codes`]).
+    tile: bool,
+}
+
+/// The sRGB curve's knots (`ycbcr_convert::srgb_knots`), an array of `i32`s in private memory.
+pub(crate) fn knots(mb: &mut ModuleBuilder) -> BResult<GlobalId> {
+    let i32_ = mb.ty(SType::Int {
+        width: 32,
+        signed: true,
+    })?;
+    let u32_ = mb.uint_ty(32)?;
+    let knots = srgb_knots();
+    let mut parts = Vec::with_capacity(knots.len());
+    for k in knots {
+        parts.push(mb.scalar_const(i32_, u64::from(k as u32))?);
+    }
+    let len = mb.scalar_const(u32_, knots.len() as u64)?;
+    let ty = mb.ty(SType::Array {
+        elem: i32_,
+        len,
+        stride: None,
+    })?;
+    let init = mb.constant(Constant::Composite {
+        ty,
+        parts: parts.into(),
+    })?;
+    mb.plain_global(StorageClass::Private, ty, Some(init))
 }
 
 impl Held {
+    /// How a texture known to be of format `f`, held as its planes, of range `range` and matrix
+    /// `matrix` is read: every site of it, by that format alone.
+    pub(crate) fn known(
+        fb: &mut FunctionBuilder<'_>,
+        f: YCbCrFormat,
+        (range, matrix): (YCbCrRange, YCbCrMatrix),
+    ) -> BResult<Held> {
+        let bool_ = fb.bool_ty(1)?;
+        let yes = fb.scalar_value(bool_, 1)?;
+        let no = fb.scalar_value(bool_, 0)?;
+        let matrix = fb.u32_value(TextureWord::matrix_code(matrix))?;
+        let knots = match f.reads {
+            YCbCrReads::Srgb => {
+                let knots = knots(fb.module())?;
+                Some(fb.module().global_value(knots)?)
+            }
+            _ => None,
+        };
+        Ok(Held {
+            test: yes,
+            full: match range {
+                YCbCrRange::Full => yes,
+                YCbCrRange::Video => no,
+            },
+            matrix,
+            formats: vec![(f, yes)],
+            alpha: no,
+            knots,
+            tile: true,
+        })
+    }
+
     /// Whether `prop` holds of the site's format, in a branch that runs for the formats `among`
     /// alone: known where those formats agree, else read from their tests.
     fn flag(
@@ -360,6 +423,17 @@ impl Held {
         Ok(read.map_or(Flag::Known(false), Flag::Read))
     }
 
+    /// Whether a filter's taps clamp to the edge on an axis of a border mode (`border`), or of
+    /// another mode than clamp to edge, in place of what the mode states (module docs,
+    /// **Addressing**).
+    pub(crate) fn clamps(&self, fb: &mut FunctionBuilder<'_>, border: bool) -> BResult<Flag> {
+        let clamps = |f: &YCbCrFormat| match border {
+            true => reads_codes(f),
+            false => f.subsampling.halved() != [false; 2],
+        };
+        self.flag(fb, clamps, |_| true)
+    }
+
     /// Whether the site's codes are bytes, in a branch for the formats `among`.
     fn eight(
         &self,
@@ -375,16 +449,24 @@ fn reads_codes(f: &YCbCrFormat) -> bool {
     f.reads == YCbCrReads::Codes
 }
 
-/// The formats held as their planes (`metal::format::plane_formats`), each with its layout.
-fn held_formats() -> impl Iterator<Item = (PixelFormat, YCbCrFormat)> {
-    PixelFormat::ALL.iter().filter_map(|&pf| {
+/// Whether a two-plane format's texels go through the sRGB curve (the `_sRGB` twins).
+fn reads_srgb(f: &YCbCrFormat) -> bool {
+    f.reads == YCbCrReads::Srgb
+}
+
+/// The formats held as their planes (`metal::format::plane_formats`) a function reads, each with
+/// its layout: the `_sRGB` twins only where `srgb` (`LoweringInputs::two_plane_srgb`), so that no
+/// other function's text carries their curve.
+fn held_formats(srgb: bool) -> impl Iterator<Item = (PixelFormat, YCbCrFormat)> {
+    PixelFormat::ALL.iter().filter_map(move |&pf| {
         plane_formats(pf)?;
-        Some((pf, ycbcr_format(pf)?))
+        Some((pf, ycbcr_format(pf)?)).filter(|(_, f)| srgb || !reads_srgb(f))
     })
 }
 
 /// The shape bits of a handle whose texture is of format `f`, held as its planes
-/// ([`HANDLE_EIGHT`], [`HANDLE_ROWS_WHOLE`], [`HANDLE_COLUMNS_WHOLE`], [`HANDLE_CODES`]).
+/// ([`HANDLE_EIGHT`], [`HANDLE_ROWS_WHOLE`], [`HANDLE_COLUMNS_WHOLE`], [`HANDLE_CODES`],
+/// [`HANDLE_ENCODED`]).
 pub(crate) fn shape_bits(f: &YCbCrFormat) -> u32 {
     let [columns, rows] = f.subsampling.halved();
     let mut bits = 0;
@@ -400,14 +482,18 @@ pub(crate) fn shape_bits(f: &YCbCrFormat) -> u32 {
     if reads_codes(f) {
         bits |= HANDLE_CODES;
     }
+    if reads_srgb(f) {
+        bits |= HANDLE_ENCODED;
+    }
     bits
 }
 
-/// The value `(mask, marks)` of a handle whose texture is of format `f`, held as its planes: the
-/// handle is of it where `h & mask == marks`.
-pub(crate) fn handle_kind(f: &YCbCrFormat) -> (u32, u32) {
+/// The value `(mask, marks)` of a handle whose texture is of format `f`, held as its planes, in a
+/// function that tells the `_sRGB` twins where `srgb`: the handle is of it where
+/// `h & mask == marks`.
+pub(crate) fn handle_kind(f: &YCbCrFormat, srgb: bool) -> (u32, u32) {
     (
-        HANDLE_KIND | HANDLE_SHAPE,
+        HANDLE_KIND | HANDLE_SHAPE | if srgb { HANDLE_ENCODED } else { 0 },
         HANDLE_PLANES | HANDLE_PLANES_YCBCR | shape_bits(f),
     )
 }
@@ -421,8 +507,12 @@ pub(crate) fn held(
     fb: &mut FunctionBuilder<'_>,
     bound: Bound,
 ) -> BResult<Option<Held>> {
-    let zero = ku(fb, 0)?;
-    let three = ku(fb, 0b11)?;
+    let zero = fb.u32_value(0)?;
+    let three = fb.u32_value(0b11)?;
+    let srgb = match bound {
+        Bound::Slot(_) => cx.plan.families.texture.srgb_planes,
+        Bound::Handle(_) => cx.plan.families.access.heap_srgb_planes,
+    };
     // Each format's test, from the slot's word's format or the handle's marks.
     let (bits, range, matrix_shift) = match bound {
         Bound::Slot(index) => {
@@ -452,24 +542,24 @@ pub(crate) fn held(
     };
     let format = match bound {
         Bound::Slot(_) => {
-            let shift = ku(fb, TextureWord::PIXEL_FORMAT_SHIFT)?;
+            let shift = fb.u32_value(TextureWord::PIXEL_FORMAT_SHIFT)?;
             Some(fb.binary(BinOp::ShiftRightLogical, bits, shift)?)
         }
         Bound::Handle(_) => None,
     };
     let mut formats = Vec::new();
     let mut test = None;
-    for (pf, f) in held_formats() {
+    for (pf, f) in held_formats(srgb) {
         let is = match format {
             Some(format) => {
-                let named = ku(fb, pf.as_raw())?;
+                let named = fb.u32_value(pf.as_raw())?;
                 fb.binary(BinOp::IEqual, format, named)?
             }
             None => {
-                let (mask, marks) = handle_kind(&f);
-                let mask = ku(fb, mask)?;
+                let (mask, marks) = handle_kind(&f, srgb);
+                let mask = fb.u32_value(mask)?;
                 let kind = fb.binary(BinOp::BitwiseAnd, bits, mask)?;
-                let marks = ku(fb, marks)?;
+                let marks = fb.u32_value(marks)?;
                 fb.binary(BinOp::IEqual, kind, marks)?
             }
         };
@@ -485,27 +575,36 @@ pub(crate) fn held(
     // `RGB10A8_2P_XR10`: its format, or both its marks (`extended_unorm::handle_marks`).
     let alpha = match format {
         Some(format) => {
-            let named = ku(fb, PixelFormat::RGB10A82PXR10.as_raw())?;
+            let named = fb.u32_value(PixelFormat::RGB10A82PXR10.as_raw())?;
             fb.binary(BinOp::IEqual, format, named)?
         }
         None => {
-            let both = ku(fb, ALPHA_MARKS)?;
-            let marks = fb.binary(BinOp::BitwiseAnd, bits, both)?;
+            let (mask, both) = alpha_reader(cx.plan.families.access.heap_xr_srgb);
+            let mask = fb.u32_value(mask)?;
+            let marks = fb.binary(BinOp::BitwiseAnd, bits, mask)?;
+            let both = fb.u32_value(both)?;
             fb.binary(BinOp::IEqual, marks, both)?
         }
     };
-    let range = ku(fb, range)?;
+    let range = fb.u32_value(range)?;
     let range = fb.binary(BinOp::BitwiseAnd, bits, range)?;
     let full = fb.binary(BinOp::INotEqual, range, zero)?;
-    let shift = ku(fb, matrix_shift)?;
+    let shift = fb.u32_value(matrix_shift)?;
     let matrix = fb.binary(BinOp::ShiftRightLogical, bits, shift)?;
     let matrix = fb.binary(BinOp::BitwiseAnd, matrix, three)?;
+    let knots = match (srgb, cx.decl.families.texture.knots) {
+        (false, _) => None,
+        (true, Some(knots)) => Some(fb.module().global_value(knots)?),
+        (true, None) => return Err(cx.fail("the sRGB curve's knots are not declared")),
+    };
     Ok(Some(Held {
         test,
         full,
         matrix,
         formats,
         alpha,
+        knots,
+        tile: false,
     }))
 }
 
@@ -523,28 +622,23 @@ pub(crate) fn marked(
     if !cx.plan.families.access.heap_two_plane {
         return Ok(h);
     }
-    let shift = ku(fb, TextureWord::PIXEL_FORMAT_SHIFT)?;
+    let shift = fb.u32_value(TextureWord::PIXEL_FORMAT_SHIFT)?;
     let format = fb.binary(BinOp::ShiftRightLogical, word, shift)?;
-    let kept = ku(fb, !(HANDLE_WORD << HANDLE_WORD_SHIFT))?;
+    let kept = fb.u32_value(!(HANDLE_WORD << HANDLE_WORD_SHIFT))?;
     let cleared = fb.binary(BinOp::BitwiseAnd, h, kept)?;
     // The word's range and matrix, bits 13 to 15, moved to the handle's bits 16 to 18.
-    let conversion = ku(
-        fb,
-        TextureWord::YCBCR_FULL_RANGE | TextureWord::YCBCR_MATRIX,
-    )?;
+    let conversion = fb.u32_value(TextureWord::YCBCR_FULL_RANGE | TextureWord::YCBCR_MATRIX)?;
     let conversion = fb.binary(BinOp::BitwiseAnd, word, conversion)?;
-    let by = ku(
-        fb,
-        HANDLE_WORD_SHIFT - TextureWord::YCBCR_FULL_RANGE.trailing_zeros(),
-    )?;
+    let by = fb.u32_value(HANDLE_WORD_SHIFT - TextureWord::YCBCR_FULL_RANGE.trailing_zeros())?;
     let conversion = fb.binary(BinOp::ShiftLeftLogical, conversion, by)?;
     let cleared = fb.binary(BinOp::BitwiseOr, cleared, conversion)?;
     let mut out = h;
-    for (pf, f) in held_formats() {
-        let named = ku(fb, pf.as_raw())?;
+    let srgb = cx.plan.families.access.heap_srgb_planes;
+    for (pf, f) in held_formats(srgb) {
+        let named = fb.u32_value(pf.as_raw())?;
         let named = fb.binary(BinOp::IEqual, format, named)?;
-        let (_, marks) = handle_kind(&f);
-        let marks = ku(fb, marks)?;
+        let (_, marks) = handle_kind(&f, srgb);
+        let marks = fb.u32_value(marks)?;
         let marked = fb.binary(BinOp::BitwiseOr, cleared, marks)?;
         out = fb.select(named, marked, out)?;
     }
@@ -604,15 +698,15 @@ fn selected_coefficients(range: YCbCrRange, matrix: YCbCrMatrix, float: bool) ->
 /// Only integer green uses magnitudes (see [`selected_coefficients`]).
 fn weights(fb: &mut FunctionBuilder<'_>, held: &Held, float: bool) -> BResult<[SValue; 2]> {
     let elem = match float {
-        true => f32_ty(fb)?,
+        true => fb.f32_ty()?,
         false => i32_ty(fb)?,
     };
     let bits = |v: i32| match float {
         true => u64::from((v as f32).to_bits()),
         false => u64::from(v as u32),
     };
-    let one = ku(fb, 1)?;
-    let two = ku(fb, 2)?;
+    let one = fb.u32_value(1)?;
+    let two = fb.u32_value(2)?;
     let is709 = fb.binary(BinOp::IEqual, held.matrix, one)?;
     let is2020 = fb.binary(BinOp::IEqual, held.matrix, two)?;
     let is709 = splat(fb, is709, 3)?;
@@ -665,12 +759,12 @@ fn either(
 
 /// The `u32` constant `a` where `flag` holds, else `b`.
 fn pick(fb: &mut FunctionBuilder<'_>, flag: Flag, a: u32, b: u32) -> BResult<SValue> {
-    either(fb, flag, 1, |fb| ku(fb, a), |fb| ku(fb, b))
+    either(fb, flag, 1, |fb| fb.u32_value(a), |fb| fb.u32_value(b))
 }
 
 /// The `f32` constant `a` where `flag` holds, else `b`.
 fn pick_f(fb: &mut FunctionBuilder<'_>, flag: Flag, a: f32, b: f32) -> BResult<SValue> {
-    let f = f32_ty(fb)?;
+    let f = fb.f32_ty()?;
     either(
         fb,
         flag,
@@ -692,24 +786,20 @@ fn as_ten(fb: &mut FunctionBuilder<'_>, eight: Flag, c: SValue) -> BResult<SValu
     }
 }
 
-/// Metal's converted texel (a `vec4` of `f32`) of luma code `y` and chroma codes `cb` and `cr`
+/// The converted sums (an `ivec3`) of luma code `y` and chroma codes `cb` and `cr`
 /// (`u32`s, bytes where `eight`, else 10-bit): the codes counted as 10-bit, `(c << u)` with
 /// `u = 10 - b`; the luma term of the range, `9576 ((Y << u) - 64)` or
 /// `256 floor((32768 Y + floor(m / 2)) / m)` with `m = 2^b - 1`; the sums
 /// `T = L + kb Cb' + kr Cr'` in integers, green's as `L - (|kb| Cb' + |kr| Cr')`
-/// ([`selected_coefficients`]), `Cb' = (Cb << u) - 512`; each channel
-/// `clamp((T + 2048) >> 12, 0, 2048) / 2048`, alpha 1 (`bind::ycbcr_convert`).
-fn converted_codes(
+/// ([`selected_coefficients`]), `Cb' = (Cb << u) - 512` (`bind::ycbcr_convert`).
+fn converted_sums(
     fb: &mut FunctionBuilder<'_>,
     held: &Held,
     eight: Flag,
     [y, cb, cr]: [SValue; 3],
 ) -> BResult<SValue> {
     let i = i32_ty(fb)?;
-    let f = f32_ty(fb)?;
     let iv3 = fb.module().ty(SType::Vector { elem: i, len: 3 })?;
-    let fv3 = fb.module().ty(SType::Vector { elem: f, len: 3 })?;
-    let fv4 = fb.module().ty(SType::Vector { elem: f, len: 4 })?;
     let ki = |fb: &mut FunctionBuilder<'_>, v: i32| lanes(fb, i, &[u64::from(v as u32)]);
     let y10 = as_ten(fb, eight, y)?;
     let yi = fb.convert(ConvOp::Bitcast, y10, i)?;
@@ -717,7 +807,7 @@ fn converted_codes(
     let video = fb.binary(BinOp::ISub, yi, k64)?;
     let k9576 = ki(fb, 9576)?;
     let video = fb.binary(BinOp::IMul, video, k9576)?;
-    let k32768 = ku(fb, 32768)?;
+    let k32768 = fb.u32_value(32768)?;
     let half = pick(fb, eight, 127, 511)?;
     let top = pick(fb, eight, 255, 1023)?;
     let full = fb.binary(BinOp::IMul, y, k32768)?;
@@ -747,7 +837,22 @@ fn converted_codes(
     let chroma = fb.binary(BinOp::IAdd, b, r)?;
     let added = fb.binary(BinOp::IAdd, l, chroma)?;
     let subtracted = fb.binary(BinOp::ISub, l, chroma)?;
-    let t = fb.vector_shuffle(added, subtracted, &[0, 4, 2])?;
+    fb.vector_shuffle(added, subtracted, &[0, 4, 2])
+}
+
+/// Metal's converted texel (a `vec4` of `f32`) of codes `ycbcr` ([`converted_sums`]): each channel
+/// `clamp((T + 2048) >> 12, 0, 2048) / 2048`, alpha 1 (`bind::ycbcr_convert`).
+fn converted_codes(
+    fb: &mut FunctionBuilder<'_>,
+    held: &Held,
+    eight: Flag,
+    ycbcr: [SValue; 3],
+) -> BResult<SValue> {
+    let i = i32_ty(fb)?;
+    let f = fb.f32_ty()?;
+    let fv3 = fb.module().ty(SType::Vector { elem: f, len: 3 })?;
+    let fv4 = fb.module().ty(SType::Vector { elem: f, len: 4 })?;
+    let t = converted_sums(fb, held, eight, ycbcr)?;
     let half = lanes(fb, i, &[2048; 3])?;
     let t = fb.binary(BinOp::IAdd, t, half)?;
     let twelve = lanes(fb, i, &[12; 3])?;
@@ -764,6 +869,82 @@ fn converted_codes(
     fb.composite_construct(fv4, &[red, green, blue, one])
 }
 
+/// The texel (a `vec4` of `f32`) of codes `ycbcr` of an `_sRGB` twin: each channel's encoded step
+/// `q = clamp((T + 512) >> 10, 0, 8192)` ([`converted_sums`]) decoded between the curve's `knots`
+/// to a linear step of `1 / 8192`, `16 K[i] + (K[i + 1] - K[i]) f` over 16 rounded to nearest even
+/// (`bind::ycbcr_convert`, **sRGB**); alpha 1. Where `held.tile`, as Metal's tile holds it where a
+/// pass loads it: that step rounded to the nearest a `half` holds, a tie up, a multiple of 4 from
+/// 4096 up and of 2 from 2048 (an Apple M3 Max, macOS 27.0.1: every code of the loaded texels of
+/// the conformance cases `ycbcr-converted-targets-*-srgb-load-draw`).
+fn encoded_codes(
+    fb: &mut FunctionBuilder<'_>,
+    held: &Held,
+    eight: Flag,
+    (ycbcr, knots): ([SValue; 3], SValue),
+) -> BResult<SValue> {
+    let i = i32_ty(fb)?;
+    let f = fb.f32_ty()?;
+    let fv4 = fb.module().ty(SType::Vector { elem: f, len: 4 })?;
+    let k = |fb: &mut FunctionBuilder<'_>, v: i32| lanes(fb, i, &[u64::from(v as u32)]);
+    let zero = k(fb, 0)?;
+    let one = k(fb, 1)?;
+    let two = k(fb, 2)?;
+    let four = k(fb, 4)?;
+    let ten = k(fb, 10)?;
+    let half = k(fb, 512)?;
+    let top = k(fb, 8192)?;
+    let unit = lanes(fb, f, &[u64::from((1.0f32 / 8192.0).to_bits())])?;
+    let t = converted_sums(fb, held, eight, ycbcr)?;
+    let mut channels = Vec::with_capacity(4);
+    for lane in 0..3 {
+        let t = fb.composite_extract(t, &[lane])?;
+        let t = fb.binary(BinOp::IAdd, t, half)?;
+        let q = fb.binary(BinOp::ShiftRightArithmetic, t, ten)?;
+        let q = fb.glsl(GlslOp::SClamp, &[q, zero, top])?;
+        let j = fb.binary(BinOp::ShiftRightArithmetic, q, four)?;
+        let last = k(fb, 511)?;
+        let j = fb.glsl(GlslOp::SMin, &[j, last])?;
+        let next = fb.binary(BinOp::IAdd, j, one)?;
+        let at = fb.access_chain(knots, &[j])?;
+        let at = fb.load(at, MemAccess::default())?;
+        let above = fb.access_chain(knots, &[next])?;
+        let above = fb.load(above, MemAccess::default())?;
+        let first = fb.binary(BinOp::ShiftLeftLogical, j, four)?;
+        let past = fb.binary(BinOp::ISub, q, first)?;
+        let d = fb.binary(BinOp::ISub, above, at)?;
+        let past = fb.binary(BinOp::IMul, d, past)?;
+        let at = fb.binary(BinOp::ShiftLeftLogical, at, four)?;
+        let sum = fb.binary(BinOp::IAdd, at, past)?;
+        // Sixteenths to nearest even: 7 more, or 8 where the whole part is odd.
+        let whole = fb.binary(BinOp::ShiftRightArithmetic, sum, four)?;
+        let odd = fb.binary(BinOp::BitwiseAnd, whole, one)?;
+        let seven = k(fb, 7)?;
+        let more = fb.binary(BinOp::IAdd, sum, seven)?;
+        let more = fb.binary(BinOp::IAdd, more, odd)?;
+        let x = fb.binary(BinOp::ShiftRightArithmetic, more, four)?;
+        let x = match held.tile {
+            false => x,
+            // To the nearest a `half` holds: by 1 up and its low bit off from 2048, by 2 and two
+            // bits from 4096.
+            true => {
+                let quarter = k(fb, 2048)?;
+                let mid = k(fb, 4096)?;
+                let finer = fb.binary(BinOp::SLessThan, x, quarter)?;
+                let coarse = fb.binary(BinOp::SGreaterThanEqual, x, mid)?;
+                let by = fb.select(coarse, two, one)?;
+                let by = fb.select(finer, zero, by)?;
+                let x = fb.binary(BinOp::IAdd, x, by)?;
+                let x = fb.binary(BinOp::ShiftRightArithmetic, x, by)?;
+                fb.binary(BinOp::ShiftLeftLogical, x, by)?
+            }
+        };
+        let x = fb.convert(ConvOp::ConvertSToF, x, f)?;
+        channels.push(fb.binary(BinOp::FMul, x, unit)?);
+    }
+    channels.push(lanes(fb, f, &[u64::from(1.0f32.to_bits())])?);
+    fb.composite_construct(fv4, &channels)
+}
+
 /// Metal's texel (a `vec4` of `f32`) of a format that reads its codes (`RGB*_2P`), of luma code
 /// `y` and chroma codes `cb` and `cr` (`u32`s, bytes where `eight`, else 10-bit): red `Cr`, green
 /// `Y` and blue `Cb`, each `code / (2^b - 1)` correctly rounded (`words::unorm_values`), alpha 1.
@@ -772,11 +953,11 @@ fn codes_texel(
     eight: Flag,
     [y, cb, cr]: [SValue; 3],
 ) -> BResult<SValue> {
-    let u = u32_ty(fb)?;
+    let u = fb.uint_ty(32)?;
     let uv4 = fb.module().ty(SType::Vector { elem: u, len: 4 })?;
     let of = |fb: &mut FunctionBuilder<'_>, bits: u32| -> BResult<SValue> {
         // The alpha lane's code is the top code, whose value is 1.
-        let top = ku(fb, (1 << bits) - 1)?;
+        let top = fb.u32_value((1 << bits) - 1)?;
         let c = fb.composite_construct(uv4, &[cr, y, cb, top])?;
         super::words::unorm_values(fb, c, [bits; 4])
     };
@@ -795,13 +976,14 @@ fn codes_texel(
 /// The texel (a `vec4` of `f32`) of a format that reads its codes (`RGB*_2P`), of the sampled
 /// values `y`, `cb` and `cr` (`f32`s, the device's values of the planes' bytes where `eight`,
 /// else of their 16-bit words): red, green and blue the values of `Cr`, `Y` and `Cb` as the
-/// device filtered them, a 16-bit word's `65535 v / 64 / 1023`, alpha 1.
+/// device filtered them, a 16-bit word's `65535 v / 64 / 1023`, at most 1, which a word whose low
+/// six bits are set passes above code 1023, alpha 1.
 fn codes_values(
     fb: &mut FunctionBuilder<'_>,
     eight: Flag,
     [y, cb, cr]: [SValue; 3],
 ) -> BResult<SValue> {
-    let f = f32_ty(fb)?;
+    let f = fb.f32_ty()?;
     let fv4 = fb.module().ty(SType::Vector { elem: f, len: 4 })?;
     let one = lanes(fb, f, &[u64::from(1.0f32.to_bits())])?;
     let v = fb.composite_construct(fv4, &[cr, y, cb, one])?;
@@ -817,7 +999,9 @@ fn codes_values(
                 |fb| lanes(fb, f, &[unit; 4]),
                 |fb| lanes(fb, f, &[k, k, k, unit]),
             )?;
-            fb.binary(BinOp::FMul, v, scale)
+            let v = fb.binary(BinOp::FMul, v, scale)?;
+            let top = lanes(fb, f, &[unit; 4])?;
+            fb.glsl(GlslOp::FMin, &[v, top])
         }
     }
 }
@@ -833,7 +1017,7 @@ fn converted_values(
     eight: Flag,
     ycbcr: [SValue; 3],
 ) -> BResult<SValue> {
-    let f = f32_ty(fb)?;
+    let f = fb.f32_ty()?;
     let fv4 = fb.module().ty(SType::Vector { elem: f, len: 4 })?;
     let v = converted_sum(fb, held, eight, ycbcr)?;
     let half = lanes(fb, f, &[u64::from(2048.0f32.to_bits()); 3])?;
@@ -856,7 +1040,7 @@ fn converted_sum(
     eight: Flag,
     [y, cb, cr]: [SValue; 3],
 ) -> BResult<SValue> {
-    let f = f32_ty(fb)?;
+    let f = fb.f32_ty()?;
     let fv3 = fb.module().ty(SType::Vector { elem: f, len: 3 })?;
     let kf = |fb: &mut FunctionBuilder<'_>, v: f32| lanes(fb, f, &[u64::from(v.to_bits())]);
     let code = pick_f(fb, eight, 1020.0, 65535.0 / 64.0)?;
@@ -935,7 +1119,7 @@ fn converted_bordered(
     [y, cb, cr]: [SValue; 3],
     ((w, wc), k): ((SValue, SValue), SValue),
 ) -> BResult<SValue> {
-    let f = f32_ty(fb)?;
+    let f = fb.f32_ty()?;
     let fv4 = fb.module().ty(SType::Vector { elem: f, len: 4 })?;
     let one = lanes(fb, f, &[u64::from(1.0f32.to_bits())])?;
     let rest = fb.binary(BinOp::FSub, one, w)?;
@@ -1029,7 +1213,7 @@ fn texel_index(
     i: SValue,
     (n, nf): (SValue, SValue),
 ) -> BResult<(SValue, Flag)> {
-    let f = f32_ty(fb)?;
+    let f = fb.f32_ty()?;
     let kf = |fb: &mut FunctionBuilder<'_>, v: f32| lanes(fb, f, &[u64::from(v.to_bits())]);
     let zero = kf(fb, 0.0)?;
     let one = kf(fb, 1.0)?;
@@ -1039,14 +1223,14 @@ fn texel_index(
     let near = kf(fb, -16_777_216.0)?;
     let within_far = fb.glsl(GlslOp::FClamp, &[i, near, far])?;
     let i32_ = i32_ty(fb)?;
-    let u32_ = u32_ty(fb)?;
+    let u32_ = fb.uint_ty(32)?;
     let k = fb.convert(ConvOp::ConvertFToS, within_far, i32_)?;
     let bits = fb.convert(ConvOp::Bitcast, k, u32_)?;
     // `-1 - k` where `k` is negative.
     let flipped = fb.unary(UnOp::Not, bits)?;
     let none = lanes(fb, i32_, &[0])?;
     let negative = fb.binary(BinOp::SLessThan, k, none)?;
-    let unit = ku(fb, 1)?;
+    let unit = fb.u32_value(1)?;
     let top = fb.binary(BinOp::ISub, n, unit)?;
     // `k mod m`, at least 0, of a period of `m` texels.
     let wrap = |fb: &mut FunctionBuilder<'_>, m: SValue| -> BResult<SValue> {
@@ -1072,7 +1256,7 @@ fn texel_index(
     let back = fb.binary(BinOp::ISub, end, j)?;
     let swung = fb.select(first, j, back)?;
     let is = |fb: &mut FunctionBuilder<'_>, mode: SamplerAddressMode| -> BResult<SValue> {
-        let m = ku(fb, mode.as_raw())?;
+        let m = fb.u32_value(mode.as_raw())?;
         fb.binary(BinOp::IEqual, axis.mode, m)
     };
     let mirror_clamp = is(fb, SamplerAddressMode::MirrorClampToEdge)?;
@@ -1118,7 +1302,7 @@ fn addressed(
     u: SValue,
     (n, nf, nc): (SValue, SValue, SValue),
 ) -> BResult<Addressed> {
-    let f = f32_ty(fb)?;
+    let f = fb.f32_ty()?;
     let kf = |fb: &mut FunctionBuilder<'_>, v: f32| lanes(fb, f, &[u64::from(v.to_bits())]);
     let class = class(fb, axis, (subsampled, codes))?;
     let half = kf(fb, 0.5)?;
@@ -1199,7 +1383,7 @@ fn offset_of(fb: &mut FunctionBuilder<'_>, ops: &ImageOperands) -> BResult<Optio
     match ops.const_offset.or(ops.offset) {
         None => Ok(None),
         Some(offset) => {
-            let f = f32_ty(fb)?;
+            let f = fb.f32_ty()?;
             let fv2 = fb.module().ty(SType::Vector { elem: f, len: 2 })?;
             Ok(Some(fb.convert(ConvOp::ConvertSToF, offset, fv2)?))
         }
@@ -1215,7 +1399,7 @@ fn texel_or_border(
     (at, outside): (SValue, Flag),
     k: SValue,
 ) -> BResult<SValue> {
-    let zero = ku(fb, 0)?;
+    let zero = fb.u32_value(0)?;
     let level = ImageOperands {
         lod: Some(zero),
         ..ImageOperands::default()
@@ -1225,7 +1409,7 @@ fn texel_or_border(
     match outside {
         Flag::Known(false) => Ok(exact),
         _ => {
-            let f = f32_ty(fb)?;
+            let f = fb.f32_ty()?;
             let fv4 = fb.module().ty(SType::Vector { elem: f, len: 4 })?;
             let one = lanes(fb, f, &[u64::from(1.0f32.to_bits())])?;
             let colour = fb.composite_construct(fv4, &[k, k, k, one])?;
@@ -1248,12 +1432,12 @@ pub(crate) fn gathered(
     component: u32,
     flags: SamplerFlags,
 ) -> BResult<SValue> {
-    let f = f32_ty(fb)?;
-    let u = u32_ty(fb)?;
+    let f = fb.f32_ty()?;
+    let u = fb.uint_ty(32)?;
     let fv2 = fb.module().ty(SType::Vector { elem: f, len: 2 })?;
     let fv4 = fb.module().ty(SType::Vector { elem: f, len: 4 })?;
     let uv2 = fb.module().ty(SType::Vector { elem: u, len: 2 })?;
-    let zero = ku(fb, 0)?;
+    let zero = fb.u32_value(0)?;
     let size = fb.query(ImageQuery::SizeLod(zero), planes.luma)?;
     let luma_size = fb.convert(ConvOp::ConvertUToF, size, fv2)?;
     let offset = offset_of(fb, &ops)?;
@@ -1313,11 +1497,11 @@ pub(crate) fn sampled(
     flags: SamplerFlags,
     native: SValue,
 ) -> BResult<SValue> {
-    let f = f32_ty(fb)?;
-    let u = u32_ty(fb)?;
+    let f = fb.f32_ty()?;
+    let u = fb.uint_ty(32)?;
     let fv2 = fb.module().ty(SType::Vector { elem: f, len: 2 })?;
     let uv2 = fb.module().ty(SType::Vector { elem: u, len: 2 })?;
-    let zero = ku(fb, 0)?;
+    let zero = fb.u32_value(0)?;
     let size = fb.query(ImageQuery::SizeLod(zero), planes.luma)?;
     let luma_size = fb.convert(ConvOp::ConvertUToF, size, fv2)?;
     let chroma_size = fb.query(ImageQuery::SizeLod(zero), planes.chroma)?;
@@ -1391,15 +1575,88 @@ pub(crate) fn sampled(
             },
         )
     };
-    either(fb, flags.nearest, 4, nearest, linear)
+    // An `_sRGB` twin's linear sample mixes four of Metal's texels, as its curve does not commute
+    // with the planes' filters.
+    let srgb = held.flag(fb, reads_srgb, |_| true)?;
+    let mixed = |fb: &mut FunctionBuilder<'_>| filtered(fb, held, planes, (moved, size), flags, k);
+    let any = |fb: &mut FunctionBuilder<'_>| either(fb, srgb, 4, mixed, linear);
+    either(fb, flags.nearest, 4, nearest, any)
+}
+
+/// A linear sample (a `vec4` of `f32`) of the texture held as its planes `planes`, of `size` (a
+/// `uvec2`) luma texels, at the normalized coordinate `coord` (a `vec2` of `f32`), by a sampler of
+/// `flags` and border colour `k` (an `f32`, 0 or 1): Metal's texel ([`texel`]) at each of the four
+/// texels `floor(u n - 1/2)` and the one after it on each axis, addressed as a nearest sample's
+/// texel is, or the border colour past a border edge, mixed by the coordinate's fractions in `f32`
+/// (`PrecisionNote::PlaneSampleConversion`: an Apple M3 Max, macOS 27.0.1, mixes by fractions to
+/// 256ths and rounds to `1 / 8192`).
+fn filtered(
+    fb: &mut FunctionBuilder<'_>,
+    held: &Held,
+    planes: Planes,
+    (coord, size): (SValue, SValue),
+    flags: SamplerFlags,
+    k: SValue,
+) -> BResult<SValue> {
+    let f = fb.f32_ty()?;
+    let u = fb.uint_ty(32)?;
+    let uv2 = fb.module().ty(SType::Vector { elem: u, len: 2 })?;
+    let [s_axis, t_axis] = flags.axes;
+    let [along_s, along_t] = [(0, s_axis), (1, t_axis)].map(|(lane, axis)| -> BResult<_> {
+        let n = fb.composite_extract(size, &[lane])?;
+        let nf = fb.convert(ConvOp::ConvertUToF, n, f)?;
+        let c = fb.composite_extract(coord, &[lane])?;
+        taps(fb, held, axis, c, (n, nf))
+    });
+    let ((s0, s1, fs), (t0, t1, ft)) = (along_s?, along_t?);
+    let fs = splat(fb, fs, 4)?;
+    let ft = splat(fb, ft, 4)?;
+    let row = |fb: &mut FunctionBuilder<'_>, (y, y_out): (SValue, Flag)| -> BResult<SValue> {
+        let mut texels = [k; 2];
+        for (texel, (x, x_out)) in texels.iter_mut().zip([s0, s1]) {
+            let at = fb.composite_construct(uv2, &[x, y])?;
+            let outside = x_out.or(fb, y_out)?;
+            *texel = texel_or_border(fb, held, planes, (at, outside), k)?;
+        }
+        fb.glsl(GlslOp::FMix, &[texels[0], texels[1], fs])
+    };
+    let first = row(fb, t0)?;
+    let second = row(fb, t1)?;
+    fb.glsl(GlslOp::FMix, &[first, second, ft])
+}
+
+/// One axis's two taps of a linear sample at the normalized coordinate `u` (an `f32`) of `n`
+/// texels (a `u32`, and `nf` as an `f32`): the texel `floor(u n - 1/2)` and the one after it, each
+/// addressed ([`texel_index`]), and the weight of the second.
+fn taps(
+    fb: &mut FunctionBuilder<'_>,
+    held: &Held,
+    axis: Axis,
+    u: SValue,
+    (n, nf): (SValue, SValue),
+) -> BResult<((SValue, Flag), (SValue, Flag), SValue)> {
+    let f = fb.f32_ty()?;
+    let half = lanes(fb, f, &[u64::from(0.5f32.to_bits())])?;
+    let one = lanes(fb, f, &[u64::from(1.0f32.to_bits())])?;
+    let subsampled = held.flag(fb, |f| f.subsampling.halved() != [false, false], |_| true)?;
+    let codes_read = held.flag(fb, reads_codes, |_| true)?;
+    let class = class(fb, axis, (subsampled, codes_read))?;
+    let t = fb.binary(BinOp::FMul, u, nf)?;
+    let t = fb.binary(BinOp::FSub, t, half)?;
+    let i0 = fb.glsl(GlslOp::Floor, &[t])?;
+    let i1 = fb.binary(BinOp::FAdd, i0, one)?;
+    let weight = fb.binary(BinOp::FSub, t, i0)?;
+    let first = texel_index(fb, (axis, class), i0, (n, nf))?;
+    let second = texel_index(fb, (axis, class), i1, (n, nf))?;
+    Ok((first, second, weight))
 }
 
 /// The codes (`u32`s, or a `uvecN` of `n` lanes) of the device's values `v` (`f32`s or a `vecN`):
 /// a byte's `floor(255 v + 1/2)` where `eight`, else a 16-bit word's top 10 bits,
 /// `floor(65535 v + 1/2) >> 6`.
 fn codes(fb: &mut FunctionBuilder<'_>, v: SValue, n: u8, eight: Flag) -> BResult<SValue> {
-    let f = f32_ty(fb)?;
-    let u = u32_ty(fb)?;
+    let f = fb.f32_ty()?;
+    let u = fb.uint_ty(32)?;
     let uty = match n {
         1 => u,
         _ => fb.module().ty(SType::Vector { elem: u, len: n })?,
@@ -1437,8 +1694,8 @@ fn chroma_axis(
     halved: Flag,
 ) -> BResult<[SValue; 2]> {
     let halves = |fb: &mut FunctionBuilder<'_>| -> BResult<[SValue; 2]> {
-        let one = ku(fb, 1)?;
-        let zero = ku(fb, 0)?;
+        let one = fb.u32_value(1)?;
+        let zero = fb.u32_value(0)?;
         let c = fb.binary(BinOp::ShiftRightLogical, t, one)?;
         let parity = fb.binary(BinOp::BitwiseAnd, t, one)?;
         let odd = fb.binary(BinOp::INotEqual, parity, zero)?;
@@ -1463,53 +1720,64 @@ fn chroma_axis(
 /// there is `luma` (the device's fetch, a `vec4` of `f32`) and whose chroma plane is `chroma` (module
 /// docs): four chroma fetches at the base level, the codes, the `9 / 3 / 3 / 1` filter (on an axis
 /// the plane does not halve, both taps the texel's own), and the conversion or the codes' values.
+/// Of a texture known to be of a 4:4:4 format, one chroma fetch, whose codes the filter keeps.
 pub(crate) fn texel(
     fb: &mut FunctionBuilder<'_>,
     held: &Held,
     (luma, chroma): (SValue, SValue),
     at: SValue,
 ) -> BResult<SValue> {
-    let u = u32_ty(fb)?;
+    let u = fb.uint_ty(32)?;
     let uv2 = fb.module().ty(SType::Vector { elem: u, len: 2 })?;
     let eight = held.eight(fb, |_| true)?;
     let y = fb.composite_extract(luma, &[0])?;
     let y = codes(fb, y, 1, eight)?;
-    let zero = ku(fb, 0)?;
-    let size = fb.query(ImageQuery::SizeLod(zero), chroma)?;
+    let zero = fb.u32_value(0)?;
     let ops = ImageOperands {
         lod: Some(zero),
         ..ImageOperands::default()
     };
-    let x = fb.composite_extract(at, &[0])?;
-    let row = fb.composite_extract(at, &[1])?;
-    let w = fb.composite_extract(size, &[0])?;
-    let h = fb.composite_extract(size, &[1])?;
-    let columns = held.flag(
-        fb,
-        |f| matches!(f.subsampling.halved(), [true, _]),
-        |_| true,
-    )?;
-    let rows = held.flag(
-        fb,
-        |f| matches!(f.subsampling.halved(), [_, true]),
-        |_| true,
-    )?;
-    let [x0, x1] = chroma_axis(fb, x, w, columns)?;
-    let [y0, y1] = chroma_axis(fb, row, h, rows)?;
-    // The nearer texel weighted 9, the two beside it 3, the farther 1; the sum from 8, which
-    // rounds it.
-    let mut sum = lanes(fb, u, &[8; 2])?;
-    for (column, line, weight) in [(x0, y0, 9), (x1, y0, 3), (x0, y1, 3), (x1, y1, 1)] {
-        let site = fb.composite_construct(uv2, &[column, line])?;
+    // The chroma pair's codes at `site` of its plane.
+    let pair = |fb: &mut FunctionBuilder<'_>, site: SValue| -> BResult<SValue> {
         let t = fb.fetch(chroma, site, &ops)?;
         let pair = fb.vector_shuffle(t, t, &[0, 1])?;
-        let c = codes(fb, pair, 2, eight)?;
-        let k = lanes(fb, u, &[weight; 2])?;
-        let c = fb.binary(BinOp::IMul, c, k)?;
-        sum = fb.binary(BinOp::IAdd, sum, c)?;
-    }
-    let four = lanes(fb, u, &[4; 2])?;
-    let c = fb.binary(BinOp::ShiftRightLogical, sum, four)?;
+        codes(fb, pair, 2, eight)
+    };
+    let whole = (held.formats.iter()).all(|(f, _)| f.subsampling.halved() == [false; 2]);
+    let c = match whole {
+        true => pair(fb, at)?,
+        false => {
+            let size = fb.query(ImageQuery::SizeLod(zero), chroma)?;
+            let x = fb.composite_extract(at, &[0])?;
+            let row = fb.composite_extract(at, &[1])?;
+            let w = fb.composite_extract(size, &[0])?;
+            let h = fb.composite_extract(size, &[1])?;
+            let columns = held.flag(
+                fb,
+                |f| matches!(f.subsampling.halved(), [true, _]),
+                |_| true,
+            )?;
+            let rows = held.flag(
+                fb,
+                |f| matches!(f.subsampling.halved(), [_, true]),
+                |_| true,
+            )?;
+            let [x0, x1] = chroma_axis(fb, x, w, columns)?;
+            let [y0, y1] = chroma_axis(fb, row, h, rows)?;
+            // The nearer texel weighted 9, the two beside it 3, the farther 1; the sum from 8, which
+            // rounds it.
+            let mut sum = lanes(fb, u, &[8; 2])?;
+            for (column, line, weight) in [(x0, y0, 9), (x1, y0, 3), (x0, y1, 3), (x1, y1, 1)] {
+                let site = fb.composite_construct(uv2, &[column, line])?;
+                let c = pair(fb, site)?;
+                let k = lanes(fb, u, &[weight; 2])?;
+                let c = fb.binary(BinOp::IMul, c, k)?;
+                sum = fb.binary(BinOp::IAdd, sum, c)?;
+            }
+            let four = lanes(fb, u, &[4; 2])?;
+            fb.binary(BinOp::ShiftRightLogical, sum, four)?
+        }
+    };
     let cb = fb.composite_extract(c, &[0])?;
     let cr = fb.composite_extract(c, &[1])?;
     let codes_read = held.flag(fb, reads_codes, |_| true)?;
@@ -1523,7 +1791,19 @@ pub(crate) fn texel(
         },
         |fb| {
             let eight = held.eight(fb, |f| !reads_codes(f))?;
-            converted_codes(fb, held, eight, [y, cb, cr])
+            let srgb = held.flag(fb, reads_srgb, |f| !reads_codes(f))?;
+            match (srgb, held.knots) {
+                (Flag::Known(false), _) | (_, None) => {
+                    converted_codes(fb, held, eight, [y, cb, cr])
+                }
+                (srgb, Some(knots)) => either(
+                    fb,
+                    srgb,
+                    4,
+                    |fb| encoded_codes(fb, held, eight, ([y, cb, cr], knots)),
+                    |fb| converted_codes(fb, held, eight, [y, cb, cr]),
+                ),
+            }
         },
     )
 }
@@ -1616,7 +1896,8 @@ pub(crate) fn alpha_branched<'a, 'c>(
 /// A sampled read's texel `native` (the device's fetch, a `vec4` of `f32`, with operands `ops`)
 /// at `at` (a `uvec2`) of image `img`'s texture, bound at `bound`: Metal's texel where the
 /// function converts there ([`held`]), computed in a branch taken only where the texture is held
-/// as its planes ([`branched`]), else `native`; an `RGB10A8_2P_XR10` texel's alpha its second
+/// as its planes ([`branched`]) and its zero texel outside (`super::chroma::inside`), else
+/// `native`; an `RGB10A8_2P_XR10` texel's alpha its second
 /// plane's fetch with the same operands, in a branch taken only for that format
 /// ([`alpha_branched`]).
 pub(crate) fn read(
@@ -1625,6 +1906,7 @@ pub(crate) fn read(
     bound: Bound,
     (at, ops): (SValue, &ImageOperands),
     native: SValue,
+    in_range: Option<impl FnOnce(&mut FunctionBuilder<'_>) -> BResult<SValue>>,
 ) -> BResult<SValue> {
     let Some(held) = held(cx, fb, bound)? else {
         return Ok(native);
@@ -1632,7 +1914,8 @@ pub(crate) fn read(
     let alpha = held.clone();
     let v = branched(cx, fb, held, native, move |cx, fb, held| {
         let chroma = chroma_image(cx, fb, bound)?;
-        texel(fb, held, (native, chroma), at)
+        let v = texel(fb, held, (native, chroma), at)?;
+        super::chroma::inside(fb, in_range, v)
     })?;
     let ops = *ops;
     let plane = move |cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>| {
@@ -1645,11 +1928,11 @@ pub(crate) fn read(
 #[cfg(test)]
 mod tests {
     use super::{
-        handle_kind, shape_bits, ALPHA_MARKS, HANDLE_FULL_RANGE, HANDLE_KIND, HANDLE_MATRIX_SHIFT,
-        HANDLE_PLANES, HANDLE_PLANES_YCBCR,
+        alpha_reader, handle_kind, held_formats, reads_srgb, shape_bits, HANDLE_FULL_RANGE,
+        HANDLE_KIND, HANDLE_MATRIX_SHIFT, HANDLE_PLANES, HANDLE_PLANES_YCBCR,
     };
-    use crate::lower::texture::chroma::{HANDLE_CHROMA, HANDLE_CHROMA_BGRG};
-    use crate::lower::texture::extended_unorm::HANDLE_EXTENDED;
+    use crate::lower::texture::chroma::{self, HANDLE_CHROMA, HANDLE_CHROMA_BGRG};
+    use crate::lower::texture::extended_unorm::{HANDLE_EXTENDED, HANDLE_SRGB};
     use crate::lower::texture::HANDLE_WORD_SHIFT;
     use crate::metal::format::ycbcr_format;
     use crate::metal::PixelFormat;
@@ -1676,10 +1959,12 @@ mod tests {
         }
     }
 
-    /// The two-plane formats whose handles carry shape bits: those held as their planes and those
-    /// the next to be held, by raw value.
-    const SHAPED: [(PixelFormat, u32); 5] = [
+    /// The two-plane formats whose handles carry shape bits, those held as their planes: the ones
+    /// every function lowered under `LoweringInputs::two_plane_handles` tells apart, then the
+    /// `_sRGB` twins, which one lowered under `LoweringInputs::two_plane_srgb` tells too.
+    const SHAPED: [(PixelFormat, u32); 9] = [
         (PixelFormat::YCBCR104202P, 0),
+        (PixelFormat::RGB104202P, 1 << 22),
         (PixelFormat::YCBCR84202P, 1 << 19),
         (PixelFormat::RGB84202P, 1 << 19 | 1 << 22),
         (
@@ -1687,10 +1972,39 @@ mod tests {
             1 << 19 | 1 << 20 | 1 << 21 | 1 << 22,
         ),
         (PixelFormat::YCBCR84442P, 1 << 19 | 1 << 20 | 1 << 21),
+        (PixelFormat::YCBCR104202PSRGB, 1 << 23),
+        (PixelFormat::YCBCR84202PSRGB, 1 << 19 | 1 << 23),
+        (
+            PixelFormat::YCBCR84442PSRGB,
+            1 << 19 | 1 << 20 | 1 << 21 | 1 << 23,
+        ),
     ];
 
+    /// The formats of [`SHAPED`] a function tells apart, the twins only where `encoded`.
+    fn shaped(encoded: bool) -> Vec<PixelFormat> {
+        let twin = |pf| reads_srgb(&ycbcr_format(pf).expect("a two-plane format"));
+        let mut shaped: Vec<_> = SHAPED.iter().map(|&(pf, _)| pf).collect();
+        shaped.retain(|&pf| encoded || !twin(pf));
+        shaped
+    }
+
+    /// A function tells the twins apart only where its input names them, and every other format
+    /// held as its planes always.
+    #[test]
+    fn only_a_function_lowered_for_the_twins_tells_them() {
+        for (encoded, count) in [(false, 6), (true, 9)] {
+            let mut held: Vec<_> = held_formats(encoded).map(|(pf, _)| pf.as_raw()).collect();
+            let mut want: Vec<_> = shaped(encoded).iter().map(|pf| pf.as_raw()).collect();
+            held.sort_unstable();
+            want.sort_unstable();
+            assert_eq!(held, want);
+            assert_eq!(held.len(), count);
+        }
+    }
+
     /// The shape bits of each format are the ruled ones: bit 19 for byte codes, 20 for chroma rows
-    /// not halved, 21 for chroma columns not halved, 22 for codes read unconverted; and the
+    /// not halved, 21 for chroma columns not halved, 22 for codes read unconverted, 23 for texels
+    /// through the sRGB curve; and the
     /// documented vectors (`docs/RESOURCE-ID.md`) are each format's handle of element 5 over a
     /// full-range BT.601 surface.
     #[test]
@@ -1701,17 +2015,34 @@ mod tests {
         }
         let vector = |pf| {
             let f = ycbcr_format(pf).expect("a two-plane format");
-            handle_kind(&f).1 | HANDLE_FULL_RANGE | 5
+            handle_kind(&f, true).1 | HANDLE_FULL_RANGE | 5
         };
         assert_eq!(vector(PixelFormat::YCBCR104202P), 0x3001_0005);
+        assert_eq!(vector(PixelFormat::RGB104202P), 0x3041_0005);
         assert_eq!(vector(PixelFormat::YCBCR84202P), 0x3009_0005);
         assert_eq!(vector(PixelFormat::RGB84202P), 0x3049_0005);
         assert_eq!(vector(PixelFormat::RGB84442P), 0x3079_0005);
         assert_eq!(vector(PixelFormat::YCBCR84442P), 0x3039_0005);
+        assert_eq!(vector(PixelFormat::YCBCR104202PSRGB), 0x3081_0005);
+        assert_eq!(vector(PixelFormat::YCBCR84202PSRGB), 0x3089_0005);
+        assert_eq!(vector(PixelFormat::YCBCR84442PSRGB), 0x30b9_0005);
     }
 
-    /// One kind of texture handle a function lowered under both `LoweringInputs::chroma_handles`
-    /// and `LoweringInputs::two_plane_handles` may load, and the test its reader makes.
+    /// What a function is lowered under of the inputs that name the textures it reaches through
+    /// handles.
+    #[derive(Clone, Copy, Debug)]
+    struct Under {
+        /// `LoweringInputs::chroma_handles`.
+        chroma: bool,
+        /// `LoweringInputs::two_plane_handles`.
+        planes: bool,
+        /// `LoweringInputs::xr_srgb_handles`.
+        srgb: bool,
+        /// `LoweringInputs::two_plane_srgb`, read with `planes` alone.
+        encoded: bool,
+    }
+
+    /// One kind of texture handle a function may load, and the test its reader makes.
     struct Kind {
         what: String,
         /// Every handle of the kind the test tries.
@@ -1720,9 +2051,10 @@ mod tests {
         reader: (u32, u32),
     }
 
-    /// Each kind of handle a heap texture may carry: its element index in bits 0-15, with and
-    /// without bit 31 (the flagged lookup's alpha-one), and its marks.
-    fn kinds() -> Vec<Kind> {
+    /// Each kind of handle a heap texture may carry in a function lowered under `under`: its element
+    /// index in bits 0-15, with and without bit 31 (the flagged lookup's alpha-one), and its marks.
+    /// `RGB10A8_2P_XR10`'s every function that maps extended-range codes marks.
+    fn kinds(under: Under) -> Vec<Kind> {
         let around = |marks: u32| -> Vec<u32> {
             [0u32, 1, 0xffff]
                 .into_iter()
@@ -1730,28 +2062,42 @@ mod tests {
                 .map(|e| e | marks)
                 .collect()
         };
-        let mut kinds = vec![
-            Kind {
+        let mut kinds = Vec::new();
+        if under.chroma {
+            kinds.push(Kind {
                 what: "4:2:2".into(),
                 handles: [HANDLE_CHROMA, HANDLE_CHROMA | HANDLE_CHROMA_BGRG]
                     .into_iter()
                     .flat_map(around)
                     .collect(),
-                reader: (HANDLE_KIND, HANDLE_CHROMA),
-            },
-            // `RGB10A8_2P_XR10`: both marks, the word's bits 0-12 in bits 16-28, any of them.
-            Kind {
-                what: "550".into(),
-                handles: (0..1u32 << 13)
-                    .map(|w| HANDLE_EXTENDED | HANDLE_PLANES | w << HANDLE_WORD_SHIFT)
-                    .flat_map(around)
-                    .collect(),
-                reader: (ALPHA_MARKS, ALPHA_MARKS),
-            },
-        ];
-        for (pf, _) in SHAPED {
+                reader: chroma::reader(under.planes, under.srgb),
+            });
+        }
+        // The extended formats carry any of the word's border bits, 0-11, in bits 16-27, and bit 28
+        // clear for `RGB10A8_2P_XR10`, set for `BGR10_XR_sRGB` and `BGRA10_XR_sRGB`, which bit 31
+        // tells apart.
+        let bordered = |marks: u32| -> Vec<u32> {
+            (0..1u32 << 12)
+                .map(|w| marks | w << HANDLE_WORD_SHIFT)
+                .flat_map(around)
+                .collect()
+        };
+        kinds.push(Kind {
+            what: "550".into(),
+            handles: bordered(HANDLE_EXTENDED | HANDLE_PLANES),
+            reader: alpha_reader(under.srgb),
+        });
+        if under.srgb {
+            kinds.push(Kind {
+                what: "555 and 553".into(),
+                handles: bordered(HANDLE_SRGB),
+                reader: (HANDLE_KIND, HANDLE_SRGB),
+            });
+        }
+        let formats = under.planes.then(|| shaped(under.encoded));
+        for pf in formats.into_iter().flatten() {
             let f = ycbcr_format(pf).expect("a two-plane format");
-            let (mask, marks) = handle_kind(&f);
+            let (mask, marks) = handle_kind(&f, under.encoded);
             let conversions = (0..2u32).flat_map(|r| {
                 (0..3u32).map(move |m| (r * HANDLE_FULL_RANGE) | (m << HANDLE_MATRIX_SHIFT))
             });
@@ -1764,31 +2110,68 @@ mod tests {
         kinds
     }
 
-    /// Each kind's reader takes every handle of its own kind and none of any other: the 4:2:2,
-    /// `RGB10A8_2P_XR10` and every two-plane format's handles, each read by every other reader,
-    /// fall through. A two-plane reader tests the planes marks with the extended-range mark, never
-    /// bit 28 alone, which a `RGB10A8_2P_XR10` handle may carry.
+    /// Each kind's reader takes every handle of its own kind and none of any other, in a function
+    /// lowered under every combination of the inputs that name textures reached through handles
+    /// ([`Under`]) but one: the 4:2:2, `RGB10A8_2P_XR10`, `BGR10_XR_sRGB` and every two-plane format's
+    /// handles, each read by every other reader, fall through. The one is
+    /// `LoweringInputs::chroma_handles` alone, whose 4:2:2 reader tests its one mark:
+    /// `RGB10A8_2P_XR10`'s handle carries that too, and a texture of it brings
+    /// `LoweringInputs::two_plane_handles`. A two-plane reader tests the planes marks with the
+    /// extended-range mark, never bit 28 alone, which a handle of a format without alpha carries.
     #[test]
     fn every_handle_kind_falls_through_every_other_reader() {
-        let kinds = kinds();
-        for reader in &kinds {
-            let (mask, marks) = reader.reader;
-            if reader.what != "4:2:2" && reader.what != "550" {
-                assert_eq!(mask & HANDLE_KIND, HANDLE_KIND, "{}", reader.what);
-                assert_eq!(marks & HANDLE_KIND, HANDLE_PLANES | HANDLE_PLANES_YCBCR);
+        let mut read_with_555 = 0;
+        for bits in 0..16u32 {
+            let under = Under {
+                chroma: bits & 1 != 0,
+                planes: bits & 2 != 0,
+                srgb: bits & 4 != 0,
+                encoded: bits & 8 != 0,
+            };
+            let mut kinds = kinds(under);
+            if under.chroma && !under.planes && !under.srgb {
+                assert_eq!(chroma::reader(false, false), (HANDLE_CHROMA, HANDLE_CHROMA));
+                kinds.retain(|k| k.what != "550");
             }
-            for kind in &kinds {
-                for &h in &kind.handles {
-                    let read = h & mask == marks;
-                    assert_eq!(
-                        read,
-                        std::ptr::eq(reader, kind),
-                        "{} read by {}'s reader: {h:#010x}",
-                        kind.what,
-                        reader.what
-                    );
+            for reader in &kinds {
+                let (mask, marks) = reader.reader;
+                if !matches!(reader.what.as_str(), "4:2:2" | "550" | "555 and 553") {
+                    assert_eq!(mask & HANDLE_KIND, HANDLE_KIND, "{}", reader.what);
+                    assert_eq!(marks & HANDLE_KIND, HANDLE_PLANES | HANDLE_PLANES_YCBCR);
+                }
+                for kind in &kinds {
+                    read_with_555 +=
+                        usize::from(kind.what == "555 and 553" && reader.what != "555 and 553");
+                    for &h in &kind.handles {
+                        assert_eq!(
+                            h & mask == marks,
+                            std::ptr::eq(reader, kind),
+                            "{under:?}: {} read by {}'s reader: {h:#010x}",
+                            kind.what,
+                            reader.what
+                        );
+                    }
                 }
             }
+        }
+        // 555's handles met the 550 reader under each of the eight combinations with it, the 4:2:2
+        // one under four, and each two-plane reader under two with the twins' input and, but a
+        // twin's, two without it.
+        let readers = shaped(false).len() + shaped(true).len();
+        assert_eq!(read_with_555, 8 + 4 + 2 * readers);
+    }
+
+    /// The narrower readers of a function lowered without `LoweringInputs::xr_srgb_handles` would
+    /// take a `BGR10_XR_sRGB` texture's handle for their own, so the function that may load one tests
+    /// all of [`HANDLE_KIND`].
+    #[test]
+    fn the_readers_without_the_srgb_format_would_take_its_handle() {
+        for (mask, marks) in [alpha_reader(false), chroma::reader(false, false)] {
+            assert_eq!(HANDLE_SRGB & mask, marks);
+        }
+        for (mask, marks) in [alpha_reader(true), chroma::reader(false, true)] {
+            assert_eq!(mask, HANDLE_KIND);
+            assert_ne!(HANDLE_SRGB & mask, marks);
         }
     }
 
@@ -1798,7 +2181,7 @@ mod tests {
     /// colour under the two border modes.
     #[test]
     fn each_two_plane_format_addresses_an_axis_past_its_edge_as_metal_does() {
-        use super::{class, ku, reads_codes, Axis, Flag};
+        use super::{class, reads_codes, Axis, Flag};
         use crate::metal::SamplerAddressMode as M;
         use crate::spirv::builder::ModuleBuilder;
         use crate::spirv::ir::Type as SType;
@@ -1820,12 +2203,16 @@ mod tests {
             M::Repeat,
             M::MirrorRepeat,
         ];
-        let rows: [(PixelFormat, &[M], &[M]); 5] = [
+        let rows: [(PixelFormat, &[M], &[M]); 9] = [
             (PixelFormat::RGB84202P, &MODES, &[]),
+            (PixelFormat::RGB104202P, &MODES, &[]),
             (PixelFormat::RGB84442P, &BORDER, &[]),
             (PixelFormat::YCBCR84442P, &[], &BORDER),
             (PixelFormat::YCBCR84202P, non_border, &BORDER),
             (PixelFormat::YCBCR104202P, non_border, &BORDER),
+            (PixelFormat::YCBCR84442PSRGB, &[], &BORDER),
+            (PixelFormat::YCBCR84202PSRGB, non_border, &BORDER),
+            (PixelFormat::YCBCR104202PSRGB, non_border, &BORDER),
         ];
         let mut b = ModuleBuilder::new();
         let void = b.ty(SType::Void).expect("void");
@@ -1836,7 +2223,7 @@ mod tests {
             let shape = (Flag::Known(subsampled), Flag::Known(reads_codes(&f)));
             for mode in MODES {
                 let axis = Axis {
-                    mode: ku(&mut fb, mode.as_raw()).expect("the mode"),
+                    mode: fb.u32_value(mode.as_raw()).expect("the mode"),
                     border: Flag::Known(among(&BORDER, mode)),
                 };
                 let got = class(&mut fb, axis, shape).expect("the class");

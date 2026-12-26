@@ -38,16 +38,15 @@
 //!   counted copy for its linear tiling's features, whatever that tiling lacks of the storage
 //!   usage's: where it lacks any, the planes are made without storage, the device counts the
 //!   texture (`Metrics::ycbcr_unstored_textures`) and a pass into it is refused at its start
-//!   (`YCbCrPlanesGap::LinearStorage`). It prints the formats whose planes take no store.
-//!
-//! `llvm-as` assembles the pipeline's functions; without it the tests skip visibly.
+//!   (`YCbCrPlanesGap::LinearStorage`). Over the same surface, an explicit render target must
+//!   store both planes back into the buffer. The test prints the formats that lack linear storage.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
-mod on_device {
+pub(crate) mod on_device {
     use crate::counters::OverCause;
-    use crate::tests::command::on_device::{each_device, finished};
+    use crate::tests::command::on_device::{each_device, ran};
     use crate::tests::draw::on_device::{floats, library, state, Buffers};
-    use crate::tests::labels::Label;
+    use crate::tests::skips::skipped;
     use crate::tests::ycbcr_render::on_device::image_halfs;
     use crate::texture::{kept_features, linear_losses, TextureObject};
     use crate::{
@@ -437,8 +436,8 @@ mod on_device {
     ];
 
     /// `rt6_fill_rgba32float`'s pipeline into a target of `pf`.
-    fn fill(device: &Device, name: &str, pf: PixelFormat) -> Option<RenderPipelineState> {
-        let fills = library(&engine_dir().join("rt6_samples.ll"))?;
+    fn fill(device: &Device, name: &str, pf: PixelFormat) -> RenderPipelineState {
+        let fills = library(&engine_dir().join("rt6_samples.ll"));
         let function = |entry| {
             StageSource::Function(FunctionDescriptor::new(
                 fills.function(entry).expect("the function"),
@@ -447,7 +446,7 @@ mod on_device {
         let mut d = RenderPipelineDescriptor::new(function("rt6_fill_vertex"));
         d.fragment = Some(function("rt6_fill_rgba32float"));
         d.color_attachments[0] = Some(ColorAttachmentDescriptor::new(pf));
-        Some(state(name, device, &d))
+        state(name, device, &d)
     }
 
     /// A texture of `pf` over `surface`'s planes at index `at`, of render-target and shader-read
@@ -490,9 +489,7 @@ mod on_device {
             .unwrap_or_else(|error| panic!("{name}: the pass: {error}"));
         draw(&mut encoder);
         encoder.end_encoding();
-        command_buffer.commit().expect("a commit");
-        finished(name, &command_buffer);
-        assert_eq!(command_buffer.error(), None, "{name}");
+        ran(name, &command_buffer);
     }
 
     /// Draws `state`'s full-screen fill of `values` (`SIDE` across) through `scissor`, the whole
@@ -538,9 +535,9 @@ mod on_device {
     fn every_device_stores_metal_s_codes_of_a_converted_pass_into_its_planes() {
         let values = values();
         let flat: Vec<f32> = values.iter().flatten().copied().collect();
-        each_device(Label::YcbcrConvertedStore, |name, _, device| {
+        each_device(|name, _, device| {
             if !device.core().translator.profile().second_planes() {
-                println!("{name}: no second-plane array, no texture held as its planes");
+                skipped(name, "no second-plane array, no texture held as its planes");
                 return;
             }
             let first = IndexClass::Texture.range().start;
@@ -556,9 +553,7 @@ mod on_device {
             let mut at = first;
             let mut whole = Vec::new();
             for pf in FORMATS {
-                let Some(state) = fill(&device, name, pf) else {
-                    return;
-                };
+                let state = fill(&device, name, pf);
                 for conversion in CONVERSIONS {
                     let rule = Rule::of(pf, conversion);
                     let what = format!("{pf:?} under {conversion:?}");
@@ -631,9 +626,9 @@ mod on_device {
                 (YCbCrRange::Full, YCbCrMatrix::Bt709),
             ),
         ];
-        each_device(Label::YcbcrConvertedLoadedBox, |name, _, device| {
+        each_device(|name, _, device| {
             if !device.core().translator.profile().second_planes() {
-                println!("{name}: no second-plane array, no texture held as its planes");
+                skipped(name, "no second-plane array, no texture held as its planes");
                 return;
             }
             let first = IndexClass::Texture.range().start;
@@ -648,9 +643,7 @@ mod on_device {
             let fills = (&fills.0, &fills.1);
             let mut random = Random(0xB0C5);
             for (at, (pf, conversion)) in (first..).zip(cases) {
-                let Some(state) = fill(&device, name, pf) else {
-                    return;
-                };
+                let state = fill(&device, name, pf);
                 let rule = Rule::of(pf, conversion);
                 let what = format!("{pf:?} under {conversion:?}");
                 let original = random_bytes(&rule, &mut random);
@@ -741,9 +734,9 @@ mod on_device {
     /// module docs).
     #[test]
     fn every_device_lays_a_converted_target_s_planes_in_place_where_the_store_s_writes_hold() {
-        each_device(Label::YcbcrConvertedPlanesInPlace, |name, _, device| {
+        each_device(|name, _, device| {
             if !device.core().translator.profile().second_planes() {
-                println!("{name}: no second-plane array, no texture held as its planes");
+                skipped(name, "no second-plane array, no texture held as its planes");
                 return;
             }
             let first = IndexClass::Texture.range().start;
@@ -756,7 +749,7 @@ mod on_device {
                 let surface = surface(name, &device, &vec![0x5A; LEN as usize]);
                 let texture = target(name, &surface, pf, conversion, at);
                 let (_, chroma, _) = texture.ycbcr_target().expect("a converted target");
-                for (plane, t) in [("luma", &texture), ("chroma", chroma)] {
+                for (plane, t) in [("luma", &texture), ("chroma", &chroma)] {
                     let cause = t.copied_over().map(|(_, copy)| copy.kind.cause);
                     let mut store_lost = vk::FormatFeatureFlags2::empty();
                     let mut read_lost = vk::FormatFeatureFlags2::empty();
@@ -800,28 +793,32 @@ mod on_device {
     /// would take at each use, whatever that tiling lacks of what the
     /// storage usage asks of it ([`storage_asked`]): where it lacks any of it, its planes are made
     /// without storage, as those of a texture that never renders are, the device counts it, and a
-    /// pass into it is refused at its start.
+    /// pass into it is refused at its start. An explicit render target over the same bytes is
+    /// that counted copy exactly for each plane whose linear tiling lacks the storage, and stores
+    /// the clear's codes in the buffer.
     #[test]
-    fn every_device_makes_a_converted_texture_s_planes_with_no_copy_for_their_store() {
-        each_device(Label::YcbcrConvertedUnstored, |name, _, device| {
+    fn every_device_copies_converted_planes_for_their_store_only_for_an_explicit_target() {
+        each_device(|name, _, device| {
             if !device.core().translator.profile().second_planes() {
-                println!("{name}: no second-plane array, no texture held as its planes");
+                skipped(name, "no second-plane array, no texture held as its planes");
                 return;
             }
             let first = IndexClass::Texture.range().start;
-            let _grant = (device.grant_indices(IndexClass::Texture, first, FORMATS.len() as u32))
+            let count = FORMATS.len() as u32;
+            let _grant = (device.grant_indices(IndexClass::Texture, first, 2 * count))
                 .unwrap_or_else(|error| panic!("{name}: a grant: {error}"));
             let queue = device.new_command_queue(4).expect("a queue");
             let conversion = (YCbCrRange::Full, YCbCrMatrix::Bt601);
             let counted = || device.counters().metrics().ycbcr_unstored_textures;
             let before = counted();
             let mut unstored = Vec::new();
+            let mut copied = Vec::new();
             for (at, pf) in (first..).zip(FORMATS) {
                 let surface = surface(name, &device, &vec![0x5A; LEN as usize]);
                 let mut d = TextureDescriptor::new(TextureType::Type2D, pf, SIDE, SIDE);
                 d.usage = TextureUsage::UNKNOWN;
-                let planes = [(0, PITCH), (CHROMA, PITCH)];
-                let texture = (surface.new_ycbcr_texture(&d, Some(at), planes, conversion))
+                let layout = [(0, PITCH), (CHROMA, PITCH)];
+                let texture = (surface.new_ycbcr_texture(&d, Some(at), layout, conversion))
                     .unwrap_or_else(|error| panic!("{name}: {pf:?}: the texture: {error}"));
                 let chroma = (texture.object().plane_texture()).expect("a chroma plane");
                 let mut lacks = false;
@@ -831,8 +828,7 @@ mod on_device {
                 ] {
                     let cause = cause.map(|(_, copy)| copy.kind.cause);
                     for (format, _) in formats {
-                        let (linear, optimal) = device.core().format_features(format);
-                        lacks |= !linear.contains(optimal & storage_asked(format));
+                        lacks |= lacks_storage(&device, format);
                     }
                     assert_ne!(
                         cause,
@@ -856,6 +852,42 @@ mod on_device {
                         "{name}: {pf:?}: a pass into planes that take no store: {refused:?}"
                     );
                 }
+
+                // Only the usage changes. A clear must reach the buffer even if either plane
+                // needs a copy for its storage view. Only the unknown usage can count as unstored.
+                d.usage = TextureUsage::RENDER_TARGET;
+                let explicit = surface
+                    .new_ycbcr_texture(&d, Some(at + count), layout, conversion)
+                    .unwrap_or_else(|error| panic!("{name}: {pf:?}: the explicit target: {error}"));
+                let explicit_chroma = (explicit.object().plane_texture()).expect("a chroma plane");
+                for (plane, cause, formats) in [
+                    ("luma", explicit.copied_over(), linear_losses(&explicit)),
+                    (
+                        "chroma",
+                        explicit_chroma.copied_over(),
+                        linear_losses(explicit_chroma),
+                    ),
+                ] {
+                    let cause = cause.map(|(_, copy)| copy.kind.cause);
+                    let lacking =
+                        (formats.into_iter()).any(|(format, _)| lacks_storage(&device, format));
+                    assert_eq!(
+                        cause == Some(OverCause::LinearFeatures),
+                        lacking,
+                        "{name}: {pf:?} {plane}: an explicit target is the counted copy for its \
+                         store exactly where the plane's linear tiling lacks the storage: {cause:?}"
+                    );
+                    if lacking {
+                        copied.push(format!("{pf:?} {plane}"));
+                    }
+                }
+                let rule = Rule::of(pf, conversion);
+                let original = planes(&rule, &bytes(&surface));
+                run(name, &queue, &pass(&explicit, LoadAction::Clear), |_| {});
+                let got = planes(&rule, &bytes(&surface));
+                let halfs = image_halfs(name, &device, &queue, &explicit);
+                let want = stored(&rule, &halfs, &original, [[0, SIDE], [0, SIDE]]);
+                check(name, &format!("{pf:?} explicit target"), &got, &want);
             }
             assert_eq!(
                 counted() - before,
@@ -866,7 +898,17 @@ mod on_device {
                 "{name}: converted textures whose planes' linear tiling lacks the storage: [{}]",
                 unstored.join(", ")
             );
+            println!(
+                "{name}: explicit targets' planes that are the counted copy for their store: [{}]",
+                copied.join(", ")
+            );
         });
+    }
+
+    /// Whether the linear tiling of a plane lacks storage features its optimal tiling has.
+    pub(crate) fn lacks_storage(device: &Device, format: vk::Format) -> bool {
+        let (linear, optimal) = device.core().format_features(format);
+        !linear.contains(optimal & storage_asked(format))
     }
 
     /// What an image's storage usage asks of `format`'s linear tiling beside its copies

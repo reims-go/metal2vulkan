@@ -13,10 +13,9 @@
 //! and every gauge reads zero after teardown.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
-mod on_device {
-    use crate::tests::command::on_device::{each_device, finished, Arena};
+pub(crate) mod on_device {
+    use crate::tests::command::on_device::{dispatched_on, each_device, finished, ran, Arena};
     use crate::tests::compute::on_device::{add, step, WORDS};
-    use crate::tests::labels::Label;
     use crate::{Buffer, CommandQueue, ComputePipelineState, Device, DispatchType, MemoryClass};
     use std::thread;
     use std::time::{Duration, Instant};
@@ -30,7 +29,7 @@ mod on_device {
         [0, (len / 2) & !0xfff, (len - 4 * WORDS as u64) & !0xf]
     }
 
-    fn words(buffer: &Buffer) -> Vec<u32> {
+    pub(crate) fn words(buffer: &Buffer) -> Vec<u32> {
         let contents = buffer.contents().expect("a Shared buffer").cast::<u32>();
         // SAFETY: the buffer is alive and holds `WORDS` words, and its work completed.
         (0..WORDS)
@@ -83,33 +82,24 @@ mod on_device {
                     .expect("a read");
             }
             encoder.end_encoding();
-            command_buffer.commit().expect("a commit");
-            finished(name, &command_buffer);
-            assert_eq!(command_buffer.error(), None, "{name}: the reads");
+            ran(&format!("{name}: the reads"), &command_buffer);
             outs.iter().map(words).collect()
         }
 
         /// `x = x * 2 + 1` over the words at each offset of `big`, in one command buffer.
         fn write(&self, name: &str, queue: &CommandQueue, big: &Buffer) {
-            let command_buffer = queue.command_buffer().expect("a command buffer");
-            let mut encoder = command_buffer
-                .compute_command_encoder(DispatchType::Serial)
-                .expect("an encoder");
-            encoder
-                .set_compute_pipeline_state(&self.twice)
-                .expect("a state");
-            for offset in offsets(big.length()) {
-                encoder
-                    .set_buffer(Some(big), offset, 0)
-                    .expect("the big buffer");
-                encoder
-                    .dispatch_threads([WORDS as u32, 1, 1], [16, 1, 1])
-                    .expect("a write");
-            }
-            encoder.end_encoding();
-            command_buffer.commit().expect("a commit");
-            finished(name, &command_buffer);
-            assert_eq!(command_buffer.error(), None, "{name}: the writes");
+            dispatched_on(
+                &format!("{name}: the writes"),
+                queue,
+                &self.twice,
+                |encoder| {
+                    for offset in offsets(big.length()) {
+                        encoder.set_buffer(Some(big), offset, 0)?;
+                        encoder.dispatch_threads([WORDS as u32, 1, 1], [16, 1, 1])?;
+                    }
+                    Ok(())
+                },
+            );
         }
 
         /// Reads `big`'s pages as `before`, steps them, and reads them as `before * 2 + 1`, on
@@ -166,7 +156,7 @@ mod on_device {
     /// zero at its first, middle and last pages, and the writes after it read back.
     #[test]
     fn every_device_reads_and_writes_the_far_pages_of_a_buffer_of_over_half_a_gib() {
-        each_device(Label::LargeBuffer, |name, _, device| {
+        each_device(|name, _, device| {
             let kernels = Kernels::new(&device);
             let queue = device.new_command_queue(4).expect("a queue");
             let mut arena = Arena::new(&device);
@@ -188,7 +178,7 @@ mod on_device {
     /// until the work retired.
     #[test]
     fn every_device_keeps_a_buffer_of_over_half_a_gib_released_in_flight_until_its_work_retires() {
-        each_device(Label::LargeBufferReleased, |name, _, device| {
+        each_device(|name, _, device| {
             let kernels = Kernels::new(&device);
             let queue = device.new_command_queue(4).expect("a queue");
             let mut arena = Arena::new(&device);
@@ -261,7 +251,7 @@ mod on_device {
     #[test]
     fn every_device_takes_no_block_an_encoded_uncommitted_command_buffer_holds() {
         const SMALL: u64 = 4 << 20;
-        each_device(Label::BlockHeldByEncoding, |name, _, device| {
+        each_device(|name, _, device| {
             let kernels = Kernels::new(&device);
             let queue = device.new_command_queue(4).expect("a queue");
             let take = |len: u64| {
@@ -304,9 +294,7 @@ mod on_device {
                         .write_volatile(0xabcd_0000 + index as u32)
                 };
             }
-            command_buffer.commit().expect("a commit");
-            finished(name, &command_buffer);
-            assert_eq!(command_buffer.error(), None, "{name}: the write");
+            ran(&format!("{name}: the write"), &command_buffer);
             // SAFETY: the block is alive and holds `WORDS` words; the work completed.
             let after: Vec<u32> = (0..WORDS)
                 .map(|index| unsafe { contents.as_ptr().add(index).read_volatile() })

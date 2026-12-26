@@ -4,19 +4,17 @@
 //! attributes in one place: extra operands on the root node, past the `(function, outputs,
 //! inputs)` triple. They do not state them in one form. `air.max_work_group_size` and `air.patch`
 //! are references to a keyed node, and `early_fragment_tests` is a bare string operand on the root
-//! itself. The old engine's decode once read the tail for one stage only, and two attributes went
-//! unread: 51 of a 2880-source sample declared early depth testing and were emitted with Vulkan's
-//! late test, which runs every store of a depth-rejected fragment (`tests/stage_root_attributes.rs`,
-//! deleted with the old engine in 0.2.0).
+//! itself. A tail read for one stage only leaves an attribute unread: a fragment function that
+//! declares early depth testing would take Vulkan's late test, which runs every store of a
+//! depth-rejected fragment.
 //!
 //! The engine reads the tail in one place (`air::abi`'s `stage_attribute`): each attribute is
 //! read only by the stage that models it, and anything else is
 //! `InvalidInput(Abi(UnknownStageAttribute(key)))` at the entry's metadata, naming the key the root
-//! states, as the old engine's refusal named it. These tests hold that from the public API, for both forms of operand and
-//! for every stage: an attribute nobody models, and one that another stage models (a kernel
-//! carrying `early_fragment_tests` is not a kernel with early depth testing). Each template
-//! compiles with a bare root and with the attribute its own stage models, so each refusal is the
-//! attribute's.
+//! states. These tests hold that from the public API, for both forms of operand and for every
+//! stage: an attribute nobody models, and one that another stage models (a kernel carrying
+//! `early_fragment_tests` is not a kernel with early depth testing). Each template compiles with a
+//! bare root and with the attribute its own stage models, so each refusal is the attribute's.
 //!
 //! The attributes that are read reach their effect end to end: `early_fragment_tests` is the
 //! module's `EarlyFragmentTests` execution mode, and only when declared (early testing is
@@ -24,22 +22,13 @@
 //! as dropping it); `air.max_work_group_size` bounds the threadgroup size the compute pipeline
 //! reports. The old guard also refused a dispatch past the ceiling at translation; the engine
 //! has no dispatch at compile time, and reports the bound instead (`ComputePipelineMetalInfo`).
-//!
-//! `llvm-as` assembles the templates; without it the tests skip visibly.
 
-use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
-
-use crate::device::{Device, DeviceDescription};
+use crate::device::Device;
 use crate::error::{AbiError, Error, InputErrorKind};
 use crate::library::Library;
-use crate::pipeline::testing::{link_standalone, llvm_assemble, AssembleError};
+use crate::pipeline::testing::{description, link_standalone, llvm_assemble_text, HEADER};
 use crate::pipeline::{ComputePipelineDescriptor, FunctionDescriptor, LoweringInputs, StageSource};
 use crate::Budget;
-
-const HEADER: &str = r#"target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
-target triple = "air64_v28-apple-macosx26.0.0"
-"#;
 
 /// The module-level metadata every template ends with (numbered from 90 up, clear of the
 /// templates' own, and of the attribute node `!80`).
@@ -190,41 +179,15 @@ fn module(template: &str, attribute: &Attribute) -> String {
     format!("{HEADER}\n{spliced}{}{TRAILER}", attribute.node)
 }
 
-/// `llvm-as` of `text`, through a scratch file that is removed at once. `None` when `llvm-as` is
-/// not installed (the reason is printed).
-fn assemble(text: &str) -> Option<Vec<u8>> {
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let path = std::env::temp_dir().join(format!(
-        "m2v-stage-root-attributes-{}-{}.ll",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::write(&path, text).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-    let assembled = llvm_assemble(&path);
-    std::fs::remove_file(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-    match assembled {
-        Ok(bitcode) => Some(bitcode),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejects a template:\n{why}\n{text}"),
-    }
-}
-
 fn device() -> Device {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../metal2vulkan-validation/profiles/nvidia-rtx5080-laptop.json");
-    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-    let description =
-        DeviceDescription::from_khronos_json(&text, None).expect("nvidia-rtx5080-laptop");
+    let description = description("nvidia-rtx5080-laptop").expect("description");
     Device::from_queries(description).expect("nvidia-rtx5080-laptop")
 }
 
-/// Load `bitcode` as a library and compile its one function: the first refusal on the way, from
-/// the library or the compile. `None` when `llvm-as` is missing.
+/// Load `bitcode` as a library and compile its one function: the first refusal on the way, from the
+/// library or the compile.
 fn compile(text: &str, device: &Device) -> Option<Result<(), Error>> {
-    let bitcode = assemble(text)?;
+    let bitcode = llvm_assemble_text(text);
     Some((|| {
         let library = Library::from_air(&bitcode)?;
         let function = FunctionDescriptor::new(library.function_at(0)?);
@@ -293,8 +256,8 @@ fn each_stage_reads_the_attribute_it_models() {
     }
 }
 
-/// An attribute no stage models is refused by every stage, in both operand forms. Silence here is
-/// what let `early_fragment_tests` and `air.max_work_group_size` go unread in the old engine.
+/// An attribute no stage models is refused by every stage, in both operand forms. Silence here
+/// would let an attribute like `early_fragment_tests` or `air.max_work_group_size` go unread.
 #[test]
 fn an_attribute_no_stage_models_is_refused_by_every_stage() {
     let device = device();
@@ -347,7 +310,7 @@ fn an_attribute_belonging_to_another_stage_is_refused() {
 /// The execution modes the final words declare.
 fn execution_modes(words: &[u32]) -> Vec<u32> {
     const HEADER_WORDS: usize = 5;
-    const OP_EXECUTION_MODE: u32 = 16;
+    const OP_EXECUTION_MODE: u32 = crate::spv::Op::ExecutionMode as u32;
     let mut modes = Vec::new();
     let mut at = HEADER_WORDS;
     while at < words.len() {
@@ -369,9 +332,7 @@ fn early_fragment_tests_reaches_the_execution_mode_only_when_declared() {
     const MODE_EARLY_FRAGMENT_TESTS: u32 = 9;
     let device = device();
     for (attribute, early) in [(&BARE, false), (&EARLY_FRAGMENT_TESTS, true)] {
-        let Some(bitcode) = assemble(&module(FRAGMENT, attribute)) else {
-            return;
-        };
+        let bitcode = llvm_assemble_text(&module(FRAGMENT, attribute));
         let library = Library::from_air(&bitcode).expect("the fragment template decodes");
         let function = FunctionDescriptor::new(library.function_at(0).expect("the fragment"));
         let compiled = device
@@ -406,8 +367,8 @@ fn the_declared_threadgroup_ceiling_bounds_the_reported_maximum() {
         key: "air.max_work_group_size",
     };
     let device = device();
-    let reported = |attribute: &Attribute| -> Option<u32> {
-        let bitcode = assemble(&module(KERNEL, attribute))?;
+    let reported = |attribute: &Attribute| -> u32 {
+        let bitcode = llvm_assemble_text(&module(KERNEL, attribute));
         let library = Library::from_air(&bitcode).expect("the kernel template decodes");
         let function = FunctionDescriptor::new(library.function_at(0).expect("the kernel"));
         let budget = Budget::default();
@@ -418,12 +379,10 @@ fn the_declared_threadgroup_ceiling_bounds_the_reported_maximum() {
         let pipeline = device
             .compile_compute_pipeline(&descriptor, &budget)
             .unwrap_or_else(|e| panic!("the kernel with {} links: {e:?}", attribute.label));
-        Some(pipeline.metal_info.max_total_threads_per_threadgroup)
+        pipeline.metal_info.max_total_threads_per_threadgroup
     };
-    let Some(bare) = reported(&BARE) else {
-        return;
-    };
+    let bare = reported(&BARE);
     assert!(bare > 64, "the device's own maximum is {bare}");
-    assert_eq!(reported(&MAX_WORK_GROUP_SIZE), Some(64));
-    assert_eq!(reported(&ZERO), Some(bare));
+    assert_eq!(reported(&MAX_WORK_GROUP_SIZE), 64);
+    assert_eq!(reported(&ZERO), bare);
 }

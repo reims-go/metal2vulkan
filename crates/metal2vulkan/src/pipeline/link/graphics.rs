@@ -9,7 +9,7 @@
 //!   `ColorAttachmentBlend` when blending), the write mask, and the blend state; at most
 //!   `maxColorAttachments` of them. A blend of factors one and zero, added, for color and alpha,
 //!   of an attachment whose format converts the fragment function's output
-//!   (`StageIo::color_writes`), or that the function rounds (`StageIo::rounded_colors`), takes no
+//!   (`HeldColor::rules`), or that the function rounds (`StageIo::rounded_colors`), takes no
 //!   Vulkan blend: Metal's blend stores the output as written, as no blend does, which a device's
 //!   blend could still change (x86 lavapipe adds the clear's `+0` to a `-0` source of an
 //!   `R16Float` attachment, Metal keeps `-0`). An
@@ -52,20 +52,18 @@
 //!   dynamic state also cull mode, front face, topology, the depth/stencil test state, and the
 //!   vertex strides of `PerBind` layouts.
 //! - **Framebuffer fetch**: each fetched color of the fragment stage is read through the element
-//!   the consumer pushes for it (`PushField::FetchedColor`). Metal orders each fetch after the
-//!   earlier fragments of the draw that cover the pixel; a fragment stage reads the attachment
-//!   ordered between draws alone (`lower::fragment::color`), whose consumer orders the draws by
-//!   barriers. In a multisampled pipeline
-//!   (`rasterSampleCount` above 1) Metal runs a function that reads a color attachment once per
-//!   covered sample, each invocation reading its own sample (measured), so the stage, compiled for
-//!   the pipeline (`LoweringInputs::multisampled`), reads a multisampled image at
-//!   its `SampleId`, whose input runs it once
-//!   per covered sample: it is a per-sample function under the sample invocations below. A fetching
-//!   stage compiled for the other kind of pipeline (one sample against more, or the reverse)
-//!   declares an image of the wrong sample count: `NeedsInput(Multisampled)`. A color input the
-//!   function declares but never reads changes nothing at link: MSL says such a function *may* run
-//!   per sample, and an Apple M3 Max ran a function with a device atomic once per covered sample
-//!   under 4x multisampling with or without one.
+//!   the consumer pushes for it (`PushField::FetchedColor`), or as an input attachment or a tile
+//!   image (`lower::fragment::input`), ordered as `lower::fragment::color` states. In a
+//!   multisampled pipeline (`rasterSampleCount` above 1) Metal runs a function that reads a color
+//!   attachment once per covered sample, each invocation reading its own sample (measured), so the
+//!   stage, compiled for the pipeline (`LoweringInputs::multisampled`), reads a multisampled image
+//!   at its `SampleId`, whose input runs it once per covered sample: it is a per-sample function
+//!   under the sample invocations below. A fetching stage compiled for the other kind of pipeline
+//!   (one sample against more, or the reverse) declares an image of the wrong sample count:
+//!   `NeedsInput(Multisampled)`. A color input the function declares but never reads changes
+//!   nothing at link: MSL says such a function *may* run per sample, and an Apple M3 Max ran a
+//!   function with a device atomic once per covered sample under 4x multisampling with or without
+//!   one.
 //! - **Fragment invocations under multisampling**. With `rasterSampleCount` above 1 and
 //!   rasterization on, Metal runs a fragment function that reads `[[sample_id]]` or a
 //!   sample-qualified varying per sample (MSL 5.5: the function "may execute per-sample"), and
@@ -101,18 +99,16 @@
 //!   shading), each within half a pixel of the pixel center Metal reads it at; the compile layer
 //!   notes `PrecisionNote::MultisamplePosition` for them, as for a pixel-rate function's. Link
 //!   refuses a per-sample function's center varying on a device without the varyings' pixel form,
-//!   naming what the device lacks: `VkProperty::InterpolateAtOffsetCentered` (a device whose
-//!   `InterpolateAtOffset` does not read from the pixel center, as MoltenVK's does not, has no such
-//!   form, and has a pixel form only where it reads the varying at the pixel center itself) and
-//!   `shaderSampleRateInterpolationFunctions`; and a function that needs sample shading, or reads
-//!   `[[position]]` or a center varying per sample, on a device without `sampleRateShading`. Such a
-//!   function whose pixel reads all have forms on the device, but which was compiled without
-//!   `multisampled`, is `NeedsInput(Multisampled)`: compiled for the pipeline it links. A function
-//!   compiled for another device's forms is `Unsupported{SampleRateShading, NotImplemented}`. A
-//!   function that runs per pixel, or a pipeline of one sample, has no sample shading:
-//!   `FragCoord`'s x and y are the pixel's center and `SampleMask` the fragment's coverage. The
-//!   sample mask a function returns keeps, under either API, the samples of the invocation whose
-//!   bits it sets (measured with `[[sample_id]]` and with a device atomic).
+//!   naming what the device lacks: `VkProperty::InterpolateAtOffsetCentered` (which every device
+//!   has) and `shaderSampleRateInterpolationFunctions`; and a function that needs sample shading,
+//!   or reads `[[position]]` or a center varying per sample, on a device without
+//!   `sampleRateShading`. Such a function whose pixel reads all have forms on the device, but which
+//!   was compiled without `multisampled`, is `NeedsInput(Multisampled)`: compiled for the pipeline
+//!   it links. A function compiled for another device's forms is `Unsupported{SampleRateShading,
+//!   NotImplemented}`. A function that runs per pixel, or a pipeline of one sample, has no sample
+//!   shading: `FragCoord`'s x and y are the pixel's center and `SampleMask` the fragment's
+//!   coverage. The sample mask a function returns keeps, under either API, the samples of the
+//!   invocation whose bits it sets (measured with `[[sample_id]]` and with a device atomic).
 //! - **Fragment outputs**: a color output to an attachment the descriptor sets must have the
 //!   attachment's numeric class (`float` to a float, normalized, or sRGB format, `uint` to an
 //!   unsigned-integer one, `int` to a signed-integer one); an output of another class is Metal's
@@ -137,7 +133,7 @@
 //!   validation ends the process (`ColorAttachment`, `MetalAnswer::EndsProcess`). Over an
 //!   `A8Unorm` attachment 0 whose image holds Metal's alpha in red (`R8_UNORM`, no `A8_UNORM`),
 //!   the output holds Metal's alpha in its alpha lane too
-//!   (`StageIo::alpha_in_red_colors`), so Vulkan's coverage, which reads the output's alpha
+//!   (`ColorForm::Rotated::alpha_in_red`), so Vulkan's coverage, which reads the output's alpha
 //!   whatever the format keeps (the specification's multisample coverage section: "All alpha
 //!   values in this section refer only to the alpha component of the fragment shader output that
 //!   has a `Location` and `Index` decoration of zero"), reads Metal's alpha;
@@ -157,16 +153,18 @@
 //!   (`VUID-VkPipelineMultisampleStateCreateInfo-alphaToOneEnable-00785`), so the pipeline's
 //!   requirements name the feature (`GraphicsState::multisample_features`) and a device without
 //!   it is refused `Unsupported{AlphaToOne, Feature(AlphaToOne)}`: a device gap, never a refusal
-//!   of the field itself.
+//!   of the field itself. Vulkan replaces the alpha lane the function wrote, so where that lane is
+//!   not Metal's alpha (an extended-range or word attachment at color 0, whose codes the function
+//!   stores, `ARGB8Unorm`, `A8Unorm` held in red) the function writes Metal's alpha as one itself
+//!   (`StageIo::opaque_color`), the state stays off and the pipeline needs no feature.
 //! - **Vertex amplification**: `maxVertexAmplificationCount` above 1 makes a pipeline whose draws
-//!   may be multiview, which needs `multiview`; its draws of more amplifications than the device's
-//!   `maxMultiviewViewCount` are draws of one amplification each. A count of 0 is an invalid
+//!   may be multiview, which needs `multiview`, and which the runtime refuses as a state
+//!   (`RenderPipelineKind::VertexAmplification`). A count of 0 is an invalid
 //!   descriptor. `GraphicsState::declares_layer` states whether a stage declares `Layer` (a vertex
 //!   function that chooses its render target slice, or a fragment function that reads it), which a
-//!   multiview pipeline cannot (`VUID-VkGraphicsPipelineCreateInfo-renderPass-06050`, `-06059`):
-//!   the binder refuses such a pipeline's amplified draws, and its draws at a count of 1 are
-//!   ordinary layered rendering. A mesh pipeline keeps its count and needs no `multiview`: its
-//!   draws of more than one amplification are refused at the draw (`bind::graphics`).
+//!   multiview pipeline cannot (`VUID-VkGraphicsPipelineCreateInfo-renderPass-06050`, `-06059`);
+//!   its draws at a count of 1 are ordinary layered rendering. A mesh pipeline keeps its count and
+//!   needs no `multiview`.
 
 use std::collections::BTreeSet;
 
@@ -189,7 +187,9 @@ use crate::pipeline::color_writes;
 use crate::pipeline::graphics::{ColorAttachmentState, GraphicsState, TessellationState};
 use crate::pipeline::interface::StageInterface;
 use crate::pipeline::link::RenderLinkInputs;
-use crate::pipeline::rotated_blend::{alpha_in_red_blend, rotated_blend, RotatedBlend};
+use crate::pipeline::rotated_blend::{
+    alpha_in_red_blend, rotated_blend, rotates_blend_color, RotatedBlend,
+};
 use crate::pipeline::stage_io::{
     CoverageLoop, Interpolation, IoNumeric, IoRole, Sampling, StageBuiltin, StageIo,
 };
@@ -197,13 +197,27 @@ use crate::pipeline::sym::{PushField, SampledType, Stage};
 use crate::pipeline::vertex::{VertexInputState, VertexStride};
 use crate::vk;
 
+/// The format a pipeline checks its fragment outputs against and names in the
+/// Vulkan state. An Apple M4 Pro makes a pipeline for either packed 10-bit code
+/// stream, with or without blending. Its outputs take the same class and channel
+/// count as R16Float and RG16Float. The runtime holds no image of either stream
+/// (`metal::format::packed_codes`), so a pipeline alone needs a format here.
+fn output_format(pf: metal::PixelFormat) -> metal::PixelFormat {
+    use metal::PixelFormat as P;
+    match pf {
+        P::R10UnormPACKED => P::R16Float,
+        P::RG10UnormPACKED => P::RG16Float,
+        _ => pf,
+    }
+}
+
 /// Whether the fragment stage `fs` reads a color attachment of render inputs `r` through the
 /// sampled-texture array's element the consumer pushes for it (`PushField::FetchedColor`, the
 /// identity domains' form), each such attachment
 /// checked as an input attachment of it is: the pipeline has it, its view holds Metal's channels
 /// or the UNORM codes of a `BGR10_XR`, `BGRA10_XR` or `RGB10A8_2P_XR10` attachment's bits, which
-/// the stage decodes (`lower::fragment::color`; no rotated or two-plane YCbCr format, nor an
-/// extended-range one held raw, whose texels the view does not hold as Metal's), and its format's
+/// the stage decodes. A rotated format, a two-plane YCbCr format, a packed 10-bit code stream
+/// or an extended-range format held raw has no such view. Check too that its format's
 /// numeric class is the one the stage reads, else Metal's pipeline error.
 fn textured_fetches(r: &RenderLinkInputs, fs: Option<&StageInterface>) -> Result<bool, Error> {
     let mut any = false;
@@ -225,11 +239,18 @@ fn textured_fetches(r: &RenderLinkInputs, fs: Option<&StageInterface>) -> Result
             let refused = Unsupported::format_use(FormatCause::ExtendedRangeRead);
             return Err(refused.at_attachment(Attachment::Color(color)).into());
         }
-        if metal::format::rotated_channels(pf)
-            || metal::format::ycbcr_renders(pf)
+        let cause = if metal::format::rotated_channels(pf) {
+            Some(FormatCause::RotatedRead)
+        } else if metal::format::ycbcr_renders(pf)
             || metal::format::ycbcr_pass_refused(pf)
+            || metal::format::packed_codes(pf)
         {
-            let refused = Unsupported::not_implemented(Feature::Format);
+            Some(FormatCause::VideoRead)
+        } else {
+            None
+        };
+        if let Some(cause) = cause {
+            let refused = Unsupported::format_use(cause);
             return Err(refused.at_attachment(Attachment::Color(color)).into());
         }
         if sampled_type(pf).unwrap_or(SampledType::Float) != texels {
@@ -270,8 +291,8 @@ fn topology(class: PrimitiveTopologyClass) -> vk::PrimitiveTopology {
 }
 
 /// The vertex amplification count of render inputs `r` (see the module docs), of a mesh pipeline
-/// where `mesh`: it draws no amplification as a view, so it needs no multiview (its draws of more
-/// than one amplification are refused at the draw, `bind::graphics`).
+/// where `mesh`: it draws no amplification as a view, so it needs no multiview (the runtime's draws
+/// of it are of one amplification).
 fn vertex_amplification(r: &RenderLinkInputs, mesh: bool, p: &DeviceProfile) -> Result<u32, Error> {
     let count = r.max_vertex_amplification_count;
     if count == 0 {
@@ -290,7 +311,6 @@ fn vertex_amplification(r: &RenderLinkInputs, mesh: bool, p: &DeviceProfile) -> 
         )
         .into());
     }
-    // More amplifications than the device has views draw one amplification at a time.
     Ok(count)
 }
 
@@ -317,24 +337,18 @@ pub fn graphics_state(
     let declares_layer = std::iter::once(vs).chain(fs).any(|s| {
         s.io.builtins.contains(&StageBuiltin::Layer)
             || s.io.zero_indices.contains(&StageBuiltin::Layer)
+            || s.io.fetches_layer
     });
-    let limits = &p.fields().limits;
     let used = r
         .color_attachments
         .iter()
         .rposition(Option::is_some)
         .map_or(0, |i| i + 1) as u64;
-    if used > u64::from(limits.max_color_attachments) {
-        return Err(Unsupported::needs(
-            Feature::InterfaceComponents,
-            Capability::Limit {
-                limit: VkLimit::MaxColorAttachments,
-                required: used,
-                available: u64::from(limits.max_color_attachments),
-            },
-        )
-        .into());
-    }
+    p.within(
+        Feature::InterfaceComponents,
+        VkLimit::MaxColorAttachments,
+        used,
+    )?;
     // The attachments the fragment function writes, through a first (index 0) output; the
     // others keep their contents (see the module docs). `declared` adds those a dual-source second
     // output alone names, which Vulkan's fragment output interface counts as declared.
@@ -402,7 +416,7 @@ pub fn graphics_state(
                     }
                     // An extended UNORM attachment uses the image itself. The
                     // function writes as the codes over their maximum
-                    // (`LoweringInputs::extended_unorm_colors`): Metal's mask on the image's
+                    // (`ColorForm::Unorm`): Metal's mask on the image's
                     // channels (single-plane XR exchanges red and blue; `BGR10_XR`'s two alpha bits
                     // written with its codes: ones, as Metal's store writes them, or zeros under a
                     // blend that reads the source's alpha from the first output,
@@ -412,7 +426,8 @@ pub fn graphics_state(
                     if metal::format::extended_unorm(a.pixel_format) {
                         use vk::ColorComponentFlags as C;
                         let written_here = written.contains(&(index as u32));
-                        let blend = match written_here && color_writes::extended_unorm_blended(a) {
+                        let blend = match written_here && color_writes::extended_unorm_blended(a, p)
+                        {
                             true => crate::pipeline::extended_blend::extended_blend(a, p)?,
                             false => None,
                         };
@@ -428,7 +443,7 @@ pub fn graphics_state(
                         }
                         let write_mask = match a.pixel_format {
                             _ if !written_here => C::empty(),
-                            metal::PixelFormat::BGRA10XR => mask,
+                            pf if ExtendedRange::alpha_codes(pf) => mask,
                             _ => {
                                 let color = mask & (C::R | C::G | C::B);
                                 match color.is_empty() {
@@ -480,12 +495,7 @@ pub fn graphics_state(
                         && fs.is_some_and(|f| {
                             use crate::device::requirements::VkFeature as VF;
                             let color = index as u32;
-                            if !f
-                                .io
-                                .color_writes
-                                .get(&color)
-                                .is_some_and(|rs| rs.iter().flatten().any(|r| r.is_float_blend()))
-                            {
+                            if !f.io.held(color).blends_float() {
                                 // Compiled without this attachment's shader blend: let
                                 // `color_writes::check` return `NeedsInput(ColorWrites)` after
                                 // descriptor checks instead of misreporting an unsupported format.
@@ -521,15 +531,6 @@ pub fn graphics_state(
                     let alpha_red = metal::format::alpha_in_red(a.pixel_format, p);
                     let rotated = metal::format::rotated_channels(a.pixel_format) || alpha_red;
                     let mut blended = a.blending_enabled && !replaced && !unwritten_extended;
-                    // A blend into a two-plane YCbCr `_sRGB` twin a pass renders is not measured
-                    // (`metal::format::ycbcr_renders`): whether Metal's tile blends the texels'
-                    // linear values or their encoding.
-                    let srgb_twin = metal::format::ycbcr_renders(a.pixel_format)
-                        && metal::format::ycbcr_format(a.pixel_format)
-                            .is_some_and(|f| f.reads == metal::format::YCbCrReads::Srgb);
-                    if blended && srgb_twin {
-                        return Err(Unsupported::not_implemented(Feature::Format).into());
-                    }
                     let descriptor_mask = color_write_mask(a.write_mask)?;
                     let descriptor_mask = match (alpha_red, rotated) {
                         (true, _) => rotated_mask(descriptor_mask) & vk::ColorComponentFlags::R,
@@ -541,29 +542,13 @@ pub fn graphics_state(
                     // is empty whatever the descriptor's.
                     let mut write_mask = match extended {
                         _ if !written_here => vk::ColorComponentFlags::empty(),
-                        // A mask of some of the codes one word holds, which the function would
-                        // merge into the word over an ordered read of the attachment: not built.
-                        Some(form) => extended_write_mask(form, descriptor_mask).map_err(|e| {
-                            match color_writes::merged_extended(a) {
-                                true => {
-                                    crate::lower::fragment::fetch::computed_write_refused().into()
-                                }
-                                false => e,
-                            }
-                        })?,
+                        Some(form) => extended_write_mask(form, descriptor_mask)?,
                         None => descriptor_mask,
                     };
                     let blend = match (replaced || unwritten_extended, rotated) {
                         (true, _) => None,
                         (false, false) => blend_factors(a, p)?,
                         (false, true) if alpha_red => alpha_in_red_blend(a, p)?,
-                        // A blend no Vulkan state on the rotated image gives, which the function
-                        // would compute over an ordered read of the attachment: not built.
-                        (false, true) if color_writes::rotated_blend_in_shader(a, p) => {
-                            return Err(
-                                crate::lower::fragment::fetch::computed_write_refused().into()
-                            );
-                        }
                         // The second output the rotation needs is the function's only beside
                         // a first output to the attachment; without one the draw writes nothing
                         // there whatever the blend (its mask is empty).
@@ -575,12 +560,13 @@ pub fn graphics_state(
                             Some(RotatedBlend::Synthesized(..)) | None => None,
                         },
                     };
+                    let output = output_format(a.pixel_format);
                     let mut usages = BTreeSet::from([FormatUsage::ColorAttachment]);
                     if blended
                         && extended.is_none()
-                        && sampled_type(a.pixel_format) == Some(SampledType::Float)
+                        && sampled_type(output) == Some(SampledType::Float)
                     {
-                        if let Ok(base) = vk_format(a.pixel_format, &usages, p) {
+                        if let Ok(base) = vk_format(output, &usages, p) {
                             let format_components = base
                                 .format
                                 .block()
@@ -600,11 +586,11 @@ pub fn graphics_state(
                     if blended {
                         usages.insert(FormatUsage::ColorAttachmentBlend);
                     }
-                    let mapping = vk_format(a.pixel_format, &usages, p)?;
+                    let mapping = vk_format(output, &usages, p)?;
                     // The format holds Metal's alpha in red for these usages exactly where the
                     // function wrote it there (`alpha_in_red`, of the attachment usage alone).
                     if (mapping.emulation == FormatEmulation::AlphaInRed) != alpha_red {
-                        return Err(Unsupported::not_implemented(Feature::Format).into());
+                        return Err(Unsupported::format_use(FormatCause::AlphaInRedBlend).into());
                     }
                     let format = mapping.format;
                     Ok(ColorAttachmentState {
@@ -643,6 +629,7 @@ pub fn graphics_state(
                 .map_err(|e| e.at_attachment(Attachment::Color(index as u32)))?;
         }
     }
+    let rotated_blend_color = rotated_blend_color(r, &color_attachments, p)?;
     let alpha_to_coverage = reads_alpha_to_coverage(r, fs)?;
     let ds = BTreeSet::from([FormatUsage::DepthStencilAttachment]);
     let depth_format = match r.depth_format {
@@ -735,6 +722,7 @@ pub fn graphics_state(
         rasterization_samples,
         alpha_to_coverage,
         alpha_to_one: r.alpha_to_one,
+        rotated_blend_color,
         rasterizer_discard: !r.rasterization_enabled,
         dynamic_states,
         max_vertex_amplification_count,
@@ -750,15 +738,9 @@ pub fn graphics_state(
                 .iter()
                 .any(|o| o.role == IoRole::ViewportIndex),
         // A band variant's pipeline states its band (`link`).
-        line_band: None,
         writes_point_size: vs.writes_point_size(),
-        writes_depth: fs.is_some_and(|fs| {
-            fs.io
-                .builtins
-                .iter()
-                .any(|b| matches!(b, StageBuiltin::FragDepth(_)))
-        }),
         reads_barycentric_coord: fs.is_some_and(|fs| reads_barycentric_coord(&fs.io)),
+        reads_flat_input: fs.is_some_and(|fs| reads_flat_input(&fs.io)),
         reads_primitive_id: fs.is_some_and(|fs| reads_primitive_id(&fs.io)),
         // Read from the fragment module's words once it is made (`link::render_state`).
         interpolates_at_sample: false,
@@ -785,6 +767,49 @@ fn reads_barycentric_coord(io: &StageIo) -> bool {
     io.builtins
         .iter()
         .any(|b| matches!(b, StageBuiltin::BaryCoord { .. }))
+}
+
+/// Whether a fragment stage of interface `io` reads a flat input whose value depends on the
+/// provoking vertex (`GraphicsState::reads_flat_input`): a flat varying it neither reads per
+/// primitive nor reads flat because its vertex function writes it alike at every vertex.
+fn reads_flat_input(io: &StageIo) -> bool {
+    io.inputs.iter().any(|v| {
+        matches!(
+            v.role,
+            IoRole::Varying {
+                interpolation: Some(Interpolation::Flat),
+                ..
+            }
+        ) && !io.uniform_inputs.contains(&v.key)
+            && !io.primitive_inputs.contains(&v.key)
+    })
+}
+
+/// The list of what a mesh function emits (`GraphicsState::topology`), from the execution mode its
+/// module `words`, which this crate wrote, states (`lower::mesh`): triangles where it states
+/// neither points nor lines.
+pub(crate) fn mesh_topology(words: &[u32]) -> vk::PrimitiveTopology {
+    use crate::spv::{ExecutionMode, Op};
+    let mut rest = words.get(5..).unwrap_or_default();
+    while let Some(&first) = rest.first() {
+        let count = (first >> 16) as usize;
+        let Some((inst, after)) = rest.split_at_checked(count).filter(|_| count > 0) else {
+            break;
+        };
+        rest = after;
+        if first & 0xFFFF == Op::ExecutionMode as u32 {
+            match inst.get(2).copied() {
+                Some(mode) if mode == ExecutionMode::OutputPoints as u32 => {
+                    return vk::PrimitiveTopology::POINT_LIST
+                }
+                Some(mode) if mode == ExecutionMode::OutputLinesEXT as u32 => {
+                    return vk::PrimitiveTopology::LINE_LIST
+                }
+                _ => {}
+            }
+        }
+    }
+    vk::PrimitiveTopology::TRIANGLE_LIST
 }
 
 /// Whether `words`, a module this crate wrote, statically uses `GLSL.std.450`'s
@@ -1003,17 +1028,49 @@ fn reads_alpha_to_coverage(
     });
     // An attachment 0 held with its channels rotated takes Metal's alpha in its red, where
     // Vulkan's coverage reads its alpha (Metal's blue). One holding Metal's alpha in red takes
-    // that alpha in its alpha lane too (`StageIo::alpha_in_red_colors`, which
+    // that alpha in its alpha lane too (`ColorForm::Rotated::alpha_in_red`, which
     // `color_writes::check` holds to the pipeline's), so the coverage reads Metal's alpha, as
     // Metal's does through an `A8Unorm` attachment 0 (probe `a8`'s uses: the masks of every alpha
     // in 1/32 steps at four samples are `RGBA8Unorm`'s).
     if reads
         && r.color_attachments[0].is_some_and(|a| metal::format::rotated_channels(a.pixel_format))
     {
-        let refused = Unsupported::not_implemented(Feature::Format);
+        let refused = Unsupported::format_use(FormatCause::RotatedCoverage);
         return Err(refused.at_attachment(Attachment::Color(0)).into());
     }
     Ok(reads)
+}
+
+/// Whether the blends of `states`, the attachments `r` describes, read the blend constants rotated
+/// (`rotated_blend::rotates_blend_color`), one state of all of a draw's attachments.
+///
+/// Err: `NotImplemented(Format)` naming `FormatCause::RotatedBlend`, at the attachment that rotates
+/// them, where another's blend reads them unrotated.
+pub(super) fn rotated_blend_color(
+    r: &RenderLinkInputs,
+    states: &[Option<ColorAttachmentState>],
+    p: &DeviceProfile,
+) -> Result<bool, Error> {
+    let mut read = [None; 2];
+    for (index, (state, of)) in states.iter().zip(&r.color_attachments).enumerate() {
+        let (Some(state), Some(of)) = (state, of) else {
+            continue;
+        };
+        // An attachment the draw writes nothing of takes any blend.
+        let blend = state.blend.filter(|_| !state.write_mask.is_empty());
+        if blend.is_some_and(|blend| blend.reads_constants()) {
+            let turned =
+                metal::format::rotated_channels(of.pixel_format) && rotates_blend_color(of, p);
+            read[usize::from(turned)] = Some(index as u32);
+        }
+    }
+    match read {
+        [None, Some(_)] => Ok(true),
+        [_, Some(index)] => Err(Unsupported::format_use(FormatCause::RotatedBlend)
+            .at_attachment(Attachment::Color(index))
+            .into()),
+        [_, None] => Ok(false),
+    }
 }
 
 /// The color attachment states `states` made identical, on a profile without `independentBlend`,
@@ -1101,10 +1158,9 @@ fn uniform_blend(
 /// code and zeroes its word's low six bits, every word of each tile it stores alike: an Apple M3
 /// Max and an M4, byte-identical). A mask of some of the channels one component holds
 /// (`BGR10_XR`'s word, `RGB10A2Unorm_sRGB`'s, the two-plane forms' color word) is
-/// `NotImplemented(Format)` here: no mask of the raw components keeps one code of a word and
-/// writes another. The merge of such a mask's codes into the word over an ordered read of the
-/// attachment (`color_writes::merged_extended`) is not built: the caller refuses it
-/// (`fetch::computed_write_refused`). A bfloat form's channels
+/// `NotImplemented(Format)`, naming `FormatCause::ExtendedRangeMask`: no mask of the raw components
+/// keeps one code of a word and writes another, and the function's merge of such a mask's codes
+/// into the word over an ordered read of the attachment is not built. A bfloat form's channels
 /// are its own (red; red and green; all four), each a raw component; a mask of some of them is
 /// unmeasured and refused as above.
 fn extended_write_mask(
@@ -1112,14 +1168,7 @@ fn extended_write_mask(
     mask: vk::ColorComponentFlags,
 ) -> Result<vk::ColorComponentFlags, Error> {
     use vk::ColorComponentFlags as C;
-    let channels = match form {
-        ExtendedRange::Bgr10 { .. } => C::R | C::G | C::B,
-        ExtendedRange::R10X6 | ExtendedRange::R10X6Srgb => C::R,
-        ExtendedRange::Rg10X12 | ExtendedRange::Rg10X12Srgb => C::R | C::G,
-        ExtendedRange::R16Bfloat => C::R,
-        ExtendedRange::Rg16Bfloat => C::R | C::G,
-        _ => C::R | C::G | C::B | C::A,
-    };
+    let channels = color_write_mask(form.channels())?;
     let kept = mask & channels;
     if kept.is_empty() {
         return Ok(C::empty());
@@ -1131,11 +1180,11 @@ fn extended_write_mask(
     // The two-plane forms hold the color word in the first component and the alpha byte in the
     // second: a mask of the three color codes alone, or of alpha alone, keeps the other
     // component's bytes as the device's pass stores it (the same bytes where a Metal write left
-    // them), as `BGRA10_XR`'s fields below.
+    // them).
     if let ExtendedRange::Planes { .. } = form {
         let color = kept & (C::R | C::G | C::B);
         if !color.is_empty() && color != C::R | C::G | C::B {
-            return Err(Unsupported::not_implemented(Feature::Format).into());
+            return Err(Unsupported::format_use(FormatCause::ExtendedRangeMask).into());
         }
         let word = if color.is_empty() { C::empty() } else { C::R };
         let alpha = if kept.contains(C::A) {
@@ -1145,12 +1194,8 @@ fn extended_write_mask(
         };
         return Ok(word | alpha);
     }
-    // Blue, green, red and alpha in the fields from the lowest: red and blue trade places.
-    if let ExtendedRange::Bgra10 { .. } = form {
-        return Ok(swap_red_blue(kept));
-    }
     if kept != channels {
-        return Err(Unsupported::not_implemented(Feature::Format).into());
+        return Err(Unsupported::format_use(FormatCause::ExtendedRangeMask).into());
     }
     Ok(match form.raw_components() {
         1 => C::R,
@@ -1189,23 +1234,17 @@ fn second_planes(
         .take(used as usize)
         .map(|a| a.map(|a| a.pixel_format))
         .collect();
-    let max = p.fields().limits.max_color_attachments;
     for (index, place) in metal::format::second_plane_attachments(&formats) {
         let at = |e: Error| e.at_attachment(Attachment::Color(index));
         let Some(a) = r.color_attachments.get(index as usize).copied().flatten() else {
             continue;
         };
-        if u64::from(place) >= u64::from(max) {
-            return Err(at(Unsupported::needs(
-                Feature::InterfaceComponents,
-                Capability::Limit {
-                    limit: VkLimit::MaxColorAttachments,
-                    required: u64::from(place) + 1,
-                    available: u64::from(max),
-                },
-            )
-            .into()));
-        }
+        p.within(
+            Feature::InterfaceComponents,
+            VkLimit::MaxColorAttachments,
+            u64::from(place) + 1,
+        )
+        .map_err(at)?;
         if r.raster_sample_count > 1 {
             return Err(at(
                 Unsupported::format_use(FormatCause::TwoPlaneSamples).into()
@@ -1265,7 +1304,8 @@ fn check_outputs(
         else {
             continue;
         };
-        match (o.ty.numeric, sampled_type(a.pixel_format)) {
+        let output = output_format(a.pixel_format);
+        match (o.ty.numeric, sampled_type(output)) {
             (IoNumeric::Float, Some(SampledType::Float))
             | (IoNumeric::Uint, Some(SampledType::Uint))
             | (IoNumeric::Sint, Some(SampledType::Sint)) => {}
@@ -1273,7 +1313,7 @@ fn check_outputs(
         }
         // Fewer components than the format's channels: Metal's pipeline error, where Vulkan would
         // write undefined values to the missing ones.
-        if color_output_components(a.pixel_format).is_some_and(|n| o.ty.components < n) {
+        if color_output_components(output).is_some_and(|n| o.ty.components < n) {
             return Err(invalid(attachment));
         }
     }
@@ -1285,17 +1325,12 @@ fn check_outputs(
     if dual.is_empty() {
         return Ok(());
     }
-    let max = p.fields().limits.max_fragment_dual_src_attachments;
-    let over = |required: u64| -> Error {
-        Unsupported::needs(
+    let within = |required: u64| {
+        p.within(
             Feature::DualSourceBlending,
-            Capability::Limit {
-                limit: VkLimit::MaxFragmentDualSrcAttachments,
-                required,
-                available: u64::from(max),
-            },
+            VkLimit::MaxFragmentDualSrcAttachments,
+            required,
         )
-        .into()
     };
     for &a in &dual {
         // Metal blends a second output only with the first ("does not write to render target
@@ -1303,16 +1338,11 @@ fn check_outputs(
         if !second.contains(&a) || !written.contains(&a) {
             return Err(invalid(a));
         }
-        if a >= max {
-            return Err(over(u64::from(a) + 1).at_attachment(Attachment::Color(a)));
-        }
+        within(u64::from(a) + 1).map_err(|e| e.at_attachment(Attachment::Color(a)))?;
     }
     // VUID-vkCmdDraw-maxFragmentDualSrcAttachments-09239 (and its twin of every draw command): with
     // dual-source blending, the attachments written stay within the dual-source limit.
-    if written.len() as u64 > u64::from(max) {
-        return Err(over(written.len() as u64));
-    }
-    Ok(())
+    within(written.len() as u64)
 }
 
 /// The write mask `mask` of Metal's channels, of an image holding them rotated

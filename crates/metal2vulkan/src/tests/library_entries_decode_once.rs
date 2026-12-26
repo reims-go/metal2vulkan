@@ -17,10 +17,10 @@
 //!   pipelines, read **one** decode between them
 //!   ([`the_entries_of_one_library_decode_its_module_once`]). An object each, which is what a
 //!   consumer that shares nothing does, reads six.
-//! - **A plain answer and the entry share it too.** A render creation asks whether its vertex
-//!   stage returns a value before it compiles it, and both the question and the compile need the
-//!   module's decode: through one object they read it once
-//!   ([`a_plain_answer_and_the_stages_entry_decode_the_module_once`]).
+//! - **A question of the entry's type and the entry share it too.** A render creation of OpenGL
+//!   mode asks whether its vertex stage returns a value before it compiles it, and both the
+//!   question and the compile need the module's decode: through one object they read it once
+//!   ([`whether_a_stage_returns_a_value_and_its_entry_decode_the_module_once`]).
 //! - **A partition check and the compile share one order.** A compute creation asks whether its
 //!   kernel observes the threadgroup partition before it compiles it, and both read the kernel's
 //!   specialized entry ordered for the device: through one object the entry is ordered once, and
@@ -29,6 +29,12 @@
 //! - **Not across libraries.** Two libraries of different bytes read a decode each, however the
 //!   object is shared: the module's own AIR hash keys the decode, so nothing of one library is
 //!   taken for another ([`two_libraries_decode_their_modules_apart`]).
+//! - **A linked function's module too.** Kernels that link the same functions read each of their
+//!   modules once
+//!   ([`a_linked_function_s_module_is_decoded_once_for_the_kernels_that_link_it`]).
+//! - **Equal entries lower once.** Values of a function constant that leave a function the same
+//!   code share one specialized entry and one lowering of it, each compile stated under its own
+//!   key ([`function_constants_that_leave_one_entry_share_its_lowering`]).
 //! - **The same module, word for word.** Every entry compiled from a shared decode is the module
 //!   its own unshared compile makes, word for word, and its artifact is byte for byte the same.
 //! - **The same charge, unit for unit.** Every entry compiled from a shared decode is charged the
@@ -41,27 +47,30 @@
 //!   `HASH` is verified against its bitcode when the container is parsed
 //!   ([`a_librarys_stated_air_hash_is_the_hash_of_the_bitcode_a_compile_reads`],
 //!   [`a_metallib_whose_stated_hash_is_not_its_bitcodes_is_refused`]).
+//! - **No bitcode of a function that is gone.** What it keeps, it keeps under digests: a function
+//!   dropped with its library leaves its bitcode held by nothing
+//!   ([`an_object_keeps_no_bitcode_of_a_function_that_is_gone`]).
 //! - **Bounded.** Filled past its bounds, it keeps the most recently used entries and no more,
 //!   and what it holds stays within its byte bounds
 //!   ([`an_object_filled_past_its_bounds_keeps_only_the_most_recent`]); asked past its decode
-//!   and answer bounds, it keeps the most recent decodes and answers and no more
-//!   ([`an_object_asked_past_its_decode_and_answer_bounds_keeps_only_the_most_recent`]).
+//!   bound, it keeps the most recent decodes and no more
+//!   ([`an_object_asked_past_its_decode_bound_keeps_only_the_most_recent`]).
 //! - **What holding it costs.** The headline part reports what one decode charges the ledger and
 //!   holds four of the largest committed module's to the object's byte bound, so a bound that
 //!   could not hold a library's one decode would fail here.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use crate::air::container;
 use crate::budget::{Budget, Meter};
-use crate::device::{Device, DeviceDescription};
+use crate::device::Device;
 use crate::library::{Library, LibraryType};
 use crate::lower::select::LowerInputs;
 use crate::pipeline::compile::{
     compile_stage, compile_stage_from, kernel_observes_partition, InputsFrom, StageEntries,
 };
-use crate::pipeline::testing::{fixtures_dir, llvm_assemble, AssembleError};
-use crate::pipeline::FunctionDescriptor;
+use crate::pipeline::testing::{device, fixtures_dir, llvm_assemble};
+use crate::pipeline::{FunctionDescriptor, LinkedFunctions};
 
 /// The multi-entry fixture: one module of six kernels, which is the shape a library of several
 /// entries has (`reflection/encoder_types`, the fixture a translation split was recorded over).
@@ -70,24 +79,9 @@ const MANY: &str = "reflection/encoder_types";
 /// A second fixture, of other bytes: what must not take the first's decode.
 const OTHER: &str = "reflection/textures";
 
-fn device() -> Device {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../metal2vulkan-validation/profiles/moltenvk-m3.json");
-    let text = std::fs::read_to_string(path).expect("profile");
-    let desc = DeviceDescription::from_khronos_json(&text, None).expect("description");
-    Device::from_queries(desc).expect("device")
-}
-
-fn fixture(name: &str) -> Option<Vec<u8>> {
+fn fixture(name: &str) -> Vec<u8> {
     let path: PathBuf = fixtures_dir().join(format!("{name}.ll"));
-    match llvm_assemble(&path) {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected {name}.ll: {why}"),
-    }
+    llvm_assemble(&path)
 }
 
 /// Every stage of `library`, in table order: a library's entries as a consumer asks for them one
@@ -167,8 +161,8 @@ fn from_entries(
 /// to its own unshared compile word for word and byte for byte, so the sharing changes no output.
 #[test]
 fn the_entries_of_one_library_decode_its_module_once() {
-    let Some(bitcode) = fixture(MANY) else { return };
-    let device = device();
+    let bitcode = fixture(MANY);
+    let device = device("moltenvk-m3");
     let library = Library::from_air(&bitcode).expect("library");
     let stages = stages(&library);
     let n = u64::try_from(stages.len()).expect("the entries");
@@ -247,7 +241,7 @@ fn the_entries_of_one_library_decode_its_module_once() {
     // The same for the largest module the committed fixtures hold, which is what the bound has to
     // hold four of for a library of its size.
     for name in ["engine/hfb_filter_bank", "engine/tns_mm_flags"] {
-        let Some(bitcode) = fixture(name) else { return };
+        let bitcode = fixture(name);
         let mut meter = Meter::new(&Budget::standard());
         let before = meter.ledger();
         let decoded = crate::air::decode(&bitcode, &mut meter).expect("the module decodes");
@@ -265,15 +259,107 @@ fn the_entries_of_one_library_decode_its_module_once() {
     }
 }
 
+/// Two kernels that link the same functions through one object read each module once: the kernels'
+/// own, which one of the functions is in too, and the module of the others. Each compile is its
+/// own unshared one, word for word, byte for byte and work unit for work unit.
+#[test]
+fn a_linked_function_s_module_is_decoded_once_for_the_kernels_that_link_it() {
+    let (callers, functions) = (
+        fixture("engine/linked_visible_caller"),
+        fixture("engine/linked_visible_functions"),
+    );
+    let device = device("moltenvk-m3");
+    let callers = Library::from_air(&callers).expect("library");
+    let functions = Library::from_air(&functions).expect("library");
+    let mut linked = LinkedFunctions::new();
+    for name in ["linked_scale", "linked_blend", "linked_sample"] {
+        linked = linked.with_private_function(functions.function(name).expect(name));
+    }
+    linked = linked.with_private_function(callers.function("linked_offset").expect("offset"));
+    let entries = StageEntries::new();
+    for (name, decodes) in [
+        ("linked_visible_caller", (2, 1)),
+        ("linked_visible_sampling", (2, 4)),
+    ] {
+        let mut fd = FunctionDescriptor::new(callers.function(name).expect(name));
+        fd.linked = linked.clone();
+        let expected = alone(&fd, &device);
+        let work = from_entries(&fd, &device, &entries, &expected);
+        assert_eq!(
+            work, expected.2,
+            "{name}: the work units of its own compile"
+        );
+        assert_eq!(
+            entries.decodes(),
+            decodes,
+            "{name}: decodes read, and found"
+        );
+    }
+}
+
+/// The object keeps no function a program let go of: a vertex function, whose varyings alike at
+/// every vertex of a primitive it finds too, and a kernel with the functions it links, each
+/// compiled through one object and dropped with its library, leave their bitcode held by nothing.
+/// What it keeps of them still answers: the same bytes loaded again specialize nothing.
+#[test]
+fn an_object_keeps_no_bitcode_of_a_function_that_is_gone() {
+    let (vertex, callers, functions) = (
+        fixture("examples/runtime_examples"),
+        fixture("engine/linked_visible_caller"),
+        fixture("engine/linked_visible_functions"),
+    );
+    let device = device("moltenvk-m3");
+    let entries = StageEntries::new();
+    let load = || {
+        let [vertex, callers, functions] =
+            [&vertex, &callers, &functions].map(|air| Library::from_air(air).expect("library"));
+        let mut linked = LinkedFunctions::new();
+        for name in ["linked_scale", "linked_blend", "linked_sample"] {
+            linked = linked.with_private_function(functions.function(name).expect(name));
+        }
+        linked = linked.with_private_function(callers.function("linked_offset").expect("offset"));
+        let mut caller = callers
+            .function("linked_visible_caller")
+            .map(FunctionDescriptor::new);
+        caller.as_mut().expect("the caller").linked = linked;
+        let vertex = vertex
+            .function("colored_vertex")
+            .map(FunctionDescriptor::new);
+        [
+            vertex.expect("the vertex function"),
+            caller.expect("the caller"),
+        ]
+    };
+    for round in 0..2 {
+        let stages = load();
+        for fd in &stages {
+            from_entries(fd, &device, &entries, &alone(fd, &device));
+        }
+        assert_eq!(
+            (entries.counts(), entries.uniform_varyings_counts()),
+            ((2, 2 * round), (1, round)),
+            "two entries and one vertex function's varyings, made once"
+        );
+        let own = stages.iter().map(|fd| &fd.function);
+        let linked = stages.iter().flat_map(|fd| &fd.linked.private_functions);
+        let held: Vec<_> = (own.chain(linked.map(|linked| &linked.function)))
+            .map(|f| (f.info().name.to_owned(), f.module_held()))
+            .collect();
+        assert_eq!(held.len(), 6);
+        drop(stages);
+        for (name, held) in held {
+            assert!(!held(), "the object holds the bitcode of {name}");
+        }
+    }
+}
+
 /// Two libraries of different bytes read a decode each, however the object is shared: the
 /// module's own AIR hash keys the decode, so a fix that collapsed decodes across unrelated input
 /// would fail here.
 #[test]
 fn two_libraries_decode_their_modules_apart() {
-    let (Some(many), Some(other)) = (fixture(MANY), fixture(OTHER)) else {
-        return;
-    };
-    let device = device();
+    let (many, other) = (fixture(MANY), fixture(OTHER));
+    let device = device("moltenvk-m3");
     let first = Library::from_air(&many).expect("library");
     let second = Library::from_air(&other).expect("library");
     let one = stages(&first).swap_remove(0);
@@ -318,15 +404,13 @@ fn two_libraries_decode_their_modules_apart() {
     );
 }
 
-/// A render creation asks a plain question of its vertex stage before it compiles it
-/// (`RenderPipelineDescriptor::vertex_returns_value`), and both the question and the compile need
-/// the module's decode. Through one object they read it once; the question's answer and the
-/// stage's entry are still each made once, so what the sharing removed is a decode and nothing
-/// else.
+/// A render creation of OpenGL mode asks whether its vertex stage returns a value before it compiles
+/// it, and both the question and the compile need the module's decode. Through one object they read
+/// it once, and the question specializes nothing.
 #[test]
-fn a_plain_answer_and_the_stages_entry_decode_the_module_once() {
-    let Some(bitcode) = fixture(MANY) else { return };
-    let device = device();
+fn whether_a_stage_returns_a_value_and_its_entry_decode_the_module_once() {
+    let bitcode = fixture(MANY);
+    let device = device("moltenvk-m3");
     let library = Library::from_air(&bitcode).expect("library");
     let fd = stages(&library).swap_remove(0);
     let expected = alone(&fd, &device);
@@ -334,22 +418,22 @@ fn a_plain_answer_and_the_stages_entry_decode_the_module_once() {
     let entries = StageEntries::new();
     let mut meter = Meter::new(&Budget::standard());
     crate::pipeline::compile::stage_returns_value(&fd, &entries, &mut meter)
-        .expect("the plain answer");
+        .expect("the entry's type");
     assert_eq!(
         entries.decodes(),
         (1, 0),
-        "the plain answer reads the module's decode"
+        "the question reads the module's decode"
     );
     from_entries(&fd, &device, &entries, &expected);
     assert_eq!(
         entries.decodes(),
         (1, 1),
-        "the stage's compile copies the decode the plain answer read, rather than reading it again"
+        "the stage's compile copies the decode the question read, rather than reading it again"
     );
     assert_eq!(
         entries.counts(),
-        (2, 0),
-        "the answer and the entry are each made once: nothing else was shared"
+        (1, 0),
+        "the compile alone specializes the entry"
     );
 }
 
@@ -361,8 +445,8 @@ fn a_plain_answer_and_the_stages_entry_decode_the_module_once() {
 #[test]
 fn a_partition_check_and_the_kernels_compile_order_its_entry_once() {
     use crate::library::FunctionStage::Kernel;
-    let Some(bitcode) = fixture(MANY) else { return };
-    let device = device();
+    let bitcode = fixture(MANY);
+    let device = device("moltenvk-m3");
     let library = Library::from_air(&bitcode).expect("library");
     let kernels: Vec<FunctionDescriptor> = stages(&library)
         .into_iter()
@@ -417,7 +501,7 @@ fn a_librarys_stated_air_hash_is_the_hash_of_the_bitcode_a_compile_reads() {
         "reflection/encoder_arrays",
         "reflection/argument_buffers",
     ] {
-        let Some(bitcode) = fixture(name) else { return };
+        let bitcode = fixture(name);
         let library = Library::from_air(&bitcode).expect("library");
         let whole = container::sha256(&bitcode);
         assert!(!library.is_empty(), "{name} declares no function");
@@ -440,9 +524,7 @@ fn a_librarys_stated_air_hash_is_the_hash_of_the_bitcode_a_compile_reads() {
 #[test]
 fn a_metallib_whose_stated_hash_is_not_its_bitcodes_is_refused() {
     use metal2vulkan_devtools::metallib::{metallib, wrap, MtlbFunction};
-    let Some(bitcode) = fixture(OTHER) else {
-        return;
-    };
+    let bitcode = fixture(OTHER);
     let wrapped = wrap(&bitcode);
     let bytes = metallib(&[MtlbFunction {
         name: "reflection_textures",
@@ -478,15 +560,71 @@ fn a_metallib_whose_stated_hash_is_not_its_bitcodes_is_refused() {
     );
 }
 
+/// `fcfold` stores one value where its constant is not 0, one of two on its sign, and one of four on
+/// 1, 2 and 3: every value past 3 leaves the same entry. Compiled through one object, they make one
+/// lowering between them, held once, and each is its own unshared compile byte for byte, its key
+/// included, at the same work units. The value 2, whose entry differs, and 0, whose entry is
+/// shorter, share nothing. A stage compiled a second time under the same inputs lowers nothing.
+#[test]
+fn function_constants_that_leave_one_entry_share_its_lowering() {
+    use crate::library::{FunctionConstantValue, FunctionConstantValues};
+    use crate::metal::DataType;
+    use crate::pipeline::compile::KEPT_ENTRIES;
+    let bitcode = fixture("kernel_function_constant_gate_fold");
+    let device = device("moltenvk-m3");
+    let library = Library::from_air(&bitcode).expect("library");
+    let of = |mode: i32| {
+        let mut fd = stages(&library).swap_remove(0);
+        fd.constants = FunctionConstantValues::defaults().with_index(
+            0,
+            FunctionConstantValue::new(DataType::Int, mode.to_le_bytes()),
+        );
+        fd.specialized = true;
+        fd
+    };
+    let entries = StageEntries::new();
+    // The compile of `mode` through the object, and what the object has made and holds after it.
+    let ask = |mode: i32| {
+        let fd = of(mode);
+        let expected = alone(&fd, &device);
+        let work = from_entries(&fd, &device, &entries, &expected);
+        assert_eq!(work, expected.2, "the work units of {mode}");
+        (entries.lowerings(), entries.held().0)
+    };
+    assert_eq!(ask(4), (1, 1));
+    assert_eq!(ask(5), (1, 1), "the entry of 5 is that of 4");
+    assert_ne!(
+        alone(&of(4), &device).1,
+        alone(&of(5), &device).1,
+        "two keys"
+    );
+    assert_eq!(ask(2), (2, 2), "the entry of 2 differs");
+    assert_eq!(ask(0), (3, 3), "and that of 0");
+    assert_eq!(ask(4), (3, 3), "made before");
+    assert_eq!(entries.counts(), (4, 1));
+
+    // More values of one entry than the object keeps of one: the entry stays one, and the value gone
+    // is specialized again, and lowered not.
+    let last = 5 + i32::try_from(KEPT_ENTRIES).expect("the bound");
+    for mode in 6..=last {
+        assert_eq!(ask(mode), (3, 3), "the entry of {mode} is that of 4");
+    }
+    let (made, found) = entries.counts();
+    assert_eq!(ask(5), (3, 3));
+    assert_eq!(entries.counts(), (made + 1, found), "5 went");
+    assert_eq!(ask(last), (3, 3));
+    assert_eq!(entries.counts(), (made + 1, found + 1), "the last is held");
+}
+
 /// Filled past its bounds, the object keeps the most recently used and no more: one entry of
-/// [`MANY`] asked at forty call-stack depths, each depth its own specialized entry, leaves at most
-/// `KEPT_ENTRIES` entries and one decode within the byte bounds ([`StageEntries::held`]); of the
+/// [`MANY`] asked at eight call-stack depths past the bound, each depth its own specialized entry,
+/// leaves at most `KEPT_ENTRIES` entries and one decode within the byte bounds ([`StageEntries::held`]); of the
 /// depths, the latest is found again, while the first, gone past the bound, is made again.
 #[test]
 fn an_object_filled_past_its_bounds_keeps_only_the_most_recent() {
     use crate::pipeline::compile::{KEPT_DECODE_BYTES, KEPT_ENTRIES, KEPT_ENTRY_BYTES};
-    let Some(bitcode) = fixture(MANY) else { return };
-    let device = device();
+    let bitcode = fixture(MANY);
+    let device = device("moltenvk-m3");
     let library = Library::from_air(&bitcode).expect("library");
     let fd = stages(&library).into_iter().next().expect("an entry");
     let entries = StageEntries::new();
@@ -503,48 +641,48 @@ fn an_object_filled_past_its_bounds_keeps_only_the_most_recent() {
         );
         compiled.expect("the entry compiles at every depth");
     };
-    for depth in 1..=40 {
+    let kept = u64::try_from(KEPT_ENTRIES).expect("the bound");
+    let asked = kept + 8;
+    let last = u32::try_from(asked).expect("a depth");
+    for depth in 1..=last {
         ask(depth);
     }
     let (held, decodes, bytes) = entries.held();
-    let kept = u64::try_from(KEPT_ENTRIES).expect("the bound");
     assert!(
         (1..=kept).contains(&held),
-        "40 entries asked must leave between 1 and {kept} held, not {held}"
+        "{asked} entries asked must leave between 1 and {kept} held, not {held}"
     );
     assert_eq!(decodes, 1, "one module, one decode held");
     assert!(
         bytes <= KEPT_ENTRY_BYTES + KEPT_DECODE_BYTES,
         "the held bytes, {bytes}, must stay within the bounds"
     );
+    assert_eq!(entries.counts(), (asked, 0), "each depth an entry made");
+    ask(last);
     assert_eq!(
         entries.counts(),
-        (40, 0),
-        "forty depths, forty entries made"
+        (asked, 1),
+        "the latest depth is found again"
     );
-    ask(40);
-    assert_eq!(entries.counts(), (40, 1), "the latest depth is found again");
     ask(1);
     assert_eq!(
         entries.counts(),
-        (41, 1),
+        (asked + 1, 1),
         "the first depth, gone past the bound, is made again"
     );
     assert!(entries.held().0 <= kept, "asking again keeps the bound");
 }
 
-/// Asked past its decode and answer bounds, the object keeps the most recently used and no more:
-/// the plain answers of every stage of `KEPT_DECODES + 1` libraries of different bytes (the
-/// multi-entry fixture's module under distinct source file names, six stages each), asked through
-/// one object, read `KEPT_DECODES + 1` decodes and leave [`KEPT_DECODES`] decodes and
-/// [`KEPT_ENTRIES`] answers held. The last answer is found again, reading nothing; the first
-/// library's first, gone past both bounds, is read again, and its module's decode with it.
+/// Asked past its decode bound, the object keeps the most recently used and no more: whether every
+/// stage of `KEPT_DECODES + 1` libraries of different bytes returns a value (the multi-entry
+/// fixture's module under distinct source file names, six stages each), asked through one object,
+/// reads `KEPT_DECODES + 1` decodes and leaves [`KEPT_DECODES`] held. The last library's is found
+/// again; the first's, gone past the bound, is read again.
 ///
 /// [`KEPT_DECODES`]: crate::pipeline::compile::KEPT_DECODES
-/// [`KEPT_ENTRIES`]: crate::pipeline::compile::KEPT_ENTRIES
 #[test]
-fn an_object_asked_past_its_decode_and_answer_bounds_keeps_only_the_most_recent() {
-    use crate::pipeline::compile::{stage_returns_value, KEPT_DECODES, KEPT_ENTRIES};
+fn an_object_asked_past_its_decode_bound_keeps_only_the_most_recent() {
+    use crate::pipeline::compile::{stage_returns_value, KEPT_DECODES};
     use crate::pipeline::testing::llvm_assemble_text;
     const LIBRARIES: usize = KEPT_DECODES + 1;
     let text = std::fs::read_to_string(fixtures_dir().join(format!("{MANY}.ll")))
@@ -554,14 +692,7 @@ fn an_object_asked_past_its_decode_and_answer_bounds_keeps_only_the_most_recent(
     let mut libraries = Vec::new();
     for n in 0..LIBRARIES {
         let renamed = text.replace(named, &format!("source_filename = \"library-{n}\""));
-        let bitcode = match llvm_assemble_text(&renamed) {
-            Ok(bitcode) => bitcode,
-            Err(AssembleError::Missing(why)) => {
-                eprintln!("SKIPPED: {why}");
-                return;
-            }
-            Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected library {n}: {why}"),
-        };
+        let bitcode = llvm_assemble_text(&renamed);
         libraries.push(Library::from_air(&bitcode).expect("library"));
     }
     let stages: Vec<Vec<FunctionDescriptor>> = libraries.iter().map(stages).collect();
@@ -573,60 +704,41 @@ fn an_object_asked_past_its_decode_and_answer_bounds_keeps_only_the_most_recent(
         LIBRARIES,
         "distinct libraries of different bytes"
     );
-    let per = stages[0].len();
-    let asked = (per * LIBRARIES) as u64;
+    let asked: u64 = stages.iter().map(|library| library.len() as u64).sum();
     let libraries = LIBRARIES as u64;
-    assert!(
-        per * LIBRARIES > KEPT_ENTRIES && LIBRARIES > KEPT_DECODES,
-        "{per} stages of {LIBRARIES} libraries must ask past both bounds"
-    );
 
     let entries = StageEntries::new();
     let ask = |fd: &FunctionDescriptor| {
         let mut meter = Meter::new(&Budget::standard());
-        stage_returns_value(fd, &entries, &mut meter).expect("the plain answer");
+        stage_returns_value(fd, &entries, &mut meter).expect("the entry's type");
     };
     for fd in stages.iter().flatten() {
         ask(fd);
     }
-    assert_eq!(entries.counts(), (asked, 0), "each answer made once");
     assert_eq!(
         entries.decodes(),
         (libraries, asked - libraries),
-        "a decode read for each library, copied by its other stages"
+        "a decode read for each library, found by its other stages"
     );
-    let held = || (entries.held().1, entries.answers_held());
+    let held = || entries.held().1;
     assert_eq!(
         held(),
-        (KEPT_DECODES as u64, KEPT_ENTRIES as u64),
-        "the decodes and the answers held, each at its bound"
+        KEPT_DECODES as u64,
+        "the decodes held, at the bound"
     );
 
     ask(stages[LIBRARIES - 1].last().expect("a stage"));
     assert_eq!(
-        entries.counts(),
-        (asked, 1),
-        "the last answer is found again"
-    );
-    assert_eq!(
         entries.decodes(),
-        (libraries, asked - libraries),
-        "finding it reads no decode"
+        (libraries, asked - libraries + 1),
+        "the last library's decode is found again"
     );
     ask(&stages[0][0]);
     assert_eq!(
-        entries.counts(),
-        (asked + 1, 1),
-        "the first answer, gone past the bound, is made again"
-    );
-    assert_eq!(
         entries.decodes().0,
         libraries + 1,
-        "and its module's decode, gone past the bound, is read again"
+        "the first library's, gone past the bound, is read again"
     );
-    assert_eq!(
-        held(),
-        (KEPT_DECODES as u64, KEPT_ENTRIES as u64),
-        "asking again keeps both bounds"
-    );
+    assert_eq!(held(), KEPT_DECODES as u64, "asking again keeps the bound");
+    assert_eq!(entries.counts(), (0, 0), "and nothing was specialized");
 }

@@ -14,14 +14,12 @@
 //! `rt6_per_primitive` (engine `rt6_per_primitive`) writes triangle `t`'s slice and viewport from
 //! `indices[t]` (`vertex_id / 3`); `rt6_per_primitive_read` writes
 //! `index << 16 | viewport << 8 | slice`.
-//!
-//! `llvm-as` assembles the functions; without it the test skips visibly.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
-mod on_device {
+pub(crate) mod on_device {
     use crate::tests::command::on_device::on_each_device;
-    use crate::tests::draw::on_device::{library, run, Buffers, SIDE};
-    use crate::tests::labels::Label;
+    use crate::tests::command::on_device::ran;
+    use crate::tests::draw::on_device::{library, Buffers, SIDE};
     use crate::{
         ClearColor, ColorAttachmentDescriptor, Device, Error, FunctionDescriptor, HostBytes,
         LoadAction, PixelFormat, PrimitiveType, Region, RenderPassDescriptor,
@@ -245,7 +243,7 @@ mod on_device {
         let instances = pass.layers.len() as u32;
         ok(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, instances, 0));
         encoder.end_encoding();
-        run(name, &command_buffer);
+        ran(name, &command_buffer);
         for (slice, &want) in pass.expect.iter().enumerate() {
             let got = words(&texture, slice as u32);
             assert!(
@@ -270,7 +268,7 @@ mod on_device {
     }
 
     /// The viewport over columns `[x, x + width)` of the target, every row, depth `[0, 1]`.
-    fn columns(x: u32, width: u32) -> Viewport {
+    pub(crate) fn columns(x: u32, width: u32) -> Viewport {
         Viewport {
             origin_x: f64::from(x),
             origin_y: 0.0,
@@ -330,7 +328,7 @@ mod on_device {
         let vertices = 3 * PER_PRIMITIVE.len() as u32;
         ok(encoder.draw_primitives(PrimitiveType::Triangle, 0, vertices, 1, 0));
         encoder.end_encoding();
-        run(name, &command_buffer);
+        ran(name, &command_buffer);
         let [left_1, right_1, right_2] = PER_PRIMITIVE.map(per_primitive_word);
         for slice in 0..slices {
             let got = words(&texture, slice);
@@ -356,12 +354,8 @@ mod on_device {
     /// triangle from a device buffer.
     #[test]
     fn every_device_renders_metal_s_layers() {
-        let Some(layered) = library(&engine_dir().join("rt6_layered.ll")) else {
-            return;
-        };
-        let Some(per_primitive) = library(&engine_dir().join("rt6_per_primitive.ll")) else {
-            return;
-        };
+        let layered = library(&engine_dir().join("rt6_layered.ll"));
+        let per_primitive = library(&engine_dir().join("rt6_per_primitive.ll"));
         let function = |library: &crate::Library, name| {
             StageSource::Function(FunctionDescriptor::new(
                 library.function(name).expect("the function"),
@@ -380,9 +374,9 @@ mod on_device {
         // and the test expects the warning once for each such pass.
         let instance = crate::tests::validation::instance(&[]);
         let mut warned = 0;
-        on_each_device(Label::Layered, &instance, |name, _, device| {
+        on_each_device(&instance, |name, _, device| {
             let core = device.core();
-            if !core.feedback_loop {
+            if !core.capabilities.feedback_loop {
                 warned += (PASSES.iter()).filter(|pass| pass.length <= 1).count();
             }
             let enabled = &core.translator.profile().enabled().features;

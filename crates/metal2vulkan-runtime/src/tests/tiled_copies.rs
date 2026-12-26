@@ -21,6 +21,7 @@
 //! - The take goes ahead of the segment that holds the first use, after its waits, as the
 //!   conformance crate's probe records Metal's on an Intel Mac's two GPUs: (a) a blit of B into
 //!   the buffer, then the first use, in one command buffer, reads A, and so does a later one;
+//!   (a') the same with an event signal between the two, which the probe has no row of;
 //!   (b) a use encoded before a CPU write of C and `did_modify_data`, committed after them, reads
 //!   C; (c) a blit of B, a wait, then the first use: the CPU sees B, writes C and signals, and the
 //!   use reads C; (c') the wait first, then a blit of B, then the first use, the CPU writing C
@@ -40,9 +41,6 @@
 //!   `RGB9E5Float`, whose levels Metal leaves to the GPU too (zero on the 5300M, neither zero nor
 //!   a mean on the UHD 630), every level past the first is zero at each take, a write into one
 //!   between them included.
-//! - A command buffer that keeps a tiled texture owing no fill, by a blit from it, costs the
-//!   calling thread, with its commit, what one keeping a plain texture does, within a tenth (an
-//!   instruction budget, `crate::tests::budget`), and takes no fill.
 //! - Over a Private buffer, and over a Managed buffer with a device copy, the make is
 //!   `Refusal::TiledTextureNotShared`, naming the buffer's storage mode, as Metal answers nil there
 //!   (over a Managed buffer, on the AMD GPU). With unified memory a Managed buffer is its bytes,
@@ -51,8 +49,12 @@
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
-    use crate::tests::command::on_device::{each_device, finished};
-    use crate::tests::labels::Label;
+    use crate::tests::command::on_device::{each_device, finished, ran};
+    use crate::tests::copy_over::on_device::blit;
+    use crate::tests::copy_over::on_device::run;
+    use crate::tests::draw::on_device::{bytes_of, write};
+    use crate::tests::layouts::{submit_thread_global_barriers, Recording};
+    use crate::tests::private_overs::on_device::rows;
     use crate::texture::TextureObject;
     use crate::{
         Buffer, BufferLayout, CommandBuffer, CommandQueue, Device, Error, IndexClass, MemoryClass,
@@ -90,54 +92,17 @@ mod on_device {
         (0..LEN).map(|i| (i % 251) as u8 ^ seed).collect()
     }
 
-    /// The buffer's bytes.
-    fn held(buffer: &Buffer) -> Vec<u8> {
-        let contents = buffer.contents().expect("host bytes");
-        // SAFETY: the buffer's bytes, which no command writes while the test reads them.
-        unsafe { std::slice::from_raw_parts(contents.as_ptr(), buffer.length() as usize) }.to_vec()
-    }
-
-    /// Writes `bytes` over the buffer's, with no call.
-    fn write(buffer: &Buffer, bytes: &[u8]) {
-        let contents = buffer.contents().expect("host bytes");
-        // SAFETY: the buffer holds `bytes.len()` bytes, and no command reads them meanwhile.
-        unsafe {
-            contents
-                .as_ptr()
-                .copy_from_nonoverlapping(bytes.as_ptr(), bytes.len())
-        };
-    }
-
-    /// The texture's rows as they lie in `bytes`, `pitch` apart from the buffer's start, packed.
-    fn rows(bytes: &[u8], pitch: u64) -> Vec<u8> {
-        (0..u64::from(HEIGHT))
-            .flat_map(|row| {
-                let at = (row * pitch) as usize;
-                bytes[at..at + ROW as usize].iter().copied()
-            })
-            .collect()
-    }
-
     /// The texture's texels as the GPU reads them: a blit of the whole texture into `scratch`, a
     /// plain texture of its descriptor, in a command buffer alone in its submission, run to
     /// completion; then `scratch`'s image, read by the device.
     fn read(name: &str, queue: &CommandQueue, texture: &Texture, scratch: &Texture) -> Vec<u8> {
         let command_buffer = queue.command_buffer().expect("a command buffer");
         blit(&command_buffer, texture, scratch);
-        command_buffer.commit().expect("a commit");
-        finished(name, &command_buffer);
-        assert_eq!(command_buffer.error(), None, "{name}");
+        ran(name, &command_buffer);
         let mut texels = vec![0; TEXELS];
         (scratch.image_bytes(&mut texels, ROW, whole(), 0, 0))
             .unwrap_or_else(|error| panic!("{name}: {error}"));
         texels
-    }
-
-    fn blit(command_buffer: &CommandBuffer, from: &Texture, to: &Texture) {
-        let mut encoder = command_buffer.blit_command_encoder().expect("an encoder");
-        let at = TexturePlace::default();
-        (encoder.copy_from_texture(from, at, [WIDTH, HEIGHT, 1], to, at)).expect("a copy");
-        encoder.end_encoding();
     }
 
     /// What the texels read hold, by the bytes each value was laid from: the name of the first
@@ -160,7 +125,7 @@ mod on_device {
 
     #[test]
     fn every_device_takes_a_tiled_texture_at_its_first_use_and_again_only_when_told() {
-        each_device(Label::TiledCopies, |name, _, device| {
+        each_device(|name, _, device| {
             let align = (device.minimum_linear_texture_alignment(PixelFormat::RGBA8Unorm))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             let own = ROW.next_multiple_of(align);
@@ -227,7 +192,7 @@ mod on_device {
                 };
                 (texture.replace_region(row, 0, 0, d.as_slice().into(), ROW, 0))
                     .unwrap_or_else(|e| panic!("{name}: {what}: {e}"));
-                if held(&buffer)[..ROW as usize] != d[..] {
+                if bytes_of(&buffer)[..ROW as usize] != d[..] {
                     misses.push(format!("{what}: replace_region: row 0 not in the buffer"));
                 }
                 let mut laid = rows(&a, pitch);
@@ -260,18 +225,9 @@ mod on_device {
         });
     }
 
-    /// Runs one command buffer that `record` fills, alone in its submission, to completion.
-    fn run(name: &str, queue: &CommandQueue, record: impl FnOnce(&CommandBuffer)) {
-        let command_buffer = queue.command_buffer().expect("a command buffer");
-        record(&command_buffer);
-        command_buffer.commit().expect("a commit");
-        finished(name, &command_buffer);
-        assert_eq!(command_buffer.error(), None, "{name}");
-    }
-
     #[test]
     fn every_device_keeps_a_tiled_textures_gpu_writes_from_its_buffer() {
-        each_device(Label::TiledWrites, |name, _, device| {
+        each_device(|name, _, device| {
             (device.grant_indices(IndexClass::Texture, INDEX, 1))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             let queue = device.new_command_queue(4).expect("a queue");
@@ -310,7 +266,7 @@ mod on_device {
             run(name, &queue, |command_buffer| {
                 blit(command_buffer, &written, &texture)
             });
-            if held(&buffer) != filled {
+            if bytes_of(&buffer) != filled {
                 misses.push("the blit's write into the texture reached the buffer, not Metal's");
             }
             if read(name, &queue, &texture, &scratch) != g {
@@ -338,7 +294,8 @@ mod on_device {
 
     #[test]
     fn every_device_takes_a_tiled_texture_as_its_first_use_runs() {
-        each_device(Label::TiledAtRun, |name, _, device| {
+        let _recording = Recording::start();
+        each_device(|name, _, device| {
             (device.grant_indices(IndexClass::Texture, INDEX, 1))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             let queue = device.new_command_queue(4).expect("a queue");
@@ -386,7 +343,21 @@ mod on_device {
             // After `didModifyData`, a CPU write with no call before the next use is read.
             (texture.did_modify_data()).unwrap_or_else(|e| panic!("{name}: {e}"));
             write(&buffer, &c);
-            let held = holds(&read(name, &queue, &texture, &scratch), ROW, &values);
+            let handle = device.core().device.handle();
+            let globals = submit_thread_global_barriers(handle);
+            run(name, &queue, |command_buffer| {
+                blit(command_buffer, &texture, &scratch);
+            });
+            // The take leads its segment, behind the end barriers of what came before it. Counted
+            // ahead of the readback of `scratch`, whose upload ends on a global barrier.
+            assert_eq!(
+                submit_thread_global_barriers(handle) - globals,
+                0,
+                "{name}: the take's global memory barriers"
+            );
+            (scratch.image_bytes(&mut texels, ROW, whole(), 0, 0))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let held = holds(&texels, ROW, &values);
             if held != "C" {
                 misses.push(format!(
                     "the use after did_modify_data and a later write: holds {held}, Metal's C"
@@ -471,7 +442,7 @@ mod on_device {
 
     #[test]
     fn every_device_makes_a_tiled_textures_levels_past_the_first_at_each_take() {
-        each_device(Label::TiledLevels, |name, _, device| {
+        each_device(|name, _, device| {
             (device.grant_indices(IndexClass::Texture, INDEX, 1))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             let queue = device.new_command_queue(4).expect("a queue");
@@ -599,7 +570,7 @@ mod on_device {
             }
             encoder.end_encoding();
         });
-        let bytes = held(out);
+        let bytes = bytes_of(out);
         let mut at = 0;
         (0..levels)
             .map(|level| {
@@ -637,7 +608,7 @@ mod on_device {
 
     #[test]
     fn every_device_makes_the_levels_metal_leaves_to_the_gpu_at_each_take() {
-        each_device(Label::TiledGpuLevels, |name, _, device| {
+        each_device(|name, _, device| {
             const FORMATS: [PixelFormat; 3] = [
                 PixelFormat::RGBA8Uint,
                 PixelFormat::R32Uint,
@@ -779,8 +750,8 @@ mod on_device {
 
     #[test]
     fn every_device_takes_a_tiled_texture_ahead_of_its_segment_after_its_waits() {
-        each_device(Label::TiledSegments, |name, _, device| {
-            (device.grant_indices(IndexClass::Texture, INDEX, 4))
+        each_device(|name, _, device| {
+            (device.grant_indices(IndexClass::Texture, INDEX, 5))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             let queue = device.new_command_queue(4).expect("a queue");
             let mut plain = descriptor();
@@ -810,7 +781,7 @@ mod on_device {
                 holds(texels, ROW, &values)
             };
             // Each row: a tiled texture over a buffer of A of its own, made, then its row.
-            for (row, index) in ["a", "b", "c", "c'"].into_iter().zip(INDEX..) {
+            for (row, index) in ["a", "a'", "b", "c", "c'"].into_iter().zip(INDEX..) {
                 let cpu = (device.take_block(MemoryClass::Shared, LEN))
                     .unwrap_or_else(|e| panic!("{name}: {e}"));
                 let buffer = (device.new_buffer(cpu.id, 0, LEN, None))
@@ -829,6 +800,15 @@ mod on_device {
                     // take goes ahead of the blit.
                     "a" => {
                         fill(&command_buffer, &buffer, 0x5A);
+                        blit(&command_buffer, &texture, &scratch);
+                        command_buffer.commit().expect("a commit");
+                    }
+                    // A signal between the blit and the first use: the take still goes ahead of
+                    // the blit, as a signal is no wait.
+                    "a'" => {
+                        let passed = device.new_event().expect("an event");
+                        fill(&command_buffer, &buffer, 0x5A);
+                        (command_buffer.encode_signal_event(&passed, 1)).expect("a signal");
                         blit(&command_buffer, &texture, &scratch);
                         command_buffer.commit().expect("a commit");
                     }
@@ -875,15 +855,15 @@ mod on_device {
                 finished(name, &command_buffer);
                 assert_eq!(command_buffer.error(), None, "{name}: {row}");
                 let (first, later) = match row {
-                    "a" => ("A", "A"),
+                    "a" | "a'" => ("A", "A"),
                     _ => ("C", "C"),
                 };
                 expect("the use", scratch_holds(&mut texels), first);
                 let again = holds(&read(name, &queue, &texture, &scratch), ROW, &values);
                 expect("a later command buffer", again, later);
-                let buffer_holds = holds(&rows(&held(&buffer), ROW), ROW, &values);
+                let buffer_holds = holds(&rows(&bytes_of(&buffer), ROW), ROW, &values);
                 let kept = match row {
-                    "a" | "c'" => "B",
+                    "a" | "a'" | "c'" => "B",
                     _ => "C",
                 };
                 expect("the buffer after", buffer_holds, kept);
@@ -897,10 +877,10 @@ mod on_device {
                  counted copies"
             );
             // One fill a row, and a second at (b)'s commit after `didModifyData`.
-            if (fills, over_copies) != (5, 0) {
+            if (fills, over_copies) != (6, 0) {
                 misses.push(format!(
                     "{fills} fills and {over_copies} counted copies, where Metal's copies are \
-                     five and none counted"
+                     six and none counted"
                 ));
             }
             assert!(misses.is_empty(), "{name}: {misses:#?}");
@@ -920,8 +900,7 @@ mod on_device {
     fn every_device_keeps_a_tiled_texture_owing_nothing_at_no_cost() {
         const ROUNDS: usize = 4;
         const BUFFERS: usize = 64;
-        let test = Label::TiledKeptInstructions;
-        each_device(test, |name, _, device| {
+        each_device(|name, _, device| {
             let Some(mut counter) = crate::tests::budget::counter(name) else {
                 return;
             };
@@ -976,7 +955,7 @@ mod on_device {
                  keeps one texture, by a blit, and its commit: {kept_plain} keeping a plain \
                  texture, {kept_tiled} keeping a tiled texture that owes no fill; {fills} fills"
             );
-            crate::tests::budget::measured(test.name(), name);
+            crate::tests::budget::measured(name);
             assert_eq!(
                 fills, 0,
                 "{name}: a tiled texture owing nothing took a fill"
@@ -1011,7 +990,7 @@ mod on_device {
 
     #[test]
     fn every_device_refuses_a_tiled_texture_over_a_buffer_not_shared() {
-        each_device(Label::TiledNotShared, |name, _, device: Device| {
+        each_device(|name, _, device: Device| {
             (device.grant_indices(IndexClass::Texture, INDEX, 2))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             let mut misses = Vec::new();

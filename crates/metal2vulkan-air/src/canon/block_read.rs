@@ -1,9 +1,9 @@
 //! Metal 4.1's block reads as reads.
 //!
-//! `block_read<W, H>` and `sparse_block_read<W, H>` of a 2D, 2D array, or 2D depth texture compile
-//! to `air.block_read_{texture,depth}_2d[_array].<T>(tex, smp, coord, [layer], offset, lod,
-//! access, out, status, size)` ([`TexOp::BlockRead`]). `size` is the block's `(W, H)`, `(2, 1)` or
-//! `(1, 2)` (Metal takes no other). The block's texels go to `out` in row order and, where
+//! `block_read<W, H>` and `sparse_block_read<W, H>` compile to
+//! `air.block_read_{texture,depth}_<shape>.<T>(tex, smp, coord, [cube: face], [array: layer],
+//! [2d: offset], [not buffer: lod], access, out, status, size)` ([`TexOp::BlockRead`]). `size` is the block's `(W, H)`, `(2, 1)` or
+//! `(1, 2)` (Metal takes no other, and in one dimension the first alone). The block's texels go to `out` in row order and, where
 //! `status` is not null (a sparse block read), their residency bytes to `status`: 1 where the
 //! texel is not resident, else 0 (Metal's own header loads each byte as a value in `[0, 2)`).
 //!
@@ -11,7 +11,7 @@
 //! the read `air.read_<same>(tex, smp, coord + offset + d_k, (0, 0), level, access)` (a depth
 //! read's depth word 1), with `d_0 = (0, 0)` and `d_1` `(1, 0)` or `(0, 1)`, and `level` the call's
 //! `lod` as a signed `int` clamped into the texture's levels, `clamp(lod, 0, levels - 1)`
-//! (`get_num_mip_levels`). Its residency byte is bit 0 of that read's status word, which is set
+//! (`get_num_mip_levels`); a cube's level is not clamped. Its residency byte is bit 0 of that read's status word, which is set
 //! where the read touched a non-resident region (`lower::texture::status`).
 //!
 //! **Measured** on the M3 Max (macOS 27.0.1, Apple metal 32023.922, `-std=metal4.1`) over 2D, 2D
@@ -30,20 +30,26 @@
 //! - `sparse_block_read` of a texture that is not sparse answers resident for both texels, in and
 //!   out of bounds, as a sparse read does.
 //!
+//! The other shapes, through the read sampler: a texel outside a 1D texture, a texture buffer, a
+//! depth array's layer or a cube's face is zero, never another face's, and so is any texel at a
+//! level a cube has not.
+//!
 //! Not expanded (lowering refuses each call left, typed): a block whose size is not a literal
-//! `(2, 1)` or `(1, 2)`.
+//! `(2, 1)` or `(1, 2)`, and one of a 1D, buffer, depth array or cube texture through another
+//! sampler than the read one, whose texels past the texture or level Metal answers by rules of
+//! their own (docs/API.md, Block reads).
 
 use crate::budget::Meter;
 use crate::error::Error;
-use crate::intrinsics::{AirIntrinsic, Elem, TexOp, TexRole, Texture};
+use crate::intrinsics::{AirIntrinsic, Elem, ImageDim, SamplerOp, TexOp, TexRole, Texture};
 use crate::ir::{
-    AddrSpace, ArgIdx, BinOp, Body, Call, CallConv, Callee, Const, FnAttrs, FuncId, Function,
-    InstId, InstKind, IntPredicate, Linkage, ModuleParts, Param, ParamAttrs, Type, TypeId,
-    UnnamedAddr, Value, Visibility,
+    AddrSpace, ArgIdx, BinOp, Body, Call, Const, FuncId, InstKind, IntPredicate, ModuleParts, Type,
+    TypeId, Value,
 };
 
 use super::inline;
 use super::out::Out;
+use super::pieces::literal;
 use super::rewrite::invariant;
 
 /// The second texel of a block, beside the first.
@@ -68,31 +74,6 @@ struct Lowered {
     access: Option<u64>,
 }
 
-/// The block read `kind` calls, with the call.
-fn site(kind: &InstKind) -> Option<(Texture, &Call)> {
-    let InstKind::Call(call) = kind else {
-        return None;
-    };
-    match call.callee {
-        Callee::Air {
-            op: AirIntrinsic::Texture(t),
-            ..
-        } if t.op == TexOp::BlockRead => Some((t, call)),
-        _ => None,
-    }
-}
-
-/// The literal integer `v`, when it is one.
-fn literal(parts: &ModuleParts, v: Value) -> Option<u64> {
-    let Value::Const(c) = v else {
-        return None;
-    };
-    match parts.consts.get(c)?.value {
-        Const::Int(x) => Some(x),
-        _ => None,
-    }
-}
-
 /// The literal `<2 x i32>` `v`, when it is one.
 fn pair(parts: &ModuleParts, v: Value) -> Option<(u64, u64)> {
     let Value::Const(c) = v else {
@@ -108,9 +89,25 @@ fn pair(parts: &ModuleParts, v: Value) -> Option<(u64, u64)> {
     }
 }
 
-/// How the block read `t` of `call` is expanded, or `None` when it is not (module doc).
-fn plan(parts: &ModuleParts, t: Texture, call: &Call) -> Option<Lowered> {
+/// Whether `v` is the read sampler (`air.get_read_sampler`), in `body`.
+fn is_read_sampler(body: &Body, v: Value) -> bool {
+    let Value::Inst(id) = v else {
+        return false;
+    };
+    let call = body.insts.get(id).and_then(|inst| inst.kind.air_call());
+    matches!(
+        call,
+        Some((_, AirIntrinsic::Sampler(SamplerOp::GetReadSampler), _))
+    )
+}
+
+/// How the block read `t` of `call` in `body` is expanded, or `None` when it is not (module doc).
+fn plan(parts: &ModuleParts, body: &Body, t: Texture, call: &Call) -> Option<Lowered> {
     let layout = t.layout();
+    let sampled = t.image.dim == ImageDim::D2 && !(t.image.depth && t.image.array);
+    if !sampled && !is_read_sampler(body, *call.args.get(layout.index(TexRole::Sampler)?)?) {
+        return None;
+    }
     let size = *call.args.get(layout.index(TexRole::BlockSize)?)?;
     let second = match pair(parts, size)? {
         (2, 1) => Second::Right,
@@ -135,26 +132,6 @@ fn plan(parts: &ModuleParts, t: Texture, call: &Call) -> Option<Lowered> {
     })
 }
 
-/// Whether `parts` declares a block read. Every site calls one, so a module that declares none
-/// has none, and [`expand`] need not read its instructions.
-fn declares_sites(parts: &ModuleParts, m: &mut Meter) -> Result<bool, Error> {
-    for f in parts.funcs.values() {
-        m.tick(1)?;
-        if f.body.is_some() {
-            continue;
-        }
-        let air = parts
-            .symbols
-            .get(f.name)
-            .and_then(|n| std::str::from_utf8(n).ok())
-            .and_then(AirIntrinsic::parse);
-        if matches!(air, Some(AirIntrinsic::Texture(t)) if t.op == TexOp::BlockRead) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
 /// Make each block read of the entry `func`'s inlined `body` that the module doc lists a call of
 /// a function built for it, and inline the result.
 pub(super) fn expand(
@@ -163,58 +140,17 @@ pub(super) fn expand(
     func: FuncId,
     m: &mut Meter,
 ) -> Result<Body, Error> {
-    if !declares_sites(parts, m)? {
-        return Ok(body);
-    }
-    // Each call's lowering and declaration, in instruction order.
-    let mut plans: Vec<(InstId, Lowered, FuncId)> = Vec::new();
-    for (id, inst) in body.insts.iter() {
-        m.tick(1)?;
-        let Some((t, call)) = site(&inst.kind) else {
-            continue;
-        };
-        let Callee::Air { decl, .. } = call.callee else {
-            return Err(invariant("a block read is not an intrinsic"));
-        };
-        if let Some(l) = plan(parts, t, call) {
-            m.reserve(&mut plans, 1)?;
-            plans.push((id, l, decl));
+    // One function for each lowering and declaration.
+    let key = |parts: &ModuleParts, body: &Body, kind: &InstKind| match kind.air_call()? {
+        (decl, AirIntrinsic::Texture(t), call) if t.op == TexOp::BlockRead => {
+            Some((plan(parts, body, t, call)?, decl))
         }
-    }
-    if plans.is_empty() {
-        m.release(plans.capacity() * std::mem::size_of::<(InstId, Lowered, FuncId)>());
-        return Ok(body);
-    }
-    // One function per lowering and declaration.
-    let mut made: Vec<((Lowered, FuncId), FuncId)> = Vec::new();
-    let mut calls = Vec::new();
-    m.reserve(&mut calls, plans.len())?;
-    for &(id, lowered, decl) in &plans {
-        let f = match made.iter().find(|(k, _)| *k == (lowered, decl)) {
-            Some(&(_, f)) => f,
-            None => {
-                let f = function(parts, lowered, decl, m)?;
-                m.reserve(&mut made, 1)?;
-                made.push(((lowered, decl), f));
-                f
-            }
-        };
-        calls.push((id, f));
-    }
-    m.release(made.capacity() * std::mem::size_of::<((Lowered, FuncId), FuncId)>());
-    drop(made);
-    m.release(plans.capacity() * std::mem::size_of::<(InstId, Lowered, FuncId)>());
-    drop(plans);
-
-    // The calls made calls of the functions built for them, then inlined.
-    inline::inline_calls(
-        body,
-        parts,
-        func,
-        calls,
-        "an expanded block read was not inlined",
-        m,
-    )
+        _ => None,
+    };
+    let build = |parts: &mut ModuleParts, (lowered, decl), _: &Call, m: &mut Meter| {
+        function(parts, lowered, decl, m)
+    };
+    inline::inline_built(body, parts, func, key, build, m)
 }
 
 /// The function `lowered` of the block read declared by `decl`: its parameters are the call's
@@ -225,27 +161,10 @@ fn function(
     decl: FuncId,
     m: &mut Meter,
 ) -> Result<FuncId, Error> {
-    let (ty, name) = parts
-        .funcs
-        .get(decl)
-        .map(|f| (f.ty, f.name))
-        .ok_or_else(|| invariant("a declaration out of range"))?;
-    let name = parts
-        .symbols
-        .get(name)
-        .and_then(|n| std::str::from_utf8(n).ok())
-        .ok_or_else(|| invariant("a block read's name"))?;
+    let (name, ty, _, params) = inline::declared(parts, decl)?;
     let read_name = match name.strip_prefix("air.block_read_") {
         Some(rest) => format!("air.read_{rest}"),
         None => return Err(invariant("a block read's name")),
-    };
-    let params: Vec<TypeId> = match parts.types.get(ty) {
-        Some(Type::Function {
-            params,
-            vararg: false,
-            ..
-        }) => params.to_vec(),
-        _ => return Err(invariant("a block read's callee is not a function")),
     };
     let block = lowered.read;
     let layout = block.layout();
@@ -271,7 +190,7 @@ fn function(
         ..block
     };
     let mut out = Out::new(parts);
-    out.open(None)?;
+    out.blocks.open(None)?;
     let i32t = out.int_ty(32, m)?;
     let i8t = out.int_ty(8, m)?;
     let pair_ty = out.ty(Type::Vector { elem: i32t, len: 2 }, m)?;
@@ -301,35 +220,49 @@ fn function(
     let bytes = u64::from(texel.ty.lanes) * if texel.ty.elem.bits() == 16 { 2 } else { 4 };
     let (tex, tex_ty) = at(TexRole::Texture)?;
     let (smp, smp_ty) = at(TexRole::Sampler)?;
-    let (coord, _) = at(TexRole::Coord)?;
-    let (offset, _) = at(TexRole::Offset)?;
-    let (lod, _) = at(TexRole::Lod)?;
+    let (coord, coord_ty) = at(TexRole::Coord)?;
     let (texels, _) = at(TexRole::BlockTexels)?;
     let layer = match block.image.array {
         true => Some(at(TexRole::Layer)?.0),
         false => None,
     };
-    // `clamp(lod, 0, levels - 1)`, `lod` a signed `int`.
-    let kind = if block.image.depth {
-        "depth"
-    } else {
-        "texture"
+    let face = match block.image.dim {
+        ImageDim::Cube => Some(at(TexRole::Face)?.0),
+        _ => None,
     };
-    let array = if block.image.array { "_array" } else { "" };
-    let levels = out.intrinsic(
-        &format!("air.get_num_mip_levels_{kind}_2d{array}"),
-        i32t,
-        &[tex_ty],
-        &[tex],
-        m,
-    )?;
-    let zero = out.k32(0, m)?;
-    let negative = out.icmp(IntPredicate::Slt, lod, zero, m)?;
-    let low = out.select(i32t, negative, zero, lod, m)?;
-    let top = out.i32k(BinOp::Sub, levels, 1, m)?;
-    let past = out.icmp(IntPredicate::Ugt, low, top, m)?;
-    let level = out.select(i32t, past, top, low, m)?;
-    let first = out.bin(pair_ty, BinOp::Add, coord, offset, m)?;
+    let level = match block.image.dim {
+        ImageDim::Buffer => None,
+        // A level the cube has not reads zero, as a read's does.
+        ImageDim::Cube => Some(at(TexRole::Lod)?.0),
+        // `clamp(lod, 0, levels - 1)`, `lod` a signed `int`.
+        _ => {
+            let (lod, _) = at(TexRole::Lod)?;
+            let shape = read_name
+                .strip_prefix("air.read_")
+                .and_then(|name| name.split('.').next())
+                .ok_or_else(|| invariant("a block read's shape"))?;
+            let levels = out.intrinsic(
+                &format!("air.get_num_mip_levels_{shape}"),
+                i32t,
+                &[tex_ty],
+                &[tex],
+                m,
+            )?;
+            let zero = out.k32(0, m)?;
+            let negative = out.icmp(IntPredicate::Slt, lod, zero, m)?;
+            let low = out.select(i32t, negative, zero, lod, m)?;
+            let top = out.i32k(BinOp::Sub, levels, 1, m)?;
+            let past = out.icmp(IntPredicate::Ugt, low, top, m)?;
+            Some(out.select(i32t, past, top, low, m)?)
+        }
+    };
+    let first = match block.image.dim {
+        ImageDim::D2 => {
+            let (offset, _) = at(TexRole::Offset)?;
+            out.bin(coord_ty, BinOp::Add, coord, offset, m)?
+        }
+        _ => coord,
+    };
     let (dx, dy) = match lowered.second {
         Second::Right => (1, 0),
         Second::Below => (0, 1),
@@ -338,9 +271,14 @@ fn function(
         Value::Const(c) => Ok(c),
         _ => Err(invariant("a constant is not one")),
     };
-    let lanes = Box::new([lane(out.k32(dx, m)?)?, lane(out.k32(dy, m)?)?]);
-    let delta = out.constant(pair_ty, Const::Aggregate(lanes), m)?;
-    let second = out.bin(pair_ty, BinOp::Add, first, delta, m)?;
+    let delta = match block.image.dim {
+        ImageDim::D1 | ImageDim::Buffer => out.k32(1, m)?,
+        _ => {
+            let lanes = Box::new([lane(out.k32(dx, m)?)?, lane(out.k32(dy, m)?)?]);
+            out.constant(pair_ty, Const::Aggregate(lanes), m)?
+        }
+    };
+    let second = out.bin(coord_ty, BinOp::Add, first, delta, m)?;
     let no_offset = out.constant(pair_ty, Const::Null, m)?;
     let depth_word = out.k32(1, m)?;
     let access = match lowered.access {
@@ -356,13 +294,17 @@ fn function(
                 TexRole::Texture => (tex, tex_ty),
                 TexRole::Sampler => (smp, smp_ty),
                 TexRole::DepthWord => (depth_word, i32t),
-                TexRole::Coord => (at_k, pair_ty),
+                TexRole::Coord => (at_k, coord_ty),
+                TexRole::Face => (face.ok_or_else(|| invariant("a block read's face"))?, i32t),
                 TexRole::Layer => (
                     layer.ok_or_else(|| invariant("a block read's layer"))?,
                     i32t,
                 ),
                 TexRole::Offset => (no_offset, pair_ty),
-                TexRole::Lod => (level, i32t),
+                TexRole::Lod => (
+                    level.ok_or_else(|| invariant("a block read's level"))?,
+                    i32t,
+                ),
                 TexRole::Access => (
                     access.ok_or_else(|| invariant("a block read's access"))?,
                     i32t,
@@ -401,25 +343,5 @@ fn function(
         }
     }
     out.ret(None, m)?;
-    let Out { body, parts, .. } = out;
-    let name = format!("__m2v.block_read.{}", parts.funcs.len());
-    let name = parts.symbols.intern(name.as_bytes(), m)?;
-    let mut ps = Vec::new();
-    m.reserve(&mut ps, params.len())?;
-    ps.resize(params.len(), Param::default());
-    let f = Function {
-        name,
-        ty,
-        linkage: Linkage::Internal,
-        visibility: Visibility::Default,
-        unnamed_addr: UnnamedAddr::Significant,
-        cconv: CallConv::C,
-        attrs: FnAttrs::default(),
-        ret_attrs: ParamAttrs::default(),
-        params: ps.into_boxed_slice(),
-        body: Some(body),
-        section: None,
-        align: None,
-    };
-    parts.funcs.push(f, m)
+    out.define("block_read", (ty, params.len()), m)
 }

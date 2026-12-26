@@ -57,6 +57,13 @@
 //! other, and is held while the run answers any of them ([`KnownGap::answers`]): a third answer is
 //! still a new gap, and a site that no longer diverges still reads the row as fixed.
 //!
+//! # A write a driver loses now and then
+//!
+//! One word names no gap of a site: `loses`, of a case, a device and the driver's version, for a driver
+//! that loses a colour write in some replays, never the same one ([`crate::lost_writes`] says which
+//! difference such a row takes, and what it cannot tell). Its site is `case/*`, and neither direction
+//! above holds it: a replay that loses nothing is the usual one.
+//!
 //! # Typed reasons
 //!
 //! Three reasons are the ledger's own vocabulary ([`Reason`]), stated at the head of a row's last
@@ -87,9 +94,9 @@ pub const EVERY_VENUE: &str = "*";
 /// What stands between the answers of a row that lists more than one ([`KnownGap::answers`]).
 pub const ANSWER_SEPARATOR: &str = " | ";
 
-/// The verdict a row expects at its site.
+/// The verdict a row expects at its site, or that its driver loses a colour write now and then.
 ///
-/// Only these two. A case with no Metal answer, a stale recording and a case the venue could not
+/// Only these. A case with no Metal answer, a stale recording and a case the venue could not
 /// run are never written down: the first two must fail loudly rather than be expected, and the
 /// third is not a gap of ours at all.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -98,7 +105,13 @@ pub enum Expects {
     Refused,
     /// A field differs and nothing we announced justifies it.
     Divergent,
+    /// The venue's driver loses a colour write of the case now and then
+    /// ([`crate::lost_writes`]). The row's answer is the driver version it was written on.
+    Loses,
 }
+
+/// The site field of a row of [`Expects::Loses`], which stands for whichever site a loss shows at.
+pub const ANY_SITE: &str = "case/*";
 
 impl Expects {
     /// The word the ledger's third field holds, which is also the verdict's own word.
@@ -106,6 +119,7 @@ impl Expects {
         match self {
             Expects::Refused => "refused",
             Expects::Divergent => "divergent",
+            Expects::Loses => "loses",
         }
     }
 
@@ -114,6 +128,7 @@ impl Expects {
         match self {
             Expects::Refused => "refuses",
             Expects::Divergent => "diverges at",
+            Expects::Loses => "loses a write at",
         }
     }
 
@@ -122,6 +137,7 @@ impl Expects {
         match word {
             "refused" => Some(Expects::Refused),
             "divergent" => Some(Expects::Divergent),
+            "loses" => Some(Expects::Loses),
             _ => None,
         }
     }
@@ -228,11 +244,10 @@ pub enum ConsumerObject {
     /// `MTLTexture`'s `cpuCacheMode`, `hazardTrackingMode` and `allowGPUOptimizedContents`: the
     /// runtime's `TextureDescriptor` states none of them.
     TextureDescriptorFields,
-    /// A pipeline state's reflection and the `MTLPipelineOption` bits a creation takes, each named:
-    /// the runtime builds no reflection and acts on no option, and its consumer builds reflection
-    /// from the library's AIR. A word with a bit Metal defines no option for is this object too:
-    /// Metal reflects under it as under `MTLPipelineOptionBindingInfo`.
-    PipelineReflection,
+    /// The `MTLPipelineOption` bits a creation takes, each named: the runtime takes no option. Its
+    /// consumer reads the word, and asks the pipeline's descriptor for its reflection where the
+    /// word asks for one.
+    PipelineOptions,
     /// `MTLTexture`'s `parentTexture`, `parentRelativeLevel`, `parentRelativeSlice` and
     /// `shareable`: the runtime's view keeps the texture whose image it reads and no getter, and
     /// its consumer keeps the texture it made a view of and what it shared. A view's own shape and
@@ -241,9 +256,19 @@ pub enum ConsumerObject {
     /// The `label` of an object or a descriptor: the runtime keeps no label on anything, and its
     /// consumer keeps the label it set.
     Label,
-    /// The `device` of a library or a function: the runtime's library and functions are the
-    /// translator's, which keep no device, and its consumer knows which device it made each on.
+    /// The `device` of a library, a function or a visible function table: the runtime's library and
+    /// functions are the translator's, which keep no device, its table answers none, and its
+    /// consumer knows which device it made each on.
     Device,
+    /// `MTLFunctionHandle`'s `name` and `device`: the runtime's handle is the word a table's entry
+    /// holds, and its consumer keeps the function it asked with.
+    FunctionHandle,
+    /// A `stage` argument the runtime's calls cannot name, the tile stage and more than one stage:
+    /// its consumer answers Metal's nil.
+    RenderStages,
+    /// `MTLSharedTextureHandle` and the texture opened from one: the consumer's handle names the
+    /// texture it shared.
+    SharedTextureHandle,
     /// `MTLBinaryArchive` and a pipeline descriptor's `binaryArchives`: the consumer keeps its
     /// archives in its own bundle, and the device's archive holds only each added function's
     /// lookup key, so nothing of an archive reaches the runtime.
@@ -262,15 +287,18 @@ pub enum ConsumerObject {
 
 impl ConsumerObject {
     /// Every object, in the order the count line names them.
-    pub const ALL: [ConsumerObject; 10] = [
+    pub const ALL: [ConsumerObject; 13] = [
         ConsumerObject::RenderPassDescriptor,
         ConsumerObject::Heap,
         ConsumerObject::DispatchType,
         ConsumerObject::TextureDescriptorFields,
-        ConsumerObject::PipelineReflection,
+        ConsumerObject::PipelineOptions,
         ConsumerObject::TextureViewParents,
         ConsumerObject::Label,
         ConsumerObject::Device,
+        ConsumerObject::FunctionHandle,
+        ConsumerObject::RenderStages,
+        ConsumerObject::SharedTextureHandle,
         ConsumerObject::BinaryArchive,
         ConsumerObject::ResourceGetters,
     ];
@@ -284,9 +312,8 @@ impl ConsumerObject {
             ConsumerObject::TextureDescriptorFields => {
                 "cpuCacheMode, hazardTrackingMode, allowGPUOptimizedContents"
             }
-            ConsumerObject::PipelineReflection => {
-                "MTLComputePipelineReflection, MTLRenderPipelineReflection, \
-                 MTLPipelineOptionFailOnBinaryArchiveMiss, MTLPipelineOptionArgumentInfo, \
+            ConsumerObject::PipelineOptions => {
+                "MTLPipelineOptionFailOnBinaryArchiveMiss, MTLPipelineOptionArgumentInfo, \
                  MTLPipelineOptionBufferTypeInfo, MTLPipelineOptionBindingInfo"
             }
             ConsumerObject::TextureViewParents => {
@@ -294,6 +321,9 @@ impl ConsumerObject {
             }
             ConsumerObject::Label => "label",
             ConsumerObject::Device => "device",
+            ConsumerObject::FunctionHandle => "MTLFunctionHandle",
+            ConsumerObject::RenderStages => "MTLRenderStages",
+            ConsumerObject::SharedTextureHandle => "MTLSharedTextureHandle",
             ConsumerObject::BinaryArchive => "MTLBinaryArchive, binaryArchives",
             ConsumerObject::ResourceGetters => {
                 "label, device, cpuCacheMode, hazardTrackingMode, resourceOptions, heap, \
@@ -556,6 +586,31 @@ impl Expectation {
     }
 }
 
+/// The lavapipe the ledger's `llvmpipe` rows hold on, as a venue's name spells its parts.
+pub struct LlvmpipePin {
+    /// `Mesa 26.2.4`.
+    pub mesa: String,
+    /// `LLVM 23.1.1`.
+    pub llvm: String,
+}
+
+/// The ledger's `# llvmpipe:` line, which `scripts/lavapipe-image` reads too.
+pub fn llvmpipe_pin() -> Result<LlvmpipePin, String> {
+    let line = (LEDGER.lines())
+        .find_map(|line| line.strip_prefix("# llvmpipe: "))
+        .ok_or_else(|| format!("{LEDGER_FILE} has no `# llvmpipe:` line"))?;
+    let part = |name: &str| {
+        (line.split(", "))
+            .find(|part| part.starts_with(name))
+            .map(str::to_owned)
+            .ok_or_else(|| format!("{LEDGER_FILE}'s `# llvmpipe:` line names no {name}"))
+    };
+    Ok(LlvmpipePin {
+        mesa: part("Mesa ")?,
+        llvm: part("LLVM ")?,
+    })
+}
+
 /// The committed ledger's rows: what a replay is held to.
 pub fn ledger() -> Result<Vec<KnownGap>, String> {
     parse(LEDGER)
@@ -577,21 +632,28 @@ pub fn parse(text: &str) -> Result<Vec<KnownGap>, String> {
             return Err(format!(
                 "known-gaps-rt.tsv line {at}: {} tab-separated fields, and a row has six: the \
                  case, the venue ({EVERY_VENUE} for every venue), the verdict it expects \
-                 (refused or divergent), the site, our answer there and the gap it waits on",
+                 (refused, divergent or loses), the site, our answer there and the gap it waits on",
                 fields.len()
             ));
         };
         let Some(expects) = Expects::of(expects.trim()) else {
             return Err(format!(
-                "known-gaps-rt.tsv line {at}: {case} expects {expects:?}, and a row expects either \
-                 refused — a call plain Metal answered and we did not — or divergent, a field that \
-                 differs with nothing announced to justify it"
+                "known-gaps-rt.tsv line {at}: {case} expects {expects:?}, and a row expects \
+                 refused, a call plain Metal answered and we did not; divergent, a field that \
+                 differs with nothing announced to justify it; or loses, a driver that loses a \
+                 colour write now and then"
             ));
         };
         if venue.trim().is_empty() {
             return Err(format!(
                 "known-gaps-rt.tsv line {at}: {case} names no venue. A row that holds everywhere \
                  says so with {EVERY_VENUE}, because an empty field reads as a row nobody scoped"
+            ));
+        }
+        if expects == Expects::Loses && (venue.trim() == EVERY_VENUE || site.trim() != ANY_SITE) {
+            return Err(format!(
+                "known-gaps-rt.tsv line {at}: {case}: a row of a driver that loses writes names its \
+                 device and the site {ANY_SITE}"
             ));
         }
         if waiting_on.trim().is_empty() {
@@ -669,8 +731,9 @@ pub fn against(rows: &[Replayed], ledger: &[KnownGap]) -> Vec<Expectation> {
     // The other direction, which is what keeps the file from rotting into a silencer: a row the
     // run no longer holds is a gap that looks fixed, and the ledger has to lose it. Held per
     // venue, and only against the cases a run selected, so replaying one case does not read the
-    // rest as fixed and a run on one venue does not read another venue's rows as fixed.
-    for gap in ledger {
+    // rest as fixed and a run on one venue does not read another venue's rows as fixed. A row of a
+    // driver that loses writes is held in neither direction (`crate::lost_writes`).
+    for gap in ledger.iter().filter(|gap| gap.expects != Expects::Loses) {
         for (row, gaps) in &held {
             if row.case != gap.case || !gap.covers_venue(&row.venue) || !compared(row) {
                 continue;

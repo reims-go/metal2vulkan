@@ -18,8 +18,8 @@
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
     use crate::tests::command::on_device::each_device;
-    use crate::tests::draw::on_device::{library, run, state, Buffers};
-    use crate::tests::labels::Label;
+    use crate::tests::command::on_device::ran;
+    use crate::tests::draw::on_device::{library, state, Buffers};
     use crate::{
         Buffer, DrawKind, Error, FunctionDescriptor, Gap, PrimitiveType, Refusal,
         RenderPassDescriptor, RenderPassKind, RenderPipelineDescriptor, StageSource,
@@ -47,9 +47,7 @@ mod on_device {
 
     #[test]
     fn every_device_draws_a_pass_with_no_attachment_at_its_default_raster_sample_count() {
-        let Some(library) = library(&engine_dir().join("rt6_attachmentless.ll")) else {
-            return;
-        };
+        let library = library(&engine_dir().join("rt6_attachmentless.ll"));
         let descriptor = |fragment: &str, samples: u32| {
             let function = |name| {
                 StageSource::Function(FunctionDescriptor::new(
@@ -61,7 +59,7 @@ mod on_device {
             d.raster_sample_count = samples;
             d
         };
-        each_device(Label::NoAttachment, |name, _, device| {
+        each_device(|name, _, device| {
             let queue = device.new_command_queue(4).expect("a queue");
             let mut buffers = Buffers::new(&device);
             let mut runs = Vec::new();
@@ -80,7 +78,7 @@ mod on_device {
                     draw(encoder.set_fragment_buffer(Some(&marks), 0, 0));
                     draw(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
                     encoder.end_encoding();
-                    run(name, &command_buffer);
+                    ran(name, &command_buffer);
                     let [pixels @ .., count] = words(&marks);
                     assert_eq!(
                         pixels, [every; 4],
@@ -139,7 +137,7 @@ mod on_device {
                 Err(other) => panic!("{name}: past maxFramebufferWidth: {other:?}"),
                 Ok(_) => panic!("{name}: past maxFramebufferWidth was not refused"),
             }
-            run(name, &command_buffer);
+            ran(name, &command_buffer);
             println!(
                 "{name}: (fragment, samples, runs) {runs:?}; every pixel's every sample marked; \
                  another state's count, no area, 0 samples and past the device's width refused"

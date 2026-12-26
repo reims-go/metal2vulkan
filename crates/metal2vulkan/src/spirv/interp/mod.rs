@@ -1,7 +1,7 @@
-//! CPU SPIR-V interpreter for L2 tests; never on a product path.
+//! CPU SPIR-V interpreter for the crate's tests; never on a product path.
 //!
 //! [`run`] executes the compute entry point of a finished [`TypedModule`] (before serialization)
-//! over a dispatch grid, with byte-array memory for every storage class the new core uses in
+//! over a dispatch grid, with byte-array memory for every storage class the translator uses in
 //! compute: `Function`, `Private`, `Input` (the compute builtins), `Workgroup`, `StorageBuffer`,
 //! `Uniform`, `PushConstant`, and `PhysicalStorageBuffer`. It is a test oracle, so it is strict
 //! where GPUs are silent: every behavior Vulkan leaves undefined that a test could depend on is a
@@ -36,11 +36,6 @@
 //! innocuous for `+ - * /` and `sqrt`); `f16` values are rounded explicitly. Transcendental
 //! built-ins and fragment operations are [`Unmodelled`].
 //!
-//! **Compute derivatives** (`deriv`) run under `DerivativeGroupLinearKHR` over groups of four
-//! consecutive local indices, which must all be in the tangle. Fine derivatives are exact;
-//! coarse and unqualified ones, whose row or column Vulkan lets the implementation choose, are
-//! exact when every choice agrees and a [`TrapKind::ImplementationChoice`] otherwise.
-//!
 //! **Images** (`image`, [`run_with_images`]): bound images hold their texels as the components of
 //! their sampled type; fetches, reads, writes, and size/level/sample queries are exact and an
 //! access outside the image traps. Sampling and gathers are [`Unmodelled`].
@@ -60,7 +55,6 @@
 //! within a step and workgroup order follow it too), so running both orders and comparing outputs
 //! detects races.
 
-mod deriv;
 mod eval;
 mod float;
 mod glsl;
@@ -208,7 +202,7 @@ pub enum TrapKind {
     BitFieldOutOfRange,
     /// A float-to-integer conversion of NaN or of a value outside the result type.
     ConversionOutOfRange,
-    /// A subgroup or derivative operation read a lane that is not in the tangle (or does not
+    /// A subgroup operation read a lane that is not in the tangle (or does not
     /// exist).
     InactiveLane {
         lane: i64,
@@ -222,9 +216,6 @@ pub enum TrapKind {
     /// poison through most of these and makes the rest undefined; a test reads either as a
     /// failure, so the model stops at the first.
     Poison,
-    /// An operation whose result Vulkan lets the implementation choose among several values, and
-    /// the choices differ here (named), e.g. a coarse derivative over a group whose rows differ.
-    ImplementationChoice(&'static str),
     /// `OpUnreachable` executed.
     Unreachable,
     /// An image access whose coordinate, layer, level, or sample index is outside bound image
@@ -250,8 +241,7 @@ impl TrapKind {
 pub enum Unmodelled {
     /// Only `GLCompute` and `Vertex` entry points run.
     ExecModel(ExecModel),
-    /// An instruction outside the model (sampling, derivatives under `DerivativeGroupQuadsKHR`,
-    /// fragment operations, kills).
+    /// An instruction outside the model (sampling, derivatives, fragment operations, kills).
     Opcode(crate::spv::Op),
     /// A `GLSL.std.450` instruction outside the exact subset (transcendentals and friends).
     Glsl(GlslOp),
@@ -379,6 +369,46 @@ pub struct Resources {
     /// constant without an entry takes its default; an entry for a key the module does not
     /// declare is ignored, as in Vulkan.
     pub spec: BTreeMap<SpecKey, u64>,
+}
+
+/// The push bytes `push` with the size word of each texture slot `m` reads one of
+/// (`PushField::TextureSize`), where the caller left it 0: that of the image at the element of
+/// `images` the slot's pushed resource ID names, as a runtime pushes the texture's; 0 where none is
+/// there and for nil. Images of two sizes at that element, each of an array of its own, are the
+/// caller's to tell apart: it pushes the word.
+fn size_push(m: &TypedModule, images: &[Image], mut push: Vec<u8>) -> Vec<u8> {
+    use crate::pipeline::sym::{HandleClass, PushField, ResourceKind};
+    let at = |field| {
+        let member = m.push_members().iter().find(|member| member.field == field);
+        member.map(|member| member.offset as usize)
+    };
+    for member in m.push_members() {
+        let PushField::TextureSize(slot) = member.field else {
+            continue;
+        };
+        let id = at(PushField::SlotGuestBase(slot))
+            .and_then(|at| push.get(at..at + 8))
+            .map_or(0, |id| {
+                id.iter().rev().fold(0, |id, b| id << 8 | u64::from(*b))
+            });
+        let at = member.offset as usize;
+        if push.len() < at + 4 {
+            push.resize(at + 4, 0);
+        }
+        if id == 0 || push[at..at + 4] != [0; 4] {
+            continue;
+        }
+        let mut sizes = (images.iter())
+            .filter(|image| {
+                let held = matches!(image.slot.kind, ResourceKind::Heap(HandleClass::Image(_)));
+                held && image.element == id as u32
+            })
+            .map(|image| image.extent[0] | image.extent[1] << 16);
+        let size = sizes.next().unwrap_or(0);
+        assert!(sizes.all(|s| s == size), "{slot:?}: a size word to push");
+        push[at..at + 4].copy_from_slice(&size.to_le_bytes());
+    }
+    push
 }
 
 /// The push bytes `push` with the floor's tail word, which a runtime pushes zero, zeroed.

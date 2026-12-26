@@ -8,14 +8,20 @@
 
 use crate::counters::{Counters, Gauge, Metric};
 use crate::device::{lock, Core};
+use crate::kept::Lent;
 use crate::pipeline::Compiled;
-use crate::render::RenderCompiled;
-use crate::texture::AliasForm;
+use crate::render::{Fold, RenderCompiled};
+use crate::sampler::SamplerState;
+use crate::texture::{AliasForm, TextureInner, TextureObject};
 use metal2vulkan::cache::PipelineKey;
 use metal2vulkan::metal::format::ExtendedRange;
-use metal2vulkan::pipeline::{SlotClass, SlotRef, Stage, StorageImageChoice, StorageImageClass};
-use std::collections::BTreeMap;
-use std::collections::HashMap;
+use metal2vulkan::metal::resource_word::TextureWord;
+use metal2vulkan::metal::sampler::SamplerWord;
+use metal2vulkan::pipeline::{
+    LoweringInputs, SlotClass, SlotRef, Stage, StorageImageChoice, StorageImageClass,
+    XrSrgbSamplers, XrSrgbState,
+};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::Hash;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -28,54 +34,103 @@ pub(crate) const KERNEL_ENTRIES: usize = 2048;
 /// functions and dynamic libraries, its lowering inputs, the descriptor's fields that change the
 /// compile, the device's profile and the translator's semantics version; or
 /// `Device::queried_render_descriptor_key`, every field of a render pipeline descriptor with its
-/// functions keyed as a kernel is; neither key decodes a function), and a compute descriptor's
+/// functions keyed as a kernel is; neither key decodes a function); a compute descriptor's
 /// `requiredThreadsPerThreadgroup`, which the state answers as its `maxTotalThreadsPerThreadgroup`
-/// and the translator's key leaves out (`None` for a render pipeline); for a compute state's
-/// variant, its texture slots bound to a texture written through its storage alias
-/// (`aliases`' first, [`Aliases`]) and its buffer slots bound at a multiple of 4 below their
-/// argument's alignment, bit `i` slot `i`, and the constant-space slots it reads through storage buffers where no uniform range holds
-/// what is bound there, bit `32 + i` of `words` slot `i` (`PipelineInner::variant`); for a render
-/// state's content for a pass, the colours its fragment function fetches through an element holding
-/// a 2D array view, bit `i` colour `i` (`RenderPipelineState::for_pass`); and for a render state's
-/// content for its draws' bindings, the buffer slots bound at a multiple of 4 below their
-/// argument's alignment, bit `i` the vertex function's slot `i` and bit `32 + i` the fragment
-/// function's, and the texture slots bound to a texture written through its storage alias
-/// (`aliases`' first the vertex function's, its second the fragment function's)
-/// (`RenderPipelineState::for_draws`); for either state's content for a 4:2:2 texture, where
-/// its draws or dispatches read one ([`Chroma`]); and for a compute state's variant lowered under
-/// `LoweringInputs::texture_rows` (`rows`), where a dispatch binds a texture held as rows of its
-/// buffer at a slot that may take them. Each is 0 (or false) for every other content.
+/// and the translator's key leaves out (`None` for a render pipeline); and what the content is
+/// made for beside the descriptor ([`MadeFor`]).
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) struct KernelKey {
     pub(crate) pipeline: PipelineKey,
     pub(crate) required: Option<[u32; 3]>,
-    pub(crate) aliases: Aliases,
-    pub(crate) words: u64,
+    pub(crate) made_for: MadeFor,
+    /// The runtime lowers the kernel itself, from its function: false for one the consumer
+    /// compiled, and for a render state's content, whose translator's key says it. The
+    /// translator's key of a compute descriptor is one for a function and for that function
+    /// compiled under the descriptor's inputs, but their contents differ: the runtime lowers its
+    /// own under the device's inputs too (`Core::constant_views`), links its functions, and makes
+    /// its variants for a grid of partial threadgroups or SIMD groups, which a compiled kernel has
+    /// not.
+    pub(crate) lowers: bool,
+}
+
+/// The colours of a pass a fragment function fetches through elements holding no 2D view, bit `i`
+/// colour `i`: those of `arrays` through 2D array views (`LoweringInputs::arrayed_fetches`), and
+/// those of `volumes`, whose depth planes the pass renders, through 3D views
+/// (`LoweringInputs::volume_fetches`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct Layered {
     pub(crate) arrays: u8,
+    pub(crate) volumes: u8,
+}
+
+impl Layered {
+    /// None.
+    pub(crate) const NONE: Layered = Layered {
+        arrays: 0,
+        volumes: 0,
+    };
+
+    /// `colors` of a mask, in order.
+    pub(crate) fn colors(mask: u8) -> impl Iterator<Item = u32> {
+        (0..8).filter(move |&color| mask >> color & 1 == 1)
+    }
+}
+
+/// What a content is made for beside its state's descriptor: what a draw or a dispatch binds, the
+/// pass it draws in, and the textures alive on the device. Each field is the default for a content
+/// made for nothing of its kind.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct MadeFor {
+    /// The colours a render state's fragment function fetches through elements holding 2D array or
+    /// 3D views, for a pass whose attachments of them are such textures
+    /// (`RenderPipelineState::for_pass`).
+    pub(crate) layered: Layered,
+    /// The buffer slots bound at a multiple of 4 below their argument's alignment, each held to
+    /// what its accesses need: bit `i` a kernel's or a vertex function's slot `i`, bit `32 + i` a
+    /// fragment function's. A kernel's high half is the constant-space slots it reads through
+    /// storage buffers, where no uniform range holds what is bound there.
+    pub(crate) words: u64,
+    /// The texture slots bound to a texture written through its storage alias.
+    pub(crate) aliases: Aliases,
+    /// The textures only a function lowered for them reads, where its draws or dispatches reach
+    /// one.
     pub(crate) chroma: Chroma,
+    /// What a render state's twin's vertex function folds of the viewport or fetches
+    /// (`RenderPipelineState::folded`).
+    pub(crate) fold: Fold,
+    /// A kernel's slots that may take the rows of the texture bound there, one held as rows of its
+    /// buffer, take them (`LoweringInputs::texture_rows`).
     pub(crate) rows: bool,
-    /// The runtime's ask of a kernel it lowers itself, its constant-space arguments through
-    /// uniform buffers (`Core::constant_views`, `LoweringInputs::uniform_constant_buffers`), which
-    /// the translator's key of its descriptor leaves out: false for a kernel the consumer
-    /// compiled, whose own key carries the inputs it was lowered under, and for a render state's
-    /// content. A consumer's kernel lowered under the descriptor's inputs and the runtime's
-    /// lowering of the same function so have two keys.
-    pub(crate) constant_views: bool,
+    /// The kernel runs commands of an indirect command buffer, whose records it reads
+    /// (`LoweringInputs::indirect_records`).
+    pub(crate) records: bool,
+}
+
+impl MadeFor {
+    /// `chroma` alone.
+    pub(crate) fn of(chroma: Chroma) -> MadeFor {
+        MadeFor {
+            chroma,
+            ..MadeFor::default()
+        }
+    }
+
+    /// Whether it is what a state's own content is made for: nothing, but the map of
+    /// extended-range textures, held or not ([`Chroma::own`]).
+    pub(crate) fn is_own(&self) -> bool {
+        !self.chroma.any() && *self == MadeFor::of(self.chroma)
+    }
 }
 
 impl KernelKey {
     /// The key of the compute state `descriptor` makes on `core`'s device.
     pub(crate) fn compute(core: &Core, descriptor: &crate::ComputePipelineDescriptor) -> KernelKey {
+        let lowers = matches!(descriptor.kernel, crate::StageSource::Function(_));
         KernelKey {
             pipeline: core.translator.compute_pipeline_key(descriptor),
             required: descriptor.required_threads_per_threadgroup,
-            aliases: Aliases::default(),
-            words: 0,
-            arrays: 0,
-            chroma: Chroma::default(),
-            rows: false,
-            constant_views: core.constant_views
-                && matches!(descriptor.kernel, crate::StageSource::Function(_)),
+            made_for: MadeFor::of(Chroma::own(core.extended(lowers))),
+            lowers,
         }
     }
 }
@@ -145,38 +200,315 @@ fn texture_slot(stage: Stage, index: u32) -> SlotRef {
 /// Where a content's functions read a texture that only a function lowered for it reads as
 /// Metal's texels. Of `GBGR422` or `BGRG422`, which such a function decodes: `slots`' texture
 /// slots bound to one, bit `i` slot `i`, the first a kernel's or a vertex function's and the
-/// second a fragment function's (`LoweringInputs::chroma_pairs`), and, in `handles`, whether one
-/// may be reached through a handle, a stage reaching a `float` colour texture so while a 4:2:2
-/// texture lives on the device (`LoweringInputs::chroma_handles`). Of a format Metal holds in two
+/// second a fragment function's (`LoweringInputs::chroma_pairs`). Of a format Metal holds in two
 /// planes, whose second plane is its element of set 2: `planes`' texture slots bound to one, by
-/// the same bits (`LoweringInputs::two_plane_slots`), and, in `plane_handles`, whether one may be
-/// reached through a handle while one lives (`LoweringInputs::two_plane_handles`). A content made
+/// the same bits (`LoweringInputs::two_plane_slots`). Of `BGR10_XR_sRGB` or `BGRA10_XR_sRGB`, whose colours such a
+/// function takes through the sRGB transfer: the texture slots bound to one are in both `slots`
+/// and `planes`, since a slot holds one texture and none is of two of the kinds
+/// (`LoweringInputs::xr_srgb_slots`). `kinds` holds the rest of it ([`Kinds`]).
+/// [`pairs`](Self::pairs), [`second_planes`](Self::second_planes) and [`srgb`](Self::srgb) take a
+/// function's slots of each kind apart. A content made
 /// for a 4:2:2 texture is counted ([`Metric::ChromaContents`]) and each draw or dispatch of one
 /// too ([`Metric::ChromaLaunches`]); one made for a texture held in two planes likewise
 /// ([`Metric::TwoPlaneContents`], [`Metric::TwoPlaneLaunches`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) struct Chroma {
     pub(crate) slots: [u128; 2],
-    pub(crate) handles: bool,
     pub(crate) planes: [u128; 2],
-    pub(crate) plane_handles: bool,
+    pub(crate) kinds: Kinds,
+}
+
+/// The kinds of texture a content's functions may reach through a handle while one lives on the
+/// device: a 4:2:2 one (`LoweringInputs::chroma_handles`), one held in two planes
+/// (`LoweringInputs::two_plane_handles`), and there or at a slot one of an `_sRGB` format
+/// (`LoweringInputs::two_plane_srgb`), one of `BGR10_XR_sRGB` or `BGRA10_XR_sRGB`
+/// (`LoweringInputs::xr_srgb_handles`) and a padded 10-bit plane
+/// (`LoweringInputs::padded_handles`); one the encoder declared written that is stored through a view
+/// of another format (`LoweringInputs::alias_handles`); and the state the `BGR10_XR_sRGB` textures at each
+/// function's slots are sampled under (`LoweringInputs::xr_srgb_state`), the default where it has
+/// none. And whether its functions map the codes of a texture of `BGRA10_XR`, `BGR10_XR` or
+/// `RGB10A8_2P_XR10`'s first plane at their other `float` texture slots and through their handles
+/// to Metal's values (`LoweringInputs::no_extended_slots` and
+/// `LoweringInputs::no_extended_handles`, where they do not): a state's own content holds the map
+/// where such a texture lives as the state is made ([`Core::extended`]), and a draw or dispatch
+/// that binds one, or that may reach one through a handle while one lives, runs a content that
+/// does. In one word, which every bind compares and every lookup of a content hashes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct Kinds(u16);
+
+impl Kinds {
+    const PAIRS: u16 = 1;
+    const PLANES: u16 = 1 << 1;
+    const SRGB: u16 = 1 << 2;
+    const PADDED: u16 = 1 << 3;
+    /// A slot is bound to a texture of `BGR10_XR_sRGB` or `BGRA10_XR_sRGB`, whose states the bits above hold.
+    const SAMPLED: u16 = 1 << 4;
+    /// The first function's state: its two facts, then its samplers' in two bits. The second's
+    /// takes the four bits above.
+    const STATES: u16 = 5;
+    /// The functions map an extended-range texture's codes.
+    const EXTENDED: u16 = 1 << 13;
+    /// A texture held as its planes, at a slot or reached through a handle, may be of an `_sRGB`
+    /// format (`LoweringInputs::two_plane_srgb`).
+    const SRGB_PLANES: u16 = 1 << 14;
+    /// A texture written through its storage alias is declared written, which the functions may
+    /// write through a handle (`LoweringInputs::alias_handles`).
+    const ALIASED: u16 = 1 << 15;
+
+    /// The kinds reached through a handle, of no slot.
+    pub(crate) fn of(pairs: bool, planes: bool, srgb: bool, padded: bool) -> Kinds {
+        Kinds(
+            (u16::from(pairs) * Kinds::PAIRS)
+                | (u16::from(planes) * Kinds::PLANES)
+                | (u16::from(srgb) * Kinds::SRGB)
+                | (u16::from(padded) * Kinds::PADDED),
+        )
+    }
+
+    /// The kinds of texture that live on the device of `counters` now and that functions may reach
+    /// through a handle, where they may read a `float` colour texture so (`reads`) and where they
+    /// may write one so (`writes`), with the map where one whose codes need it lives. `aliased` is
+    /// whether the encoder declared written one stored through its storage alias.
+    #[inline]
+    pub(crate) fn reached(counters: &Counters, reads: bool, writes: bool, aliased: bool) -> Kinds {
+        if !(reads || writes) {
+            return Kinds::default();
+        }
+        let live = |gauge| reads && counters.live(gauge) > 0;
+        let padded = crate::texture::live_padded_plane(counters).is_some();
+        Kinds::of(
+            live(Gauge::ChromaTextures),
+            live(Gauge::TwoPlaneTextures),
+            live(Gauge::XrSrgbTextures),
+            padded,
+        )
+        .extended(live(Gauge::CodedTextures))
+        .srgb_planes(live(Gauge::SrgbPlaneTextures))
+        .stored(writes && aliased)
+    }
+
+    /// Whether a content of kinds `held` reads the textures of these kinds, reached now, as Metal
+    /// does and is made for no other its functions reach through a handle; the map, the `_sRGB`
+    /// planes' curve and the storage aliases' forms it may hold for none, as it reads and writes
+    /// every texture right.
+    #[inline]
+    pub(crate) fn reads_under(self, held: Kinds) -> bool {
+        const SPARE: u16 = Kinds::EXTENDED | Kinds::SRGB_PLANES | Kinds::ALIASED;
+        self.handles() == held.handles() && self.0 & !held.0 & SPARE == 0
+    }
+
+    /// Its kinds reached through a handle alone.
+    pub(crate) fn handles(self) -> Kinds {
+        Kinds(self.0 & (Kinds::PAIRS | Kinds::PLANES | Kinds::SRGB | Kinds::PADDED))
+    }
+
+    /// Its kinds, with slots of `BGR10_XR_sRGB` textures sampled under `states`, in place of the
+    /// states it holds.
+    pub(crate) fn sampled(self, states: [XrSrgbState; 2]) -> Kinds {
+        let bits = |state: XrSrgbState| {
+            let samplers = match state.samplers {
+                XrSrgbSamplers::Unfiltered => 2,
+                XrSrgbSamplers::Common => 1,
+                _ => 0,
+            };
+            u16::from(state.channels) | u16::from(state.one_level) << 1 | samplers << 2
+        };
+        let states = bits(states[0]) | bits(states[1]) << 4;
+        Kinds(self.0 & !(0xff << Kinds::STATES) | Kinds::SAMPLED | states << Kinds::STATES)
+    }
+
+    pub(crate) fn pairs(self) -> bool {
+        self.0 & Kinds::PAIRS != 0
+    }
+
+    pub(crate) fn planes(self) -> bool {
+        self.0 & Kinds::PLANES != 0
+    }
+
+    pub(crate) fn srgb(self) -> bool {
+        self.0 & Kinds::SRGB != 0
+    }
+
+    pub(crate) fn padded(self) -> bool {
+        self.0 & Kinds::PADDED != 0
+    }
+
+    /// Whether a slot is bound to a texture of `BGR10_XR_sRGB` or `BGRA10_XR_sRGB`.
+    pub(crate) fn samples(self) -> bool {
+        self.0 & Kinds::SAMPLED != 0
+    }
+
+    /// Its kinds, with the map of extended-range textures where `held`.
+    pub(crate) fn extended(self, held: bool) -> Kinds {
+        Kinds(self.0 & !Kinds::EXTENDED | u16::from(held) << Kinds::EXTENDED.trailing_zeros())
+    }
+
+    /// Whether the functions map an extended-range texture's codes, at their other `float` texture
+    /// slots and through their handles.
+    pub(crate) fn maps(self) -> bool {
+        self.0 & Kinds::EXTENDED != 0
+    }
+
+    /// Its kinds, with those of the `_sRGB` formats held as their planes too where `held`.
+    pub(crate) fn srgb_planes(self, held: bool) -> Kinds {
+        Kinds(self.0 | u16::from(held) << Kinds::SRGB_PLANES.trailing_zeros())
+    }
+
+    /// Its kinds, with a texture written through its storage alias that the functions may write
+    /// through a handle where `held`.
+    pub(crate) fn stored(self, held: bool) -> Kinds {
+        Kinds(self.0 | u16::from(held) << Kinds::ALIASED.trailing_zeros())
+    }
+
+    /// Whether the functions store the texels of a texture written through its storage alias
+    /// through a handle.
+    pub(crate) fn aliased(self) -> bool {
+        self.0 & Kinds::ALIASED != 0
+    }
+
+    /// Whether a texture held as its planes may be of an `_sRGB` format.
+    pub(crate) fn has_srgb_planes(self) -> bool {
+        self.0 & Kinds::SRGB_PLANES != 0
+    }
+
+    /// The state such textures at the slots of function `of` are sampled under.
+    pub(crate) fn state(self, of: usize) -> XrSrgbState {
+        let bits = self.0 >> (Kinds::STATES as usize + 4 * of);
+        let mut state = XrSrgbState::default();
+        state.channels = bits & 1 != 0;
+        state.one_level = bits & 2 != 0;
+        state.samplers = match bits >> 2 & 3 {
+            2 => XrSrgbSamplers::Unfiltered,
+            1 => XrSrgbSamplers::Common,
+            _ => XrSrgbSamplers::Any,
+        };
+        state
+    }
 }
 
 impl Chroma {
-    /// Whether a content is made for it: some slot, or a handle.
+    /// What a state's own content is made for: nothing, or the map of extended-range textures
+    /// alone where `extended`.
+    pub(crate) fn own(extended: bool) -> Chroma {
+        Chroma {
+            kinds: Kinds::default().extended(extended),
+            ..Chroma::default()
+        }
+    }
+
+    /// The content of the map of extended-range textures alone.
+    pub(crate) const EXTENDED: Chroma = Chroma {
+        slots: [0; 2],
+        planes: [0; 2],
+        kinds: Kinds(Kinds::EXTENDED),
+    };
+
+    /// Whether a content is made for a texture of the first three kinds: some slot, or a handle.
     pub(crate) fn any(self) -> bool {
-        self.four_two_two() || self.two_plane()
+        self.kinds.0 & !Kinds::EXTENDED != 0 || self.slots != [0; 2] || self.planes != [0; 2]
     }
 
     /// Whether a content is made for a 4:2:2 texture: some slot, or a handle.
     pub(crate) fn four_two_two(self) -> bool {
-        self.slots != [0; 2] || self.handles
+        self.kinds.pairs() || (0..2).any(|of| self.pairs(of) != 0)
     }
 
     /// Whether a content is made for a texture held in two planes: some slot, or a handle.
     pub(crate) fn two_plane(self) -> bool {
-        self.planes != [0; 2] || self.plane_handles
+        self.kinds.planes() || (0..2).any(|of| self.second_planes(of) != 0)
     }
+
+    /// Whether a content is made for a texture of `BGR10_XR_sRGB` or `BGRA10_XR_sRGB`: some slot, or a handle.
+    pub(crate) fn xr_srgb(self) -> bool {
+        self.kinds.srgb() || (0..2).any(|of| self.srgb(of) != 0)
+    }
+
+    /// The texture slots of its function `of` (0 a kernel's or a vertex function's, 1 a fragment
+    /// function's) bound to a 4:2:2 texture.
+    pub(crate) fn pairs(self, of: usize) -> u128 {
+        self.slots[of] & !self.planes[of]
+    }
+
+    /// Those bound to a texture held in two planes.
+    pub(crate) fn second_planes(self, of: usize) -> u128 {
+        self.planes[of] & !self.slots[of]
+    }
+
+    /// Those bound to a texture of `BGR10_XR_sRGB` or `BGRA10_XR_sRGB`.
+    pub(crate) fn srgb(self, of: usize) -> u128 {
+        self.slots[of] & self.planes[of]
+    }
+}
+
+/// The slots of `stage` in `class` that `mask` names, bit `i` slot `i`.
+pub(crate) fn bound_slots(
+    stage: Stage,
+    class: SlotClass,
+    mask: impl Into<u128>,
+) -> BTreeSet<SlotRef> {
+    let mask = mask.into();
+    (0..u128::BITS)
+        .filter(|&index| mask >> index & 1 == 1)
+        .map(|index| SlotRef {
+            stage,
+            class,
+            index,
+        })
+        .collect()
+}
+
+/// `inputs`, `stage`'s function's, under what `made_for` holds of its bindings: its half of the
+/// buffer slots bound at a multiple of 4 below their argument's alignment
+/// (`LoweringInputs::word_bound_buffers`), its texture slots bound to a texture written through its
+/// storage alias, and the textures only a function lowered for them reads. The one place that
+/// writes them, for a kernel, a vertex function and a fragment function alike.
+pub(crate) fn under_bindings(inputs: &mut LoweringInputs, stage: Stage, made_for: &MadeFor) {
+    let (aliases, chroma) = (&made_for.aliases, made_for.chroma);
+    // The half of each that is the function's.
+    let of = usize::from(stage == Stage::Fragment);
+    let words = (made_for.words >> (32 * of)) as u32;
+    let textures = |mask| bound_slots(stage, SlotClass::Texture, mask);
+    inputs.word_bound_buffers = bound_slots(stage, SlotClass::Buffer, words);
+    inputs.storage_images.extend(aliases.choices(of, stage));
+    inputs.extended_range.extend(aliases.codes(of, stage));
+    inputs.chroma_pairs = textures(chroma.pairs(of));
+    inputs.two_plane_slots = textures(chroma.second_planes(of));
+    inputs.xr_srgb_slots = textures(chroma.srgb(of));
+    let kinds = chroma.kinds;
+    inputs.chroma_handles = kinds.pairs();
+    inputs.two_plane_handles = kinds.planes();
+    inputs.two_plane_srgb = kinds.has_srgb_planes();
+    inputs.xr_srgb_state = kinds.state(of);
+    inputs.xr_srgb_handles = kinds.srgb();
+    inputs.padded_handles = kinds.padded();
+    inputs.alias_handles = kinds.aliased();
+    inputs.no_extended_slots = !kinds.maps();
+    inputs.no_extended_handles = !kinds.maps();
+}
+
+/// The state the `BGR10_XR_sRGB` textures at the texture slots `slots` of a function are sampled
+/// under (`LoweringInputs::xr_srgb_state`): `texture` answers what is bound at a slot, and
+/// `samplers` each sampler slot the function uses, by what is bound there. The default of a
+/// function with no such slot. One that samples through no constexpr sampler (`constexprs`) takes
+/// nothing of the textures but through `samplers`, so it has one state for each content.
+pub(crate) fn xr_srgb_state<'a>(
+    slots: u128,
+    texture: impl Fn(u32) -> Option<&'a Arc<TextureInner>>,
+    samplers: impl Iterator<Item = Option<&'a Lent<SamplerState>>>,
+    constexprs: bool,
+) -> XrSrgbState {
+    if slots == 0 {
+        return XrSrgbState::default();
+    }
+    let textures = (0..u128::BITS)
+        .filter(|slot| slots >> slot & 1 == 1)
+        .filter_map(texture)
+        .map(|t| (TextureWord(t.gpu_resource_id().word), t.level_count()));
+    let samplers = samplers.map(|s| SamplerWord(s.map_or(0, |s| s.gpu_resource_id().word)));
+    let mut state = XrSrgbState::of(textures, samplers);
+    state.channels |= !constexprs;
+    state.one_level |= !constexprs;
+    state
 }
 
 /// What one content compiles to.
@@ -199,21 +531,22 @@ impl Content {
 /// The device's map of compiled contents.
 pub(crate) struct KernelMap {
     /// Each entry stamped with the host time of its last lookup or keep, which
-    /// [`forget_idle`](Self::forget_idle) reads.
-    map: Mutex<Lru<KernelKey, Content, Instant>>,
+    /// [`forget_idle`](Self::forget_idle) reads. None once the device is torn down
+    /// ([`close`](Self::close)).
+    map: Mutex<Option<Lru<KernelKey, Content, Instant>>>,
 }
 
 impl KernelMap {
     /// An empty map of [`KERNEL_ENTRIES`] entries.
     pub(crate) fn new() -> KernelMap {
         KernelMap {
-            map: Mutex::new(Lru::new(KERNEL_ENTRIES)),
+            map: Mutex::new(Some(Lru::new(KERNEL_ENTRIES))),
         }
     }
 
     /// The compiled kernel of `key`, where the map holds it.
     pub(crate) fn find(&self, key: &KernelKey) -> Option<Arc<Compiled>> {
-        match lock(&self.map).get(key, Instant::now())? {
+        match lock(&self.map).as_mut()?.get(key, Instant::now())? {
             Content::Kernel(compiled) => Some(compiled),
             Content::Render(_) => None,
         }
@@ -221,7 +554,7 @@ impl KernelMap {
 
     /// The compiled render pipeline of `key`, where the map holds it.
     pub(crate) fn find_render(&self, key: &KernelKey) -> Option<Arc<RenderCompiled>> {
-        match lock(&self.map).get(key, Instant::now())? {
+        match lock(&self.map).as_mut()?.get(key, Instant::now())? {
             Content::Render(compiled) => Some(compiled),
             Content::Kernel(_) => None,
         }
@@ -255,11 +588,17 @@ impl KernelMap {
         }
     }
 
+    /// The content the map holds under `key`, `content` kept now where it holds none. Once the
+    /// device is torn down it keeps nothing and `content` is its state's alone: a state holds no
+    /// handle of the device, so the device may be torn down while its `finish_pipeline` makes one.
     fn keep_content(&self, key: KernelKey, content: Content, counters: &Counters) -> Content {
         // What the map lets go is dropped after its lock, as a content's end gives the reaper
         // work.
         let ours = content.at();
-        let (kept, gone) = lock(&self.map).keep(key, content, Instant::now());
+        let (kept, gone) = match &mut *lock(&self.map) {
+            Some(map) => map.keep(key, content, Instant::now()),
+            None => return content,
+        };
         if kept.at() != ours {
             counters.count(Metric::KernelMakesDropped);
         }
@@ -272,9 +611,11 @@ impl KernelMap {
         kept
     }
 
-    /// Forgets every entry, at the device's end.
-    pub(crate) fn clear(&self, counters: &Counters) {
-        let held = lock(&self.map).clear();
+    /// Forgets every entry, at the device's teardown, and keeps none from then on: each holds the
+    /// core, which holds the map, so one kept later would hold both for ever.
+    pub(crate) fn close(&self, counters: &Counters) {
+        let map = lock(&self.map).take();
+        let held = map.map_or_else(Vec::new, |mut map| map.clear());
         for _ in &held {
             counters.fall(Gauge::KernelEntries);
         }
@@ -299,7 +640,10 @@ impl KernelMap {
             Content::Kernel(compiled) => Arc::strong_count(compiled) == 1,
             Content::Render(compiled) => Arc::strong_count(compiled) == 1,
         };
-        let gone = lock(&self.map).forget_unused_since(since, unheld);
+        let gone = match &mut *lock(&self.map) {
+            Some(map) => map.forget_unused_since(since, unheld),
+            None => return 0,
+        };
         for _ in &gone {
             counters.fall(Gauge::KernelEntries);
         }
@@ -311,7 +655,9 @@ impl KernelMap {
     /// For the tests: a map of `cap` entries in place of [`KERNEL_ENTRIES`], set before any state.
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
     pub(crate) fn set_cap(&self, cap: usize) {
-        lock(&self.map).cap = cap;
+        if let Some(map) = &mut *lock(&self.map) {
+            map.cap = cap;
+        }
     }
 }
 
@@ -402,53 +748,12 @@ impl<K: Eq + Hash + Clone, V: Clone, S: Copy + Ord> Lru<K, V, S> {
     }
 }
 
-/// The contents a state keeps beside its own: [`Memo`]'s entries.
+/// The contents a state keeps beside its own that it was drawn or dispatched through, each under
+/// what it was taken for (`RenderPipelineState::for_pass`, `RenderPipelineState::for_draws`,
+/// `PipelineInner::variant`): the least recently used forgotten first ([`LastUsed`]). Two hold a
+/// state's content for a texture alive on the device and its own, or for two binding shapes, in
+/// turn with no lookup of the device's map; what the state holds lives while it does, whatever the
+/// map forgets.
+///
+/// [`LastUsed`]: crate::last_used::LastUsed
 pub(crate) const MEMO_ENTRIES: usize = 2;
-
-/// A state's own memo of the contents it was drawn or dispatched through beside its own, each
-/// under what it was taken for (`RenderPipelineState::for_pass`, `RenderPipelineState::for_draws`,
-/// `PipelineInner::variant`): at most [`MEMO_ENTRIES`], the least recently used forgotten first.
-/// Two hold a state's content for a texture alive on the device and its own, or for two binding
-/// shapes, in turn with no lookup of the device's map; what it holds lives while its state does,
-/// whatever the map forgets.
-pub(crate) struct Memo<K, V> {
-    /// The entries, the most recently used first.
-    entries: [Option<(K, V)>; MEMO_ENTRIES],
-}
-
-impl<K, V> Default for Memo<K, V> {
-    fn default() -> Memo<K, V> {
-        Memo {
-            entries: std::array::from_fn(|_| None),
-        }
-    }
-}
-
-impl<K: PartialEq, V: Clone> Memo<K, V> {
-    /// The value of the first key `is` takes, now the most recently used.
-    pub(crate) fn find(&mut self, is: impl Fn(&K) -> bool) -> Option<V> {
-        let at =
-            (self.entries.iter()).position(|entry| entry.as_ref().is_some_and(|(k, _)| is(k)))?;
-        self.entries[..=at].rotate_right(1);
-        self.entries[0].as_ref().map(|(_, value)| value.clone())
-    }
-
-    /// The value held under `key`, now the most recently used: the one held already (another
-    /// thread took it first), or `value`, kept now; and what that let go: `value` where `key` held
-    /// one already, the least recently used entry's where keeping `value` passed the bound, else
-    /// nothing. The caller drops it after its lock.
-    pub(crate) fn keep(&mut self, key: K, value: V) -> (V, Option<V>) {
-        if let Some(held) = self.find(|k| *k == key) {
-            return (held, Some(value));
-        }
-        self.entries.rotate_right(1);
-        let gone = self.entries[0].replace((key, value.clone()));
-        (value, gone.map(|(_, value)| value))
-    }
-
-    /// The entries held.
-    #[cfg(test)]
-    pub(crate) fn len(&self) -> usize {
-        self.entries.iter().flatten().count()
-    }
-}

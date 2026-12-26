@@ -22,8 +22,8 @@
 //!   repro of the same calls), and none with the move from undefined.
 
 use crate::blit::{texture_copy, Side};
-use crate::tests::command::on_device::{each_device, finished};
-use crate::tests::labels::Label;
+use crate::tests::blit::at;
+use crate::tests::command::on_device::{each_device, finished, ran};
 use crate::texture::{Placed, TextureObject};
 use crate::{
     BufferLayout, CommandBufferStatus, Device, HostBytes, IndexClass, MemoryClass, PixelFormat,
@@ -68,7 +68,7 @@ fn discards(
 
 #[test]
 fn the_move_before_a_copy_in_starts_from_undefined_for_a_whole_subresource() {
-    each_device(Label::WholeCopyInMoves, |name, _, device| {
+    each_device(|name, _, device| {
         let _grant = (device.grant_indices(IndexClass::Texture, 1, 8)).expect("indices");
         let read = TextureUsage::SHADER_READ;
         let make = |d: &TextureDescriptor, index: u32| {
@@ -162,17 +162,9 @@ fn copy_discards(
         .collect()
 }
 
-fn at(slice: u32, level: u32, origin: [u32; 3]) -> TexturePlace {
-    TexturePlace {
-        slice,
-        level,
-        origin,
-    }
-}
-
 #[test]
 fn the_move_before_a_copy_between_textures_starts_from_undefined_for_a_whole_subresource() {
-    each_device(Label::WholeCopyBetweenMoves, |name, _, device| {
+    each_device(|name, _, device| {
         let _grant = (device.grant_indices(IndexClass::Texture, 1, 8)).expect("indices");
         let read = TextureUsage::SHADER_READ;
         let make = |d: &TextureDescriptor, index: u32| {
@@ -367,7 +359,7 @@ impl Whole<'_> {
 
 #[test]
 fn a_copy_between_textures_keeps_every_texel_outside_its_region() {
-    each_device(Label::WholeCopyBetweenKeeps, |name, _, device| {
+    each_device(|name, _, device| {
         let _grant = (device.grant_indices(IndexClass::Texture, 1, 8)).expect("indices");
         let shared = |kind, [w, h, depth]: [u32; 3], levels, slices, usage| {
             let mut d = TextureDescriptor::new(kind, PixelFormat::RGBA8Unorm, w, h);
@@ -404,9 +396,7 @@ fn a_copy_between_textures_keeps_every_texel_outside_its_region() {
                     .unwrap_or_else(|error| panic!("{name}: {error}"));
             }
             encoder.end_encoding();
-            command_buffer.commit().expect("a commit");
-            finished(name, &command_buffer);
-            assert_eq!(command_buffer.error(), None, "{name}");
+            ran(name, &command_buffer);
         };
         // Into the whole of level 0 slice 1, which moves from undefined; then into it again, a
         // region short of the level's edge on each side; and into level 1 slice 0, a region
@@ -525,7 +515,7 @@ fn advance(bytes: &mut [u8]) {
 
 #[test]
 fn whole_refills_of_a_render_target_each_read_back_whole() {
-    each_device(Label::WholeCopyInRefills, |name, _, device| {
+    each_device(|name, _, device| {
         let _grant = (device.grant_indices(IndexClass::Texture, 1, 1)).expect("indices");
         let usage = TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET;
         let d = private(PixelFormat::R8Unorm, [WIDTH, HEIGHT, 1], usage);

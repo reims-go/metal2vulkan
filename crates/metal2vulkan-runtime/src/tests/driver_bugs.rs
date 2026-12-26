@@ -18,15 +18,85 @@ const AMDVLK_2025_Q2_1: u32 = (2 << 22) | 349;
 /// `VK_MAKE_VERSION(26, 3, 2)`.
 const MESA_26_3_2: u32 = vk::make_api_version(0, 26, 3, 2);
 
-/// The rows a driver of ID `driver` holds at every version: the pipeline-library row on AMD's
-/// open-source (AMDVLK) and proprietary drivers, the linear plane pitch row on RADV, none
-/// elsewhere.
-fn rows_of(driver: vk::DriverId) -> &'static [DriverBug] {
+/// NVIDIA's `driverVersion` of `major.minor.patch`: 10 bits, 8, 8, and 6 more.
+const fn nvidia(major: u32, minor: u32, patch: u32) -> u32 {
+    (major << 22) | (minor << 14) | (patch << 6)
+}
+
+/// The `driverVersion` of Intel's driver for Windows 101.2140, where the multisample stencil and
+/// format copy rows and the plane resolve row start and the wrong pages row was measured: the
+/// build's first number above 14 bits of its second.
+const INTEL_101_2140: u32 = (101 << 14) | 2140;
+
+/// The first version of the branch of Intel's driver for Windows the 6th to 10th generation chips
+/// have, and the first number no version of it has: the wrong pages row's range.
+const INTEL_LEGACY: std::ops::Range<u32> = (101 << 14) | 2111..(101 << 14) | 3000;
+
+/// The first reported version of the input attachment reads row, 0x80320040.
+const QUALCOMM_512_800_64: u32 = (512 << 22) | (800 << 12) | 64;
+
+/// Qualcomm's driver 512.842.3, where the raster-order writes and drawless resolve rows
+/// were measured, 0x8034a003 (`VK_MAKE_VERSION(512, 842, 3)`).
+const QUALCOMM_512_842_3: u32 = (512 << 22) | (842 << 12) | 3;
+
+/// Mesa's KosmicKrisp, `VK_DRIVER_ID_MESA_KOSMICKRISP`, which `ash` does not name.
+const MESA_KOSMICKRISP: vk::DriverId = vk::DriverId::from_raw(28);
+
+/// NVIDIA's `driverVersion` at 580.178.04, where the opaque surface compression row starts (reported
+/// there, measured at 580.196.07), and at 615.71.09, the first version measured right, where it ends.
+const NVIDIA_COMPRESSED: std::ops::Range<u32> = nvidia(580, 178, 4)..nvidia(615, 71, 9);
+
+/// The rows a driver of ID `driver` holds at `version`: the pipeline-library row on AMD's
+/// open-source (AMDVLK) and proprietary drivers, the linear plane pitch row on RADV and the
+/// capture-replay rows on NVIDIA's and AMD's proprietary drivers and Intel's for Windows, each at
+/// every version; the opaque surface compression row on NVIDIA's in [`NVIDIA_COMPRESSED`]; the
+/// multisample stencil and format copy rows and the plane resolve row on Intel's for Windows from
+/// [`INTEL_101_2140`] on, and the wrong pages row in [`INTEL_LEGACY`] alone; the raster-order
+/// writes row on Qualcomm's and the indirect patch instances row on KosmicKrisp, each at every
+/// version, and the input attachment reads row on Qualcomm's from [`QUALCOMM_512_800_64`] and the
+/// drawless resolve row from [`QUALCOMM_512_842_3`]; and the layered input reads row on lavapipe at
+/// every version.
+fn rows_of(driver: vk::DriverId, version: u32) -> &'static [DriverBug] {
     match driver {
-        vk::DriverId::AMD_OPEN_SOURCE | vk::DriverId::AMD_PROPRIETARY => {
-            &[DriverBug::PipelineLibraries]
+        vk::DriverId::NVIDIA_PROPRIETARY if NVIDIA_COMPRESSED.contains(&version) => &[
+            DriverBug::CaptureReplay,
+            DriverBug::OpaqueSurfaceCompression,
+        ],
+        vk::DriverId::NVIDIA_PROPRIETARY => &[DriverBug::CaptureReplay],
+        vk::DriverId::INTEL_PROPRIETARY_WINDOWS => {
+            match (version >= INTEL_101_2140, INTEL_LEGACY.contains(&version)) {
+                (false, false) => &[DriverBug::CaptureReplay],
+                (false, true) => &[DriverBug::CaptureReplay, DriverBug::WrongPages],
+                (true, true) => &[
+                    DriverBug::CaptureReplay,
+                    DriverBug::MultisampleStencilCopy,
+                    DriverBug::MultisampleFormatCopy,
+                    DriverBug::PlaneResolve,
+                    DriverBug::WrongPages,
+                ],
+                (true, false) => &[
+                    DriverBug::CaptureReplay,
+                    DriverBug::MultisampleStencilCopy,
+                    DriverBug::MultisampleFormatCopy,
+                    DriverBug::PlaneResolve,
+                ],
+            }
         }
+        vk::DriverId::AMD_OPEN_SOURCE => &[DriverBug::PipelineLibraries],
+        vk::DriverId::AMD_PROPRIETARY => &[DriverBug::PipelineLibraries, DriverBug::CaptureReplay],
         vk::DriverId::MESA_RADV => &[DriverBug::LinearPlanePitch],
+        vk::DriverId::QUALCOMM_PROPRIETARY if version >= QUALCOMM_512_842_3 => &[
+            DriverBug::RasterOrderWrites,
+            DriverBug::InputAttachmentReads,
+            DriverBug::DrawlessResolve,
+        ],
+        vk::DriverId::QUALCOMM_PROPRIETARY if version >= QUALCOMM_512_800_64 => &[
+            DriverBug::RasterOrderWrites,
+            DriverBug::InputAttachmentReads,
+        ],
+        vk::DriverId::QUALCOMM_PROPRIETARY => &[DriverBug::RasterOrderWrites],
+        MESA_KOSMICKRISP => &[DriverBug::IndirectPatchInstances],
+        vk::DriverId::MESA_LLVMPIPE => &[DriverBug::LayeredInputReads],
         _ => &[],
     }
 }
@@ -37,6 +107,28 @@ fn rows_of(driver: vk::DriverId) -> &'static [DriverBug] {
 /// The linear plane pitch row applies to RADV at Mesa 26.3.2, where its repro ran, and at every
 /// version below and past it, its range being open, and to no other driver ID: not AMDVLK's or
 /// AMD's proprietary driver's, which drive the same cards.
+/// The capture-replay row applies to NVIDIA's proprietary driver at 620.70.06 and 620.85.02, where
+/// its repro read wrong, and at every version below and past them, its range being open at both
+/// ends, and not to NVK's ID, which drives the same cards; and to Intel's driver for Windows, where
+/// its other repro made no buffer on a second device, at every version, and not to ANV's ID, which
+/// drives the same cards under Linux; and to AMD's proprietary driver at every version, and not to
+/// AMDVLK's or RADV's ID, which drive the same cards. The multisample stencil copy row, the
+/// multisample format copy row and the plane resolve row each apply to Intel's driver for Windows at
+/// 101.2140, where part of a stencil was copied, a copy between two formats lost the device and a
+/// resolve into any plane wrote plane 0, and at every version past it, its range being open at the end, at none below it, which are not measured, and to no
+/// other driver ID. The wrong pages row applies to that driver at 101.2140, where a shader read
+/// another page's bytes, from 101.2111 on and not at 101.3000 or past it, 101.3222, 101.6987 and
+/// 101.7076 of the newer chips among them. The raster-order writes row applies to Qualcomm's driver
+/// at 512.842.3, where a read missed a draw's writes, and at every version below and past it, and
+/// not to Turnip's ID, which drives the same GPUs. The drawless resolve row starts at 512.842.3 and
+/// stays open. The indirect patch instances row applies to KosmicKrisp at Mesa 26.3.1, where a
+/// later instance's patches ran on an earlier one's control points, and at every version below and
+/// past it, and not to MoltenVK's ID, which drives the same GPUs. The layered input reads row
+/// applies to lavapipe at every version and to no other driver ID.
+/// The opaque surface compression row applies to NVIDIA's proprietary driver at 580.178.04, where
+/// it was reported, and at 580.196.07, where it was measured, and not at 615.71.09, 620.70.06 or
+/// 620.85.02 or past them, the first and the last of which read right, nor below 580.178.04; and
+/// to no other driver ID.
 #[test]
 fn each_row_applies_to_its_own_driver_alone() {
     let versions = [
@@ -46,16 +138,46 @@ fn each_row_applies_to_its_own_driver_alone() {
         AMDVLK_2025_Q2_1 + 1,
         (2 << 22) | 400,
         (3 << 22) | 1,
+        // Mesa 26.3.1, where the indirect patch instances row's repro ran.
         MESA_26_3_2 - 1,
         MESA_26_3_2,
         MESA_26_3_2 + 1,
         vk::make_api_version(0, 27, 0, 0),
+        nvidia(579, 255, 0),
+        NVIDIA_COMPRESSED.start - 1,
+        NVIDIA_COMPRESSED.start,
+        nvidia(580, 196, 7) - 1,
+        nvidia(580, 196, 7),
+        nvidia(580, 196, 7) + 1,
+        nvidia(581, 0, 0),
+        NVIDIA_COMPRESSED.end - 1,
+        NVIDIA_COMPRESSED.end,
+        nvidia(620, 70, 6),
+        nvidia(620, 85, 2),
+        nvidia(620, 85, 2) + 1,
+        INTEL_101_2140 - 1,
+        INTEL_101_2140,
+        INTEL_101_2140 + 1,
+        INTEL_LEGACY.start - 1,
+        INTEL_LEGACY.start,
+        INTEL_LEGACY.end - 1,
+        INTEL_LEGACY.end,
+        (101 << 14) | 3222,
+        (101 << 14) | 6987,
+        (101 << 14) | 7076,
+        QUALCOMM_512_800_64 - 1,
+        QUALCOMM_512_800_64,
+        QUALCOMM_512_800_64 + 1,
+        QUALCOMM_512_842_3 - 1,
+        QUALCOMM_512_842_3,
+        QUALCOMM_512_842_3 + 1,
         u32::MAX,
     ];
     let named = [
         vk::DriverId::AMD_OPEN_SOURCE,
         vk::DriverId::MESA_RADV,
         vk::DriverId::AMD_PROPRIETARY,
+        vk::DriverId::NVIDIA_PROPRIETARY,
     ];
     for version in versions {
         for driver in named
@@ -64,7 +186,11 @@ fn each_row_applies_to_its_own_driver_alone() {
         {
             let bugs = applying_to(driver, version);
             let id = driver.as_raw();
-            assert_eq!(bugs, rows_of(driver), "driver ID {id} at {version:#x}");
+            assert_eq!(
+                bugs,
+                rows_of(driver, version),
+                "driver ID {id} at {version:#x}"
+            );
         }
     }
 }
@@ -133,8 +259,12 @@ fn the_linear_plane_pitch_row_misreads_a_slice_off_its_alignment() {
 
 /// Every device of the cfg's kind holds the rows of its driver: the pipeline-library row and no
 /// graphics pipeline libraries where Vulkan names AMD's open-source or proprietary driver, the
-/// linear plane pitch row where it names RADV, and no row elsewhere. Its capabilities line is
-/// printed, for the leg's log.
+/// linear plane pitch row where it names RADV, the capture-replay row and no capture and replay
+/// where it names NVIDIA's or AMD's proprietary driver or Intel's for Windows, the opaque surface
+/// compression row on NVIDIA's from 580.178.04 to below 615.71.09, the raster-order writes row where it names Qualcomm's, the input attachment reads row there from 512.800.64,
+/// the drawless resolve row there from 512.842.3, the indirect
+/// patch instances row where it names KosmicKrisp, the layered input reads row where it names
+/// lavapipe, and no row elsewhere. Its capabilities line is printed, for the leg's log.
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 #[test]
 fn every_device_of_the_cfgs_kind_holds_its_drivers_rows() {
@@ -162,13 +292,18 @@ fn every_device_of_the_cfgs_kind_holds_its_drivers_rows() {
         );
         assert_eq!(
             capabilities.driver_bugs,
-            rows_of(driver.driver_id),
+            rows_of(driver.driver_id, version),
             "{name}: driver ID {} at {version:#x}",
             driver.driver_id.as_raw()
         );
         assert!(
             !(amd_xgl && capabilities.pipeline_libraries),
             "{name}: AMD XGL/LLPC drivers make no pipeline libraries"
+        );
+        assert!(
+            !(capabilities.driver_bugs.contains(&DriverBug::CaptureReplay)
+                && capabilities.buffer_device_address_capture_replay),
+            "{name}: memory made for capture and replay on a driver of its row"
         );
     }
 }

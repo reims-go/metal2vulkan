@@ -3,55 +3,29 @@
 //! `amp_vertex_layer`, and a fragment function that reads it, `amp_fragment_layer`) and the public
 //! `vertex_amplification_id_layer`:
 //!
-//! - A vertex function that writes `[[render_target_array_index]]` depends on
-//!   `RuntimeFact::RenderTargetArrayLength`: it writes `Layer` as 0 at or past the pass's length,
-//!   which it reads from `PushField::RenderTargetArrayLength`, in a pass of any length (Metal's
-//!   default length 0 and 1 render every index into slice 0). It also writes the index as written
-//!   to a flat varying (`IoRole::RenderTargetArrayIndex`), which a fragment function that reads the
-//!   slice reads in place of `Layer`.
-//! - The render plan asks for no variant at any length.
-//! - Amplified draws are never views: they draw one amplification at a time.
+//! - A vertex function that writes `[[render_target_array_index]]` writes `Layer` as 0 at or past
+//!   the pass's length, which it reads from `PushField::RenderTargetArrayLength`, in a pass of any
+//!   length (Metal's default length 0 and 1 render every index into slice 0). It also writes the
+//!   index as written to a flat varying (`IoRole::RenderTargetArrayIndex`), which a fragment
+//!   function that reads the slice reads in place of `Layer`.
 //!
-//! Every module that compiles passes L3 (`spirv-val` and requirements within the profile).
-//! `llvm-as` assembles the fixtures; a missing tool skips visibly. No GPU is used.
-
-use std::path::Path;
+//! Every module that compiles passes L3 (`spirv-val` and requirements within the profile). No GPU
+//! is used.
 
 use crate::budget::Budget;
 use crate::cache::VariantKey;
-use crate::device::{Device, DeviceDescription};
+use crate::device::Device;
 use crate::error::{Error, RuntimeInput};
 use crate::library::Library;
 use crate::pipeline::descriptor::{FunctionDescriptor, RenderPipelineDescriptor, StageSource};
-use crate::pipeline::facts::RuntimeFact;
 use crate::pipeline::lower_inputs::LoweringInputs;
 use crate::pipeline::stage_io::{IoRole, StageBuiltin};
-use crate::pipeline::sym::{Stage, VaryingKey};
-use crate::pipeline::testing::{engine_dir, llvm_assemble, AssembleError};
+use crate::pipeline::sym::{PushField, Stage, VaryingKey};
+use crate::pipeline::testing::{check_stages, description, engine_dir, llvm_assemble};
 use crate::pipeline::RenderPipeline;
-use crate::spirv::testing::check_words_valid;
-
-fn assemble(path: &Path) -> Option<Vec<u8>> {
-    match llvm_assemble(path) {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected {path:?}: {why}"),
-    }
-}
-
-fn description(stem: &str) -> DeviceDescription {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../metal2vulkan-validation/profiles")
-        .join(format!("{stem}.json"));
-    let text = std::fs::read_to_string(path).expect("profile");
-    DeviceDescription::from_khronos_json(&text, None).expect("description")
-}
 
 fn device(stem: &str) -> Device {
-    Device::from_queries(description(stem)).expect("device")
+    Device::from_queries(description(stem).expect("description")).expect("device")
 }
 
 /// A render pipeline of `vertex` and `fragment` from `bc` with `maxVertexAmplificationCount`
@@ -69,20 +43,11 @@ fn render(bc: &[u8], vertex: &str, fragment: Option<&str>, max: u32) -> RenderPi
     d
 }
 
-/// The `RenderTargetArrayLength` fact of `p`'s vertex function, if it chooses its slice.
-fn layer_fact(p: &RenderPipeline) -> Option<bool> {
-    p.dependencies.iter().find_map(|d| match d.fact {
-        RuntimeFact::RenderTargetArrayLength { layer_dropped } => Some(layer_dropped),
-        _ => None,
-    })
-}
-
-/// Every stage of `p` passes L3 on `dev`.
-fn valid(p: &RenderPipeline, dev: &Device, what: &str) {
-    for m in &p.stages {
-        check_words_valid(&m.spirv, &p.requirements, dev.profile())
-            .unwrap_or_else(|e| panic!("{what} {:?}: L3: {e}", m.stage));
-    }
+/// Whether `p`'s vertex function chooses its slice (its `RenderTargetArrayLength` fact).
+fn layer_fact(p: &RenderPipeline) -> bool {
+    (p.interface.push.iter())
+        .flat_map(|stage| &stage.fields)
+        .any(|f| f.field == PushField::RenderTargetArrayLength)
 }
 
 /// A vertex function that writes `[[render_target_array_index]]` writes the index as written to a
@@ -94,9 +59,7 @@ fn valid(p: &RenderPipeline, dev: &Device, what: &str) {
 /// function is `NeedsInput(RenderTargetArrayIndex)` either way. Every module passes L3.
 #[test]
 fn a_fragment_reads_the_slice_index_its_vertex_function_wrote() {
-    let Some(bc) = assemble(&engine_dir().join("vertex_amplification.ll")) else {
-        return;
-    };
+    let bc = llvm_assemble(&engine_dir().join("vertex_amplification.ll"));
     let lib = Library::from_air(&bc).expect("library");
     let function = |name: &str| {
         FunctionDescriptor::new(lib.function(name).unwrap_or_else(|e| panic!("{name}: {e}")))
@@ -138,7 +101,7 @@ fn a_fragment_reads_the_slice_index_its_vertex_function_wrote() {
         .unwrap_or_else(|e| panic!("{what}: {e}"));
     assert_eq!(pipe.key, keys.pipeline, "{what}");
     assert!(pipe.graphics.declares_layer, "{what}");
-    valid(&pipe, &dev, what);
+    check_stages(&pipe, &dev, what);
     let fragment = dev
         .compile_function(&reader, &inputs, &budget)
         .expect("fragment");
@@ -215,9 +178,7 @@ fn a_fragment_reads_the_slice_index_its_vertex_function_wrote() {
 /// either index; `amp_vertex_store` writes neither, and memory.
 #[test]
 fn the_pipeline_states_which_indices_its_vertex_function_writes() {
-    let Some(bc) = assemble(&engine_dir().join("vertex_amplification.ll")) else {
-        return;
-    };
+    let bc = llvm_assemble(&engine_dir().join("vertex_amplification.ll"));
     let budget = Budget::standard();
     for stem in ["amd-780m-radv", "lavapipe"] {
         let dev = device(stem);
@@ -239,7 +200,7 @@ fn the_pipeline_states_which_indices_its_vertex_function_writes() {
             let p = dev
                 .compile_render_pipeline(&render(&bc, vertex, fragment, 1), &budget)
                 .unwrap_or_else(|e| panic!("{what}: {e}"));
-            assert_eq!(layer_fact(&p).is_some(), layer, "{what}");
+            assert_eq!(layer_fact(&p), layer, "{what}");
             assert_eq!(p.graphics.writes_viewport_index, viewport, "{what}");
             assert_eq!(p.graphics.vertex_writes_memory, memory, "{what}");
             assert!(!p.graphics.writes_point_size, "{what}");

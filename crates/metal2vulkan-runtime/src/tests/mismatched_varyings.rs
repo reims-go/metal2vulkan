@@ -12,19 +12,17 @@
 //! holds the output's lanes exact where the input reads them, 0 in each lane the input reads past
 //! the output's (`LoweringInputs::widened_varyings`), and the sentinel past the input's: for
 //! `float` under perspective, no-perspective and flat interpolation and for `uint` and `int` flat.
-//!
-//! `llvm-as` assembles the functions; without it the test skips visibly.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
     use crate::tests::command::on_device::each_device;
-    use crate::tests::draw::on_device::{pass, read, run, state, target, SIDE};
-    use crate::tests::labels::Label;
+    use crate::tests::command::on_device::ran;
+    use crate::tests::draw::on_device::{pass, read, state, target, SIDE};
+    use crate::tests::flat_center::on_device::function;
     use crate::{
-        ColorAttachmentDescriptor, Error, FunctionDescriptor, Library, PixelFormat, PrimitiveType,
-        RenderPipelineDescriptor, StageSource, TextureUsage,
+        ColorAttachmentDescriptor, Error, PixelFormat, PrimitiveType, RenderPipelineDescriptor,
+        TextureUsage,
     };
-    use metal2vulkan_devtools::{llvm_assemble_text, AssembleError};
 
     /// A varying's class.
     #[derive(Clone, Copy, Debug)]
@@ -191,22 +189,6 @@ define <4 x {t}> @fs({ty} %v) {{
         )
     }
 
-    /// The function `name` of the module `text` assembles to, or None where `llvm-as` is
-    /// missing.
-    fn function(text: &str, name: &str) -> Option<StageSource> {
-        let bitcode = match llvm_assemble_text(text) {
-            Ok(bitcode) => bitcode,
-            Err(AssembleError::Missing(why)) => {
-                eprintln!("SKIPPED: {why}");
-                return None;
-            }
-            Err(error) => panic!("{error:?}\n{text}"),
-        };
-        let library = Library::from_air(&bitcode).expect("the library");
-        let function = library.function(name).expect("the function");
-        Some(StageSource::Function(FunctionDescriptor::new(function)))
-    }
-
     /// Each texel of a draw of `vs` writing `written` lanes and `fs` reading `read`: the lanes the
     /// output writes where the input reads them, 0 in each lane the input reads past them, and
     /// the sentinel past the input's lanes.
@@ -235,12 +217,10 @@ define <4 x {t}> @fs({ty} %v) {{
         let mut pipelines = Vec::new();
         for (c, interpolation) in cases {
             for (written, read) in shapes {
-                let (Some(vs), Some(fs)) = (
+                let (vs, fs) = (
                     function(&vertex_text(c, written), "vs"),
                     function(&fragment_text(c, read, interpolation), "fs"),
-                ) else {
-                    return;
-                };
+                );
                 let mut d = RenderPipelineDescriptor::new(vs);
                 d.fragment = Some(fs);
                 d.color_attachments[0] = Some(ColorAttachmentDescriptor::new(c.format()));
@@ -248,7 +228,7 @@ define <4 x {t}> @fs({ty} %v) {{
                 pipelines.push((case, c, d, want(c, written, read)));
             }
         }
-        each_device(Label::MismatchedVaryings, |name, _, device| {
+        each_device(|name, _, device| {
             let queue = device.new_command_queue(4).expect("a queue");
             let mut misses = Vec::new();
             for (case, c, d, want) in &pipelines {
@@ -263,7 +243,7 @@ define <4 x {t}> @fs({ty} %v) {{
                 draw(encoder.set_render_pipeline_state(&state));
                 draw(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
                 encoder.end_encoding();
-                run(name, &command_buffer);
+                ran(name, &command_buffer);
                 let bytes = read(&color, 16);
                 let words: Vec<u32> = (bytes.as_chunks::<4>().0.iter())
                     .map(|w| u32::from_le_bytes(*w))
@@ -378,12 +358,10 @@ define {out} @vs(i32 %id) {{
         let mut pipelines = Vec::new();
         for &(lanes, interp, uniform, want) in cases {
             let fs_src = fragment_text(Class::Float, lanes, interp);
-            let (Some(vs), Some(fs)) = (
+            let (vs, fs) = (
                 function(&vs_ir(lanes, uniform), "vs"),
                 function(&fs_src, "fs"),
-            ) else {
-                return;
-            };
+            );
             let mut d = RenderPipelineDescriptor::new(vs);
             d.fragment = Some(fs);
             d.color_attachments[0] = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA32Float));
@@ -396,7 +374,7 @@ define {out} @vs(i32 %id) {{
                 want,
             ));
         }
-        each_device(Label::MismatchedVaryingsHalfToFloat, |name, _, device| {
+        each_device(|name, _, device| {
             let queue = device.new_command_queue(4).expect("a queue");
             let mut misses = Vec::new();
             for (case, lanes, interp, uniform, d, want) in &pipelines {
@@ -415,7 +393,7 @@ define {out} @vs(i32 %id) {{
                 enc.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0)
                     .unwrap_or_else(|e| panic!("{name}: {case}: {e}"));
                 enc.end_encoding();
-                run(name, &cb);
+                ran(name, &cb);
                 let bytes = read(&color, 16);
                 let words: Vec<f32> = bytes
                     .as_chunks::<4>()

@@ -4,37 +4,23 @@
 //! the row holds all four (the passing shape), and each failing shape adds one structure the
 //! exchange's precondition keeps the word stores for.
 //!
-//! - On every committed profile that binds its kernel buffers and runs ballots and shuffles in its
-//!   compute stage, the passing shape's module holds the exchange: one ballot and two shuffles, and
-//!   a second 16-byte store beside the aligned one. Each failing shape's holds no subgroup
-//!   instruction; neither does the passing shape's on the same profile without the shuffle or the
-//!   ballot class in its compute stage, nor at its device addresses. Every module passes
-//!   `spirv-val` (L3).
-//! - The exchange's artifact requires the ballot and shuffle capabilities, and those classes in the
-//!   compute stage, so a profile without them refuses it. The harness's `row_tail` kernel holds one
-//!   exchange on every exchanging profile and none elsewhere.
 //! - On the interpreter at 32 lanes, over 64 threads (two subgroups, so lane 31's neighbour is
 //!   outside its subgroup, and a row's last thread, which holds fewer than four, takes the other
 //!   way), with `out` bound at offsets 0, 4, 8 and 12 and rows whose starts take every residue of
 //!   16, every word of `out` is the kernel's in the exchange's module and in the word stores'.
-//!
-//! `llvm-as` assembles the kernels; without it the tests skip visibly.
 
 use std::collections::BTreeMap;
-use std::path::Path;
 
-use super::engine_access::{check_l3, kslot};
 use super::engine_store_quad::stores;
-use super::engine_word_phases::{bound_identity_profiles, bounds_word, slot_word, ZERO_UNMAPPED};
+use super::engine_word_phases::{bound_identity_profiles, bounds_word, slot_word};
 use crate::device::profile::DeviceProfile;
 use crate::device::requirements::{SpirvCapability, SubgroupOp, VkProperty};
 use crate::device::subgroup::OpBits;
 use crate::device::Device;
 use crate::lower::dispatch::region_bytes;
 use crate::lower::select::Plan;
-use crate::pipeline::interface::PushLoc;
 use crate::pipeline::sym::{PushField, Stage};
-use crate::pipeline::testing::{compile, description, typed_module, AssembleError};
+use crate::pipeline::testing::{buffer_slot, check_l3, compile, description, typed_module};
 use crate::spirv::interp::{run, Buffer, Config, Resources};
 use crate::spirv::ir::{Inst, TypedModule};
 use crate::spv::Capability;
@@ -271,16 +257,9 @@ done:
     )
 }
 
-/// Kernel `name` of shape `s`, assembled; `None` (the test skips) without `llvm-as`.
-fn assembled(name: &str, s: Shape) -> Option<Vec<u8>> {
-    match metal2vulkan_devtools::llvm_assemble_text(&kernel(name, s)) {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected {name}: {why}"),
-    }
+/// Kernel `name` of shape `s`, assembled.
+fn assembled(name: &str, s: Shape) -> Vec<u8> {
+    metal2vulkan_devtools::llvm_assemble_text(&kernel(name, s))
 }
 
 /// The subgroup instructions of `m`.
@@ -316,9 +295,7 @@ fn without(stem: &str, bits: OpBits) -> DeviceProfile {
 /// shuffles, and a second 16-byte store beside the aligned arm's, and passes `spirv-val`.
 #[test]
 fn a_quad_the_ir_proves_safe_exchanges_its_words() {
-    let Some(bc) = assembled("qx_pass", PASS) else {
-        return;
-    };
+    let bc = assembled("qx_pass", PASS);
     for (stem, p) in exchange_profiles() {
         let what = format!("{stem} qx_pass");
         check_l3(&bc, "qx_pass", &p, &what);
@@ -339,9 +316,7 @@ fn a_quad_the_ir_does_not_prove_safe_keeps_its_word_stores() {
     let profiles = exchange_profiles();
     for (n, (shape, s)) in FAILING.iter().enumerate() {
         let name = format!("qx_fail{n}");
-        let Some(bc) = assembled(&name, *s) else {
-            return;
-        };
+        let bc = assembled(&name, *s);
         for (stem, p) in &profiles {
             let what = format!("{stem} {shape}");
             check_l3(&bc, &name, p, &what);
@@ -356,9 +331,7 @@ fn a_quad_the_ir_does_not_prove_safe_keeps_its_word_stores() {
 /// the ballot class in its compute stage, the passing shape keeps its word stores.
 #[test]
 fn a_device_without_ballots_or_shuffles_keeps_the_word_stores() {
-    let Some(bc) = assembled("qx_pass", PASS) else {
-        return;
-    };
+    let bc = assembled("qx_pass", PASS);
     for (stem, _) in exchange_profiles() {
         for (class, bits) in [("SHUFFLE", OpBits::SHUFFLE), ("BALLOT", OpBits::BALLOT)] {
             let p = without(&stem, bits);
@@ -379,9 +352,7 @@ fn a_device_without_ballots_or_shuffles_keeps_the_word_stores() {
 /// them is never given it.
 #[test]
 fn the_exchange_requires_ballots_and_shuffles_in_the_compute_stage() {
-    let Some(bc) = assembled("qx_pass", PASS) else {
-        return;
-    };
+    let bc = assembled("qx_pass", PASS);
     for (stem, p) in exchange_profiles() {
         let what = format!("{stem} qx_pass");
         let a = compile(&bc, "qx_pass", &p).unwrap_or_else(|e| panic!("{what}: {e}"));
@@ -422,16 +393,8 @@ fn the_exchange_requires_ballots_and_shuffles_in_the_compute_stage() {
 /// printed (`QXT <stem> binds <bool> exchanges <bool> group <n>`).
 #[test]
 fn the_harness_row_tail_kernel_exchanges_on_every_exchanging_profile() {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../metal2vulkan-validation/fixtures/public/harness/workloads.ll");
-    let bc = match metal2vulkan_devtools::llvm_assemble(&path) {
-        Ok(b) => b,
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            return;
-        }
-        Err(e) => panic!("workloads.ll: {e:?}"),
-    };
+    let path = metal2vulkan_devtools::fixtures_dir().join("harness/workloads.ll");
+    let bc = metal2vulkan_devtools::llvm_assemble(&path);
     let exchanging: Vec<String> = exchange_profiles().into_iter().map(|(s, _)| s).collect();
     for (stem, p) in bound_identity_profiles() {
         let what = format!("{stem} row_tail");
@@ -507,39 +470,31 @@ fn run_out(
     let aux = vec![0u8; 4 * THREADS as usize];
     let binds = [0u32, bind, 0, 0];
     let contents = [input, out, args, aux];
-    let mut push = vec![0u8; plan.push.push_range.map_or(0, |(_, end)| end as usize)];
     let region = region_bytes([0; 3], [THREADS, 1, 1], [THREADS, 1, 1]).expect("packs");
-    for f in &plan.push.fields {
-        let PushLoc::Push { offset } = f.loc else {
-            return Err(format!("{f:?} spilled"));
-        };
-        let o = offset as usize;
+    let push = super::identity_harness::push_block(plan, |field| {
         let slot = |s: u32| s as usize;
-        match f.field {
-            PushField::SlotBindOffset(s) => {
-                push[o..o + 4].copy_from_slice(&binds[slot(s.index)].to_le_bytes());
-            }
+        match field {
+            PushField::SlotBindOffset(s) => Some(binds[slot(s.index)].to_le_bytes().to_vec()),
             PushField::SlotGuestBase(s) => {
                 let at = ADDRESSES[slot(s.index)] + u64::from(binds[slot(s.index)]);
-                push[o..o + 8].copy_from_slice(&slot_word(at).to_le_bytes());
+                Some(slot_word(at).to_le_bytes().to_vec())
             }
             PushField::SlotBounds(s) => {
                 let bounds =
                     bounds_word(contents[slot(s.index)].len(), binds[slot(s.index)].into());
-                push[o..o + 8].copy_from_slice(&bounds);
+                Some(bounds.to_vec())
             }
-            PushField::ZeroAddress => push[o..o + 8].copy_from_slice(&ZERO_UNMAPPED.to_le_bytes()),
-            PushField::DispatchRegion => push[o..o + 32].copy_from_slice(&region),
-            _ => return Err(format!("unexpected push field {f:?}")),
+            PushField::DispatchRegion => Some(region.to_vec()),
+            _ => None,
         }
-    }
+    });
     let mut spec = BTreeMap::new();
     spec.extend(crate::pipeline::threadgroup_constants([THREADS, 1, 1]));
     let res = Resources {
         buffers: (0..4u32)
             .zip(contents)
             .map(|(i, bytes)| Buffer {
-                slot: Some(kslot(i)),
+                slot: Some(buffer_slot(i)),
                 address: Some(ADDRESSES[i as usize]),
                 bytes,
             })
@@ -570,9 +525,7 @@ const ROWS: [(u32, u32); 3] = [(255, 64), (61, 16), (64, 16)];
 /// traps one).
 #[test]
 fn the_exchange_stores_every_word_the_word_stores_do() {
-    let Some(bc) = assembled("qx_pass", PASS) else {
-        return;
-    };
+    let bc = assembled("qx_pass", PASS);
     for (stem, p) in exchange_profiles() {
         let words = without(&stem, OpBits::SHUFFLE);
         let (xplan, xm) =

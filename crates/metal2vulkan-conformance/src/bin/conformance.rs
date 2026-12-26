@@ -3,8 +3,8 @@
 //!
 //! ```text
 //! conformance record [case ...]
-//! conformance replay [--cpu] [--runs N] [case ...]
-//! conformance times [--runs N] [--write] [--show] [case ...]
+//! conformance replay [--cpu] [--runs N | --alone] [--built DIR] [case ...]
+//! conformance repeat [--cpu] [case ...]
 //! conformance cases
 //! ```
 //!
@@ -33,22 +33,28 @@
 //! the exit status: a reading that moves run to run is not a difference from Metal, and a one-shot
 //! gate reads it as a regression because that is the only reading it has.
 //!
-//! `times` takes what each call of the selection costs on native Metal on this Mac
-//! ([`metal2vulkan_conformance::times`]) and prints it; `--write` keeps the figures in the cases'
-//! own recordings, because Metal's cost on a given macOS build is the one half that cannot be
-//! re-taken later. The figures gate nothing.
+//! `replay --alone` runs the runtime's side of each case once and prints its answers beside no
+//! recording ([`run::alone`]): the way a case runs on lavapipe before a Mac records it.
+//!
+//! `replay --built DIR` gives the runtime's side the builds `DIR` holds of the fixtures
+//! ([`fixture::take_builds_from`]), such as those for an older macOS, against the same recordings;
+//! with no case named it runs the cases that have one.
+//!
+//! `repeat` takes the cases that draw or work on a texture again and again on devices seconds old,
+//! and fails where a case does not answer as it first did on its device
+//! ([`metal2vulkan_conformance::repeat`]). It compares with no recording.
 
 use metal2vulkan_conformance::device::Venues;
 use metal2vulkan_conformance::known_gaps::Expectation;
-use metal2vulkan_conformance::run;
+use metal2vulkan_conformance::{fixture, run};
 
 /// What the command answers a bare invocation with. Printed rather than acted on: the verbs each
 /// take the device, and `replay` with no case named selects every case, so defaulting to it meant
 /// running the whole set against the GPU for anyone who typed the command to find out what it took.
 const USAGE: &str = "\
 conformance record [case ...]
-conformance replay [--cpu] [--runs N] [case ...]
-conformance times [--runs N] [--write] [--show] [case ...]
+conformance replay [--cpu] [--runs N | --alone] [--built DIR] [case ...]
+conformance repeat [--cpu] [case ...]
 conformance cases
 
 A verb is required. `cases` lists the case set and takes no device; every other verb runs work on
@@ -78,36 +84,46 @@ fn command() -> Result<bool, String> {
     };
     let mut venues = Venues::Gpu;
     let mut names = Vec::new();
-    // The rounds `times` takes when nothing says otherwise.
-    let mut runs = 8;
-    // Whether `--runs` was stated, so `replay` can default to one pass while `times` keeps its
-    // eight. A sentinel in `runs` itself would make "the default" a number a reader has to look up
-    // in two places.
-    let mut asked_runs = false;
-    let mut write = false;
-    let mut show = false;
+    // One pass where nothing says otherwise: the point of a replay is one honest pass over a venue,
+    // and a venue is shared. More than one is asked for, and what it buys is the run-to-run
+    // comparison.
+    let mut passes = 1;
+    let mut alone = false;
+    let mut built = false;
     let mut words = words.peekable();
     while let Some(word) = words.next() {
         match word.as_str() {
             "--cpu" => venues = Venues::Cpu,
             "--gpu" => venues = Venues::Gpu,
-            "--write" => write = true,
-            "--show" => show = true,
+            "--alone" => alone = true,
+            "--built" => {
+                let dir = words.next().ok_or("--built wants a directory")?;
+                fixture::take_builds_from(std::path::Path::new(&dir))?;
+                built = true;
+            }
             "--runs" => {
                 let value = words.next().ok_or("--runs wants a number")?;
-                runs = value
+                passes = value
                     .parse()
                     .map_err(|_| format!("--runs {value}: not a number"))?;
-                if runs == 0 {
+                if passes == 0 {
                     return Err("--runs 0: a run that happens no times reads nothing".to_owned());
                 }
-                asked_runs = true;
             }
             flag if flag.starts_with('-') => return Err(format!("unknown flag {flag}")),
             name => names.push(name.to_owned()),
         }
     }
-    let cases = run::selected(&names)?;
+    let mut cases = run::selected(&names)?;
+    if verb == "replay" && names.len() == 1 {
+        metal2vulkan_conformance::gpu_fault::says_sites();
+    }
+    if built && names.is_empty() {
+        cases.retain(|case| {
+            (case.shaders().iter().flatten()).any(|shader| fixture::is_built(&shader.fixture))
+        });
+        println!("{} case(s) have a build there", cases.len());
+    }
     match verb.as_str() {
         "cases" => {
             for case in &cases {
@@ -116,16 +132,22 @@ fn command() -> Result<bool, String> {
             Ok(true)
         }
         "record" => record(&cases),
-        "times" => times(&cases, runs, write, show),
         metal2vulkan_conformance::validated::LEG_VERB => validated_leg(&cases),
+        "replay" if alone => run::alone(venues, &cases),
         "replay" => {
-            // `--runs` defaults to one pass for `replay`, not to `times`' eight: the point of a
-            // replay is one honest pass over a venue, and a venue is shared. More than one pass
-            // is asked for, and what it buys is the run-to-run comparison below.
-            let passes = if asked_runs { runs } else { 1 };
             let (report, stability) = run::replay_rt_on_under(venues, &cases, passes)?;
             print!("{}", report.render());
             print!("{}", stability.render());
+            if built {
+                println!(
+                    "{} fixture(s) were taken from there",
+                    fixture::builds_taken()
+                );
+            }
+            // Of the whole suite alone: a selection's count is no other run's to compare with.
+            if names.is_empty() && !built {
+                print!("{}", report.lacking_records());
+            }
             // The known-gaps ledger decides the exit status and nothing else: each of its rows
             // is still printed above as a `Refused` or `Divergent` row and still counted there.
             // It is held in both directions and per venue, so a new gap fails the run and a row
@@ -133,6 +155,11 @@ fn command() -> Result<bool, String> {
             let ledger = metal2vulkan_conformance::known_gaps::ledger()?;
             let file = metal2vulkan_conformance::known_gaps::LEDGER_FILE;
             let unexpected = report.unexpected(&ledger);
+            // What the pinned lavapipe lacks is held to a list of its own: such a site is no gap of
+            // ours and stays compliant, and compares nothing.
+            let lacked = metal2vulkan_conformance::lacked_features::listed()?;
+            let lacked =
+                metal2vulkan_conformance::lacked_features::against(report.rows(), &lacked)?;
             // The ledger's typed reasons, counted on every run: the rows not built yet are open
             // work, and the count is printed whether or not the run is green.
             println!(
@@ -143,6 +170,11 @@ fn command() -> Result<bool, String> {
             // kept apart from the ledger: it is not a difference from Metal, and a one-shot gate
             // cannot tell it from one.
             let steady = stability.is_stable();
+            let lost = metal2vulkan_conformance::lost_writes::lines(
+                report.rows(),
+                report.suspects(),
+                &ledger,
+            );
             if !steady {
                 println!(
                     "\n{} reading(s) moved between runs of the same selection; they are listed \
@@ -150,7 +182,17 @@ fn command() -> Result<bool, String> {
                     stability.moved().len()
                 );
             }
-            if unexpected.is_empty() && steady {
+            if !lacked.is_empty() {
+                println!(
+                    "\n{} site(s) are not what {} says this venue lacks:",
+                    lacked.len(),
+                    metal2vulkan_conformance::lacked_features::LIST_FILE
+                );
+                for why in &lacked {
+                    println!("not what it lacked: {why}");
+                }
+            }
+            if unexpected.is_empty() && lacked.is_empty() && steady {
                 let expected = ledger
                     .iter()
                     .filter(|known| {
@@ -166,6 +208,7 @@ fn command() -> Result<bool, String> {
                          expects on this venue, each one a bug with a todo behind it"
                     );
                 }
+                print!("{lost}");
                 return Ok(true);
             }
             // Grouped by what each is, each group under its count: a gap with no row for this
@@ -206,10 +249,16 @@ fn command() -> Result<bool, String> {
                     println!("{row}");
                 }
             }
+            print!("{lost}");
             Ok(false)
         }
+        "repeat" => {
+            let repeats = metal2vulkan_conformance::repeat::repeat(venues, &names)?;
+            print!("{}", repeats.render());
+            Ok(repeats.is_steady())
+        }
         other => Err(format!(
-            "unknown command {other}: expected record, replay, times or cases"
+            "unknown command {other}: expected record, replay, repeat, times or cases"
         )),
     }
 }
@@ -254,62 +303,4 @@ fn validated_leg(cases: &[Box<dyn metal2vulkan_conformance::case::Case>]) -> Res
 #[cfg(not(target_os = "macos"))]
 fn validated_leg(_cases: &[Box<dyn metal2vulkan_conformance::case::Case>]) -> Result<bool, String> {
     Err("Metal's API validation layer is on macOS, where Metal is".to_owned())
-}
-
-/// Measure what the selection costs in **time** on native Metal and print the table, writing the
-/// figures into the cases' own recordings with `--write`.
-#[cfg(target_os = "macos")]
-fn times(
-    cases: &[Box<dyn metal2vulkan_conformance::case::Case>],
-    runs: u32,
-    write: bool,
-    show: bool,
-) -> Result<bool, String> {
-    use metal2vulkan_conformance::clocks::{host_load, LegLoad};
-    let before = host_load();
-    let metal = run::metal_times(cases, runs)?;
-    let load = LegLoad {
-        before,
-        after: host_load(),
-    };
-    // The host's load belongs in the words a record carries: a figure taken on a busy host is not
-    // the figure a quiet one gives, and a reader of the recording cannot otherwise tell which they
-    // have.
-    let words = format!(
-        "{runs} round(s) of the whole selection, in the case set's own order; a figure is the \
-         median of the rounds' own medians; {}",
-        match load.typical() {
-            Some(at) => format!("Metal's leg ran at a one-minute load average of {at:.2}"),
-            None => "this host answers no load average".to_owned(),
-        }
-    );
-    print!("{}", metal2vulkan_conformance::times::render(&metal, show));
-    if !write {
-        println!("nothing written; pass --write to keep these figures in the recordings");
-        return Ok(true);
-    }
-    let mut written_all = true;
-    let mut wrote = 0;
-    for (case, written) in run::record_times(&metal, &words) {
-        match written {
-            Ok(_) => wrote += 1,
-            Err(why) => {
-                written_all = false;
-                println!("{case}: not recorded: {why}");
-            }
-        }
-    }
-    println!("{wrote} case(s) carry their timing");
-    Ok(written_all)
-}
-
-/// There is no Metal to time off macOS.
-#[cfg(not(target_os = "macos"))]
-fn times(
-    _cases: &[Box<dyn metal2vulkan_conformance::case::Case>],
-    _runs: u32,
-    _write: bool,
-    _show: bool,
-) -> Result<bool, String> {
-    Err("times measures native Metal, on macOS".to_owned())
 }

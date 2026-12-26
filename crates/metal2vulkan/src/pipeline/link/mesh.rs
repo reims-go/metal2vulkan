@@ -21,15 +21,15 @@ use crate::budget::Meter;
 use crate::device::requirements::Requirements;
 use crate::device::DeviceProfile;
 use crate::error::{Error, Feature, RuntimeInput};
-use crate::pipeline::artifact::{Reconvergence, SpecializationLayout, StageModule, StrategyCensus};
+use crate::lower::mesh::bounded_grid;
+use crate::pipeline::artifact::StageModule;
 use crate::pipeline::interface::{PlacedField, PushLoc, PushPlacement, StageInterface};
 use crate::pipeline::layout::PushConstantRange;
 use crate::pipeline::sym::{PushField, Stage};
-use crate::spirv::builder::{FunctionBuilder, ModuleBuilder};
+use crate::spirv::builder::ModuleBuilder;
 use crate::spirv::error::BResult;
-use crate::spirv::ids::Value;
-use crate::spirv::ir::{BinOp, ExecMode, ExecModel, GlslOp, MemAccess, Type, TypedModule};
-use crate::spirv::serialize::{SymbolTable, ENTRY_NAME};
+use crate::spirv::ir::{BinOp, ExecMode, ExecModel, MemAccess, Type, TypedModule};
+use crate::spirv::serialize::SymbolTable;
 use crate::vk;
 
 /// The payload check of the mesh render pipeline of stages `ifaces`: its mesh function's payload
@@ -133,44 +133,15 @@ impl Launcher {
         p: &DeviceProfile,
         m: &mut Meter,
     ) -> Result<(StageModule, Requirements), Error> {
-        let module = self.module()?;
-        let stats = crate::spirv::verify::verify(&module, p, m)?;
-        let module = crate::spirv::serialize::serialize(module)?;
-        let words = crate::spirv::serialize::relocate(&module, table)?;
-        Ok((
-            StageModule {
-                stage: vk::ShaderStage::TASK_EXT,
-                entry_point: ENTRY_NAME.to_owned(),
-                spirv: words.into(),
-                specialization: SpecializationLayout::default(),
-                required_subgroup_size: None,
-                stage_flags: vk::PipelineShaderStageCreateFlags::empty(),
-                reconvergence: Reconvergence::Guaranteed,
-                precision_notes: Vec::new(),
-                strategies: StrategyCensus::default(),
-                rounded_colors: Vec::new(),
-                own_pixel_textures: Vec::new(),
-                in_place_colors: Vec::new(),
-                in_place_textures: Vec::new(),
-                private_bytes: 0,
-                stats,
-            },
-            module.requirements,
-        ))
+        super::synthesized(self.module()?, vk::ShaderStage::TASK_EXT, table, p, m)
     }
 
     /// Its `TaskEXT` entry: one invocation that loads the counts at the pushed address, holds them
     /// within [`limits`](Self::limits) (none past them) and emits them with the payload.
     fn module(&self) -> BResult<TypedModule> {
         let mut mb = ModuleBuilder::new();
-        let u32_ = mb.ty(Type::Int {
-            width: 32,
-            signed: false,
-        })?;
-        let u64_ = mb.ty(Type::Int {
-            width: 64,
-            signed: false,
-        })?;
+        let u32_ = mb.uint_ty(32)?;
+        let u64_ = mb.uint_ty(64)?;
         let field = mb.push_member(PushField::GroupCountsAddress, u64_, self.push_offset)?;
         let push = mb.push_global()?;
         let payload = match self.payload {
@@ -180,7 +151,7 @@ impl Launcher {
         let void = mb.ty(Type::Void)?;
         let mut fb = mb.function(void)?;
         let base = fb.module().global_value(push)?;
-        let member = k32(&mut fb, field.index)?;
+        let member = fb.u32_value(field.index)?;
         let at = fb.access_chain(base, &[member])?;
         let address = fb.load(at, MemAccess::default())?;
         let mut counts = Vec::with_capacity(3);
@@ -188,7 +159,7 @@ impl Launcher {
             let at = match word {
                 0 => address,
                 word => {
-                    let offset = crate::memory::roots::k64(&mut fb, 4 * word)?;
+                    let offset = fb.u64_value(4 * word)?;
                     fb.binary(BinOp::IAdd, address, offset)?
                 }
             };
@@ -199,7 +170,7 @@ impl Launcher {
             };
             counts.push(fb.load(place, access)?);
         }
-        let [x, y, z] = self.bounded(&mut fb, [counts[0], counts[1], counts[2]])?;
+        let [x, y, z] = bounded_grid(&mut fb, [counts[0], counts[1], counts[2]], self.limits)?;
         fb.emit_mesh_tasks(x, y, z, payload)?;
         let f = fb.finish()?;
         mb.entry(
@@ -209,40 +180,4 @@ impl Launcher {
         )?;
         mb.finalize()
     }
-
-    /// The grid `g` where it lies within [`limits`](Self::limits), and none past them: each axis
-    /// at most its count, and the product at most the total, tested as `x ≤ total / max(y, 1)`
-    /// then `x·y ≤ total / max(z, 1)`, so the product compared wraps only where the first test
-    /// fails.
-    fn bounded(&self, fb: &mut FunctionBuilder<'_>, g: [Value; 3]) -> BResult<[Value; 3]> {
-        let (count, total) = self.limits;
-        let one = k32(fb, 1)?;
-        let [x, y, z] = g;
-        let total = k32(fb, total)?;
-        let ny = fb.glsl(GlslOp::UMax, &[y, one])?;
-        let room = fb.binary(BinOp::UDiv, total, ny)?;
-        let mut all = fb.binary(BinOp::ULessThanEqual, x, room)?;
-        let xy = fb.binary(BinOp::IMul, x, y)?;
-        let nz = fb.glsl(GlslOp::UMax, &[z, one])?;
-        let room = fb.binary(BinOp::UDiv, total, nz)?;
-        let within = fb.binary(BinOp::ULessThanEqual, xy, room)?;
-        all = fb.binary(BinOp::LogicalAnd, all, within)?;
-        for (v, max) in g.into_iter().zip(count) {
-            let max = k32(fb, max)?;
-            let within = fb.binary(BinOp::ULessThanEqual, v, max)?;
-            all = fb.binary(BinOp::LogicalAnd, all, within)?;
-        }
-        let zero = k32(fb, 0)?;
-        Ok([
-            fb.select(all, x, zero)?,
-            fb.select(all, y, zero)?,
-            fb.select(all, z, zero)?,
-        ])
-    }
-}
-
-/// A `u32` constant.
-fn k32(fb: &mut FunctionBuilder<'_>, v: u32) -> BResult<Value> {
-    let c = fb.u32_const(v)?;
-    fb.module().const_value(c)
 }

@@ -16,39 +16,65 @@
 //!
 //! The static-initializer interpreter alone also evaluates the integer operations, comparisons
 //! and casts over each lane of a constant vector ([`Folder::lanewise`]), and the basic float
-//! operations where every IEEE 754 evaluation agrees ([`Folder::static_float_binop`]): a static
-//! initializer is the
+//! operations as IEEE 754 answers them ([`Folder::static_float_binop`]): a static initializer is the
 //! deferred form of an MSL constant expression, which the pipeline build evaluates once, before any
 //! entry runs, not the device's per-invocation arithmetic.
 
+use crate::bitcode::mask;
 use crate::budget::Meter;
 use crate::error::Error;
 use crate::intrinsics::LlvmIntOp;
-use crate::ir::{BinOp, CastOp, Const, ConstId, ConstTable, Constant, FloatPredicate};
-use crate::ir::{IntPredicate, Type, TypeId, TypeTable};
+use crate::ir::{
+    Arena, BinOp, CastOp, Const, ConstExpr, ConstId, ConstTable, Constant, DataLayout,
+};
+use crate::ir::{
+    FloatPredicate, Global, GlobalId, InstKind, IntPredicate, Type, TypeId, TypeTable, Value,
+};
+
+use super::const_loads;
 
 /// The most elements a fold expands a `zeroinitializer`/`undef` aggregate into. Larger aggregates
 /// are left unfolded (a precision limit, never a semantic one).
 const EXPAND_LIMIT: u64 = 4096;
 
+/// What an operation that only places parts (`insertelement`, `insertvalue`, `shufflevector`) makes
+/// of constants and undefined values ([`Folder::parts`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Parts {
+    /// No part of the result has a value.
+    Undefined,
+    /// The result, each part of an undefined operand in it zero.
+    Known(ConstId),
+    /// Not folded.
+    Unfolded,
+}
+
 /// Folds over one module's types and constants.
 pub(super) struct Folder<'a> {
     pub types: &'a TypeTable,
+    /// The module's data layout: how wide its pointers are.
+    pub layout: &'a DataLayout,
     pub consts: &'a mut ConstTable,
     /// Ledger bytes of the member lists the current fold holds, returned when it ends.
     pub held: usize,
 }
 
-fn mask(bits: u8) -> u64 {
-    if bits >= 64 {
-        u64::MAX
-    } else {
-        (1u64 << bits) - 1
+impl<'a> Folder<'a> {
+    pub fn new(
+        (types, layout): (&'a TypeTable, &'a DataLayout),
+        consts: &'a mut ConstTable,
+    ) -> Folder<'a> {
+        Folder {
+            types,
+            layout,
+            consts,
+            held: 0,
+        }
     }
 }
 
 fn sext(v: u64, bits: u8) -> i64 {
-    let shift = 64 - u32::from(bits.clamp(1, 64));
+    let shift = 64 - u32::from(bits);
     ((v << shift) as i64) >> shift
 }
 
@@ -87,83 +113,76 @@ pub(super) enum FloatClass {
     Other,
 }
 
-/// The stored width and mantissa width, in bits, of a float type.
-fn float_bits(ty: &Type) -> Option<(u8, u8)> {
-    Some(match ty {
-        Type::Half => (16, 10),
-        Type::BFloat => (16, 7),
-        Type::Float => (32, 23),
-        Type::Double => (64, 52),
-        _ => return None,
-    })
-}
-
-/// The float formats a static initializer's arithmetic is evaluated in (bfloat is not).
+/// A float type's stored bits: the sign on top, then the exponent, then the mantissa.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum FloatFormat {
-    Half,
-    Float,
-    Double,
+struct FloatFormat {
+    width: u32,
+    mantissa: u32,
 }
 
 impl FloatFormat {
     fn of(ty: &Type) -> Option<FloatFormat> {
-        match ty {
-            Type::Half => Some(FloatFormat::Half),
-            Type::Float => Some(FloatFormat::Float),
-            Type::Double => Some(FloatFormat::Double),
-            _ => None,
-        }
+        let mantissa = match ty {
+            Type::Half => 10,
+            Type::BFloat => 7,
+            Type::Float => 23,
+            _ => 52,
+        };
+        let width = ty.float_bits()?;
+        Some(FloatFormat { width, mantissa })
+    }
+
+    /// The exponent's width.
+    fn exponent(self) -> u32 {
+        self.width - self.mantissa - 1
     }
 
     /// The least positive normal value.
     fn min_normal(self) -> f64 {
-        match self {
-            FloatFormat::Half => 2f64.powi(-14),
-            FloatFormat::Float => f64::from(f32::MIN_POSITIVE),
-            FloatFormat::Double => f64::MIN_POSITIVE,
-        }
+        2f64.powi(2 - (1 << (self.exponent() - 1)))
     }
 
     /// The sign bit of the stored bits.
     fn sign(self) -> u64 {
-        match self {
-            FloatFormat::Half => 1 << 15,
-            FloatFormat::Float => 1 << 31,
-            FloatFormat::Double => 1 << 63,
-        }
+        1 << (self.width - 1)
     }
 
-    /// Whether `x` (a value of this format) is finite, nonzero, and normal.
-    fn plain(self, x: f64) -> bool {
-        x.is_finite() && x.abs() >= self.min_normal()
+    /// The canonical NaN, which Metal's arithmetic answers: positive, quiet, no payload.
+    fn nan(self) -> u64 {
+        (mask(self.exponent() + 1)) << (self.mantissa - 1)
+    }
+
+    /// The bits of the `half`, `float` or `double` nearest to `x`, ties to even.
+    fn nearest(self, x: f64) -> u64 {
+        match self.width {
+            _ if x.is_nan() => self.nan(),
+            64 => x.to_bits(),
+            32 => u64::from((x as f32).to_bits()),
+            _ => u64::from(round_to_half(x)),
+        }
     }
 }
 
-/// The bits of the half nearest to `x` (ties to even), for `|x|` at least the least normal half;
-/// `None` when it rounds past the largest finite half. Exact integer arithmetic on `x`'s bits.
-fn round_to_half(x: f64) -> Option<u16> {
+/// The bits of the half nearest to `x`, no NaN (ties to even): a subnormal half, a zero or an
+/// infinity of `x`'s sign where that is the nearest.
+fn round_to_half(x: f64) -> u16 {
+    let sign = u16::from(x.is_sign_negative()) << 15;
+    let x = x.abs();
+    if x >= 65520.0 {
+        return sign | 0x7C00;
+    }
+    if x < 2f64.powi(-14) {
+        // In units of the least subnormal; a carry into 1024 is the least normal's bits.
+        return sign | (x * 2f64.powi(24)).round_ties_even() as u16;
+    }
     let bits = x.to_bits();
-    let sign = ((bits >> 63) as u16) << 15;
-    let mut exp = ((bits >> 52) & 0x7ff) as i64 - 1023;
-    if !(-14..=15).contains(&exp) {
-        return None;
-    }
-    let frac = bits & ((1u64 << 52) - 1);
-    let (shift, half) = (42u32, 1u64 << 41);
-    let mut m = frac >> shift;
-    let rem = frac & ((1u64 << shift) - 1);
-    if rem > half || (rem == half && m & 1 == 1) {
-        m += 1;
-    }
-    if m == 1 << 10 {
-        m = 0;
-        exp += 1;
-    }
-    if exp > 15 {
-        return None;
-    }
-    Some(sign | (((exp + 15) as u16) << 10) | m as u16)
+    // At least 1: `x` is no less than 2^-14.
+    let exp = (bits >> 52) + 15 - 1023;
+    let frac = bits & mask(52);
+    let (m, rem, half) = (frac >> 42, frac & mask(42), 1u64 << 41);
+    let up = u64::from(rem > half || (rem == half && m & 1 == 1));
+    // A carry out of the mantissa steps the exponent.
+    sign | (((exp << 10) | m) + up) as u16
 }
 
 /// The bits of the float (`mant` stored mantissa bits, `exp` exponent bits) nearest to the
@@ -217,12 +236,7 @@ impl Folder<'_> {
 
     /// The value of a scalar integer constant (`zeroinitializer` is 0).
     pub fn int(&self, c: ConstId) -> Option<u64> {
-        self.int_bits(self.ty(c)?)?;
-        match self.value(c)? {
-            Const::Int(v) => Some(*v),
-            Const::Null => Some(0),
-            _ => None,
-        }
+        self.consts.int(self.types, Value::Const(c))
     }
 
     /// Whether the scalar integer `c` decides `c op x` and `x op c` whatever `x` holds: zero for
@@ -233,7 +247,7 @@ impl Folder<'_> {
         };
         match op {
             BinOp::And | BinOp::Mul => v == 0,
-            BinOp::Or => v == mask(w),
+            BinOp::Or => v == mask(u32::from(w)),
             _ => false,
         }
     }
@@ -246,7 +260,50 @@ impl Folder<'_> {
         let Some(w) = self.int_bits(ty) else {
             return Ok(None);
         };
-        self.mk(ty, Const::Int(v & mask(w)), m).map(Some)
+        self.mk(ty, Const::Int(v & mask(u32::from(w))), m).map(Some)
+    }
+
+    /// The value of instruction `kind`, typed `ty`, over the constants `ops`, its operands in order
+    /// (`InstKind::for_each_value`): an integer operation, a comparison, a cast, a `freeze`, the
+    /// parts of vectors and aggregates, and the address and the load of a field of one of
+    /// `globals` ([`const_loads`]). `None` for one that does not fold, and for every other kind.
+    pub fn inst(
+        &mut self,
+        kind: &InstKind,
+        ty: TypeId,
+        ops: &[ConstId],
+        globals: &Arena<GlobalId, Global>,
+        m: &mut Meter,
+    ) -> Result<Option<ConstId>, Error> {
+        match (kind, ops) {
+            (InstKind::BinOp { op, .. }, &[a, b]) => self.binop(*op, ty, a, b, m),
+            (InstKind::ICmp { pred, .. }, &[a, b]) => self.icmp(*pred, ty, a, b, m),
+            (InstKind::FCmp { pred, .. }, &[a, b]) => self.fcmp(*pred, ty, a, b, m),
+            (InstKind::Cast { op, .. }, &[v]) => self.cast(*op, v, ty, m),
+            (InstKind::Freeze(_), &[v]) => self.freeze(v, m),
+            (InstKind::ExtractElement { .. }, &[v, i]) => self.extract_element(v, i, m),
+            (InstKind::InsertElement { .. }, &[v, e, i]) => self.insert_element(ty, v, e, i, m),
+            (InstKind::ExtractValue { indices, .. }, &[a]) => self.extract_value(a, indices, m),
+            (InstKind::InsertValue { indices, .. }, &[a, v]) => self.insert_value(a, v, indices, m),
+            (InstKind::ShuffleVector { mask, .. }, &[a, b]) => self.shuffle(ty, a, b, mask, m),
+            (
+                InstKind::Gep {
+                    src_ty, inbounds, ..
+                },
+                ops,
+            ) => {
+                const_loads::constant_field_address(self, globals, (*src_ty, *inbounds, ty), ops, m)
+            }
+            (
+                InstKind::Load {
+                    volatile: false,
+                    atomic: None,
+                    ..
+                },
+                &[p],
+            ) => const_loads::constant_field_load(self, globals, p, ty, m),
+            _ => Ok(None),
+        }
     }
 
     /// `a op b` over scalar integers.
@@ -412,13 +469,16 @@ impl Folder<'_> {
     /// or `double` constants, typed `ty`. Only the static-initializer interpreter calls it; SCCP
     /// never folds float arithmetic.
     ///
-    /// Evaluated only where every IEEE 754 evaluation agrees, whatever the operation's fast-math
-    /// flags and the evaluator's denormal mode: each operand is finite, nonzero, and normal, and
-    /// the exact result is either zero (an exact cancellation, `+0` under round to nearest even)
-    /// or finite and above the least normal value before rounding. The result is the exact value
-    /// rounded to nearest even: `float` and `double` in host IEEE arithmetic, `half` by rounding
-    /// the `double` result once more, which is innocuous for these operations (53 ≥ 2·11 + 2
-    /// significand bits). Anything else is `None`.
+    /// The IEEE 754 result, rounded to nearest even. A nonzero number over zero is an infinity and
+    /// zero over zero a NaN: "Division by zero for floating-point types results in ±∞ or NaN, as
+    /// prescribed by IEEE-754" (MSL section 3.1). A result past the range is an infinity too. Under
+    /// fast math MSL leaves both undefined (section 8.1), and this value, the same at every use, is
+    /// one they may have. A subnormal operand or result is kept, where Metal has the choice:
+    /// "Denormalized [...] numbers passed as input to or produced as the output of [...] arithmetic
+    /// operations may be flushed to zero" (section 8.1). A NaN is the canonical one, which Metal's
+    /// arithmetic answers, not the one of the CPU that translates. The result is computed in
+    /// `double` and, for `half` and `float`, rounded once more, which is innocuous for these
+    /// operations (53 ≥ 2·24 + 2 significand bits). Any other operation or type is `None`.
     pub fn static_float_binop(
         &mut self,
         op: BinOp,
@@ -427,7 +487,7 @@ impl Folder<'_> {
         b: ConstId,
         m: &mut Meter,
     ) -> Result<Option<ConstId>, Error> {
-        let Some(format) = self.types.get(ty).and_then(FloatFormat::of) else {
+        let Some(format) = self.evaluated(ty) else {
             return Ok(None);
         };
         let (Some(x), Some(y)) = (self.float(a), self.float(b)) else {
@@ -436,66 +496,52 @@ impl Folder<'_> {
         if self.ty(a) != Some(ty) || self.ty(b) != Some(ty) {
             return Ok(None);
         }
-        if !format.plain(x) || !format.plain(y) {
-            return Ok(None);
-        }
-        let exact = match op {
+        let r = match op {
             BinOp::FAdd => x + y,
             BinOp::FSub => x - y,
             BinOp::FMul => x * y,
             BinOp::FDiv => x / y,
             _ => return Ok(None),
         };
-        // Only a sum or difference of nonzero operands is exactly zero; a zero product or
-        // quotient is an underflow.
-        let cancels = matches!(op, BinOp::FAdd | BinOp::FSub);
-        let bits = if exact == 0.0 && cancels {
-            0
-        } else if !exact.is_finite() || exact.abs() <= format.min_normal() {
-            return Ok(None);
-        } else {
-            match format {
-                FloatFormat::Double => exact.to_bits(),
-                FloatFormat::Float => {
-                    let (x, y) = (x as f32, y as f32);
-                    let r = match op {
-                        BinOp::FAdd => x + y,
-                        BinOp::FSub => x - y,
-                        BinOp::FMul => x * y,
-                        _ => x / y,
-                    };
-                    if !r.is_finite() {
-                        return Ok(None);
-                    }
-                    u64::from(r.to_bits())
-                }
-                FloatFormat::Half => match round_to_half(exact) {
-                    Some(h) => u64::from(h),
-                    None => return Ok(None),
-                },
-            }
-        };
-        self.mk(ty, Const::Float(bits), m).map(Some)
+        self.mk(ty, Const::Float(format.nearest(r)), m).map(Some)
     }
 
-    /// A static initializer's `fneg` of a scalar `half`, `float`, or `double` constant that is
-    /// finite, nonzero, and normal: its sign flipped. Anything else is `None`.
+    /// A static initializer's `fptrunc` or `fpext` of a scalar `half`, `float` or `double` constant
+    /// to another of them, rounded to nearest even; a NaN is the canonical one.
+    pub fn static_float_cast(
+        &mut self,
+        ty: TypeId,
+        a: ConstId,
+        m: &mut Meter,
+    ) -> Result<Option<ConstId>, Error> {
+        let from = self.ty(a).and_then(|t| self.evaluated(t));
+        match (self.evaluated(ty), from, self.float(a)) {
+            (Some(format), Some(_), Some(x)) => {
+                self.mk(ty, Const::Float(format.nearest(x)), m).map(Some)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// A static initializer's `fneg` of a scalar `half`, `float`, or `double` constant: its sign
+    /// flipped, whatever it holds.
     pub fn static_float_neg(
         &mut self,
         ty: TypeId,
         a: ConstId,
         m: &mut Meter,
     ) -> Result<Option<ConstId>, Error> {
-        let Some(format) = self.types.get(ty).and_then(FloatFormat::of) else {
+        let Some(format) = self.evaluated(ty) else {
             return Ok(None);
         };
-        let (Some(x), Some(Const::Float(bits))) = (self.float(a), self.value(a)) else {
-            return Ok(None);
-        };
-        if self.ty(a) != Some(ty) || !format.plain(x) {
+        if self.ty(a) != Some(ty) {
             return Ok(None);
         }
-        let bits = *bits ^ format.sign();
+        let bits = match self.value(a) {
+            Some(Const::Float(bits)) => *bits,
+            Some(Const::Null) => 0,
+            _ => return Ok(None),
+        } ^ format.sign();
         self.mk(ty, Const::Float(bits), m).map(Some)
     }
 
@@ -510,9 +556,9 @@ impl Folder<'_> {
         };
         match (self.types.get(ty), self.value(c)) {
             (Some(Type::Vector { elem, .. }), Some(Const::Null)) => {
-                Ok(match self.types.get(*elem).and_then(float_bits) {
-                    Some(_) => FloatClass::Zero,
-                    None => FloatClass::Other,
+                Ok(match self.types.get(*elem).is_some_and(Type::is_float) {
+                    true => FloatClass::Zero,
+                    false => FloatClass::Other,
                 })
             }
             (Some(Type::Vector { .. }), Some(Const::Aggregate(lanes))) => {
@@ -545,11 +591,7 @@ impl Folder<'_> {
 
     /// [`Folder::float_class`] of a scalar.
     fn scalar_class(&self, c: ConstId) -> FloatClass {
-        let Some((width, mant)) = self
-            .ty(c)
-            .and_then(|t| self.types.get(t))
-            .and_then(float_bits)
-        else {
+        let Some(format) = self.format(c) else {
             return FloatClass::Other;
         };
         let bits = match self.value(c) {
@@ -557,11 +599,11 @@ impl Folder<'_> {
             Some(Const::Float(bits)) => *bits,
             _ => return FloatClass::Other,
         };
-        let magnitude = bits & mask(width - 1);
-        let exponent = mask(width - 1) & !mask(mant);
+        let magnitude = bits & mask(format.width - 1);
+        let infinity = mask(format.width - 1) & !mask(format.mantissa);
         if magnitude == 0 {
             FloatClass::Zero
-        } else if magnitude & exponent == exponent && magnitude & mask(mant) != 0 {
+        } else if magnitude > infinity {
             FloatClass::Nan
         } else {
             FloatClass::Other
@@ -604,12 +646,10 @@ impl Folder<'_> {
         let (Some(ty), FloatClass::Nan) = (self.ty(c), self.scalar_class(c)) else {
             return Ok(None);
         };
-        let (Some((_, mant)), Some(Const::Float(bits))) =
-            (self.types.get(ty).and_then(float_bits), self.value(c))
-        else {
+        let (Some(format), Some(Const::Float(bits))) = (self.format(c), self.value(c)) else {
             return Ok(None);
         };
-        let bits = *bits | (1 << (mant - 1));
+        let bits = *bits | (1 << (format.mantissa - 1));
         self.mk(ty, Const::Float(bits), m).map(Some)
     }
 
@@ -618,10 +658,27 @@ impl Folder<'_> {
         self.mk(ty, Const::Null, m)
     }
 
-    /// `fcmp pred a, b` over scalar floats: an exact IEEE comparison, typed `ty` (`i1`). A NaN
-    /// operand answers by the predicate's order. A subnormal operand is `None`: a device that
-    /// flushes subnormals compares it as a zero of its sign, so the answer is the device's.
+    /// `fcmp pred a, b` over scalar floats, as [`Folder::static_fcmp`] answers it. A subnormal
+    /// operand is `None`: a device that flushes subnormals compares it as a zero of its sign, so the
+    /// answer is the device's.
     pub fn fcmp(
+        &mut self,
+        pred: FloatPredicate,
+        ty: TypeId,
+        a: ConstId,
+        b: ConstId,
+        m: &mut Meter,
+    ) -> Result<Option<ConstId>, Error> {
+        let subnormal = |c| self.float(c).is_some_and(|x| self.subnormal(c, x));
+        if subnormal(a) || subnormal(b) {
+            return Ok(None);
+        }
+        self.static_fcmp(pred, ty, a, b, m)
+    }
+
+    /// `fcmp pred a, b` over scalar floats: an exact IEEE comparison, typed `ty` (`i1`). A NaN
+    /// operand answers by the predicate's order.
+    pub fn static_fcmp(
         &mut self,
         pred: FloatPredicate,
         ty: TypeId,
@@ -632,9 +689,6 @@ impl Folder<'_> {
         let (Some(x), Some(y)) = (self.float(a), self.float(b)) else {
             return Ok(None);
         };
-        if self.subnormal(a, x) || self.subnormal(b, y) {
-            return Ok(None);
-        }
         let uno = x.is_nan() || y.is_nan();
         use FloatPredicate as P;
         let r = match pred {
@@ -660,13 +714,22 @@ impl Folder<'_> {
 
     /// Whether `x`, the value of the float constant `c`, is subnormal in `c`'s format.
     fn subnormal(&self, c: ConstId, x: f64) -> bool {
-        let min_normal = match self.ty(c).and_then(|t| self.types.get(t)) {
-            Some(Type::Half) => 2f64.powi(-14),
-            Some(Type::BFloat | Type::Float) => f64::from(f32::MIN_POSITIVE),
-            Some(Type::Double) => f64::MIN_POSITIVE,
-            _ => return false,
-        };
-        x != 0.0 && x.abs() < min_normal
+        let below = |f: FloatFormat| x != 0.0 && x.abs() < f.min_normal();
+        self.format(c).is_some_and(below)
+    }
+
+    /// The format of the float constant `c`.
+    fn format(&self, c: ConstId) -> Option<FloatFormat> {
+        self.types.get(self.ty(c)?).and_then(FloatFormat::of)
+    }
+
+    /// The format of float type `ty`, where a static initializer's arithmetic is evaluated in it: a
+    /// `bfloat`'s is not.
+    fn evaluated(&self, ty: TypeId) -> Option<FloatFormat> {
+        match self.types.get(ty)? {
+            Type::BFloat => None,
+            ty => FloatFormat::of(ty),
+        }
     }
 
     /// `op v to ty`.
@@ -697,6 +760,17 @@ impl Folder<'_> {
             },
             (CastOp::IntToPtr, Type::Int(_), Type::Ptr { .. }) if self.int(v) == Some(0) => {
                 self.mk(to, Const::Null, m).map(Some)
+            }
+            // A pointer turned into an integer at least as wide and back is itself.
+            (CastOp::IntToPtr, Type::Int(w), Type::Ptr { space }) => {
+                let wide = u32::from(*w) >= self.layout.pointer(space.raw()).size_bits;
+                Ok(match self.value(v) {
+                    Some(Const::Expr(ConstExpr::Cast {
+                        op: CastOp::PtrToInt,
+                        ops: [p],
+                    })) if wide && self.ty(*p) == Some(to) => Some(*p),
+                    _ => None,
+                })
             }
             (CastOp::PtrToInt, Type::Ptr { .. }, Type::Int(_))
                 if matches!(self.value(v), Some(Const::Null)) =>
@@ -736,16 +810,57 @@ impl Folder<'_> {
         }
     }
 
-    /// Whether no part of `c` is `undef` or `poison`. The worklist and visited set are charged
-    /// as they grow and released on return.
+    /// `c`, or of a vector each `undef` or `poison` lane zero: one of the values it may have.
+    pub fn defined(&mut self, c: ConstId, m: &mut Meter) -> Result<Option<ConstId>, Error> {
+        let Some((ty, &Type::Vector { elem, .. })) =
+            (self.ty(c)).and_then(|t| Some((t, self.types.get(t)?)))
+        else {
+            return self.freeze(c, m);
+        };
+        if self.fully_defined(c, m)? {
+            return Ok(Some(c));
+        }
+        self.transient(m, |f, m| {
+            let Some(mut lanes) = f.members(c, m)? else {
+                return Ok(None);
+            };
+            for lane in &mut lanes {
+                if matches!(f.value(*lane), Some(Const::Undef | Const::Poison)) {
+                    *lane = f.mk(elem, Const::Null, m)?;
+                }
+            }
+            f.mk(ty, Const::Aggregate(lanes.into_boxed_slice()), m)
+                .map(Some)
+        })
+    }
+
+    /// Whether no part of `c` is `undef` or `poison`.
     pub fn fully_defined(&self, c: ConstId, m: &mut Meter) -> Result<bool, Error> {
+        let undefined = |v: &Const| matches!(v, Const::Undef | Const::Poison);
+        self.has(c, undefined, m).map(|found| !found)
+    }
+
+    /// Whether `c` or a constant it is made of is one `wanted` names. The worklist and visited set
+    /// are charged as they grow and released on return.
+    fn has(
+        &self,
+        c: ConstId,
+        wanted: impl Fn(&Const) -> bool,
+        m: &mut Meter,
+    ) -> Result<bool, Error> {
         let mut held = 0usize;
-        let r = self.walk_defined(c, m, &mut held);
+        let r = self.walk(c, wanted, m, &mut held);
         m.release(held);
         r
     }
 
-    fn walk_defined(&self, c: ConstId, m: &mut Meter, held: &mut usize) -> Result<bool, Error> {
+    fn walk(
+        &self,
+        c: ConstId,
+        wanted: impl Fn(&Const) -> bool,
+        m: &mut Meter,
+        held: &mut usize,
+    ) -> Result<bool, Error> {
         let mut stack = vec![c];
         let mut seen = std::collections::HashSet::new();
         // Each constant is pushed per parent edge and remembered once.
@@ -755,18 +870,51 @@ impl Folder<'_> {
             if !seen.insert(k) {
                 continue;
             }
-            match self.value(k) {
-                Some(Const::Undef | Const::Poison) | None => return Ok(false),
-                Some(v) => {
-                    let children = v.children();
-                    let bytes = entry.saturating_mul(children.len().max(1));
-                    m.charge(bytes)?;
-                    *held = held.saturating_add(bytes);
-                    stack.extend_from_slice(children);
-                }
+            let Some(v) = self.value(k).filter(|v| !wanted(v)) else {
+                return Ok(true);
+            };
+            let children = v.children();
+            let bytes = entry.saturating_mul(children.len().max(1));
+            m.hold::<u8>(held, bytes)?;
+            stack.extend_from_slice(children);
+        }
+        Ok(false)
+    }
+
+    /// `fold` of the operands `ops` of an operation that only places parts, each its constant, or
+    /// its type where it is undefined. An undefined operand leaves only the parts it fills
+    /// undefined, and those are zero where another part has a value; where none has, the result is
+    /// undefined whole. So is one an undefined operand of a type that holds a pointer goes into:
+    /// an undefined value is no address, and a null one would be read through.
+    pub fn parts(
+        &mut self,
+        ops: &[Result<ConstId, TypeId>],
+        m: &mut Meter,
+        fold: impl Fn(&mut Self, &[ConstId], &mut Meter) -> Result<Option<ConstId>, Error>,
+    ) -> Result<Parts, Error> {
+        for &op in ops {
+            if op.is_err_and(|ty| !const_loads::numbers_only(self.types, ty)) {
+                return Ok(Parts::Undefined);
             }
         }
-        Ok(true)
+        let filled = |f: &mut Self, value: Const, m: &mut Meter| {
+            let mut consts = Vec::with_capacity(ops.len());
+            for &op in ops {
+                consts.push(match op {
+                    Ok(c) => c,
+                    Err(ty) => f.mk(ty, value.clone(), m)?,
+                });
+            }
+            fold(f, &consts, m)
+        };
+        let Some(marked) = filled(self, Const::Undef, m)? else {
+            return Ok(Parts::Unfolded);
+        };
+        let defined = |v: &Const| !matches!(v, Const::Undef | Const::Poison | Const::Aggregate(_));
+        if !self.has(marked, defined, m)? {
+            return Ok(Parts::Undefined);
+        }
+        Ok(filled(self, Const::Null, m)?.map_or(Parts::Unfolded, Parts::Known))
     }
 
     /// Run one fold, then return the ledger bytes its temporary lists held.
@@ -888,11 +1036,11 @@ impl Folder<'_> {
         let (Some(w), Some(v)) = (self.int_bits(ty), self.int(x)) else {
             return Ok(None);
         };
-        let shift = 64 - u32::from(w.min(64));
+        let shift = 64 - u32::from(w);
         let r = match op {
             LlvmIntOp::Ctpop => u64::from(v.count_ones()),
-            LlvmIntOp::BitReverse if w <= 64 => v.reverse_bits() >> shift,
-            LlvmIntOp::Bswap if w <= 64 && w % 16 == 0 => v.swap_bytes() >> shift,
+            LlvmIntOp::BitReverse => v.reverse_bits() >> shift,
+            LlvmIntOp::Bswap if w % 16 == 0 => v.swap_bytes() >> shift,
             _ => return Ok(None),
         };
         self.mk_int(ty, r, m)
@@ -914,22 +1062,43 @@ impl Folder<'_> {
         let (neg, mag) = if signed && w > 1 && sext(v, w) < 0 {
             (true, sext(v, w).unsigned_abs())
         } else {
-            (false, v & mask(w))
+            (false, v & mask(u32::from(w)))
         };
-        let (mant_bits, exp_bits) = match self.types.get(to) {
-            Some(Type::Half) => (10u32, 5u32),
-            Some(Type::Float) => (23, 8),
-            Some(Type::Double) => (52, 11),
-            _ => return Ok(None),
+        let Some(format) = self.evaluated(to) else {
+            return Ok(None);
         };
-        let bits = round_int_to_float(neg, mag, mant_bits, exp_bits);
+        let bits = round_int_to_float(neg, mag, format.mantissa, format.exponent());
         self.mk(to, Const::Float(bits), m).map(Some)
+    }
+
+    /// Float `x` as an integer of type `to`, toward zero. A NaN is zero (MSL section 8.6), and so is a
+    /// value the type does not hold, whose answer MSL leaves open. `None` for a type of one bit.
+    pub fn float_to_int(
+        &mut self,
+        x: ConstId,
+        signed: bool,
+        to: TypeId,
+        m: &mut Meter,
+    ) -> Result<Option<ConstId>, Error> {
+        let (Some(x), Some(bits @ 2..)) = (self.float(x), self.int_bits(to)) else {
+            return Ok(None);
+        };
+        let x = x.trunc();
+        let end = 2f64.powi(i32::from(bits) - i32::from(signed));
+        let (low, word) = match signed {
+            true => (-end, x as i64 as u64),
+            false => (0.0, x as u64),
+        };
+        if !(low..end).contains(&x) {
+            return self.mk_int(to, 0, m);
+        }
+        self.mk_int(to, word, m)
     }
 
     /// `air.convert` of the integer or `bool` constant `x` (a scalar, or a vector converted lane by
     /// lane) to type `to`: to `bool`, C++'s `x != 0`; to another integer, zero- or sign-extended by
     /// the source's signedness (`signed`; a `bool` is zero-extended) or truncated, as C++ converts
-    /// it; a scalar to a float, [`Folder::int_to_float`]. A vector to floats is `None`.
+    /// it; to a float, [`Folder::int_to_float`].
     pub fn convert_int(
         &mut self,
         x: ConstId,
@@ -951,9 +1120,6 @@ impl Folder<'_> {
             return self.convert_scalar(x, signed, to, m);
         };
         let elem = *elem;
-        if self.types.get(elem).is_some_and(Type::is_float) {
-            return Ok(None);
-        }
         let Some(lanes) = self.members(x, m)? else {
             return Ok(None);
         };
@@ -987,10 +1153,10 @@ impl Folder<'_> {
             return Ok(None);
         };
         let r = match (dst, from) {
-            (1, _) => u64::from(v & mask(from) != 0),
+            (1, _) => u64::from(v & mask(u32::from(from)) != 0),
             (_, 1) => v & 1,
             _ if signed => sext(v, from) as u64,
-            _ => v & mask(from),
+            _ => v & mask(u32::from(from)),
         };
         self.mk_int(to, r, m)
     }
@@ -1028,6 +1194,32 @@ impl Folder<'_> {
             }
             f.mk(ty, Const::Aggregate(out.into_boxed_slice()), m)
                 .map(Some)
+        })
+    }
+
+    /// `select c, t, f` of vectors of type `ty`, each lane by its own of `c` ([`Folder::defined`]).
+    pub fn select(
+        &mut self,
+        ty: TypeId,
+        (c, t, f): (ConstId, ConstId, ConstId),
+        m: &mut Meter,
+    ) -> Result<Option<ConstId>, Error> {
+        let Some(c) = self.defined(c, m)? else {
+            return Ok(None);
+        };
+        self.transient(m, |folder, m| {
+            let sides = (folder.members(t, m)?).zip(folder.members(f, m)?);
+            let (Some(cs), Some((ts, fs))) = (folder.members(c, m)?, sides) else {
+                return Ok(None);
+            };
+            let lanes = cs.iter().zip(ts.into_iter().zip(fs));
+            let lanes = lanes.map(|(&c, (t, f))| Some(if folder.int(c)? == 0 { f } else { t }));
+            match lanes.collect::<Option<Vec<_>>>() {
+                Some(lanes) => folder
+                    .mk(ty, Const::Aggregate(lanes.into_boxed_slice()), m)
+                    .map(Some),
+                None => Ok(None),
+            }
         })
     }
 
@@ -1179,24 +1371,33 @@ mod tests {
     }
 
     #[test]
-    fn doubles_round_to_the_nearest_even_normal_half() {
-        assert_eq!(round_to_half(1.0), Some(0x3c00));
-        assert_eq!(round_to_half(-2.0), Some(0xc000));
-        assert_eq!(round_to_half(2f64.powi(-14)), Some(0x0400));
-        assert_eq!(round_to_half(65504.0), Some(0x7bff));
-        // Ties: 1 + 2^-11 is halfway to the odd neighbour and rounds down; 1 + 3·2^-11 rounds up
-        // to the even one; just above a tie rounds up.
-        assert_eq!(round_to_half(1.0 + 2f64.powi(-11)), Some(0x3c00));
-        assert_eq!(round_to_half(1.0 + 3.0 * 2f64.powi(-11)), Some(0x3c02));
-        assert_eq!(
-            round_to_half(1.0 + 2f64.powi(-11) + 2f64.powi(-40)),
-            Some(0x3c01)
-        );
-        // A carry into the exponent, and past the largest finite half.
-        assert_eq!(round_to_half(2.0 - 2f64.powi(-12)), Some(0x4000));
-        assert_eq!(round_to_half(65519.0), Some(0x7bff));
-        assert_eq!(round_to_half(65520.0), None);
-        assert_eq!(round_to_half(2f64.powi(-15)), None);
+    fn doubles_round_to_the_nearest_even_half() {
+        for (x, want) in [
+            (1.0, 0x3c00),
+            (-2.0, 0xc000),
+            (2f64.powi(-14), 0x0400),
+            (65504.0, 0x7bff),
+            // Ties: 1 + 2^-11 is halfway to the odd neighbour and rounds down; 1 + 3·2^-11 rounds
+            // up to the even one; just above a tie rounds up.
+            (1.0 + 2f64.powi(-11), 0x3c00),
+            (1.0 + 3.0 * 2f64.powi(-11), 0x3c02),
+            (1.0 + 2f64.powi(-11) + 2f64.powi(-40), 0x3c01),
+            // A carry into the exponent, and past the largest finite half.
+            (2.0 - 2f64.powi(-12), 0x4000),
+            (65519.0, 0x7bff),
+            (65520.0, 0x7c00),
+            (f64::NEG_INFINITY, 0xfc00),
+            // Subnormal: exact, a carry into the least normal, a tie to the even zero, the least
+            // one, and zeros of both signs.
+            (2f64.powi(-15), 0x0200),
+            (-(2f64.powi(-14) - 2f64.powi(-26)), 0x8400),
+            (2f64.powi(-25), 0x0000),
+            (3.0 * 2f64.powi(-26), 0x0001),
+            (0.0, 0x0000),
+            (-0.0, 0x8000),
+        ] {
+            assert_eq!(round_to_half(x), want, "{x:e}");
+        }
     }
 
     #[test]
@@ -1227,6 +1428,7 @@ mod tests {
     fn aggregate_folds_return_their_temporary_ledger_bytes() {
         let mut m = Meter::new(&crate::budget::Budget::default());
         let mut types = TypeTable::new();
+        let layout = DataLayout::default();
         let mut consts = ConstTable::new();
         let i32t = types.intern(Type::Int(32), &mut m).unwrap();
         let v4 = types
@@ -1264,11 +1466,7 @@ mod tests {
             .unwrap();
         let idx = int(&mut consts, &mut m, 2);
         let nine = int(&mut consts, &mut m, 9);
-        let mut f = Folder {
-            types: &types,
-            consts: &mut consts,
-            held: 0,
-        };
+        let mut f = Folder::new((&types, &layout), &mut consts);
         // A fold interns what it builds; run it twice so the second run interns nothing new and
         // must leave the ledger exactly where it found it.
         let fold = |f: &mut Folder<'_>, m: &mut Meter, op: &dyn Fn(&mut Folder<'_>, &mut Meter)| {

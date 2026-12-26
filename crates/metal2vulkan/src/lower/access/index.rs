@@ -36,15 +36,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::air::ir::{
-    BinOp as AirBin, Body, CastOp, Const, FuncId, Inst, InstId, InstKind, Module,
-};
+use crate::air::ir::{BinOp as AirBin, Body, CastOp, FuncId, Inst, InstId, InstKind, Module};
 use crate::air::ir::{Type, Value, ValueId};
 use crate::budget::{tree_bytes, Meter};
 use crate::error::Error;
 use crate::lower::emit::EmitCx;
 use crate::lower::select::SelectCx;
-use crate::memory::leaf::k32;
 use crate::memory::plan::MemoryPlan;
 use crate::memory::provenance::Repr;
 use crate::spirv::builder::FunctionBuilder;
@@ -94,12 +91,7 @@ fn word_op(module: &Module, op: AirBin, b: Value) -> bool {
 
 /// The low word of integer constant `v`.
 fn const_word(module: &Module, v: Value) -> Option<u32> {
-    let Value::Const(c) = v else { return None };
-    match &module.consts().get(c)?.value {
-        Const::Int(u) => Some(*u as u32),
-        Const::Null => Some(0),
-        _ => None,
-    }
+    module.int(v).map(|k| k as u32)
 }
 
 /// The index extensions and index words of `body` (the module docs' rules), whose GEPs' bases
@@ -446,7 +438,7 @@ pub fn emit_word(
 
 fn read_word(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, o: WordOperand) -> BResult<SValue> {
     match o {
-        WordOperand::Const(k) => k32(fb, k),
+        WordOperand::Const(k) => fb.u32_value(k),
         WordOperand::Value { v, form } => {
             let x = cx.operand(fb, v)?;
             index_u32(fb, x, form)

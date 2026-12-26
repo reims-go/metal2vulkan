@@ -6,10 +6,13 @@
 //!   `StageSource::Function` stage, take each `StageSource::Compiled` stage as it is (link and
 //!   relocate only: no decode, no lowering), link the stages, and relocate each module.
 //! - [`Device::compute_pipeline_key`] needs no decode. [`Device::render_pipeline_key`] decodes and
-//!   specializes a `Function` vertex stage (no lowering): its key includes the vertex-fetch
-//!   projection over the attributes it reads, and [`RenderPipelineKeys`] hands those inputs out so
-//!   the stage can be compiled on its own. It decodes a `Function` fragment stage only when a color
-//!   attachment has a signed-integer format: the fragment's key includes the ones it writes.
+//!   specializes each `Function` stage and selects a vertex stage's lowering, for the push bytes
+//!   its fragment stage's follow; it emits no module but a fragment function's where the
+//!   pipeline's private masks drop a sample. The vertex stage's key
+//!   includes the vertex-fetch projection over the attributes it reads, and [`RenderPipelineKeys`]
+//!   hands those inputs out so the stage can be compiled on its own; the fragment stage's includes
+//!   the signed-integer attachments it writes, the colors it writes that the pipeline has no
+//!   attachment for, and the indices it reads of its vertex function's.
 //!
 //! Every entry point runs under `catch_unwind`: a panic is `Internal(Panic)`. A compute pipeline's
 //! kernel compiles under its stage-input descriptor (`LoweringInputs::stage_input`), which a
@@ -25,12 +28,14 @@
 use crate::budget::{Budget, Meter};
 use crate::cache::VariantKey;
 use crate::device::requirements::{Requirements, VkExtension, VkFeature, VkLimit};
-use crate::device::{mechanism, Device, DeviceProfile};
+use crate::device::{Device, DeviceProfile};
 use crate::error::{
-    Attachment, ComputePipelineProblem, DescriptorError, Error, Feature, InternalError,
-    InternalKind, MeshPipelineProblem, MetalAnswer, RuntimeInput, Unsupported,
+    invariant, Attachment, ComputePipelineProblem, DescriptorError, Error, Feature,
+    MeshPipelineProblem, RuntimeInput, Unsupported,
 };
-use crate::library::{CompiledFunction, FunctionArtifact, FunctionCompileKey};
+use crate::library::{CompiledFunction, FunctionArtifact, FunctionCompileKey, FunctionStage};
+use crate::lower::dispatch::total_count;
+use crate::lower::insert_sorted;
 use crate::lower::select::LowerInputs;
 use crate::lower::simd::workgroup::arena_bytes;
 use crate::metal::PixelFormat;
@@ -38,12 +43,14 @@ use crate::pipeline::artifact::{
     ComputePipeline, ComputePipelineMetalInfo, PrecisionNote, RenderPipeline, RuntimeDependency,
     StageModule,
 };
-use crate::pipeline::compile::key::{function_key, pipeline_key, queried_render_descriptor_key};
+use crate::pipeline::compile::key::{
+    function_key, pipeline_key, queried_render_descriptor_key, InputsKey,
+};
 use crate::pipeline::compile::{
-    compile_stage, compile_stage_from, dynamic_order, guarded, kernel_observes_partition,
-    linked_keys, primitive_id_varying_on, reads_primitive_id_varying, stage_inputs,
-    vertex_push_end, widened_varyings, FragmentPass, InputsFrom, RawIndices, StageEntries,
-    NO_PRIMITIVE_VARYINGS, NO_WIDENED_VARYINGS,
+    compile_stage, compile_stage_from, dynamic_order, guarded, kept_buffer_addresses,
+    kernel_observes_partition, linked_keys, primitive_id_varying_on, reads_primitive_id,
+    stage_inputs, vertex_push_end, widened_varyings, FragmentPass, InputsFrom, RawIndices,
+    StageEntries, StageInputs, NO_PRIMITIVE_VARYINGS, NO_WIDENED_VARYINGS,
 };
 use crate::pipeline::descriptor::{
     ColorAttachmentDescriptor, ComputePipelineDescriptor, FunctionDescriptor,
@@ -104,15 +111,95 @@ pub struct RenderPipelineKeys {
     pub fragment_inputs: Option<LoweringInputs>,
 }
 
+/// The lowering inputs of a render pipeline's `Function` stages alone, without its keys
+/// ([`Device::render_stage_inputs`]).
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct RenderStageInputs {
+    /// As [`RenderPipelineKeys::vertex_inputs`].
+    pub vertex: Option<LoweringInputs>,
+    /// As [`RenderPipelineKeys::fragment_inputs`], but for its
+    /// [`push_base`](LoweringInputs::push_base), which is 0 behind a `Function` vertex stage, for
+    /// the caller to set to the compiled one's ([`CompiledFunction::fragment_push_base`]).
+    pub fragment: Option<LoweringInputs>,
+}
+
+/// A render pipeline's vertex stage as its keys and its fragment stage's inputs read it
+/// (`Device::vertex_side`).
+struct VertexSide {
+    /// The stage's inputs (the defaults for a `Compiled` one, which states none) and what it
+    /// writes.
+    stage: StageInputs,
+    /// Whether it writes the primitive ID's varying, and the varyings it declares wider than it
+    /// writes them: a `Function` stage's inputs come from these (`vertex_inputs_from`).
+    primitive_id: bool,
+    widened: std::collections::BTreeMap<VaryingKey, u8>,
+}
+
+impl VertexSide {
+    /// The stage's inputs, where `d`'s vertex stage is a `Function`.
+    fn inputs_of(self, d: &RenderPipelineDescriptor) -> Option<LoweringInputs> {
+        match &d.vertex {
+            StageSource::Function(_) => Some(self.stage.inputs),
+            StageSource::Compiled(_) => None,
+        }
+    }
+}
+
+/// What the lowering inputs of `d`'s `Function` vertex stage come from under variant `v`.
+fn vertex_inputs_from<'a>(
+    d: &'a RenderPipelineDescriptor,
+    v: &'a VariantKey,
+    primitive_id: bool,
+    widened: &'a std::collections::BTreeMap<VaryingKey, u8>,
+) -> InputsFrom<'a> {
+    InputsFrom::Vertex(
+        d.vertex_descriptor.as_ref(),
+        v,
+        d.max_vertex_call_stack_depth,
+        primitive_id,
+        d.support_indirect_command_buffers,
+        widened,
+    )
+}
+
+/// `keyed` of `d` as `Device::render_pipeline` compiles it: checked, the descriptor OpenGL mode
+/// makes of a rasterizing `void` vertex function, and its attachments as the private logic
+/// operation draws them.
+fn with_render_descriptor<T>(
+    d: &RenderPipelineDescriptor,
+    p: &DeviceProfile,
+    entries: &StageEntries,
+    b: &Budget,
+    keyed: impl FnOnce(&RenderPipelineDescriptor) -> Result<T, Error>,
+) -> Result<T, Error> {
+    use crate::pipeline::private_state;
+    private_state::check_render(d)?;
+    let unrasterized = private_state::unrasterized_void_vertex(d, entries, &mut Meter::new(b))?;
+    let (operated, _) = private_state::logic_operation(unrasterized.as_ref(), p)?;
+    keyed(operated.as_ref())
+}
+
 impl Device {
     /// The key a compile of `f` under `inp` produces, without decoding: the function's AIR hash and
     /// entry name, its constant values as supplied, this device's profile fingerprint, the
-    /// canonical lowering inputs, and its linked functions.
+    /// canonical lowering inputs, and its linked functions. An
+    /// [`object_payload`](LoweringInputs::object_payload) no larger than the function's own is the
+    /// compile's to drop, which only its decode shows: the key given with one is not the compile's,
+    /// so give it only where it exceeds the payload the function declares.
     pub fn function_compile_key(
         &self,
         f: &FunctionDescriptor,
         inp: &LoweringInputs,
     ) -> FunctionCompileKey {
+        // What the compile settles by the stage alone (`given_inputs`).
+        let mut given = inp.clone();
+        given.open_cl_mode &= f.function.info().stage == FunctionStage::Kernel;
+        self.function_key_under(f, &InputsKey::of(&given))
+    }
+
+    /// [`Device::function_compile_key`] of `f` under the inputs `inputs` records.
+    fn function_key_under(&self, f: &FunctionDescriptor, inputs: &InputsKey) -> FunctionCompileKey {
         let info = f.function.info();
         let dynamic = dynamic_order(&f.function, &f.linked, &f.libraries);
         function_key(
@@ -120,7 +207,7 @@ impl Device {
             info.name,
             &f.constants,
             &self.profile_fingerprint(),
-            inp,
+            inputs,
             (&linked_keys(&f.linked), &dynamic.key()),
         )
     }
@@ -131,7 +218,8 @@ impl Device {
     /// name, constants, linked functions and dynamic libraries), each `Compiled` stage by its key,
     /// with this device's profile fingerprint and
     /// [`SEMANTICS_VERSION`](crate::cache::SEMANTICS_VERSION), the fields written as fixed-width
-    /// words rather than in their `Debug` form, so a seen descriptor's key costs no formatting.
+    /// words rather than in their `Debug` form and the default inputs' text kept from the first
+    /// key, so a seen descriptor's key costs no formatting.
     /// Everything a creation asks of `d` before its compile on this device
     /// ([`Device::render_variant_key`] under one variant, the descriptor's linked-use answers, its
     /// reflection) is a function of this key: a consumer may keep those answers under it. The
@@ -144,7 +232,7 @@ impl Device {
             StageSource::Function(f) => (
                 0,
                 *self
-                    .function_compile_key(f, &LoweringInputs::default())
+                    .function_key_under(f, InputsKey::default_inputs())
                     .digest(),
             ),
             StageSource::Compiled(c) => (1, *c.key().digest()),
@@ -174,13 +262,11 @@ impl Device {
     }
 
     /// [`Device::compile_function`], reading the stage's specialized entry from `entries`: the
-    /// one a linked-use question or a key of the same creation made
-    /// ([`RenderPipelineDescriptor::fragment_writes_depth_unattached`],
-    /// [`Device::render_variant_key`]), else one made there now, so a creation decodes and
-    /// specializes each stage once. It compiles and charges what `compile_function` compiles and
-    /// charges: an entry the creation already made is charged to `b` what making it charged,
-    /// though it is not made again, so a refusal at one of the budget's caps is
-    /// `compile_function`'s too.
+    /// one a key of the same creation made ([`Device::render_variant_key`]), else one made there
+    /// now, so a creation decodes and specializes each stage once. It compiles and charges what
+    /// `compile_function` compiles and charges: an entry the creation already made is charged to
+    /// `b` what making it charged, though it is not made again, so a refusal at one of the budget's
+    /// caps is `compile_function`'s too.
     pub fn compile_function_from_entries(
         &self,
         f: &FunctionDescriptor,
@@ -256,6 +342,38 @@ impl Device {
         kernel_observes_partition(f, InputsFrom::Given(inp), entries, &mut m)
     }
 
+    /// The buffer slots whose address the function `f` may keep past its run, a bit a Metal buffer
+    /// index: `u32::MAX` where one of them has no bit. A function keeps the address of a buffer
+    /// where it turns a pointer into it into an integer, stores one as a value into device or
+    /// threadgroup memory, encodes one into an indirect command, or hands one to an operation that
+    /// may keep it (an intersection's function buffer). It keeps none it only reads and writes
+    /// through, compares, chooses among, or holds in its own private memory and loads back.
+    /// Its linked functions' code counts as its own. A clear bit is proven, for every compile of
+    /// the function under any inputs of the same call-stack depth and OpenCL mode.
+    ///
+    /// Of the buffers bound at its slots alone: one an argument buffer or an address reaches is in
+    /// no slot, and neither is one only a vertex descriptor fetches from, which no function sees.
+    /// Metal has no counterpart.
+    ///
+    /// It reads the function's AIR: it decodes, specializes and analyzes the entry under `b` as a
+    /// compile does, reading what `entries` holds of that work, and lowers nothing. No compiled
+    /// function holds the answer.
+    ///
+    /// Refused by the errors of those steps, as the compile is: a function that returns a
+    /// pointer, or passes one to a function that is not inlined, among them. A caller that needs an
+    /// answer then takes every slot as kept.
+    pub fn kept_buffer_addresses(
+        &self,
+        f: &FunctionDescriptor,
+        inp: &LoweringInputs,
+        b: &Budget,
+        entries: &StageEntries,
+    ) -> Result<u32, Error> {
+        let mut m = Meter::new(b);
+        let inputs = InputsFrom::Given(inp);
+        kept_buffer_addresses(f, self.profile(), inputs, entries, &mut m)
+    }
+
     /// The key of the compute pipeline `d` (no decode).
     pub fn compute_pipeline_key(&self, d: &ComputePipelineDescriptor) -> crate::cache::PipelineKey {
         let stage = match &d.kernel {
@@ -289,14 +407,12 @@ impl Device {
     /// Compile the tile render pipeline `d` under budget `b`: its tile function, compiled under the
     /// descriptor's color attachment formats (`LoweringInputs::tile_attachments`, the color index
     /// of each attachment whose format is set), as a compute pipeline that runs one threadgroup per
-    /// tile of the render area and stages the attachments it reaches (`lower::access::tile`). The
-    /// consumer dispatches it in place of `dispatchThreadsPerTile:` over the pass's tile size and
-    /// render area, binding each attachment it reaches (`WriteSource::TileAttachment`). A
-    /// `Compiled` tile function must have been compiled under the same formats: one compiled
-    /// without tile inputs is `InvalidDescriptor(StageMismatch)`, and one that stages an attachment
-    /// the descriptor gives another format, or none (`RuntimeFact::TileAttachmentFormat`), is
-    /// `InvalidDescriptor(ColorAttachment)`. A multisampled pass (`raster_sample_count` above 1) is
-    /// `Unsupported{TileShading, NotImplemented}`: what its imageblock's samples are is not read.
+    /// tile of the render area. The consumer dispatches it in place of `dispatchThreadsPerTile:`
+    /// over the pass's tile size and render area. A tile function that reaches its tile's memory (a
+    /// color attachment, an imageblock's cell or a `[[threadgroup(n)]]` argument) and a
+    /// multisampled pass (`raster_sample_count` above 1) are
+    /// `Unsupported{TileShading, NotImplemented}` (`lower::access::tile`). A `Compiled` tile
+    /// function compiled without tile inputs is `InvalidDescriptor(StageMismatch)`.
     /// The tile function's recursion is sized for `d`'s `maxCallStackDepth` as a compute kernel's
     /// is.
     pub fn compile_tile_pipeline(
@@ -335,161 +451,191 @@ impl Device {
         entries: &StageEntries,
     ) -> Result<RenderPipelineKeys, Error> {
         guarded(|| {
-            crate::pipeline::private_state::check_render(d)?;
-            let p = self.profile();
-            // The descriptor OpenGL mode makes of a rasterizing `void` vertex function
-            // (`render_pipeline`).
-            let unrasterized = crate::pipeline::private_state::unrasterized_void_vertex(
-                d,
-                entries,
-                &mut Meter::new(b),
-            )?;
-            let d = unrasterized.as_ref();
-            // The attachments as the private logic operation draws them (`render_pipeline`).
-            let (operated, _) = crate::pipeline::private_state::logic_operation(d, p)?;
-            let d = operated.as_ref();
-            let zeroed = with_zeroed_colors(d, v)?;
-            let d = zeroed.as_ref();
-            // The vertex function writes the primitive ID a fragment function reads from its
-            // varying, on a device without a fragment `PrimitiveId` and behind a
-            // post-tessellation vertex function.
-            let primitive_id = match primitive_id_varying_on(p) || post_tessellation(&d.vertex) {
-                true => reads_primitive_id_varying(
-                    d.fragment.as_ref(),
-                    d.max_fragment_call_stack_depth,
-                    entries,
-                    &mut Meter::new(b),
-                )?,
-                false => false,
-            };
-            // The varyings the vertex function writes narrower than the fragment function reads
-            // them, which it declares wider (`render_pipeline`).
-            let widened = widened_for(d, entries, &mut Meter::new(b))?;
-            let from = || {
-                InputsFrom::Vertex(
-                    d.vertex_descriptor.as_ref(),
-                    v,
-                    d.max_vertex_call_stack_depth,
-                    primitive_id,
-                    d.support_indirect_command_buffers,
-                    &widened,
-                )
-            };
-            let (vertex, vertex_inputs, written, varyings, uniform, push_end) = match &d.vertex {
-                StageSource::Function(f) => {
-                    let s = stage_inputs(f, p, from(), entries, &mut Meter::new(b))?;
-                    let key = self.function_compile_key(f, &s.inputs);
-                    // The fragment function's push fields follow the vertex function's on the
-                    // floor, as `render_pipeline` compiles them. Key on the pre-elision
-                    // fixed-function stepped attributes too so budget replay matches whichever
-                    // descriptor ran first without missing on unread or pulled attributes.
-                    let stepped: Vec<u32> = s
-                        .inputs
-                        .vertex_fetch
-                        .as_ref()
-                        .zip(d.vertex_descriptor.as_ref())
-                        .map(|(projection, vd)| {
-                            projection
-                                .attributes
-                                .iter()
-                                .filter(|(_, f)| {
-                                    use crate::pipeline::lower_inputs::VertexFetch;
-                                    matches!(
-                                        f,
-                                        VertexFetch::FixedFunction
-                                            | VertexFetch::SignedFixedFunction
-                                    )
-                                })
-                                .filter(|(idx, _)| {
-                                    vd.attributes
-                                        .get(idx)
-                                        .and_then(|attr| vd.layouts.get(&attr.buffer_index))
-                                        .is_some_and(|l| {
-                                            matches!(
-                                                l.step_function,
-                                                crate::metal::VertexStepFunction::PerInstance
-                                                    | crate::metal::VertexStepFunction::Constant
-                                            )
-                                        })
-                                })
-                                .map(|(&idx, _)| idx)
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    let end = entries.push_end(key, &stepped, &mut Meter::new(b), |m| {
-                        vertex_push_end(f, p, from(), entries, m)
-                    })?;
-                    (key, Some(s.inputs), s.writes, s.varyings, s.uniform, end)
-                }
-                StageSource::Compiled(c) => (
-                    *c.key(),
-                    None,
-                    raw_indices_written(c.artifact()),
-                    varyings_written(c.artifact()),
-                    uniform_written(c.artifact()),
-                    c.fragment_push_base(),
-                ),
-            };
-            let (fragment, fragment_inputs) = match &d.fragment {
-                // Every fragment function is decoded, to learn which colors it writes that the
-                // pipeline has no attachment for, as `compile_render_pipeline` and a mesh
-                // pipeline's fragment learn them; and so which signed-integer attachments it
-                // writes, and whether it reads the `[[viewport_array_index]]`
-                // or `[[render_target_array_index]]` its vertex function writes.
-                Some(source @ StageSource::Function(f)) => {
-                    // Whether the function applies the private masks itself shows only in its
-                    // module, so a pipeline whose masks drop a sample lowers it once.
-                    let mut pass: FragmentPass<'_> = d.into();
-                    pass.push_base = push_end;
-                    if crate::pipeline::private_state::applied_masks(d).is_some() {
-                        let inputs = InputsFrom::Fragment(
-                            pass,
-                            v,
-                            written,
-                            &NO_PRIMITIVE_VARYINGS,
-                            Some(&varyings),
-                            &uniform,
-                        );
-                        let compiled = self.stage(source, inputs, &mut Meter::new(b))?;
-                        pass.sample_mask = crate::pipeline::private_state::shader_sample_mask(
-                            d,
-                            compiled.artifact(),
-                        );
+            with_render_descriptor(d, self.profile(), entries, b, |d| {
+                let vertex = self.vertex_side(d, v, b, entries)?;
+                let (vertex_key, end) = self.placed_vertex(d, v, b, entries, &vertex)?;
+                let fragment_inputs = self.fragment_inputs(d, v, b, entries, (&vertex, end))?;
+                let fragment = match (&d.fragment, &fragment_inputs) {
+                    (Some(StageSource::Function(f)), Some(inputs)) => {
+                        Some(self.function_compile_key(f, inputs))
                     }
-                    let inp = stage_inputs(
-                        f,
-                        p,
-                        InputsFrom::Fragment(
-                            pass,
-                            v,
-                            written,
-                            &NO_PRIMITIVE_VARYINGS,
-                            Some(&varyings),
-                            &uniform,
-                        ),
-                        entries,
-                        &mut Meter::new(b),
-                    )?
-                    .inputs;
-                    (Some(self.function_compile_key(f, &inp)), Some(inp))
-                }
-                Some(StageSource::Compiled(c)) => (Some(*c.key()), None),
-                None => (None, None),
-            };
-            let stages: Vec<FunctionCompileKey> = std::iter::once(vertex).chain(fragment).collect();
-            Ok(RenderPipelineKeys {
-                pipeline: pipeline_key(
-                    b"render",
-                    &self.profile_fingerprint(),
-                    &stages,
-                    &(render_fields(d) + &variant_fields(v)),
-                ),
-                vertex,
-                fragment,
-                vertex_inputs,
-                fragment_inputs,
+                    (Some(StageSource::Compiled(c)), _) => Some(*c.key()),
+                    _ => None,
+                };
+                let stages: Vec<FunctionCompileKey> =
+                    std::iter::once(vertex_key).chain(fragment).collect();
+                Ok(RenderPipelineKeys {
+                    pipeline: pipeline_key(
+                        b"render",
+                        &self.profile_fingerprint(),
+                        &stages,
+                        &render_fields(d),
+                    ),
+                    vertex: vertex_key,
+                    fragment,
+                    vertex_inputs: vertex.inputs_of(d),
+                    fragment_inputs,
+                })
             })
         })
+    }
+
+    /// The lowering inputs of the `Function` stages of the render pipeline `d` compiled under
+    /// variant `v`: those [`Device::render_variant_key`] hands out, for a caller that compiles the
+    /// vertex function before the fragment function and keys on neither. No key is made and the
+    /// vertex function is not selected, so the fragment inputs'
+    /// [`push_base`](LoweringInputs::push_base) is 0 behind a `Function` vertex stage and the
+    /// caller sets it to the compiled one's
+    /// ([`CompiledFunction::fragment_push_base`]); behind a `Compiled` one it is that stage's. Where
+    /// the pipeline's private masks drop a sample the fragment function is compiled once to learn
+    /// how they apply, and the vertex function selected for that compile, as the keys do: the base
+    /// is then the selection's.
+    pub fn render_stage_inputs(
+        &self,
+        d: &RenderPipelineDescriptor,
+        v: &VariantKey,
+        b: &Budget,
+        entries: &StageEntries,
+    ) -> Result<RenderStageInputs, Error> {
+        guarded(|| {
+            with_render_descriptor(d, self.profile(), entries, b, |d| {
+                let vertex = self.vertex_side(d, v, b, entries)?;
+                let masked = matches!(d.fragment, Some(StageSource::Function(_)))
+                    && crate::pipeline::private_state::applied_masks(d).is_some();
+                let end = match masked || matches!(d.vertex, StageSource::Compiled(_)) {
+                    true => self.placed_vertex(d, v, b, entries, &vertex)?.1,
+                    false => 0,
+                };
+                Ok(RenderStageInputs {
+                    fragment: self.fragment_inputs(d, v, b, entries, (&vertex, end))?,
+                    vertex: vertex.inputs_of(d),
+                })
+            })
+        })
+    }
+
+    /// The vertex stage of `d`, a descriptor [`with_render_descriptor`] made, for its pipeline's
+    /// keys and its fragment stage's inputs: a `Function` one decoded and specialized.
+    fn vertex_side(
+        &self,
+        d: &RenderPipelineDescriptor,
+        v: &VariantKey,
+        b: &Budget,
+        entries: &StageEntries,
+    ) -> Result<VertexSide, Error> {
+        let p = self.profile();
+        let f = match &d.vertex {
+            StageSource::Function(f) => f,
+            StageSource::Compiled(c) => {
+                return Ok(VertexSide {
+                    stage: StageInputs {
+                        inputs: LoweringInputs::default(),
+                        writes: raw_indices_written(c.artifact()),
+                        varyings: varyings_written(c.artifact()),
+                        uniform: uniform_written(c.artifact()),
+                    },
+                    primitive_id: false,
+                    widened: Default::default(),
+                })
+            }
+        };
+        // The vertex function writes the primitive ID a fragment function reads from its
+        // varying, on a device without a fragment `PrimitiveId` and behind a
+        // post-tessellation vertex function.
+        let primitive_id = match primitive_id_varying_on(p) || post_tessellation(&d.vertex) {
+            true => reads_primitive_id(
+                d.fragment.as_ref(),
+                d.max_fragment_call_stack_depth,
+                entries,
+                &mut Meter::new(b),
+            )?,
+            false => false,
+        };
+        // The varyings the vertex function writes narrower than the fragment function reads
+        // them, which it declares wider (`render_pipeline`).
+        let widened = widened_for(d, entries, &mut Meter::new(b))?;
+        let from = vertex_inputs_from(d, v, primitive_id, &widened);
+        let stage = stage_inputs(f, p, from, entries, &mut Meter::new(b))?;
+        Ok(VertexSide {
+            stage,
+            primitive_id,
+            widened,
+        })
+    }
+
+    /// The key of `d`'s vertex stage ([`vertex_side`](Self::vertex_side)), and where a fragment
+    /// function's push fields start behind it: a `Function` one selected for it, once for its key
+    /// in `entries`, a `Compiled` one's own.
+    fn placed_vertex(
+        &self,
+        d: &RenderPipelineDescriptor,
+        v: &VariantKey,
+        b: &Budget,
+        entries: &StageEntries,
+        vertex: &VertexSide,
+    ) -> Result<(FunctionCompileKey, u32), Error> {
+        let f = match &d.vertex {
+            StageSource::Function(f) => f,
+            StageSource::Compiled(c) => return Ok((*c.key(), c.fragment_push_base())),
+        };
+        let inputs = &vertex.stage.inputs;
+        let key = self.function_compile_key(f, inputs);
+        // The fragment function's push fields follow the vertex function's on the
+        // floor, as `render_pipeline` compiles them. Key on the pre-elision
+        // fixed-function stepped attributes too so budget replay matches whichever
+        // descriptor ran first without missing on unread or pulled attributes.
+        let stepped: Vec<u32> = inputs
+            .vertex_fetch
+            .as_ref()
+            .zip(d.vertex_descriptor.as_ref())
+            .map(|(projection, desc)| projection.stepped(desc).collect())
+            .unwrap_or_default();
+        let from = vertex_inputs_from(d, v, vertex.primitive_id, &vertex.widened);
+        let end = entries.push_end(key, &stepped, &mut Meter::new(b), |m| {
+            vertex_push_end(f, self.profile(), from, entries, m)
+        })?;
+        Ok((key, end))
+    }
+
+    /// The lowering inputs of `d`'s fragment stage behind `vertex` and its push end `push_base`;
+    /// `None` for a `Compiled` one or none. Every fragment function is decoded, to learn which
+    /// colors it writes that the pipeline has no attachment for, as `compile_render_pipeline` and a
+    /// mesh pipeline's fragment learn them; and so which signed-integer attachments it writes, and
+    /// whether it reads the `[[viewport_array_index]]` or `[[render_target_array_index]]` its
+    /// vertex function writes.
+    fn fragment_inputs(
+        &self,
+        d: &RenderPipelineDescriptor,
+        v: &VariantKey,
+        b: &Budget,
+        entries: &StageEntries,
+        (vertex, push_base): (&VertexSide, u32),
+    ) -> Result<Option<LoweringInputs>, Error> {
+        let Some(source @ StageSource::Function(f)) = &d.fragment else {
+            return Ok(None);
+        };
+        let behind = |pass| {
+            InputsFrom::Fragment(
+                pass,
+                v,
+                vertex.stage.writes,
+                &NO_PRIMITIVE_VARYINGS,
+                Some(&vertex.stage.varyings),
+                &vertex.stage.uniform,
+            )
+        };
+        let mut pass: FragmentPass<'_> = d.into();
+        pass.push_base = push_base;
+        // Whether the function applies the private masks itself shows only in its
+        // module, so a pipeline whose masks drop a sample lowers it once.
+        if crate::pipeline::private_state::applied_masks(d).is_some() {
+            let compiled =
+                self.fragment_stage(source, behind(pass), Some(entries), &mut Meter::new(b))?;
+            pass.sample_mask =
+                crate::pipeline::private_state::shader_sample_mask(d, compiled.artifact());
+        }
+        stage_inputs(f, self.profile(), behind(pass), entries, &mut Meter::new(b))
+            .map(|stage| Some(stage.inputs))
     }
 
     /// Compile the render pipeline `d` under budget `b`. A vertex attribute whose buffer has no
@@ -516,7 +662,9 @@ impl Device {
 
     /// Compile the mesh render pipeline `d` under budget `b`: its object function (when it has one)
     /// as it compiles alone, its mesh function as it compiles alone but for a payload that holds
-    /// at least the object function's (`LoweringInputs::object_payload`), and its fragment
+    /// at least the object function's (`LoweringInputs::object_payload`) and a primitive ID left
+    /// out where the fragment function does not read it (`LoweringInputs::unread_primitive_id`),
+    /// and its fragment
     /// function for the mesh function's primitive outputs (`LoweringInputs::primitive_varyings`),
     /// its raw render target slice and viewport indices and the pipeline's attachments, as a
     /// render pipeline's. The
@@ -551,10 +699,6 @@ impl Device {
         v: &VariantKey,
         m: &mut Meter,
     ) -> Result<RenderPipeline, Error> {
-        // A mesh draw's plan zeroes and drops no color.
-        if !v.zeroed_colors.is_empty() || !v.dropped_colors.is_empty() {
-            return Err(invariant("a mesh variant zeroing or dropping colors"));
-        }
         check_mesh_fields(d)?;
         let p = self.profile();
         // `payloadMemoryLength`: bytes past the object function's payload type widen its arena
@@ -575,6 +719,10 @@ impl Device {
             Some(o) => o.artifact().interface.payload,
             None => payload_length,
         };
+        // It writes a primitive ID only for a fragment function that reads it: the fragment
+        // entry specialized for that is the one its compile reads.
+        let entries = StageEntries::new();
+        mesh_inputs.unread_primitive_id = !reads_primitive_id(d.fragment.as_ref(), 1, &entries, m)?;
         let mesh = self.stage(&d.mesh, InputsFrom::Given(&mesh_inputs), m)?;
         check_function_maxima(d, object.as_ref(), &mesh)?;
         // A stage compiled on its own holds the descriptor's length only where it was compiled
@@ -603,7 +751,7 @@ impl Device {
                     Some(&varyings),
                     &NO_PRIMITIVE_VARYINGS,
                 );
-                Some(self.stage(f, inputs, m)?)
+                Some(self.fragment_stage(f, inputs, Some(&entries), m)?)
             }
             None => None,
         };
@@ -638,7 +786,7 @@ impl Device {
             requirements = p.union_requirements(&requirements, &r);
             stages.insert(0, module);
         }
-        let dependencies = dependencies(&artifacts, self);
+        let dependencies = dependencies(&artifacts);
         let (mut graphics, requirements) =
             graphics_requirements(requirements, &linked, &artifacts, p)?;
         graphics.max_total_threads_per_object_threadgroup = object.as_ref().map(|o| {
@@ -652,12 +800,7 @@ impl Device {
         ));
         let profile = self.profile_fingerprint();
         Ok(RenderPipeline {
-            key: pipeline_key(
-                b"mesh",
-                &profile,
-                &keys,
-                &(mesh_fields(d) + &variant_fields(v)),
-            ),
+            key: pipeline_key(b"mesh", &profile, &keys, &mesh_fields(d)),
             profile,
             stages,
             layout: linked.layout,
@@ -666,15 +809,12 @@ impl Device {
             dependencies,
             interface: linked.interface,
             requirements,
-            variant_bits: artifacts.iter().fold(0, |bits, a| bits | a.variant_bits),
         })
     }
 
-    /// A stage from its source: compiled now under `inputs`, or taken as compiled (link and
-    /// relocate only) when it was compiled for this device's profile.
     /// [`Device::stage`] of a render pipeline's fragment stage `src`, reading a `Function`
     /// stage's specialized entry from `entries` where the pipeline made one there
-    /// (`reads_primitive_id_varying`).
+    /// (`reads_primitive_id`).
     fn fragment_stage(
         &self,
         src: &StageSource,
@@ -690,6 +830,8 @@ impl Device {
         }
     }
 
+    /// A stage from its source: compiled now under `inputs`, or taken as compiled (link and
+    /// relocate only) when it was compiled for this device's profile.
     fn stage(
         &self,
         src: &StageSource,
@@ -717,13 +859,14 @@ impl Device {
     }
 
     /// [`Device::compile_compute_pipeline`] with the caller's meter (tests count its work),
-    /// a `Function` kernel compiled under `inputs` (`d`'s own, `kernel_inputs`).
+    /// a `Function` kernel compiled under `inputs` (`d`'s own).
     pub(crate) fn compute_pipeline(
         &self,
         d: &ComputePipelineDescriptor,
         inputs: &LoweringInputs,
         m: &mut Meter,
     ) -> Result<ComputePipeline, Error> {
+        check_required_threads(d)?;
         let p = self.profile();
         // Any attribute whose buffer has no layout, read or not, stops Metal.
         if let Some(stage_input) = &d.stage_input {
@@ -749,11 +892,11 @@ impl Device {
             profile,
             stage,
             layout: linked.layout,
-            dependencies: dependencies(&[a], self),
+            dependencies: dependencies(&[a]),
             interface: linked.interface,
             metal_info,
             requirements: a.requirements.clone(),
-            variant_bits: a.variant_bits,
+            buffers: a.kernel.buffers,
         })
     }
 
@@ -777,7 +920,6 @@ impl Device {
                 found: a.interface.stage,
             }));
         }
-        check_tile_formats(a, d)?;
         check_tile_threadgroup(a, d)?;
         check_call_stack(a, d.max_call_stack_depth)?;
         let linked = link(&[a], &LinkInputs::compute(), p)?;
@@ -798,11 +940,11 @@ impl Device {
             profile,
             stage,
             layout: linked.layout,
-            dependencies: dependencies(&[a], self),
+            dependencies: dependencies(&[a]),
             interface: linked.interface,
             metal_info,
             requirements: a.requirements.clone(),
-            variant_bits: a.variant_bits,
+            buffers: a.kernel.buffers,
         })
     }
 
@@ -839,8 +981,6 @@ impl Device {
         // needed.
         let (operated, logic) = crate::pipeline::private_state::logic_operation(d, p)?;
         let d = operated.as_ref();
-        let zeroed = with_zeroed_colors(d, v)?;
-        let d = zeroed.as_ref();
         let pass = || FragmentPass::from(d);
         // On a device without a fragment `PrimitiveId`, and behind a post-tessellation vertex
         // function, whether the vertex function writes the primitive ID's varying: the fragment
@@ -848,12 +988,9 @@ impl Device {
         let entries =
             (primitive_id_varying_on(p) || post_tessellation(&d.vertex)).then(StageEntries::new);
         let primitive_id = match &entries {
-            Some(e) => reads_primitive_id_varying(
-                d.fragment.as_ref(),
-                d.max_fragment_call_stack_depth,
-                e,
-                m,
-            )?,
+            Some(e) => {
+                reads_primitive_id(d.fragment.as_ref(), d.max_fragment_call_stack_depth, e, m)?
+            }
             None => false,
         };
         let mut vertex = self.stage(
@@ -955,7 +1092,12 @@ impl Device {
         }
         let compiled: Vec<&CompiledFunction> = std::iter::once(&vertex).chain(&fragment).collect();
         let artifacts: Vec<&FunctionArtifact> = compiled.iter().map(|c| c.artifact()).collect();
-        let linked = link(&artifacts, &LinkInputs::render_variant(d, v), p)?;
+        // A vertex function lowered apart under `VariantKey::pulled_attributes` links as it was
+        // lowered.
+        let mut linked_as = v.clone();
+        linked_as.pulled_attributes |= matches!(d.vertex, StageSource::Compiled(_))
+            && pulls_every_attribute(vertex.artifact());
+        let linked = link(&artifacts, &LinkInputs::render_variant(d, &linked_as), p)?;
         let mut stages = Vec::with_capacity(compiled.len());
         for (i, c) in compiled.iter().enumerate() {
             stages.push(stage_module(c, &linked, i)?);
@@ -979,21 +1121,7 @@ impl Device {
             all.extend(stages);
             stages = all;
         }
-        // A variant that draws its lines as bands: the band's control and evaluation stages,
-        // right after the vertex stage.
-        if let Some(band) = &linked.band {
-            let at = stages
-                .iter()
-                .position(|s| s.stage == vk::ShaderStage::VERTEX)
-                .map_or(0, |i| i + 1);
-            let mut added = Vec::with_capacity(2);
-            for (module, r) in band.stages(&linked, p, m)? {
-                requirements = p.union_requirements(&requirements, &r);
-                added.push(module);
-            }
-            stages.splice(at..at, added);
-        }
-        let dependencies = dependencies(&artifacts, self);
+        let dependencies = dependencies(&artifacts);
         let (mut graphics, requirements) =
             graphics_requirements(requirements, &linked, &artifacts, p)?;
         graphics.sample_mask = crate::pipeline::private_state::sample_mask(
@@ -1014,12 +1142,7 @@ impl Device {
         }
         let profile = self.profile_fingerprint();
         Ok(RenderPipeline {
-            key: pipeline_key(
-                b"render",
-                &profile,
-                &keys,
-                &(render_fields(d) + &variant_fields(v)),
-            ),
+            key: pipeline_key(b"render", &profile, &keys, &render_fields(d)),
             profile,
             stages,
             layout: linked.layout,
@@ -1028,7 +1151,6 @@ impl Device {
             dependencies,
             interface: linked.interface,
             requirements,
-            variant_bits: artifacts.iter().fold(0, |bits, a| bits | a.variant_bits),
         })
     }
 
@@ -1146,9 +1268,9 @@ fn graphics_requirements(
         .properties
         .extend(graphics.sample_count_properties(&p.fields().enabled.properties)?);
     // The portability subset's features it relies on, named only where the device has them: where
-    // the subset withholds one, link refused or pulled what it would allow (and the binder pulls a
-    // per-bind stride that does not cover its attributes), and a device without the subset
-    // withholds nothing.
+    // the subset withholds one, link refused or pulled what it would allow (and a per-bind stride
+    // that does not cover its attributes is the consumer's to refuse or pull), and a device without
+    // the subset withholds nothing.
     let enabled = &p.fields().enabled;
     let relies = |feature| {
         enabled
@@ -1174,10 +1296,10 @@ fn graphics_requirements(
             .insert(VkFeature::VertexAttributeAccessBeyondStride);
     }
     // A multiview pipeline needs `multiview` and its view count whether or not a stage reads the
-    // view index; the binder draws more amplifications than the device has views one at a time, so
-    // the views it needs are at most those.
-    // A mesh pipeline draws no amplification as a view: its draws of more than one amplification
-    // are refused at the draw (`bind::graphics`), and one draws without multiview.
+    // view index; a draw of more amplifications than the device has views is the consumer's to
+    // refuse, so the views it needs are at most those.
+    // A mesh pipeline draws no amplification as a view: the runtime's draws of it are of one
+    // amplification, which needs no multiview.
     let mesh = artifacts.iter().any(|a| a.interface.stage == Stage::Mesh);
     let views = graphics
         .max_vertex_amplification_count
@@ -1198,51 +1320,6 @@ fn graphics_requirements(
     Ok((graphics, requirements))
 }
 
-/// `d` as variant `v` compiles it: with each color of `v.zeroed_colors`, which `d` has no
-/// attachment at, added in its pixel format, every channel written and blending off, so link
-/// gives the attachment the zero the fragment function writes to it
-/// (`LoweringInputs::zeroed_colors`). `d` itself where `v` zeroes none. A key zeroing a color `d`
-/// has, or zeroing any where `d` has no fragment function, is no plan's (an invariant).
-fn with_zeroed_colors<'a>(
-    d: &'a RenderPipelineDescriptor,
-    v: &VariantKey,
-) -> Result<std::borrow::Cow<'a, RenderPipelineDescriptor>, Error> {
-    if v.zeroed_colors.is_empty() {
-        return Ok(std::borrow::Cow::Borrowed(d));
-    }
-    if d.fragment.is_none() {
-        return Err(invariant(
-            "a variant zeroing colors of a pipeline without a fragment function",
-        ));
-    }
-    let mut out = d.clone();
-    for (&color, &format) in &v.zeroed_colors {
-        match out.color_attachments.get_mut(color as usize) {
-            Some(slot @ None) => {
-                *slot = Some(crate::pipeline::descriptor::ColorAttachmentDescriptor::new(
-                    format,
-                ));
-            }
-            _ => {
-                return Err(invariant(
-                    "a variant zeroing a color the pipeline has, or past its colors",
-                ))
-            }
-        }
-    }
-    Ok(std::borrow::Cow::Owned(out))
-}
-
-fn invariant(detail: &str) -> Error {
-    Error::Internal(InternalError::new(
-        InternalKind::Invariant,
-        detail.to_owned(),
-    ))
-}
-
-/// The lowering inputs a `Function` kernel of compute pipeline `d` compiles under: its
-/// stage-input descriptor, its `maxCallStackDepth` when not Metal's default, 1, and its OpenCL
-/// mode.
 /// The lowering inputs a `Function` tile function of tile pipeline `d` compiles under: its color
 /// attachments' pixel formats, and its `maxCallStackDepth` when not Metal's default, 1.
 fn tile_inputs(d: &TileRenderPipelineDescriptor) -> LoweringInputs {
@@ -1282,38 +1359,9 @@ fn check_tile_threadgroup(
     Ok(())
 }
 
-/// Each attachment the tile function of artifact `a` stages has the format it was compiled for in
-/// `d`: a `Compiled` tile function compiled under other formats is
-/// `InvalidDescriptor(ColorAttachment)` (a `Function` one is compiled under `d`'s). It answers
-/// Metal's nil and `NSError` where `d` gives the attachment no format, as Metal answers a tile
-/// function reaching one; under another format it answers `EndsProcess`, the answer of a case
-/// with no Metal counterpart.
-fn check_tile_formats(a: &FunctionArtifact, d: &TileRenderPipelineDescriptor) -> Result<(), Error> {
-    for fact in &a.facts {
-        let RuntimeFact::TileAttachmentFormat { color, format } = *fact else {
-            continue;
-        };
-        let given = usize::try_from(color)
-            .ok()
-            .and_then(|i| d.color_attachment_formats.get(i).copied().flatten());
-        // Without a format, Metal's answer; under another, compiled for another pipeline, which
-        // has no Metal counterpart.
-        let metal = match given {
-            Some(given) if given == format => continue,
-            Some(_) => MetalAnswer::EndsProcess,
-            None => MetalAnswer::NilWithError,
-        };
-        return Err(Error::InvalidDescriptor(DescriptorError::ColorAttachment {
-            index: color,
-            metal,
-        }));
-    }
-    Ok(())
-}
-
 /// A tile pipeline's `maxTotalThreadsPerThreadgroup` bound: Metal's answer for every tile function
 /// measured (an M4: plain, simdgroup shuffles and reductions, threadgroup memory,
-/// an explicit imageblock, many live values), the largest tile threadgroup the binder runs (32x32,
+/// an explicit imageblock, many live values), the largest tile threadgroup (32x32,
 /// `bind::dispatch::TILE_THREADGROUP_SIDE`), which `metal_info` lowers to the device's limits and
 /// the descriptor's.
 const TILE_MAX_THREADS: u32 = TILE_MAX_SIDE * TILE_MAX_SIDE;
@@ -1353,6 +1401,32 @@ fn check_compute_maxima(d: &ComputePipelineDescriptor, a: &FunctionArtifact) -> 
     }
 }
 
+/// Metal's refusals of compute descriptor `d`'s required size before any compile, where its
+/// descriptor validation ends the process ([`ComputePipelineProblem`]): an axis of 0, more than 1024
+/// threads, more than the descriptor's maximum.
+fn check_required_threads(d: &ComputePipelineDescriptor) -> Result<(), Error> {
+    let Some(required) = required_size(d.required_threads_per_threadgroup) else {
+        return Ok(());
+    };
+    let threads = total_count(required);
+    let max = d.max_total_threads_per_threadgroup.filter(|&max| max > 0);
+    let problem = if threads == 0 {
+        ComputePipelineProblem::RequiredEmptyAxis { required }
+    } else if threads > u64::from(METAL_MAX_THREADS) {
+        ComputePipelineProblem::RequiredOverLimit {
+            threads,
+            limit: METAL_MAX_THREADS,
+        }
+    } else if let Some(max) = max.filter(|&max| threads > u64::from(max)) {
+        ComputePipelineProblem::RequiredOverMax { threads, max }
+    } else {
+        return Ok(());
+    };
+    Err(Error::InvalidDescriptor(DescriptorError::ComputePipeline {
+        problem,
+    }))
+}
+
 /// `required`, with Metal's all-zero size as none.
 fn required_size(required: Option<[u32; 3]>) -> Option<[u32; 3]> {
     required.filter(|axes| *axes != [0; 3])
@@ -1390,7 +1464,7 @@ fn check_mesh_fields(d: &MeshPipelineDescriptor) -> Result<(), Error> {
                 required,
             }));
         }
-        let threads: u64 = required.iter().map(|&axis| u64::from(axis)).product();
+        let threads = total_count(required);
         if threads > u64::from(METAL_MAX_THREADS) {
             return Err(mesh_refusal(MeshPipelineProblem::RequiredOverLimit {
                 stage,
@@ -1517,21 +1591,19 @@ fn tile_threads_within(limit: u32) -> u32 {
 }
 
 /// The tile descriptor fields the pipeline depends on: the attachment formats, the sample count,
-/// and a threadgroup limit when the descriptor sets one (its Metal info), so a descriptor without
-/// one keys as it did before the field. `threadgroup_size_matches_tile_size` is not one here: the
-/// tile function compiles under it (`LoweringInputs::threadgroup_size_matches_tile_size`), so its
-/// key is in the function's.
+/// the threadgroup limit (its Metal info) and the call stack depth (0 is Metal's default, 1).
+/// `threadgroup_size_matches_tile_size` is not one here: the tile function compiles under it
+/// (`LoweringInputs::threadgroup_size_matches_tile_size`), so its key is in the function's.
 fn tile_fields(d: &TileRenderPipelineDescriptor) -> String {
-    let (formats, samples) = (d.color_attachment_formats, d.raster_sample_count);
-    let fields = match d.max_total_threads_per_threadgroup {
-        None => format!("{:?}", (formats, samples)),
-        Some(limit) => format!("{:?}", (formats, samples, limit)),
-    };
-    // Appended only past Metal's default, so a default descriptor keeps its key.
-    match d.max_call_stack_depth {
-        0 | 1 => fields,
-        k => format!("{fields} max_call_stack_depth {k}"),
-    }
+    format!(
+        "{:?}",
+        (
+            d.color_attachment_formats,
+            d.raster_sample_count,
+            d.max_total_threads_per_threadgroup,
+            d.max_call_stack_depth.max(1),
+        )
+    )
 }
 
 /// The kernel of artifact `a` fetches each `[[stage_in]]` attribute as `d`'s stage-input
@@ -1578,6 +1650,17 @@ fn refuse_stencil_bits(fragment: Option<&CompiledFunction>) -> Result<(), Error>
     }
 }
 
+/// Whether vertex function `a` reads attributes and fetches every one of them itself
+/// (`VertexFetch::Pulled`).
+fn pulls_every_attribute(a: &FunctionArtifact) -> bool {
+    use crate::pipeline::lower_inputs::VertexFetch;
+    let attributes = a.interface.io.attributes();
+    !attributes.is_empty()
+        && attributes
+            .values()
+            .all(|(_, fetch)| matches!(fetch, VertexFetch::Pulled { .. }))
+}
+
 /// The stage of artifact `a` has the call stack its pipeline's `maxCallStackDepth` for it,
 /// `given`, sizes: a `Compiled` stage whose stack was sized for another depth is
 /// `InvalidDescriptor(MaxCallStackDepth)` (a `Function` stage is compiled under `given`).
@@ -1597,56 +1680,34 @@ fn check_call_stack(a: &FunctionArtifact, given: u32) -> Result<(), Error> {
     Ok(())
 }
 
-/// The compute descriptor fields the artifact depends on (its Metal info).
+/// The compute descriptor fields the artifact depends on: its Metal info and the call stack depth
+/// (0 is Metal's default, 1).
 fn compute_fields(d: &ComputePipelineDescriptor) -> String {
-    let fields = format!(
+    format!(
         "{:?}",
         (
             d.stage_input.as_ref(),
             d.max_total_threads_per_threadgroup,
             d.threadgroup_size_is_multiple_of_execution_width,
             d.support_indirect_command_buffers,
+            d.max_call_stack_depth.max(1),
         )
-    );
-    // Appended only past Metal's default, so a default descriptor keeps its key.
-    match d.max_call_stack_depth {
-        0 | 1 => fields,
-        k => format!("{fields} max_call_stack_depth {k}"),
-    }
-}
-
-/// The pipeline key's fields of variant `v` past its stages' keys: a band variant's synthesized
-/// tessellation stages. Empty for every other variant, so a pipeline keeps its key.
-fn variant_fields(v: &VariantKey) -> String {
-    let mut fields = String::new();
-    // The band's synthesized stages, in no stage's key.
-    match v.line_band {
-        None => {}
-        Some(crate::pipeline::BandPrimitive::Lines) => fields.push_str(" line_band"),
-        Some(crate::pipeline::BandPrimitive::Triangles) => fields.push_str(" line_band triangles"),
-    }
-    fields
+    )
 }
 
 /// The render descriptor fields the artifact depends on: all of its fixed-function state (the
-/// artifact carries the vertex input and graphics state), not only what changes SPIR-V.
+/// artifact carries the vertex input and graphics state), not only what changes SPIR-V, with the
+/// call stack depths (0 is Metal's default, 1) and the private state.
 fn render_fields(d: &RenderPipelineDescriptor) -> String {
     let fields = format!(
         "{:?}",
         (
             RenderLinkInputs::from(d),
-            d.support_indirect_command_buffers
+            d.support_indirect_command_buffers,
+            d.max_vertex_call_stack_depth.max(1),
+            d.max_fragment_call_stack_depth.max(1),
         )
     );
-    // Appended only past Metal's defaults, so a default descriptor keeps its key.
-    let fields = match (
-        d.max_vertex_call_stack_depth,
-        d.max_fragment_call_stack_depth,
-    ) {
-        (0 | 1, 0 | 1) => fields,
-        (v, f) => format!("{fields} max_call_stack_depths {v} {f}"),
-    };
-    // The private state the artifact depends on, likewise only past Metal's defaults.
     fields + &crate::pipeline::private_state::render_key_fields(d)
 }
 
@@ -1674,10 +1735,8 @@ pub(crate) fn stage_notes(a: &FunctionArtifact, linked: &Linked) -> (Vec<Precisi
         Stage::Fragment => &linked.fragment_notes[..],
         _ => &[][..],
     };
-    if !linked_notes.is_empty() {
-        precision_notes.extend(linked_notes);
-        precision_notes.sort_unstable();
-        precision_notes.dedup();
+    for &note in linked_notes {
+        insert_sorted(&mut precision_notes, note);
     }
     (precision_notes, rounded_colors)
 }
@@ -1702,12 +1761,11 @@ fn stage_module(c: &CompiledFunction, linked: &Linked, i: usize) -> Result<Stage
     let (precision_notes, rounded_colors) = stage_notes(a, linked);
     Ok(StageModule {
         stage: a.interface.vk_stage(),
-        entry_point: ENTRY_NAME.to_owned(),
+        entry_point: ENTRY_NAME,
         spirv: words,
         specialization,
         required_subgroup_size: a.subgroup.size,
         stage_flags,
-        reconvergence: a.reconvergence,
         precision_notes,
         strategies: a.strategies.clone(),
         rounded_colors,
@@ -1715,6 +1773,7 @@ fn stage_module(c: &CompiledFunction, linked: &Linked, i: usize) -> Result<Stage
         in_place_colors: a.interface.in_place_colors.clone(),
         in_place_textures: a.interface.in_place_textures.clone(),
         private_bytes: a.interface.private_bytes,
+        constant_data: a.constant_data.clone(),
         // Link resolves the module's symbols and adds no instruction, so the function's own
         // counts are the stage's.
         stats: a.stats,
@@ -1775,7 +1834,7 @@ fn uniform_written(a: &FunctionArtifact) -> std::collections::BTreeSet<VaryingKe
 /// The indices `a` writes when it is a vertex or mesh function, each of which its fragment stage
 /// reads from the raw varying `a` writes it to: it declares that varying's role among its outputs
 /// (`IoRole::ViewportIndex`, `IoRole::RenderTargetArrayIndex`), in every variant; and the
-/// primitive ID (`IoRole::PrimitiveId`).
+/// primitive ID (`IoRole::PrimitiveId`) and the indirect command (`IoRole::IndirectCommand`).
 fn raw_indices_written(a: &FunctionArtifact) -> RawIndices {
     let writes = |role: IoRole| {
         matches!(a.interface.stage, Stage::Vertex | Stage::Mesh)
@@ -1785,6 +1844,7 @@ fn raw_indices_written(a: &FunctionArtifact) -> RawIndices {
         viewport: writes(IoRole::ViewportIndex),
         layer: writes(IoRole::RenderTargetArrayIndex),
         primitive_id: writes(IoRole::PrimitiveId),
+        command: writes(IoRole::IndirectCommand),
     }
 }
 
@@ -1863,13 +1923,8 @@ fn note_sample_position(
                 .builtins
                 .iter()
                 .any(|b| matches!(b, StageBuiltin::PointCoord | StageBuiltin::BaryCoord { .. }));
-        if reads
-            && !m
-                .precision_notes
-                .contains(&PrecisionNote::MultisamplePosition)
-        {
-            m.precision_notes.push(PrecisionNote::MultisamplePosition);
-            m.precision_notes.sort_unstable();
+        if reads {
+            insert_sorted(&mut m.precision_notes, PrecisionNote::MultisamplePosition);
         }
     }
 }
@@ -1889,26 +1944,17 @@ fn note_device_runs(
         if a.interface.stage != Stage::Fragment || !a.interface.writes_memory {
             continue;
         }
-        if !m
-            .precision_notes
-            .contains(&PrecisionNote::DeviceFragmentRuns)
-        {
-            m.precision_notes.push(PrecisionNote::DeviceFragmentRuns);
-            m.precision_notes.sort_unstable();
-        }
+        insert_sorted(&mut m.precision_notes, PrecisionNote::DeviceFragmentRuns);
     }
 }
 
-/// Every runtime fact of the stages, once, with the mechanism this profile honors it by.
-fn dependencies(stages: &[&FunctionArtifact], dev: &Device) -> Vec<RuntimeDependency> {
+/// Every runtime fact of the stages, once.
+fn dependencies(stages: &[&FunctionArtifact]) -> Vec<RuntimeDependency> {
     let mut out: Vec<RuntimeDependency> = Vec::new();
     for a in stages {
         for fact in &a.facts {
             if !out.iter().any(|d| d.fact == *fact) {
-                out.push(RuntimeDependency {
-                    fact: *fact,
-                    mechanism: mechanism(fact, dev.profile()),
-                });
+                out.push(RuntimeDependency { fact: *fact });
             }
         }
     }

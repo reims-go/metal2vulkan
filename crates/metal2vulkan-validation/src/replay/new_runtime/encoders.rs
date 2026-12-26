@@ -70,6 +70,15 @@ fn texture_place(call: &Call, at: usize) -> Result<rt::TexturePlace, PlayError> 
     })
 }
 
+/// Whether a copy between a buffer and a texture, whose tenth argument is its `MTLBlitOption`
+/// where its selector has one, asks for `MTLBlitOptionNone`, the one option the player plays.
+fn no_option(call: &Call) -> Result<(), PlayError> {
+    match call.args.get(9).is_some() && uint(call, 9)? != 0 {
+        true => Err(refuse(call, "a blit option")),
+        false => Ok(()),
+    }
+}
+
 /// `copyFromTexture:sourceSlice:sourceLevel:toTexture:destinationSlice:destinationLevel:
 /// sliceCount:levelCount:` as the runtime's region copies: for each of `levels` levels and
 /// `slices` slices from `from`'s `[slice, level]` and `to`'s, one copy of the source level's whole
@@ -281,7 +290,6 @@ impl NewRuntime {
                 self.surface_fill_owed(call)?;
                 self.copy_named(call)?;
                 self.guest_ram_fill(call)?;
-                self.tiled_take(call)?;
                 let queue = self.queue_for(call)?;
                 self.commit(&queue, command_buffer, call.receiver)
                     .map_err(failed(call))?;
@@ -289,7 +297,6 @@ impl NewRuntime {
                 // Its first use committed, a no-copy Managed buffer's GPU copy changes only by
                 // `didModifyRange:` from here.
                 self.fresh.retain(|_, user| *user != Some(call.receiver));
-                self.unwritten.committed(call.receiver);
                 self.surfaces.committed(call.receiver);
                 self.exported.committed(call.receiver);
                 self.indices.committed(call.receiver, self.commits);
@@ -373,7 +380,6 @@ impl NewRuntime {
                     Object::Skipped => None,
                     _ => return Err(refuse(call, "argument 0 is no compute pipeline state")),
                 };
-                (self.unwritten).state(id, state.as_ref().map(|s| s.buffer_accesses()));
                 let compute = self.compute(id);
                 compute.skipped_pipeline = state.is_none();
                 match state {
@@ -553,20 +559,21 @@ impl NewRuntime {
                     self.buffer_of(call, Self::id(call, 0)?)?,
                     self.texture_of(call, Self::id(call, 5)?)?,
                 );
-                if call.args.get(9).is_some() && uint(call, 9)? != 0 {
-                    return Err(refuse(call, "a blit option"));
-                }
+                no_option(call)?;
                 let (layout, region) = (buffer_layout(call, 1)?, size(call, arg(call, 4)?)?);
                 let place = texture_place(call, 6)?;
                 self.blit(id)
                     .copy_from_buffer(&from, layout, region, &to, place)
             }
             "copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:\
-             destinationOffset:destinationBytesPerRow:destinationBytesPerImage:" => {
+             destinationOffset:destinationBytesPerRow:destinationBytesPerImage:"
+            | "copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toBuffer:\
+             destinationOffset:destinationBytesPerRow:destinationBytesPerImage:options:" => {
                 let (from, to) = (
                     self.texture_of(call, Self::id(call, 0)?)?,
                     self.buffer_of(call, Self::id(call, 5)?)?,
                 );
+                no_option(call)?;
                 let (place, region) = (texture_place(call, 1)?, size(call, arg(call, 4)?)?);
                 let layout = buffer_layout(call, 6)?;
                 self.blit(id)
@@ -652,7 +659,6 @@ impl NewRuntime {
             }
             // A layout hint: the contents stay as they are.
             "optimizeContentsForGPUAccess:" => Ok(()),
-            // Not built yet: each skipped and counted by its kind.
             "copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:" => {
                 let (from, to) = (
                     self.buffer_of(call, Self::id(call, 0)?)?,
@@ -670,8 +676,9 @@ impl NewRuntime {
             "m2v.copyFromGuestRam" | "m2v.copyFromGuestRamAt" => return self.guest_ram_copy(call),
             "m2v.copyToGuestRam" => return self.copy_back(call),
             "synchronizeTexture:slice:level:" => {
-                self.skips.texture_syncs += 1;
-                Ok(())
+                let texture = self.texture_of(call, Self::id(call, 0)?)?;
+                let (slice, level) = (index(call, 1)?, index(call, 2)?);
+                self.blit(id).synchronize_texture(&texture, slice, level)
             }
             "generateMipmapsForTexture:" => {
                 let texture = self.texture_of(call, Self::id(call, 0)?)?;

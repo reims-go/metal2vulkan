@@ -11,17 +11,11 @@ Source kinds:
 
 * `gpuinfo`: a raw vulkan.gpuinfo.org report (`api/v2/getreport.php`), converted to the profiles
   schema with the pinned Vulkan-Headers `vk.xml` for member types, enum names, and flag bits.
-* `khronos`: one profile and the capability blocks it references, extracted verbatim from a pinned
-  KhronosGroup/Vulkan-Profiles file. A profile that states no formats of its own defers to its
-  core version's Required Format Support tables, so it gets the same format blocks as `derived`
-  (Vulkan-Profiles does not encode those tables); one that states formats is kept as is.
-* `derived`: a floor built from a LunarG minimum-requirements profile (`vk12-floor` from the 1.2
-  one, `runtime-floor` from the 1.3 one), with features reduced to the unconditional
-  `VK_VERSION_1_0..1_N` requirements of `vk.xml`, plus the Vulkan 1.2 specification's Required
+* `derived`: `runtime-floor`, built from LunarG's Vulkan 1.3 minimum-requirements profile, with
+  features reduced to the unconditional `VK_VERSION_1_0..1_3` requirements of `vk.xml`, plus the Vulkan 1.2 specification's Required
   Format Support tables (`required_formats.py`) and the weakest permitted value of each property
   the product reads, and VK_LAYER_KHRONOS_profiles sets, that the base profile leaves without a
-  requirement (`UNREQUIRED_PROPERTIES`). `runtime-floor` adds the block `m2v_runtime_floor`
-  (`RUNTIME_FLOOR`): the device extensions, features and limits `metal2vulkan-runtime`'s floor
+  requirement (`UNREQUIRED_PROPERTIES`), and the block `m2v_runtime_floor` (`RUNTIME_FLOOR`): the device extensions, features and limits `metal2vulkan-runtime`'s floor
   requires (`crates/metal2vulkan-runtime/src/floor.rs`, which a runtime test holds it equal to).
 * `vulkaninfo`: a local `vulkaninfo --json` capture. The capture opens a device, so it is never
   taken by this script; pass it with `--capture NAME=PATH`. `vulkaninfo --json` never writes
@@ -52,10 +46,6 @@ import required_formats
 
 REPO = Path(__file__).resolve().parents[2]
 OUT_DIR = REPO / "crates" / "metal2vulkan-validation" / "profiles"
-# Where a source marked `below_floor` goes, under the output directory: a description
-# `Device::from_queries` refuses, apart from the committed profiles every test and census reads.
-# Its one reader is the translator's floor refusal test.
-BELOW_FLOOR_DIR = "below-floor"
 CACHE_DIR = REPO / ".cache" / "device-profiles"
 SCHEMA = "https://schema.khronos.org/vulkan/profiles-0.8-latest.json#"
 CONVERTER = "scripts/regen-device-profiles/regen_device_profiles.py"
@@ -72,7 +62,8 @@ PROFILES_TAG = RAW + "Vulkan-Profiles/vulkan-sdk-1.4.357.0/profiles/"
 MINIMUM_REQUIREMENTS = {
     "url": PROFILES_TAG + "LunarG/VP_LUNARG_minimum_requirements.json",
     "sha256": "0feaf3db72f398717f1de96d138896b6756934ef8d178d934147de0cd6691e72",
-    "profile": "VP_LUNARG_minimum_requirements_1_2",
+    "profile": "VP_LUNARG_minimum_requirements_1_3",
+    "minor": 3,
 }
 GPUINFO_REPORT = "https://vulkan.gpuinfo.org/api/v2/getreport.php?id={}"
 GPUINFO_DISPLAY = "https://vulkan.gpuinfo.org/displayreport.php?id={}"
@@ -94,11 +85,11 @@ UNREQUIRED_PROPERTIES = {
 # requires of every device (`crates/metal2vulkan-runtime/src/floor.rs`: `DEVICE_EXTENSIONS`,
 # `REQUIRED` and `limits()`), each limit at the value the floor needs. A runtime test
 # (`the_floor_profile_states_exactly_the_floor`) holds the committed block equal to floor.rs. The
-# floor's queue family, timestamp bits, memory types and time domains have no profiles-schema form
-# and are not stated.
+# floor's queue family, timestamp bits and memory types have no profiles-schema form and are not
+# stated.
 RUNTIME_FLOOR_BLOCK = "m2v_runtime_floor"
-# The block a `complete_required` derived profile states the core features its version requires
-# and its base profile omits in.
+# The block `runtime-floor` states the core features Vulkan 1.3 requires and its base profile omits
+# in.
 REQUIRED_FEATURES_BLOCK = "m2v_required_features"
 RUNTIME_FLOOR = {
     "extensions": {
@@ -115,7 +106,7 @@ RUNTIME_FLOOR = {
             "fragmentStoresAndAtomics", "logicOp", "fullDrawIndexUint32", "imageCubeArray",
             "depthBiasClamp", "drawIndirectFirstInstance", "depthClamp", "shaderClipDistance",
             "tessellationShader", "shaderTessellationAndGeometryPointSize", "largePoints",
-            "dualSrcBlend", "sampleRateShading", "vertexPipelineStoresAndAtomics", "multiViewport",
+            "sampleRateShading", "vertexPipelineStoresAndAtomics", "multiViewport",
             "occlusionQueryPrecise")},
         "VkPhysicalDeviceVulkan11Features": {member: True for member in (
             "storageBuffer16BitAccess", "multiview", "shaderDrawParameters")},
@@ -168,171 +159,9 @@ RUNTIME_FLOOR = {
     },
 }
 
-# The block that completes a requirements document (`khronos`) for VK_LAYER_KHRONOS_profiles.
-# A Vulkan-Profiles requirements profile states only what it requires. The product's
-# reader takes a member it omits as its version's guarantee, or as none, and a feature its version
-# requires as present; the layer, restricting a device to it, reports the device's own value for an
-# omitted member of a structure the context queries, and an omitted feature as absent. So a run
-# restricted to the profile would find the device's values, on every device. The block states
-# those members at the values the product reads, so the layer reports the profile as the product
-# reads it, and the product's reading does not change. A source opts in with `layer_presentation`;
-# a requirements document without the block is one validation refuses to restrict a device to.
-LAYER_PRESENTATION_BLOCK = "m2v_layer_presentation"
-
-# The members the product reads (src/device/khronos.rs) of the core device-property structures, by
-# vk.xml structure, with the minor version that made each core, at the value its reader takes for
-# an absent member: the version's guarantee (`required_limits`: Vulkan's Required Limits as
-# VP_LUNARG_minimum_requirements_1_2 transcribes them, and maxBufferSize from Vulkan 1.3), else
-# none (0, false, an empty list). A context at a profile's version queries each structure of that
-# version or earlier, so a completed requirements document states each one it omits. Not the
-# device's identity (`noauto`) nor denormBehaviorIndependence and roundingModeIndependence
-# (`exact`): the layer keeps the device's value of each, and validation bounds them.
-# VkPhysicalDeviceVulkan14Properties is not modelled: completing a Vulkan 1.4 document fails.
-FOUR_SAMPLES = ["VK_SAMPLE_COUNT_1_BIT", "VK_SAMPLE_COUNT_4_BIT"]
-FLOAT_CONTROLS = [f"{kind}Float{bits}" for kind in (
-    "shaderSignedZeroInfNanPreserve", "shaderDenormPreserve", "shaderDenormFlushToZero",
-    "shaderRoundingModeRTE", "shaderRoundingModeRTZ") for bits in (16, 32, 64)]
-CORE_PROPERTIES = {
-    "VkPhysicalDeviceProperties": (0, {"limits": {
-        "maxImageDimension1D": 4096,
-        "maxImageDimension2D": 4096,
-        "maxImageDimension3D": 256,
-        "maxImageDimensionCube": 4096,
-        "maxImageArrayLayers": 256,
-        "maxTexelBufferElements": 65536,
-        "maxUniformBufferRange": 16384,
-        "maxStorageBufferRange": 134217728,
-        "maxPushConstantsSize": 128,
-        "maxBoundDescriptorSets": 4,
-        "maxPerStageDescriptorSamplers": 16,
-        "maxPerStageDescriptorUniformBuffers": 12,
-        "maxPerStageDescriptorStorageBuffers": 4,
-        "maxPerStageDescriptorSampledImages": 16,
-        "maxPerStageDescriptorStorageImages": 4,
-        "maxPerStageDescriptorInputAttachments": 4,
-        "maxPerStageResources": 128,
-        "maxDescriptorSetSamplers": 96,
-        "maxDescriptorSetUniformBuffers": 72,
-        "maxDescriptorSetStorageBuffers": 24,
-        "maxDescriptorSetSampledImages": 96,
-        "maxDescriptorSetStorageImages": 24,
-        "maxDescriptorSetInputAttachments": 4,
-        "maxVertexInputAttributes": 16,
-        "maxVertexInputBindings": 16,
-        "maxVertexInputAttributeOffset": 2047,
-        "maxVertexInputBindingStride": 2048,
-        "maxVertexOutputComponents": 64,
-        "maxTessellationGenerationLevel": 0,
-        "maxTessellationEvaluationOutputComponents": 0,
-        # 0 without `geometryShader`, which no core version requires.
-        "maxGeometryInputComponents": 0,
-        "maxGeometryOutputComponents": 0,
-        "maxGeometryTotalOutputComponents": 0,
-        "maxFragmentInputComponents": 64,
-        "maxFragmentOutputAttachments": 4,
-        "maxFragmentDualSrcAttachments": 0,
-        "maxFragmentCombinedOutputResources": 4,
-        "maxComputeSharedMemorySize": 16384,
-        "maxComputeWorkGroupCount": [65535, 65535, 65535],
-        "maxComputeWorkGroupInvocations": 128,
-        "maxComputeWorkGroupSize": [128, 128, 64],
-        "maxSamplerLodBias": 2.0,
-        "maxSamplerAnisotropy": 1.0,
-        "minTexelBufferOffsetAlignment": 256,
-        "minUniformBufferOffsetAlignment": 256,
-        "minStorageBufferOffsetAlignment": 256,
-        "minTexelOffset": -8,
-        "maxTexelOffset": 7,
-        "minTexelGatherOffset": -8,
-        "maxTexelGatherOffset": 7,
-        "minInterpolationOffset": 0.0,
-        "maxInterpolationOffset": 0.0,
-        "framebufferColorSampleCounts": FOUR_SAMPLES,
-        "framebufferDepthSampleCounts": FOUR_SAMPLES,
-        "framebufferStencilSampleCounts": FOUR_SAMPLES,
-        "framebufferNoAttachmentsSampleCounts": FOUR_SAMPLES,
-        "maxColorAttachments": 4,
-        "storageImageSampleCounts": ["VK_SAMPLE_COUNT_1_BIT"],
-        "maxClipDistances": 0,
-        "maxCullDistances": 0,
-        "maxCombinedClipAndCullDistances": 0,
-        "maxFramebufferWidth": 4096,
-        "maxFramebufferHeight": 4096,
-        "maxFramebufferLayers": 256,
-        # 2^32 - 1 where the profile states fullDrawIndexUint32 (FEATURE_EXACT_PROPERTIES).
-        "maxDrawIndexedIndexValue": 16777215,
-        "maxTessellationPatchSize": 0,
-        # Without `largePoints` a device's points are 1.0 (`pointSizeRange` (1.0, 1.0)), the
-        # bound the reader takes for an absent range.
-        "pointSizeRange": [1.0, 1.0],
-        # Without `wideLines` a device's lines are 1.0 (`lineWidthRange` (1.0, 1.0),
-        # `lineWidthGranularity` 0.0); subPixelPrecisionBits' guarantee is 4; strictLines none.
-        "subPixelPrecisionBits": 4,
-        "lineWidthRange": [1.0, 1.0],
-        "lineWidthGranularity": 0.0,
-        "strictLines": False,
-    }}),
-    "VkPhysicalDeviceVulkan11Properties": (1, {
-        "subgroupSize": 1,
-        "subgroupSupportedStages": ["VK_SHADER_STAGE_COMPUTE_BIT"],
-        "subgroupSupportedOperations": ["VK_SUBGROUP_FEATURE_BASIC_BIT"],
-        "subgroupQuadOperationsInAllStages": False,
-        "maxMultiviewViewCount": 0,
-        "maxMultiviewInstanceIndex": 0,
-        "maxMemoryAllocationSize": 1073741824,
-    }),
-    "VkPhysicalDeviceVulkan12Properties": (2, {
-        **{member: False for member in FLOAT_CONTROLS},
-        "maxPerStageDescriptorUpdateAfterBindSamplers": 0,
-        "maxPerStageDescriptorUpdateAfterBindSampledImages": 0,
-        "maxPerStageDescriptorUpdateAfterBindStorageImages": 0,
-        "maxPerStageUpdateAfterBindResources": 0,
-        "maxDescriptorSetUpdateAfterBindSamplers": 0,
-        "maxDescriptorSetUpdateAfterBindStorageBuffers": 0,
-        "maxDescriptorSetUpdateAfterBindSampledImages": 0,
-        "maxDescriptorSetUpdateAfterBindStorageImages": 0,
-        "robustBufferAccessUpdateAfterBind": False,
-        "filterMinmaxSingleComponentFormats": False,
-        "framebufferIntegerColorSampleCounts": ["VK_SAMPLE_COUNT_1_BIT"],
-        # VkPhysicalDeviceDepthStencilResolveProperties: "VK_RESOLVE_MODE_SAMPLE_ZERO_BIT must be
-        # included in the set" of each.
-        "supportedDepthResolveModes": ["VK_RESOLVE_MODE_SAMPLE_ZERO_BIT"],
-        "supportedStencilResolveModes": ["VK_RESOLVE_MODE_SAMPLE_ZERO_BIT"],
-        "independentResolveNone": False,
-        "independentResolve": False,
-    }),
-    "VkPhysicalDeviceVulkan13Properties": (3, {
-        "minSubgroupSize": 0,
-        "maxSubgroupSize": 0,
-        "maxComputeWorkgroupSubgroups": 0,
-        "requiredSubgroupSizeStages": [],
-        "maxBufferSize": 1073741824,
-    }),
-}
-
-# The members the product reads (src/device/khronos.rs `PROPERTY_STRUCTS`) of the extension
-# device-property structures beyond core Vulkan 1.2, by vk.xml name, at the value its reader takes
-# for an absent member. A completed requirements document that lists the extension states each one
-# it omits.
-EXTENSION_PROPERTIES = {
-    "VkPhysicalDeviceSubgroupSizeControlProperties": {
-        "minSubgroupSize": 0,
-        "maxSubgroupSize": 0,
-        "maxComputeWorkgroupSubgroups": 0,
-        "requiredSubgroupSizeStages": [],
-    },
-    "VkPhysicalDeviceVertexAttributeDivisorPropertiesEXT": {"maxVertexAttribDivisor": 0},
-    "VkPhysicalDeviceMaintenance5Properties": {"nonStrictWideLinesUseParallelogram": False},
-    "VkPhysicalDeviceSampleLocationsPropertiesEXT": {
-        "sampleLocationSampleCounts": [],
-        "variableSampleLocations": False,
-    },
-}
-
 # Core device-property members whose value a feature the profile states makes exact, by vk.xml
-# structure and member, with the feature and that value. Where the profile states the feature
-# true and omits the member, its presentation states this value, as the product's reader takes it
-# (src/device/khronos.rs `Merged::describe`), in place of CORE_PROPERTIES' guarantee.
+# structure and member, with the feature and that value, as the product's reader takes it
+# (src/device/khronos.rs `Merged::describe`).
 # "If this feature is supported, maxDrawIndexedIndexValue must be 2^32-1" (fullDrawIndexUint32).
 FEATURE_EXACT_PROPERTIES = {
     ("VkPhysicalDeviceProperties", "maxDrawIndexedIndexValue"):
@@ -345,7 +174,8 @@ FEATURE_EXACT_PROPERTIES = {
 # feature states that value where its base states the value for a device without it. pointSizeRange
 # is (1.0, 64.0 - ULP) at a pointSizeGranularity of 1.0; maxInterpolationOffset 0.5 - 1 ULP at 4
 # subpixel interpolation offset bits. maxCombinedClipAndCullDistances is conditioned on
-# shaderCullDistance, which no derived profile requires.
+# shaderCullDistance, and maxFragmentDualSrcAttachments on dualSrcBlend, neither of which a derived
+# profile requires.
 FEATURE_LIMITS = {
     **{("VkPhysicalDeviceProperties", member): ("tessellationShader", value)
        for member, value in (
@@ -357,7 +187,6 @@ FEATURE_LIMITS = {
            ("maxTessellationControlTotalOutputComponents", 2048),
            ("maxTessellationEvaluationInputComponents", 64),
            ("maxTessellationEvaluationOutputComponents", 64))},
-    ("VkPhysicalDeviceProperties", "maxFragmentDualSrcAttachments"): ("dualSrcBlend", 1),
     ("VkPhysicalDeviceProperties", "maxSamplerAnisotropy"): ("samplerAnisotropy", 16),
     ("VkPhysicalDeviceProperties", "minTexelGatherOffset"): ("shaderImageGatherExtended", -8),
     ("VkPhysicalDeviceProperties", "maxTexelGatherOffset"): ("shaderImageGatherExtended", 7),
@@ -384,19 +213,6 @@ SPEC_CORRECTIONS = {
     ("VkPhysicalDeviceVulkan12Properties", "supportedStencilResolveModes"):
         ([], ["VK_RESOLVE_MODE_SAMPLE_ZERO_BIT"]),
     ("VkPhysicalDeviceProperties", "maxDrawIndexedIndexValue"): (16777216, 16777215),
-}
-
-# The other extension device-property structures the product reads (src/device/khronos.rs
-# `PROPERTY_STRUCTS`), by vk.xml name: completing a requirements document that lists the extension
-# of one and omits a member fails, until EXTENSION_PROPERTIES states the values the reader takes.
-# `VkPhysicalDeviceMaintenance10PropertiesKHR` is not among them: vk.xml gives its member
-# `limittype="exact"`, which the layer never sets, and validation bounds it.
-UNMODELLED_PROPERTY_STRUCTS = {
-    "VkPhysicalDeviceVertexAttributeDivisorProperties",
-    "VkPhysicalDeviceMaintenance4Properties",
-    "VkPhysicalDevicePushDescriptorProperties",
-    "VkPhysicalDevicePortabilitySubsetPropertiesKHR",
-    "VkPhysicalDeviceAccelerationStructurePropertiesKHR",
 }
 
 # Capability blocks holding the Vulkan 1.2 Required Format Support tables: every unconditional
@@ -429,20 +245,10 @@ SAMPLE_COUNTS_MEMBER = "colorAttachmentSampleCounts"
 
 SOURCES = [
     {
-        "name": "vk12-floor",
-        "kind": "derived",
-        "label": "Vulkan 1.2 required features and minimum limits only",
-        "below_floor": True,
-    },
-    {
         "name": "runtime-floor",
         "kind": "derived",
         "label": ("the runtime's floor: Vulkan 1.3 required features and minimum limits, and "
                   "what metal2vulkan-runtime requires of every device"),
-        "base_profile": "VP_LUNARG_minimum_requirements_1_3",
-        "minor": 3,
-        "complete_required": True,
-        "runtime_floor": True,
     },
     {
         "name": "nvidia-rtx50-linux",
@@ -616,7 +422,7 @@ def fetch(url, pinned, offline):
     elif offline:
         raise SystemExit(f"offline and not cached: {url}")
     else:
-        request = urllib.request.Request(url, headers={"User-Agent": "metal2vulkan-profiles"})
+        request = urllib.request.Request(url, headers={"User-Agent": "curl"})
         with urllib.request.urlopen(request, timeout=120) as response:
             data = response.read()
     actual = sha256(data)
@@ -1163,199 +969,9 @@ def required_format_blocks(capabilities, required, provenance, formats):
     }
 
 
-def stated_members(capabilities, section):
-    """The member names `capabilities` state in `section` (`features` or `properties`), of any
-    structure, as the product's reader reads them (flattened, `limits` included)."""
-    names = set()
-    for block in capabilities.values():
-        for members in block.get(section, {}).values():
-            for member, value in members.items():
-                if member == "limits" and isinstance(value, dict):
-                    names.update(value)
-                else:
-                    names.add(member)
-    return names
-
-
-def presented_formats(capabilities, stem):
-    """Each format several of `capabilities` (in the profile's order) state, at the union of their
-    flags, where it differs from the last block's entry. `VK_LAYER_KHRONOS_profiles` keeps one
-    block's entry of a format, the last that states it, while the product's reader takes the
-    union of every block's flags (`roadmap-2022`'s Required Format Support blocks
-    state 23 formats twice, and the layer reported the conditional block's storage bit alone)."""
-    entries = {}
-    for block in capabilities.values():
-        for name, props in block.get("formats", {}).items():
-            entries.setdefault(name, []).append(props)
-    formats = {}
-    for name, stated in sorted(entries.items()):
-        if len(stated) < 2:
-            continue
-        union = {}
-        for props in stated:
-            for struct, fields in props.items():
-                target = union.setdefault(struct, {})
-                for field, flags in fields.items():
-                    if not isinstance(flags, list):
-                        raise SystemExit(
-                            f"{stem}: {name}'s {struct}.{field} is stated by several blocks and "
-                            "is not a list of flags: its union is not modelled")
-                    have = target.setdefault(field, [])
-                    have.extend(flag for flag in flags if flag not in have)
-
-        def sets(props):
-            return {(struct, field): set(flags) for struct, fields in props.items()
-                    for field, flags in fields.items() if flags}
-
-        if sets(union) != sets(stated[-1]):
-            formats[name] = union
-    return formats
-
-
-def layer_presentation(registry, capabilities, api_version, stem):
-    """The `LAYER_PRESENTATION_BLOCK` of a requirements document: each feature its core version
-    requires without a condition, each member the product reads of the core device-property
-    structures of its version (`CORE_PROPERTIES`), and each member the product reads of the
-    device-property structures of the extensions it lists (`EXTENSION_PROPERTIES`), that
-    `capabilities` omit, at the value the product reads; and each format several blocks state, at
-    the union the product reads ([`presented_formats`]). The block is the profile's last, so the
-    layer keeps its entry of each such format. Returns the block and the stated members' names."""
-    major, minor = (int(part) for part in api_version.split(".")[:2])
-    modelled = max(core for core, _ in CORE_PROPERTIES.values())
-    if major != 1 or minor > modelled:
-        raise SystemExit(
-            f"{stem}: Vulkan {major}.{minor}'s device-property structures are not modelled "
-            f"(CORE_PROPERTIES reaches 1.{modelled})")
-    features_stated = stated_members(capabilities, "features")
-    properties_stated = stated_members(capabilities, "properties")
-    features = {}
-    for version in range(minor + 1):
-        # vk.xml may name a requirement in the core structure and in the extension structure
-        # it absorbed: stated once, in the core one (the `VkPhysicalDeviceVulkan1x` or 1.0
-        # structure), as profile documents do.
-        pairs = sorted(registry.required_by_version.get(f"VK_VERSION_1_{version}", []),
-                       key=lambda pair: not pair[0].startswith(("VkPhysicalDeviceVulkan1",
-                                                                "VkPhysicalDeviceFeatures")))
-        for struct, member in pairs:
-            if member not in features_stated:
-                features.setdefault(struct, {})[member] = True
-                features_stated.add(member)
-    features_true = {member for block in list(capabilities.values()) + [{"features": features}]
-                     for members in block.get("features", {}).values()
-                     for member, value in members.items() if value is True}
-    properties = {}
-    for struct, (core, members) in CORE_PROPERTIES.items():
-        if core > minor:
-            continue
-        nested = members.get("limits") if struct == "VkPhysicalDeviceProperties" else None
-        for member, value in (nested if nested is not None else members).items():
-            if member not in properties_stated:
-                exact = FEATURE_EXACT_PROPERTIES.get((struct, member))
-                if exact is not None and exact[0] in features_true:
-                    value = exact[1]
-                target = properties.setdefault(struct, {})
-                if nested is not None:
-                    target = target.setdefault("limits", {})
-                target[member] = copy.deepcopy(value)
-    extensions = sorted({name for block in capabilities.values()
-                         for name in block.get("extensions", {})})
-    for extension in extensions:
-        for struct in registry.extension_structs(extension, "VkPhysicalDeviceProperties2"):
-            resolved = registry.resolve(struct)
-            if resolved in EXTENSION_PROPERTIES:
-                for member, value in EXTENSION_PROPERTIES[resolved].items():
-                    if member not in properties_stated:
-                        properties.setdefault(struct, {})[member] = copy.deepcopy(value)
-            elif resolved in UNMODELLED_PROPERTY_STRUCTS:
-                omitted = sorted(member.name for member in registry.struct(struct)["members"]
-                                 if member.name not in ("sType", "pNext")
-                                 and member.name not in properties_stated)
-                if omitted:
-                    raise SystemExit(
-                        f"{stem}: {extension}'s {struct} is read by the product, and the profile "
-                        f"omits {omitted}: state the values its reader takes in "
-                        "EXTENSION_PROPERTIES")
-    block = {}
-    if features:
-        block["features"] = features
-    if properties:
-        block["properties"] = properties
-    formats = presented_formats(capabilities, stem)
-    if formats:
-        block["formats"] = formats
-
-    def names(prefix, members):
-        for member, value in members.items():
-            if member == "limits" and isinstance(value, dict):
-                yield from names(f"{prefix}.limits", value)
-            else:
-                yield f"{prefix}.{member}"
-
-    named = sorted([name for section in ("features", "properties")
-                    for struct, members in block.get(section, {}).items()
-                    for name in names(struct, members)]
-                   + [f"formats.{name}" for name in formats])
-    return block, named
-
-
-def extract(data, source, formats, registry=None):
-    """One profile plus the capability blocks it references, verbatim. A profile whose blocks
-    state no formats gets the Required Format Support blocks (`required_format_blocks`); a source
-    with `layer_presentation` gets the `LAYER_PRESENTATION_BLOCK` (`layer_presentation`, which
-    reads the pinned `registry`)."""
-    doc = json.loads(data)
-    profile = copy.deepcopy(doc["profiles"][source["profile"]])
-    if profile.get("profiles"):
-        raise SystemExit(f"{source['profile']} requires other profiles; not supported")
-    names = referenced(profile.get("capabilities", []) + profile.get("optionals", []))
-    capabilities = {name: doc["capabilities"][name] for name in names}
-    provenance = {
-        "source": "khronos",
-        "url": source["url"],
-        "sha256": source["sha256"],
-        "source_profile": source["profile"],
-        "source_profile_version": profile["version"],
-    }
-    if not any("formats" in capabilities[name] for name in names):
-        required_format_blocks(capabilities, profile["capabilities"], provenance, formats)
-    if source.get("layer_presentation"):
-        # What the profile states is its capabilities' (the reader and the layer read no
-        # optionals).
-        required = {name: capabilities[name] for name in referenced(profile["capabilities"])}
-        block, named = layer_presentation(registry, required, profile["api-version"],
-                                          source["name"])
-        if block:
-            capabilities[LAYER_PRESENTATION_BLOCK] = block
-            profile["capabilities"].append(LAYER_PRESENTATION_BLOCK)
-        provenance["layer_presentation"] = {
-            "registry": REGISTRY,
-            "rule": (f"the {LAYER_PRESENTATION_BLOCK} block states each feature the profile's "
-                     "core version requires without a condition, and each member the product "
-                     "reads of the core device-property structures of its version and of the "
-                     "device-property structures of the extensions it lists, that the profile "
-                     "omits, at the value the product reads, "
-                     + ("and each format several of its blocks state at the union of their "
-                        "flags, which the product reads (the layer keeps the last block's entry "
-                        "of a format), " if "formats" in block else "")
-                     + "so that VK_LAYER_KHRONOS_profiles reports the profile as the product "
-                     "reads it"),
-            "stated": named,
-        }
-    out = {
-        "$schema": SCHEMA,
-        "provenance": provenance,
-        "capabilities": capabilities,
-        "profiles": {profile_name(source["name"]): profile},
-    }
-    profile["description"] = (f"{source['profile']} extracted verbatim from "
-                              f"{source['url']}. {profile['description']}")
-    return out
-
-
 def derive(registry, data, source, formats):
     doc = json.loads(data)
-    base_profile = source.get("base_profile", MINIMUM_REQUIREMENTS["profile"])
-    minor = source.get("minor", 2)
+    base_profile, minor = MINIMUM_REQUIREMENTS["profile"], MINIMUM_REQUIREMENTS["minor"]
     required_by = registry.required_through(minor)
     base = doc["profiles"][base_profile]
     names = referenced(base["capabilities"])
@@ -1392,7 +1008,7 @@ def derive(registry, data, source, formats):
         member for block in capabilities.values()
         for members in block.get("features", {}).values() for member in members})
     completed = {}
-    if missing and source.get("complete_required"):
+    if missing:
         # A required feature the base omits (VP_LUNARG_minimum_requirements_1_3 lists no
         # `privateData`): stated in a block of its own, at true, and named in the provenance.
         # vk.xml names a promoted feature by both its core and its extension structure: the core
@@ -1455,14 +1071,13 @@ def derive(registry, data, source, formats):
                            "the specification permits for each property the product reads, and "
                            "the profiles layer sets, that the base profile leaves without a "
                            "requirement")
-    if source.get("runtime_floor"):
-        capabilities[RUNTIME_FLOOR_BLOCK] = copy.deepcopy(RUNTIME_FLOOR)
-        required.append(RUNTIME_FLOOR_BLOCK)
-        provenance["rule"] += (f"; plus the {RUNTIME_FLOOR_BLOCK} block: the device extensions, "
-                               "features and limits metal2vulkan-runtime's floor requires "
-                               "(crates/metal2vulkan-runtime/src/floor.rs), each limit at the "
-                               "value the floor needs; its queue family, timestamp bits, memory "
-                               "types and time domains have no profiles-schema form")
+    capabilities[RUNTIME_FLOOR_BLOCK] = copy.deepcopy(RUNTIME_FLOOR)
+    required.append(RUNTIME_FLOOR_BLOCK)
+    provenance["rule"] += (f"; plus the {RUNTIME_FLOOR_BLOCK} block: the device extensions, "
+                           "features and limits metal2vulkan-runtime's floor requires "
+                           "(crates/metal2vulkan-runtime/src/floor.rs), each limit at the "
+                           "value the floor needs; its queue family, timestamp bits and "
+                           "memory types have no profiles-schema form")
     # A feature a block requires that fixes a property (FEATURE_EXACT_PROPERTIES) or conditions a
     # limit (FEATURE_LIMITS) states its value where a block states the value without the feature.
     required_true = {member for block in capabilities.values()
@@ -1722,12 +1337,6 @@ def withhold_host_identity(doc):
     return doc
 
 
-def target_of(out, source):
-    """Where `source`'s file goes under the output directory `out`."""
-    directory = out / BELOW_FLOOR_DIR if source.get("below_floor") else out
-    return directory / f"{source['name']}.json"
-
-
 def render(doc):
     return json.dumps(doc, indent=2, ensure_ascii=False) + "\n"
 
@@ -1750,27 +1359,22 @@ def main():
     for source in SOURCES:
         if args.only and source["name"] not in args.only:
             continue
-        target = target_of(args.out, source)
-        target.parent.mkdir(parents=True, exist_ok=True)
+        target = args.out / f"{source['name']}.json"
         kind = source["kind"]
         recaptured = kind == "vulkaninfo" and source["name"] in captures
-        presented = source.get("layer_presentation", False)
-        if (kind in ("gpuinfo", "derived") or recaptured or presented) and registry is None:
+        if (kind in ("gpuinfo", "derived") or recaptured) and registry is None:
             registry = Registry(fetch(REGISTRY["url"], REGISTRY["sha256"], args.offline))
             unlisted = unlisted_identifiers(registry)
             if unlisted:
                 raise SystemExit(f"vk.xml declares device identifiers HOST_IDENTITY does not "
                                  f"withhold: {', '.join(unlisted)}")
-        if kind in ("khronos", "derived") and formats is None:
+        if kind == "derived" and formats is None:
             spec = required_formats.SPEC
             text = fetch(spec["url"], spec["sha256"], args.offline).decode("utf-8")
             formats = required_formats.required_formats(text, required_formats.VERSION_1_2)
         if kind == "gpuinfo":
             data = fetch(GPUINFO_REPORT.format(source["report"]), source["sha256"], args.offline)
             doc = convert_gpuinfo(registry, json.loads(data), source)
-        elif kind == "khronos":
-            doc = extract(fetch(source["url"], source["sha256"], args.offline), source, formats,
-                          registry)
         elif kind == "derived":
             data = fetch(MINIMUM_REQUIREMENTS["url"], MINIMUM_REQUIREMENTS["sha256"], args.offline)
             doc = derive(registry, data, source, formats)

@@ -9,7 +9,8 @@
 //! each partner its draw names from the same library, specialized with the case's constants, and
 //! the generated stages of a case that states an observation or an object launch from the
 //! companion's AIR; the own stage's buffers, argument-buffer members, textures and samplers made
-//! as a render case's are and bound through that stage's setters (`set_object_*`, `set_mesh_*`);
+//! as a render case's are and bound through that stage's setters (`set_object_*`, `set_mesh_*`),
+//! an object case's threadgroup memory lengths among them;
 //! each color target a Shared 2D texture of one sample written from the case's bytes, loaded and
 //! stored by the pass; one `draw_mesh_threadgroups` or `draw_mesh_threads` in one command buffer,
 //! waited for under the hang protocol, then read back.
@@ -18,14 +19,14 @@
 //! case's own stage, and the float reductions its AIR calls. A device without the floor's mesh set
 //! refuses the state through the translator (`Unsupported{MeshShading}`), a typed refusal on that
 //! device; a threadgroup within Metal's maximum and past the state's on the device is the device's
-//! limit (`Limit::MeshThreadgroupThreads`, [`runtime::runtime_error`]). An object or mesh function
-//! with a threadgroup memory argument, whose state the runtime refuses at its creation, never
-//! reaches here (`ToolingRequirement::MeshThreadgroupMemory`).
+//! limit (`Limit::MeshThreadgroupThreads`, [`runtime::runtime_error`]). A mesh function
+//! with a threadgroup memory argument, whose length no call of Metal's sets and whose state the
+//! runtime refuses at its creation, never reaches here (`ToolingRequirement::MeshThreadgroupMemory`).
 
 use super::runtime::{self, runtime_error, Identity};
 use super::runtime_render::{Stages, Targets};
 use super::runtime_textures::Indices;
-use crate::candidate::engine::graphics::{RenderFinals, RenderFunction};
+use crate::candidate::engine::graphics::{RenderFunction, RenderOutput};
 use crate::candidate::engine::mesh::{MeshCase, MeshTemplate};
 use crate::candidate::engine::{product_refusal, ComputeRun, RunAttempt, RuntimeDraw};
 use crate::case::{MeshGrid, Stage};
@@ -101,6 +102,11 @@ fn run(
                     .set_render_pipeline_state(&state)
                     .map_err(fail("the pipeline state"))?;
                 stages.bind(&mut encoder)?;
+                for (&index, &length) in &case.object_threadgroup_lengths {
+                    encoder
+                        .set_object_threadgroup_memory_length(length, index)
+                        .map_err(fail("an object threadgroup memory length"))?;
+                }
                 let sizes = (
                     case.threads_per_object_threadgroup,
                     case.threads_per_mesh_threadgroup,
@@ -119,18 +125,12 @@ fn run(
             },
         )
     })?;
-    let output = stages.output(
-        case.output,
-        |stage| case.function(stage),
-        || {
-            Ok(RenderFinals {
-                buffers: stages.finals(),
-                argument_buffer_buffers: stages.member_finals(),
-                targets: targets.finals(device, device_type, &case.color_targets)?,
-                ..RenderFinals::default()
-            })
-        },
-    )?;
+    let output = match case.output {
+        RenderOutput::Function(stage, output) => {
+            stages.output(stage, output, case.function(stage))?
+        }
+        output => targets.output(device, device_type, &case.color_targets, output)?,
+    };
     Ok(runtime::ran(
         identity,
         environment,
@@ -140,14 +140,12 @@ fn run(
                 ShaderStage::Object => Stage::Object,
                 _ => Stage::Mesh,
             },
-            subgroup: None,
             strategies: draw
                 .reductions
                 .iter()
                 .map(|&name| name.to_owned())
                 .collect(),
             precision: state.precision_notes().into_iter().collect(),
-            containment: None,
         },
     ))
 }

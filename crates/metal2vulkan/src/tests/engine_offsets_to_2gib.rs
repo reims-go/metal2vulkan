@@ -4,16 +4,13 @@
 //! that lies in no buffer, `ob1_storage_buffer` loads and stores at word indices up to the last
 //! word below 2 GiB through slots whose bytes are two buffers: one at the bind address and one
 //! ending at 2 GiB past it. Each access lands at its own word.
-//!
-//! `llvm-as` assembles the fixture; without it the test skips visibly.
 
 use std::collections::BTreeMap;
 
-use super::engine_word_phases::{bounds_word, identity_profiles, slot_word, ZERO_UNMAPPED};
+use super::engine_word_phases::{bounds_word, identity_profiles, slot_word};
 use crate::lower::dispatch::region_bytes;
-use crate::pipeline::interface::PushLoc;
 use crate::pipeline::sym::PushField;
-use crate::pipeline::testing::{compile_kept, engine_dir, llvm_assemble, AssembleError};
+use crate::pipeline::testing::{compile_kept, engine_dir, llvm_assemble};
 use crate::spirv::interp::{run, Buffer, Config, Resources};
 
 const FIXTURE: &str = "ob1_storage_buffer";
@@ -62,47 +59,29 @@ fn at(word: u32) -> (usize, usize) {
 
 #[test]
 fn accesses_up_to_2_gib_land_at_their_own_words() {
-    let bc = match llvm_assemble(&engine_dir().join(format!("{FIXTURE}.ll"))) {
-        Ok(b) => b,
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            return;
-        }
-        Err(e) => panic!("{FIXTURE}: {e:?}"),
-    };
+    let bc = llvm_assemble(&engine_dir().join(format!("{FIXTURE}.ll")));
     for (stem, p) in identity_profiles()
         .iter()
         .filter(|(s, _)| s == "lavapipe" || s == "amd-780m-radv")
     {
         let (_, plan, module) =
             compile_kept(&bc, FIXTURE, p).unwrap_or_else(|e| panic!("{stem}: {e}"));
-        let mut push = vec![0u8; plan.push.push_range.map_or(0, |(_, end)| end as usize)];
         let region = region_bytes([0; 3], [THREADS, 1, 1], [THREADS, 1, 1]).expect("packs");
-        for f in &plan.push.fields {
-            let PushLoc::Push { offset } = f.loc else {
-                panic!("{stem}: {f:?} spilled");
-            };
-            let o = offset as usize;
-            match f.field {
-                PushField::SlotGuestBase(s) => {
-                    let address = if s.index == 0 { IDX } else { SLOT };
-                    push[o..o + 8].copy_from_slice(&slot_word(address).to_le_bytes());
-                }
-                // The index buffer's words, and the slot's 2 GiB.
-                PushField::SlotBounds(s) => {
-                    let bytes = match s.index {
-                        0 => 4 * (LOADS.len() + STORES.len()),
-                        _ => 4 * AT_2_GIB as usize,
-                    };
-                    push[o..o + 8].copy_from_slice(&bounds_word(bytes, 0));
-                }
-                PushField::ZeroAddress => {
-                    push[o..o + 8].copy_from_slice(&ZERO_UNMAPPED.to_le_bytes())
-                }
-                PushField::DispatchRegion => push[o..o + 32].copy_from_slice(&region),
-                _ => panic!("{stem}: unexpected push field {f:?}"),
+        let push = super::identity_harness::push_block(&plan, |field| match field {
+            PushField::SlotGuestBase(s) => {
+                let address = if s.index == 0 { IDX } else { SLOT };
+                Some(slot_word(address).to_le_bytes().to_vec())
             }
-        }
+            PushField::SlotBounds(s) => {
+                let bytes = match s.index {
+                    0 => 4 * (LOADS.len() + STORES.len()),
+                    _ => 4 * AT_2_GIB as usize,
+                };
+                Some(bounds_word(bytes, 0).to_vec())
+            }
+            PushField::DispatchRegion => Some(region.to_vec()),
+            _ => None,
+        });
         let mut bytes = [
             LOADS
                 .iter()

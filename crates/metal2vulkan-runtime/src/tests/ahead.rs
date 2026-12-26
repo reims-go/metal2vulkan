@@ -3,23 +3,28 @@
 //! first block as its first work, so the device's making and its first encoder that writes
 //! parameters and first fill that copies from the zero source allocate neither on the caller's
 //! thread, while its first copy of a texture's bytes makes the staging region on its own; each
-//! such call made before the block-maker thread's make waits for it, allocates nothing and is
-//! counted in `Metrics::maker_waits`; and a device dropped before the block-maker thread made
-//! them, or while it makes one, frees what it made, every gauge at zero.
+//! first encoder made before the block-maker thread's make waits for it, allocates nothing and is
+//! counted in `Metrics::maker_waits`, while such a fill makes the zero source itself; and a device
+//! dropped before the block-maker thread made them, or while it makes one, frees what it made,
+//! every gauge at zero. The zero source, which the host writes once and the GPU's copies read, lies
+//! in device-local memory.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
     use crate::device::lock;
     use crate::memory::MakerTest;
     use crate::staging::REGION_LEN;
-    use crate::tests::command::on_device::{each_device, finished, within, Arena, Release};
+    use crate::tests::command::on_device::{
+        each_device, finished, on_each_device, within, Arena, Release,
+    };
     use crate::tests::compute::on_device::{add, WORDS};
     use crate::tests::devices_of_the_cfgs_kind;
-    use crate::tests::labels::Label;
+    use crate::tests::draw::on_device::put;
     use crate::{
-        Device, DeviceOptions, DispatchType, Gauges, HostBytes, MemoryClass, Metrics, PixelFormat,
-        Region, SiteAllocations, StorageMode, TextureDescriptor, TextureType, TextureUsage,
+        Device, DeviceOptions, DispatchType, Gauges, MemoryClass, Metrics, PixelFormat,
+        SiteAllocations, StorageMode, TextureDescriptor, TextureType, TextureUsage,
     };
+    use std::sync::atomic::Ordering;
     use std::sync::{Arc, Barrier};
     use std::thread;
     use std::time::Duration;
@@ -58,12 +63,7 @@ mod on_device {
             "a copy of a texture's bytes",
             Box::new(move || {
                 let bytes = vec![0x5au8; 64 * 64 * 4];
-                let whole = Region {
-                    origin: [0; 3],
-                    size: [64, 64, 1],
-                };
-                (texture.replace_region(whole, 0, 0, HostBytes::from(&bytes[..]), 256, 0))
-                    .expect("a replace");
+                put(&texture, 0, 0, &bytes);
             }),
         )
     }
@@ -118,14 +118,14 @@ mod on_device {
     /// and its first copy makes the staging region, once, on its own thread.
     #[test]
     fn every_device_makes_its_internals_off_the_caller_s_thread() {
-        each_device(Label::InternalsOffTheCaller, |name, _, device| {
+        each_device(|name, _, device| {
             let core = device.core();
             let counters = device.counters();
             // What the device's making and the block-maker thread's first work left, read before
             // any call needs an internal.
             let made = counters.metrics();
             let staging_bytes = counters.gauges().staging_bytes;
-            let zero_source = core.filler.get().is_some();
+            let zero_source = core.zero_source.get().is_some();
             let ring_blocks = core.ring.chunks().map(|(blocks, _)| blocks);
 
             let mut calls = first_calls(name, &device);
@@ -174,13 +174,53 @@ mod on_device {
         });
     }
 
-    /// With the block-maker thread parked before its first work, each of the device's first calls
-    /// that needs an internal waits for it: none returns while the thread is parked, and none
-    /// allocates on its own thread. Released, the thread makes them, every call returns, and each
-    /// counts one wait; the longest is at least the time the thread stayed parked once a call was
-    /// waiting, as a wait's time starts when its call begins to wait.
+    /// The zero source lies in the parameter ring's memory type, device-local and host-coherent, so
+    /// the copies that zero a block-compressed texture cross no host link on a discrete GPU, and its
+    /// make flushes nothing. Where a device's Shared type is that type too (lavapipe's one type),
+    /// the two cannot be told apart.
     #[test]
-    fn every_device_s_call_before_the_make_waits_for_the_block_maker_thread() {
+    fn every_device_keeps_the_zero_source_in_device_local_memory() {
+        use ash::vk::MemoryPropertyFlags as F;
+        let instance = crate::tests::validation::instance(&[]);
+        let (_, vk_instance) = instance.raw();
+        on_each_device(&instance, |name, _, device| {
+            within("the zero source", || {
+                device.core().zero_source.get().is_some()
+            });
+            let zero_source = device.core().zero_source.get().expect("the zero source");
+            let types = device.memory_types();
+            // SAFETY: the device's physical device is one of the instance's.
+            let memory = unsafe {
+                vk_instance.get_physical_device_memory_properties(device.raw().physical_device)
+            };
+            let flags =
+                memory.memory_types_as_slice()[zero_source.memory_type as usize].property_flags;
+            println!(
+                "{name}: the zero source in type {} with {}, Shared's type {}, the ring's {}",
+                zero_source.memory_type,
+                crate::floor::flag_names(flags),
+                types.shared,
+                types.ring
+            );
+            assert!(
+                flags.contains(F::DEVICE_LOCAL | F::HOST_COHERENT),
+                "{name}: the zero source's memory type {}",
+                crate::floor::flag_names(flags)
+            );
+            assert_eq!(
+                zero_source.memory_type, types.ring,
+                "{name}: the ring's type"
+            );
+        });
+    }
+
+    /// With the block-maker thread parked before its first work, the device's first fill that
+    /// copies from the zero source makes it on its own thread and returns, with no wait, and the
+    /// first encoder that writes parameters waits for the ring's first block, allocating nothing.
+    /// Released, the thread makes the block and no second zero source, and the encoder counts one
+    /// wait, at least the time the thread stayed parked once it was waiting.
+    #[test]
+    fn every_device_s_call_before_the_make_takes_the_zero_source_and_waits_for_the_ring() {
         let instance = crate::tests::validation::instance(&[]);
         let devices = devices_of_the_cfgs_kind(&instance);
         assert!(!devices.is_empty(), "no device of this cfg's kind");
@@ -198,62 +238,56 @@ mod on_device {
             let mut release = Release::of(&park);
             let core = device.core();
             assert!(
-                core.filler.get().is_none() && counters.gauges().staging_bytes == 0,
+                core.zero_source.get().is_none() && counters.gauges().staging_bytes == 0,
                 "{name}: an internal made before the block-maker thread's first work"
             );
             assert_eq!(core.ring.chunks(), Some((0, 0)), "{name}: a ring block");
-            let calls = first_calls(name, &device);
-            let what: Vec<&str> = calls.iter().map(|&(what, _)| what).collect();
-            let running: Vec<thread::JoinHandle<()>> = (calls.into_iter())
-                .map(|(_, call)| thread::spawn(call))
-                .collect();
-            // The time parked counts from the moment a call first waits: its internal stays asked
-            // while the thread is parked, so that call waits past the release. Not every call
-            // need be waiting then, as one may wait behind another's.
-            within("a call's wait", || core.pool.waiting() > 0);
+            let [(_, encoder), (_, fill)]: [Call; 2] =
+                (first_calls(name, &device).try_into()).unwrap_or_else(|_| panic!("two calls"));
+            let fill = thread::spawn(fill);
+            within("the fill with the thread parked", || fill.is_finished());
+            fill.join().expect("the fill");
+            let filled = counters.metrics();
+            assert_eq!(
+                (filled.zero_source_allocations.count, filled.maker_waits),
+                (1, 0),
+                "{name}: (zero sources the fill made on its thread, waits)"
+            );
+            let source = crate::fill::made(core);
+            let encoder = thread::spawn(encoder);
+            within("the encoder's wait", || {
+                core.ring.waits.load(Ordering::Relaxed) == 1
+            });
             let waiting_from = crate::host_time();
             thread::sleep(HOLD);
-            for (what, call) in what.iter().zip(&running) {
-                assert!(
-                    !call.is_finished(),
-                    "{name}: {what} returned before the block-maker thread made its internal"
-                );
-            }
-            let parked = counters.metrics();
-            let on_caller = allocated(&parked);
             assert!(
-                on_caller.is_empty(),
-                "{name}: allocated on a caller's thread while parked: {on_caller:?}"
+                !encoder.is_finished(),
+                "{name}: the encoder returned before the ring's first block"
             );
-            assert_eq!(parked.maker_waits, 0, "{name}: a wait ended while parked");
-            let waiting = core.pool.waiting();
             let parked_nanos = crate::host_time().saturating_sub(waiting_from);
             release.now();
-            for call in running {
-                call.join().expect("a call");
-            }
+            encoder.join().expect("the encoder");
             let after = counters.metrics();
-            let on_caller = allocated(&after);
-            assert!(
-                on_caller.is_empty(),
-                "{name}: allocated on a caller's thread: {on_caller:?}"
-            );
             assert_eq!(
-                after.maker_waits,
-                what.len() as u64,
-                "{name}: one wait for each call"
+                allocated(&after),
+                allocated(&filled),
+                "{name}: allocated on the encoder's thread"
             );
+            assert_eq!(after.maker_waits, 1, "{name}: the encoder's one wait");
             assert!(
                 after.maker_wait_max_nanos >= parked_nanos,
                 "{name}: the longest wait, {} ns, under the {parked_nanos} ns the thread stayed \
-                 parked once a call waited",
+                 parked once the encoder waited",
                 after.maker_wait_max_nanos
             );
+            assert_eq!(
+                crate::fill::made(core),
+                source,
+                "{name}: the zero source the fill made is the device's"
+            );
             println!(
-                "ahead: {name}: {what:?} waited: maker waits {}, {waiting} waiting at once while \
-                 parked, longest {} ns of {parked_nanos} ns parked once a call waited, \
-                 consumer-thread sites {:?}",
-                after.maker_waits,
+                "ahead: {name}: the fill made the zero source, the encoder waited {} ns of \
+                 {parked_nanos} ns parked once it waited, consumer-thread sites {:?}",
                 after.maker_wait_max_nanos,
                 sites(&after)
             );

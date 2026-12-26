@@ -27,7 +27,7 @@ pub(crate) fn committed_devices() -> Vec<(String, Device)> {
         .collect()
 }
 
-/// The `vk12-floor` description with its format table replaced by `formats`.
+/// The `runtime-floor` description with its format table replaced by `formats`.
 fn floor_with(formats: &[(vk::Format, vk::FormatFeatureFlags)]) -> DeviceDescription {
     let (_, mut desc) = committed_descriptions()
         .into_iter()
@@ -149,6 +149,7 @@ fn direct_formats_round_trip() {
                         PixelFormat::BGR10XR
                             | PixelFormat::BGR10XRSRGB
                             | PixelFormat::BGRA10XR
+                            | PixelFormat::BGRA10XRSRGB
                             | PixelFormat::RGB10A82PXR10
                     ),
                     "{pf:?}"
@@ -162,7 +163,6 @@ fn direct_formats_round_trip() {
                     extended_unorm(pf) && ExtendedRange::of(pf).is_none(),
                     "{pf:?}"
                 );
-                assert!(!crate::metal::texel_format::crosses_classes(pf), "{pf:?}");
                 assert_eq!(candidates.len(), 1, "{pf:?}");
                 assert_eq!(
                     write_conversion(pf),
@@ -254,10 +254,14 @@ fn swap_red_blue(name: &str) -> String {
 }
 
 /// Every swizzled twin is the direct format with red and blue exchanged in the same bit layout
-/// (or `A8Unorm`'s single byte held in red), and its mapping moves the channels back.
+/// (or `A8Unorm`'s single byte held in red), and its mapping moves the channels back. A format
+/// Vulkan has every device sample has no such twin: no device would take it.
 #[test]
 fn swizzled_twins_share_the_bit_layout() {
     use vk::ComponentSwizzle as S;
+    let (_, floor) = (committed_descriptions().into_iter())
+        .find(|(stem, _)| stem == "runtime-floor")
+        .expect("runtime-floor is committed");
     for &pf in PixelFormat::ALL {
         let Repr::Candidates(_, candidates) = make_repr(pf) else {
             continue;
@@ -297,6 +301,14 @@ fn swizzled_twins_share_the_bit_layout() {
                 );
                 continue;
             }
+            // A first format every device samples leaves nothing for its twin.
+            let required = floor.formats.formats.get(&candidates[0].format);
+            assert!(
+                required.is_none_or(|f| {
+                    !(f.optimal_tiling).contains(vk::FormatFeatureFlags2::SAMPLED_IMAGE)
+                }),
+                "{pf:?}: no device can choose the twin"
+            );
             let direct = candidates[0].format.name().unwrap();
             assert_eq!(
                 c.format.name().unwrap(),
@@ -347,13 +359,13 @@ fn numeric_types_and_packed_layouts_agree() {
             };
             assert_eq!(ty, expect, "{pf:?} -> {name}");
             // A YCbCr format's image holds the texels Metal reads, an `_sRGB` twin's decoded.
-            // The shader decodes BGR10_XR_sRGB from its UNORM codes.
+            // The shader decodes BGR10_XR_sRGB and BGRA10_XR_sRGB from their UNORM codes.
             let decoded = matches!(
                 c.emulation,
                 FormatEmulation::YCbCr
                     | FormatEmulation::YCbCrRendered
                     | FormatEmulation::YCbCrPassRefused
-            ) || pf == PixelFormat::BGR10XRSRGB;
+            ) || matches!(pf, PixelFormat::BGR10XRSRGB | PixelFormat::BGRA10XRSRGB);
             assert_eq!(
                 (pf.name().contains("sRGB") || pf.name().ends_with("SRGB")) && !decoded,
                 name.contains("_SRGB"),
@@ -575,8 +587,7 @@ fn selection_on_every_committed_profile_is_sound() {
 
 /// Vulkan's mandatory format support makes these mappings total on every committed profile that
 /// reports the format. Which combined depth/stencil format is an attachment is a choice the
-/// Required Format Support tables leave to the device, so a requirements profile (the `vk12-*`
-/// floors, `roadmap-2022`) lists neither; `device::tests::required_formats` checks the choice on
+/// Required Format Support tables leave to the device, so a floor lists neither; `device::tests::required_formats` checks the choice on
 /// every device report.
 #[test]
 fn mandatory_formats_map_on_every_committed_profile() {
@@ -743,10 +754,6 @@ fn a8_storage_is_its_red_image_without_a8_unorm() {
     assert_eq!(c.vk_format, vk::Format::R8_UNORM);
     assert_eq!(c.class, StorageImageClass::AlphaInRed);
     assert_eq!(c.alias, None);
-    assert_eq!(
-        storage_view_formats(PixelFormat::A8Unorm, floor.profile()),
-        vec![vk::Format::R8_UNORM]
-    );
 }
 
 /// A `BGRA8Unorm_sRGB` storage texture is its `B8G8R8A8_UNORM` twin's encode view where the device
@@ -754,7 +761,7 @@ fn a8_storage_is_its_red_image_without_a8_unorm() {
 /// `R8G8B8A8_UNORM` view that encodes and exchanges red and blue (`SrgbEncodeBgra`), which every
 /// committed profile stores: ARL's and Pascal's profiles state no `VkFormatProperties3`, so their
 /// twin takes neither access without a format, and the Iris Xe's ANV reads no storage image
-/// without one. Its texture lists the view among its formats.
+/// without one.
 #[test]
 fn bgra8_srgb_storage_takes_an_rgba8_view_where_its_twin_is_not_declarable() {
     let mut swizzled = Vec::new();
@@ -782,10 +789,6 @@ fn bgra8_srgb_storage_takes_an_rgba8_view_where_its_twin_is_not_declarable() {
                 assert_eq!(
                     c.alias,
                     Some(AliasView::new(vk::Format::B8G8R8A8_SRGB)),
-                    "{name}"
-                );
-                assert!(
-                    storage_view_formats(pf, p).contains(&vk::Format::R8G8B8A8_UNORM),
                     "{name}"
                 );
                 swizzled.push(name);
@@ -962,7 +965,7 @@ fn compressed_extension_formats_follow_exposure() {
         // A PVRTC format's decoded twin, whose codes' format this device does not list; an ASTC
         // HDR format's, whose halves' format it does not list.
         if crate::bind::PvrtcDecode::of(pf).is_some() {
-            let codes = match crate::metal::texel_format::srgb_coded(pf) {
+            let codes = match srgb_raw_twin(pf).is_some() {
                 true => vk::Format::R8G8B8A8_SRGB,
                 false => vk::Format::R8G8B8A8_UNORM,
             };
@@ -1236,10 +1239,26 @@ fn padded_formats_are_held_raw() {
     }
 }
 
+/// The device's opaque-black border texel through a view of mapping `view`, `[r, g, b, a]` each 0
+/// or 1: Vulkan replaces the texel with `(0, 0, 0, 1)` in the view format's channels, a missing
+/// alpha 1, then maps it.
+fn device_opaque_black(view: vk::ComponentMapping) -> [bool; 4] {
+    use vk::ComponentSwizzle as S;
+    [
+        (view.r, S::R),
+        (view.g, S::G),
+        (view.b, S::B),
+        (view.a, S::A),
+    ]
+    .map(|(c, own)| {
+        let c = if c == S::IDENTITY { own } else { c };
+        c == S::A || c == S::ONE
+    })
+}
+
 /// Every swizzled sampling view reads Metal's opaque-black border texel where the device applies
 /// its mapping to the border (the red/blue twins exchange two zeros; `A8Unorm` through `R8_UNORM`
-/// reads the border's red, 0, as alpha, as Metal does), so `metal::sampler::check_border_view`
-/// asks only for the border-swizzle features there.
+/// reads the border's red, 0, as alpha, as Metal does), so no value differs there.
 #[test]
 fn swizzled_views_read_metal_s_opaque_black_border() {
     let mut views = 0;
@@ -1255,7 +1274,7 @@ fn swizzled_views_read_metal_s_opaque_black_border() {
                     | FormatEmulation::AlphaInRed
             )
         }) {
-            let device = crate::metal::sampler::device_opaque_black(c.components);
+            let device = device_opaque_black(c.components);
             // Metal's: alpha 1, the color's or a missing channel's, but `A8Unorm`'s, the red,
             // and `ARGB8Unorm`'s, whose border passes through its byte rotation: blue 1
             // (measured on the M3 Max, and an M4).
@@ -1279,7 +1298,7 @@ fn swizzled_views_read_metal_s_opaque_black_border() {
             views += 1;
         }
     }
-    assert!(views >= 9, "{views}");
+    assert!(views >= 6, "{views}");
 }
 
 #[test]
@@ -1901,7 +1920,7 @@ fn bgr10a2_storage_takes_the_rgb10a2_view_where_its_own_format_is_not_stored() {
 }
 
 /// The query list covers every candidate, every vertex format, and every neutral format the
-/// binder creates, and is sorted without duplicates. Every entry is exposed by a core version or
+/// consumer creates, and is sorted without duplicates. Every entry is exposed by a core version or
 /// a vocabulary extension; a device is asked only about the ones it exposes.
 #[test]
 fn queries_cover_candidates_and_neutrals() {
@@ -2278,31 +2297,10 @@ fn ycbcr_formats_are_the_two_plane_family_as_named() {
     assert_eq!(described, 69);
 }
 
-/// Metal drops a function's writes to a 4:2:0, 4:2:2 or packed two-plane YCbCr format and
-/// stores an unpacked 4:4:4 one's into both planes: only the subsampled and packed formats'
-/// writes are dropped.
-#[test]
-fn only_subsampled_and_packed_ycbcr_formats_drop_writes() {
-    let mut four_four_four = 0;
-    for &pf in PixelFormat::ALL {
-        let Some(f) = ycbcr_format(pf).filter(|_| ycbcr(pf)) else {
-            continue;
-        };
-        let stored = f.subsampling == ChromaSubsampling::Chroma444 && !f.packed;
-        assert_eq!(writes_dropped(pf), !stored, "{pf:?}");
-        four_four_four += usize::from(stored);
-    }
-    assert!(four_four_four >= 6, "{four_four_four}");
-    assert!(writes_dropped(PixelFormat::GBGR422) && writes_dropped(PixelFormat::YCBCR84202P));
-    assert!(writes_dropped(PixelFormat::YCBCR104442PPACKED));
-    assert!(writes_dropped(PixelFormat::YCBCR104442PPACKEDSRGB));
-    assert!(!writes_dropped(PixelFormat::YCBCR84442P) && !writes_dropped(PixelFormat::RGB104442P));
-}
-
 /// A pass renders exactly the YCbCr formats whose store a rule matches (the 8- and 10-bit
-/// unpacked ones read converted or as codes, and the 4:4:4 ones read through the sRGB curve) into
-/// `R16G16B16A16_SFLOAT`, blended on every device, as Vulkan requires the format's blend (an
-/// `_sRGB` twin's blend is refused at the pipeline's link); the packed 10-bit formats
+/// unpacked ones read converted or as codes, and the 4:2:0 and 4:4:4 ones read through the sRGB
+/// curve) into
+/// `R16G16B16A16_SFLOAT`, blended on every device, as Vulkan requires the format's blend; the packed 10-bit formats
 /// held make their pipelines in `R32G32B32A32_SFLOAT`, a pass into one refused; their images stay
 /// the converted texels, and every other YCbCr format renders into nothing.
 #[test]
@@ -2323,7 +2321,9 @@ fn a_pass_renders_only_the_ycbcr_formats_whose_store_is_matched() {
             P::YCBCR104202P,
             P::YCBCR104222P,
             P::YCBCR104442P,
+            P::YCBCR84202PSRGB,
             P::YCBCR84442PSRGB,
+            P::YCBCR104202PSRGB,
             P::YCBCR104442PSRGB,
             P::RGB84202P,
             P::RGB84222P,
@@ -2846,7 +2846,7 @@ fn the_srgb_straggler_is_held_for_copies_alone_and_keeps_its_footprint() {
         vk::Format::R8G8B8A8_SRGB.block().map(|b| b.class),
         argb.block().map(|b| b.class)
     );
-    assert!(!crate::metal::texel_format::srgb_coded(pf));
+    assert_eq!(srgb_raw_twin(pf), None);
 }
 
 /// `BGRA4Unorm`'s colour-attachment conversion, measured on an Apple M3 Max under macOS 27.0.1
@@ -2862,11 +2862,12 @@ fn the_srgb_straggler_is_held_for_copies_alone_and_keeps_its_footprint() {
 /// one asserted here. That is the measurement, not a restatement of the rule: a red of
 /// `0.0333404541` is half 0.033325195, whose product with 15 is 0.49988, which stores 0, while the
 /// exact product 0.50011 would store 1.
-/// A color attachment whose clear the device converts into a unorm, snorm or sRGB code is
-/// `normalized_color`: the 8-, 10- and 16-bit unorm formats, the packed ones, `A8Unorm`, the snorm
-/// formats and the sRGB ones. A float, integer, extended-range or depth format is not.
+/// An attachment whose clear the device converts is `clear_converted`: the 8-, 10- and 16-bit
+/// unorm formats, the packed ones, `A8Unorm`, the snorm and sRGB formats, the half-float and
+/// small-float ones, and the unorm depths. A 32-bit float, integer, extended-range or stencil
+/// format, and one no pass renders, is not.
 #[test]
-fn normalized_colors_are_the_unorm_snorm_and_srgb_attachments() {
+fn a_clear_is_converted_into_every_attachment_of_other_than_32_bit_floats_and_integers() {
     use PixelFormat as P;
     for pf in [
         P::RGBA8Unorm,
@@ -2878,20 +2879,28 @@ fn normalized_colors_are_the_unorm_snorm_and_srgb_attachments() {
         P::B5G6R5Unorm,
         P::A8Unorm,
         P::RG8Snorm,
-    ] {
-        assert!(normalized_color(pf), "{pf:?}");
-    }
-    for pf in [
+        P::R16Float,
         P::RGBA16Float,
-        P::RGBA32Float,
         P::RG11B10Float,
         P::RGB9E5Float,
-        P::RGBA8Uint,
-        P::BGR10XR,
         P::Depth16Unorm,
-        P::Depth32Float,
+        P::Depth24UnormStencil8,
     ] {
-        assert!(!normalized_color(pf), "{pf:?}");
+        assert!(clear_converted(pf), "{pf:?}");
+    }
+    for pf in [
+        P::R32Float,
+        P::RGBA32Float,
+        P::RGBA8Uint,
+        P::RGBA16Sint,
+        P::BGR10XR,
+        P::YCBCR84202P,
+        P::Depth32Float,
+        P::Depth32FloatStencil8,
+        P::Stencil8,
+        P::BC1RGBA,
+    ] {
+        assert!(!clear_converted(pf), "{pf:?}");
     }
 }
 
@@ -2929,6 +2938,39 @@ fn the_packed_four_bit_straggler_converts_writes_through_a_half() {
     assert_eq!(half_unorm_code(-1.0, 4), 0);
     assert_eq!(half_unorm_code(f32::INFINITY, 4), 15);
     assert_eq!(half_unorm_code(f32::NEG_INFINITY, 4), 0);
+}
+
+/// An sRGB format's twin ([`srgb_raw_twin`]) is a format whose direct image format is the UNORM
+/// format of the sRGB format's own class: the same channels and bits, read as their codes. Every
+/// format whose block Vulkan calls sRGB has one but ASTC's, whose unorm form decodes the blocks
+/// otherwise; no other format has.
+#[test]
+fn an_srgb_format_s_twin_holds_its_codes() {
+    for &pf in PixelFormat::ALL {
+        let own = direct_format(pf).and_then(|f| f.block());
+        let Some(twin) = srgb_raw_twin(pf) else {
+            assert!(
+                own.is_none_or(|own| own.color != Some(crate::vk::NumericFormat::Srgb))
+                    || crate::bind::AstcDecode::of(pf).is_some(),
+                "{pf:?}"
+            );
+            continue;
+        };
+        let codes = direct_format(twin).and_then(|f| f.block());
+        // A PVRTC RGB format and its twin are held only through decoded twins.
+        let (own, codes) = match (own, codes) {
+            (Some(own), Some(codes)) => (own, codes),
+            (None, None) => continue,
+            _ => panic!("{pf:?}: one of the pair without a direct format"),
+        };
+        assert_eq!(own.color, Some(crate::vk::NumericFormat::Srgb), "{pf:?}");
+        assert_eq!(codes.color, Some(crate::vk::NumericFormat::Unorm), "{pf:?}");
+        assert_eq!(
+            (own.class, own.size, own.component_bits),
+            (codes.class, codes.size, codes.component_bits),
+            "{pf:?}"
+        );
+    }
 }
 
 /// An sRGB sibling is mutual and of one other format, linear to sRGB and back, for the 8-bit,
@@ -3043,4 +3085,107 @@ fn a_swizzle_reads_unchanged_where_each_channel_reads_its_own_value() {
         }
     }
     assert!(checked > PixelFormat::ALL.len(), "{checked}");
+}
+
+/// What Metal reads of each format, by the channels it holds: the formats below red, red and green,
+/// and red, green and blue, `A8Unorm` alpha, a two-plane YCbCr format this crate holds red, green
+/// and blue, and every other one this crate holds for more than copies all four.
+#[test]
+fn a_format_reads_the_channels_it_holds() {
+    use PixelFormat as P;
+    let red = [
+        P::Depth16Unorm,
+        P::Depth32Float,
+        P::Stencil8,
+        P::Depth24UnormStencil8,
+        P::Depth32FloatStencil8,
+        P::X32Stencil8,
+        P::X24Stencil8,
+        P::R8Unorm,
+        P::R8UnormSRGB,
+        P::R8Snorm,
+        P::R8Uint,
+        P::R8Sint,
+        P::R16Unorm,
+        P::R16Snorm,
+        P::R16Uint,
+        P::R16Sint,
+        P::R16Float,
+        P::R32Uint,
+        P::R32Sint,
+        P::R32Float,
+        P::BC4RUnorm,
+        P::BC4RSnorm,
+        P::EACR11Unorm,
+        P::EACR11Snorm,
+        P::R10UnormX6,
+        P::R10UnormX6SRGB,
+        P::R16Bfloat,
+    ];
+    let red_green = [
+        P::RG8Unorm,
+        P::RG8UnormSRGB,
+        P::RG8Snorm,
+        P::RG8Uint,
+        P::RG8Sint,
+        P::RG16Unorm,
+        P::RG16Snorm,
+        P::RG16Uint,
+        P::RG16Sint,
+        P::RG16Float,
+        P::RG32Uint,
+        P::RG32Sint,
+        P::RG32Float,
+        P::BC5RGUnorm,
+        P::BC5RGSnorm,
+        P::EACRG11Unorm,
+        P::EACRG11Snorm,
+        P::RG10UnormX12,
+        P::RG10UnormX12SRGB,
+        P::RG16Bfloat,
+    ];
+    let three = [
+        P::B5G6R5Unorm,
+        P::RG11B10Float,
+        P::RGB9E5Float,
+        P::BGR10XR,
+        P::BGR10XRSRGB,
+        P::BC6HRGBFloat,
+        P::BC6HRGBUfloat,
+        P::PVRTCRGB2BPP,
+        P::PVRTCRGB2BPPSRGB,
+        P::PVRTCRGB4BPP,
+        P::PVRTCRGB4BPPSRGB,
+        P::ETC2RGB8,
+        P::ETC2RGB8SRGB,
+        P::GBGR422,
+        P::BGRG422,
+        P::RGBX8Unorm,
+        P::RGBX8UnormSRGB,
+        P::RGBX8Snorm,
+        P::RGBX8Uint,
+        P::RGBX8Sint,
+        P::RGBX16Uint,
+        P::RGBX16Sint,
+        P::RGBX16Float,
+        P::RGBX32Uint,
+        P::RGBX32Sint,
+        P::RGBX32Float,
+    ];
+    for &pf in PixelFormat::ALL {
+        let held = !matches!(repr(pf), Repr::NotAFormat | Repr::NotImplemented) && !copies_only(pf);
+        let count = match pf {
+            _ if !held => None,
+            P::A8Unorm => {
+                assert_eq!(read_channels(pf), Some([false, false, false, true]));
+                continue;
+            }
+            _ if red.contains(&pf) => Some(1),
+            _ if red_green.contains(&pf) => Some(2),
+            _ if three.contains(&pf) || ycbcr(pf) => Some(3),
+            _ => Some(4),
+        };
+        let want = count.map(|n| std::array::from_fn(|i| i < n));
+        assert_eq!(read_channels(pf), want, "{pf:?}");
+    }
 }

@@ -28,10 +28,8 @@
 //! [`Device::compile_function_from_entries`]), so what the second test counts as spared is what a
 //! sweep of compute states over one kernel pays today.
 
-use std::path::Path;
-
 use crate::budget::{Budget, Meter};
-use crate::device::{Device, DeviceDescription};
+use crate::device::Device;
 use crate::library::Library;
 use crate::metal::{AttributeFormat, StepFunction};
 use crate::pipeline::compile::{compile_stage, compile_stage_from, InputsFrom, StageEntries};
@@ -39,7 +37,7 @@ use crate::pipeline::descriptor::{
     StageInputAttributeDescriptor, StageInputDescriptor, StageInputLayoutDescriptor,
 };
 use crate::pipeline::lower_inputs::LoweringInputs;
-use crate::pipeline::testing::{engine_dir, llvm_assemble, AssembleError};
+use crate::pipeline::testing::{device, engine_dir, llvm_assemble};
 use crate::pipeline::FunctionDescriptor;
 
 /// The entry the sweep is over: a kernel whose first `[[stage_in]]` member is a `float4`, so every
@@ -88,24 +86,8 @@ const FORMATS: [AttributeFormat; 32] = [
 /// cases it is compared against make one.
 const RUNS: [usize; 6] = [1, 2, 4, 8, 16, 32];
 
-/// The committed profile the sweep compiles for.
-fn device() -> Device {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../metal2vulkan-validation/profiles/moltenvk-m3.json");
-    let text = std::fs::read_to_string(path).expect("profile");
-    let desc = DeviceDescription::from_khronos_json(&text, None).expect("description");
-    Device::from_queries(desc).expect("device")
-}
-
-fn fixture() -> Option<Vec<u8>> {
-    match llvm_assemble(&engine_dir().join("kernel_stage_in.ll")) {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected kernel_stage_in.ll: {why}"),
-    }
+fn fixture() -> Vec<u8> {
+    llvm_assemble(&engine_dir().join("kernel_stage_in.ll"))
 }
 
 /// The sweep's one kernel.
@@ -177,8 +159,8 @@ fn alone(device: &Device, kernel: &FunctionDescriptor, format: AttributeFormat) 
 /// in the sweep, and these runs would read it.
 #[test]
 fn a_siblings_compile_costs_the_same_however_many_came_before() {
-    let Some(bitcode) = fixture() else { return };
-    let device = device();
+    let bitcode = fixture();
+    let device = device("moltenvk-m3");
     let kernel = kernel(&bitcode);
     // Each format's work units, as the run of that length read them.
     let mut by_run: Vec<(usize, Vec<u64>)> = Vec::new();
@@ -229,8 +211,8 @@ fn a_siblings_compile_costs_the_same_however_many_came_before() {
 /// compile's word for word in both, so the sharing changes no output.
 #[test]
 fn a_sweeps_siblings_share_one_decode() {
-    let Some(bitcode) = fixture() else { return };
-    let device = device();
+    let bitcode = fixture();
+    let device = device("moltenvk-m3");
     let kernel = kernel(&bitcode);
     // The module the creation path's own compile produces for each sibling, which the shared and
     // apart forms are both held to.

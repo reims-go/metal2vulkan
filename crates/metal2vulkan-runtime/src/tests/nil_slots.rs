@@ -17,18 +17,18 @@
 //! is not there returns: "The behavior of calling any texture member function with a null
 //! texture is undefined." (Metal Shading Language Specification, section 6.13.18, Null Texture
 //! Functions). A device fault or a lost device fails a command buffer here.
-//!
-//! `llvm-as` assembles the fixture; without it the test skips visibly.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
+    use crate::tests::command::on_device::ran;
     use crate::tests::command::on_device::{each_device, within};
-    use crate::tests::draw::on_device::{floats, library, pass, run, state, target, Buffers};
-    use crate::tests::labels::Label;
+    use crate::tests::draw::on_device::{
+        floats, library, pass, put, stage, state, target, Buffers,
+    };
     use crate::{
-        Buffer, ColorAttachmentDescriptor, Device, FunctionDescriptor, HostBytes, IndexClass,
-        Library, PixelFormat, PrimitiveType, Region, RenderPipelineDescriptor, SamplerDescriptor,
-        SamplerState, StageSource, Texture, TextureDescriptor, TextureType, TextureUsage,
+        Buffer, ColorAttachmentDescriptor, Device, IndexClass, Library, PixelFormat, PrimitiveType,
+        RenderPipelineDescriptor, SamplerDescriptor, SamplerState, Texture, TextureDescriptor,
+        TextureType, TextureUsage,
     };
     use metal2vulkan::metal::{
         TessellationFactorStepFunction, TessellationPartitionMode, VertexFormat, VertexStepFunction,
@@ -80,23 +80,17 @@ mod on_device {
     /// textures that are not there.
     const LIVE_PROBE: usize = 4 * PROBE;
 
-    /// The fixture's library, or None where `llvm-as` is missing.
-    fn fixture() -> Option<Library> {
+    /// The fixture's library.
+    fn fixture() -> Library {
         library(&engine_dir().join("nil_slots.ll"))
-    }
-
-    fn function(library: &Library, name: &str) -> StageSource {
-        StageSource::Function(FunctionDescriptor::new(
-            library.function(name).expect("the function"),
-        ))
     }
 
     /// `vertex` with `nil_fragment` into one RGBA8 attachment; for the post-tessellation function,
     /// its control points at buffer 0 (16 bytes each), its tint at buffer 3 per patch, integer
     /// partitions and factors per patch.
     fn descriptor(library: &Library, vertex: &str) -> RenderPipelineDescriptor {
-        let mut d = RenderPipelineDescriptor::new(function(library, vertex));
-        d.fragment = Some(function(library, "nil_fragment"));
+        let mut d = RenderPipelineDescriptor::new(stage(library, vertex));
+        d.fragment = Some(stage(library, "nil_fragment"));
         d.color_attachments[0] = Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA8Unorm));
         if vertex == "nil_post_tess" {
             let mut v = VertexDescriptor::new();
@@ -131,12 +125,7 @@ mod on_device {
         let texture =
             (device.new_texture(&d, Some(index))).unwrap_or_else(|error| panic!("{name}: {error}"));
         let bytes: Vec<u8> = (0..16).flat_map(|_| floats(&TEXEL)).collect();
-        let region = Region {
-            origin: [0, 0, 0],
-            size: [4, 4, 1],
-        };
-        (texture.replace_region(region, 0, 0, HostBytes::from(&bytes[..]), 64, 256))
-            .unwrap_or_else(|error| panic!("{name}: {error}"));
+        put(&texture, 0, 0, &bytes);
         texture
     }
 
@@ -188,7 +177,7 @@ mod on_device {
             None => ok(e.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0)),
         }
         e.end_encoding();
-        run(name, &command_buffer);
+        ran(name, &command_buffer);
     }
 
     /// The plain draw and the patch draw each answer [`defined`] in both of their stages, with
@@ -196,12 +185,10 @@ mod on_device {
     /// answered its texel to a draw before it went.
     #[test]
     fn every_stage_runs_its_live_work_beside_texture_slots_that_hold_no_texture() {
-        let Some(library) = fixture() else {
-            return;
-        };
+        let library = fixture();
         let plain = descriptor(&library, "nil_vertex");
         let patch = descriptor(&library, "nil_post_tess");
-        each_device(Label::NilSlots, |name, _, device| {
+        each_device(|name, _, device| {
             let _textures = (device.grant_indices(IndexClass::Texture, 1, 8))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             let _samplers = (device.grant_indices(IndexClass::Sampler, 1, 1))

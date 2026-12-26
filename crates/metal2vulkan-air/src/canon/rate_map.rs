@@ -12,91 +12,59 @@
 //! fast-math flags, so the module's result is `rate_map_data`'s `shader_screen_to_physical` and
 //! `shader_physical_to_screen` bit for bit: Apple's GPU decoder's, measured on an Apple M4 under
 //! fast and safe math alike, where the device reads `float` denormals and answers `NaN` as Metal
-//! does. The lowering gives these operations, as every `float` `+ - *`, the device's denormals and
-//! `NaN`: Metal's on a device measured to read them so, the device's own elsewhere, noted. The
-//! call's fast-math flags are not carried: the decoder's arithmetic is Apple's, not the source's.
+//! does. The lowering gives these operations, as every `float` `+ - *`, the device's own denormals
+//! and `NaN`, noted. The call's fast-math flags are not carried: the decoder's arithmetic is
+//! Apple's, not the source's.
 //!
 //! The `uint2` overloads (`.v2i32`) become Apple's GPU answers too, measured on an Apple M3 Max
 //! (`rate_map_data`'s `shader_screen_to_physical_integer` and `shader_physical_to_screen_integer`):
 //! screen to physical, per axis, the `float2` decoder at the pixel's centre (`uitofp` of the
 //! coordinate plus 1/2) and the saturating conversion of its answer to `uint`; physical to screen,
 //! the entry of granule `c >> 5` and the bits of `(0 - offset) · reciprocal`, the coordinate's
-//! value not read, as Apple's GPU answers.
+//! value not read, as Apple's GPU answers. `0 - offset` is decided on the offset's bits
+//! ([`Sink::zero_minus`]), not left to an `fsub`: it is `+0` for an offset of zero, whose granule's
+//! answer is then the word 0. NVIDIA's driver folds such an `fsub` into the product that takes it,
+//! `-x` times the reciprocal, whose zero is the word `0x80000000` there, though the module lets no
+//! device rearrange the two or drop a zero's sign.
 
 use crate::budget::Meter;
 use crate::error::Error;
 use crate::intrinsics::{AirIntrinsic, Fragment};
 use crate::ir::{
-    AddrSpace, Align, BinOp, Block, Body, Call, Callee, CastOp, Const, ConstId, Constant, FastMath,
-    FloatPredicate, Idx, Inst, InstId, InstKind, IntFlags, IntPredicate, ModuleParts, Type, TypeId,
-    Value,
+    AddrSpace, Align, BinOp, Body, Call, CastOp, Const, ConstId, Constant, FastMath,
+    FloatPredicate, Inst, InstKind, IntPredicate, ModuleParts, Type, TypeId, Value,
 };
 
 use super::rate_map_data as format;
-use super::rewrite::invariant;
+use super::rewrite::{self, invariant, Becomes};
 
-/// The direction of a decoded call.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Direction {
-    ToPhysical,
-    ToScreen,
-}
-
-/// What a decoded call maps: its direction, and whether it is a `uint2` overload.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Shape {
-    dir: Direction,
-    integer: bool,
-}
-
-impl Shape {
-    const ALL: [Shape; 4] = [
-        Shape {
-            dir: Direction::ToPhysical,
-            integer: false,
-        },
-        Shape {
-            dir: Direction::ToScreen,
-            integer: false,
-        },
-        Shape {
-            dir: Direction::ToPhysical,
-            integer: true,
-        },
-        Shape {
-            dir: Direction::ToScreen,
-            integer: true,
-        },
-    ];
-}
+/// What a rate-map call decodes: whether it maps to physical coordinates (else to the screen's), and
+/// whether it is a `uint2` overload.
+type Shape = (bool, bool);
 
 /// The call's decoded shape, when it is a rate-map call.
 fn decoded(kind: &InstKind) -> Option<(Shape, &Call)> {
-    let InstKind::Call(call) = kind else {
-        return None;
-    };
-    match call.callee {
-        Callee::Air {
-            op:
-                AirIntrinsic::Fragment(Fragment::MapCoordinates {
-                    to_physical,
-                    integer,
-                }),
-            ..
-        } => {
-            let dir = if to_physical {
-                Direction::ToPhysical
-            } else {
-                Direction::ToScreen
-            };
-            Some((Shape { dir, integer }, call))
-        }
+    match kind.air_call()? {
+        (
+            _,
+            AirIntrinsic::Fragment(Fragment::MapCoordinates {
+                to_physical,
+                integer,
+            }),
+            call,
+        ) => Some(((to_physical, integer), call)),
         _ => None,
     }
 }
 
+/// The sign bit of an `f32`.
+const SIGN: u32 = 1 << 31;
+
+/// The exponent bits of an `f32`, all 0 in a zero or a denormal.
+const EXPONENT: u32 = 0xff << 23;
+
 /// The integer constants the decoder uses.
-const INTS: [u32; 12] = [
+const INTS: [u32; 14] = [
     0,
     1,
     u32::MAX,
@@ -109,6 +77,8 @@ const INTS: [u32; 12] = [
     format::HORIZONTAL_TO_PHYSICAL,
     format::VERTICAL_TO_SCREEN,
     format::VERTICAL_TO_PHYSICAL,
+    SIGN,
+    EXPONENT,
 ];
 
 /// The types and constants the decoder uses.
@@ -202,13 +172,7 @@ impl Sink<'_> {
         b: Value,
         m: &mut Meter,
     ) -> Result<Value, Error> {
-        let kind = InstKind::BinOp {
-            op,
-            flags: IntFlags::NONE,
-            fmf: FastMath::NONE,
-            a,
-            b,
-        };
+        let kind = InstKind::bin(op, a, b);
         self.push(ty, kind, m)
     }
 
@@ -224,7 +188,7 @@ impl Sink<'_> {
     }
 
     fn cast(&mut self, op: CastOp, ty: TypeId, v: Value, m: &mut Meter) -> Result<Value, Error> {
-        self.push(ty, InstKind::Cast { op, v }, m)
+        self.push(ty, InstKind::cast(op, v), m)
     }
 
     fn select(
@@ -235,12 +199,7 @@ impl Sink<'_> {
         f: Value,
         m: &mut Meter,
     ) -> Result<Value, Error> {
-        let kind = InstKind::Select {
-            c,
-            t,
-            f,
-            fmf: FastMath::NONE,
-        };
+        let kind = InstKind::select(c, t, f);
         self.push(ty, kind, m)
     }
 
@@ -251,7 +210,7 @@ impl Sink<'_> {
         b: Value,
         m: &mut Meter,
     ) -> Result<Value, Error> {
-        self.push(self.v.i1t, InstKind::ICmp { pred, a, b }, m)
+        self.push(self.v.i1t, InstKind::icmp(pred, a, b), m)
     }
 
     fn fcmp(
@@ -286,14 +245,7 @@ impl Sink<'_> {
             inbounds: false,
         };
         let at = self.push(self.v.ptr, gep, m)?;
-        let load = InstKind::Load {
-            ptr: at,
-            align: Align::from_bytes(4),
-            volatile: false,
-            atomic: None,
-            range: None,
-            speculative: false,
-        };
+        let load = InstKind::load(at, Align::from_bytes(4));
         self.push(ty, load, m)
     }
 
@@ -314,6 +266,18 @@ impl Sink<'_> {
         self.select(self.v.i32t, saturated, max, i, m)
     }
 
+    /// `0 - x` as Metal's GPU computes it, of the `f32` of bits `x`: `+0` for a zero of either sign
+    /// and for a denormal, which it reads as one, else `x` with its sign turned.
+    fn zero_minus(&mut self, x: Value, m: &mut Meter) -> Result<Value, Error> {
+        let i32t = self.v.i32t;
+        let zero = self.v.int(0)?;
+        let exponent = self.int_k(BinOp::And, x, EXPONENT, m)?;
+        let none = self.icmp(IntPredicate::Eq, exponent, zero, m)?;
+        let turned = self.int_k(BinOp::Xor, x, SIGN, m)?;
+        let bits = self.select(i32t, none, zero, turned, m)?;
+        self.cast(CastOp::Bitcast, self.v.f32t, bits, m)
+    }
+
     /// The word of entry `j`'s first word in the table at word `table`.
     fn entry(&mut self, table: Value, j: Value, m: &mut Meter) -> Result<Value, Error> {
         let at = self.int_k(BinOp::Mul, j, format::ENTRY_WORDS, m)?;
@@ -323,7 +287,7 @@ impl Sink<'_> {
     /// One axis of the decoder over the table at word `table`.
     fn axis(
         &mut self,
-        dir: Direction,
+        to_physical: bool,
         map: Value,
         table: Value,
         c: Value,
@@ -331,8 +295,8 @@ impl Sink<'_> {
     ) -> Result<Value, Error> {
         let (i32t, f32t) = (self.v.i32t, self.v.f32t);
         let inv_g = Value::Const(self.v.inv_granularity_f);
-        match dir {
-            Direction::ToPhysical => {
+        match to_physical {
+            true => {
                 // A shader looks up the granule of the screen coordinate plus half a pixel.
                 let half = Value::Const(self.v.half_f);
                 let h = self.float(BinOp::FAdd, c, half, m)?;
@@ -369,7 +333,7 @@ impl Sink<'_> {
                 let q = self.float(BinOp::FMul, c, scale, m)?;
                 self.float(BinOp::FAdd, q, offset, m)
             }
-            Direction::ToScreen => {
+            false => {
                 let t = self.float(BinOp::FMul, c, inv_g, m)?;
                 let k = self.index(t, m)?;
                 let at = self.entry(table, k, m)?;
@@ -387,49 +351,45 @@ impl Sink<'_> {
     /// `shader_physical_to_screen_integer`).
     fn integer_axis(
         &mut self,
-        dir: Direction,
+        to_physical: bool,
         map: Value,
         table: Value,
         c: Value,
         m: &mut Meter,
     ) -> Result<Value, Error> {
         let (i32t, f32t) = (self.v.i32t, self.v.f32t);
-        match dir {
-            Direction::ToPhysical => {
+        match to_physical {
+            true => {
                 // The `float2` decoder at the pixel's centre, its answer converted saturating.
                 let cf = self.cast(CastOp::UIToFP, f32t, c, m)?;
                 let half = Value::Const(self.v.half_f);
                 let centre = self.float(BinOp::FAdd, cf, half, m)?;
-                let r = self.axis(Direction::ToPhysical, map, table, centre, m)?;
+                let r = self.axis(true, map, table, centre, m)?;
                 self.index(r, m)
             }
-            Direction::ToScreen => {
+            false => {
                 // The granule's entry; the coordinate's value is not read.
                 let k = self.int_k(BinOp::LShr, c, format::GRANULE_SHIFT, m)?;
                 let at = self.entry(table, k, m)?;
                 let reciprocal = self.load(map, at, f32t, m)?;
                 let at = self.int_k(BinOp::Add, at, 1, m)?;
-                let offset = self.load(map, at, f32t, m)?;
-                let zero = Value::Const(self.v.zero_f);
-                let d = self.float(BinOp::FSub, zero, offset, m)?;
+                let offset = self.load(map, at, i32t, m)?;
+                let d = self.zero_minus(offset, m)?;
                 let r = self.float(BinOp::FMul, d, reciprocal, m)?;
                 self.cast(CastOp::Bitcast, i32t, r, m)
             }
         }
     }
 
-    /// The decoder of one call of `shape`: coordinate `c`, map pointer `map`, layer `layer`. Its
-    /// last instruction is the result.
+    /// The decoder of one call of `shape`: coordinate `c`, map pointer `map`, layer `layer`.
     fn decode(
         &mut self,
-        shape: Shape,
+        (to_physical, integer): Shape,
         c: Value,
         map: Value,
         layer: Value,
         m: &mut Meter,
     ) -> Result<Value, Error> {
-        let Shape { dir, integer } = shape;
-        let to_physical = dir == Direction::ToPhysical;
         // The layer's horizontal table, unclamped (`rate_map_data::table`); the vertical one is
         // every layer's.
         let offset = self.int_k(BinOp::Mul, layer, format::TABLE_WORDS, m)?;
@@ -443,8 +403,8 @@ impl Sink<'_> {
             let lane = self.v.int(axis)?;
             let ca = self.push(elem, InstKind::ExtractElement { vec: c, idx: lane }, m)?;
             let r = match integer {
-                false => self.axis(dir, map, table, ca, m)?,
-                true => self.integer_axis(dir, map, table, ca, m)?,
+                false => self.axis(to_physical, map, table, ca, m)?,
+                true => self.integer_axis(to_physical, map, table, ca, m)?,
             };
             v = self.push(
                 vec,
@@ -460,111 +420,29 @@ impl Sink<'_> {
     }
 }
 
-/// The number of instructions one call of `shape` becomes.
-fn decoder_len(shape: Shape, v: &Vocab, m: &mut Meter) -> Result<u32, Error> {
-    let mut scratch = Body::default();
-    let mut s = Sink {
-        out: &mut scratch,
-        v,
-    };
-    let any = Value::Const(v.poison_v2);
-    s.decode(shape, any, any, any, m)?;
-    let len = scratch.insts.len();
-    scratch.release(m);
-    u32::try_from(len).map_err(|_| invariant("decoder length"))
-}
-
 /// Replace every rate-map call of `body` by its decoder.
 pub(super) fn expand(body: Body, parts: &mut ModuleParts, m: &mut Meter) -> Result<Body, Error> {
     if !body.insts.iter().any(|(_, i)| decoded(&i.kind).is_some()) {
         return Ok(body);
     }
     let v = Vocab::new(parts, m)?;
-    let mut lens = [0u32; Shape::ALL.len()];
-    for (len, shape) in lens.iter_mut().zip(Shape::ALL) {
-        *len = decoder_len(shape, &v, m)?;
-    }
-    let len_of = |shape: Shape| {
-        (Shape::ALL.iter().zip(lens))
-            .find(|&(s, _)| *s == shape)
-            .map(|(_, len)| len)
-            .ok_or_else(|| invariant("a decoder shape not measured"))
+    let operands = |call: &Call| match *call.args {
+        [c, map, layer] => Ok([c, map, layer]),
+        _ => Err(invariant("a rate-map call without three operands")),
     };
-    // Each old instruction's id in the output: a decoded call's is its decoder's last.
-    let mut result = Vec::new();
-    m.reserve(&mut result, body.insts.len())?;
-    let mut next = 0u32;
-    for (_, inst) in body.insts.iter() {
-        let n = match decoded(&inst.kind) {
-            Some((shape, _)) => len_of(shape)?,
-            None => 1,
-        };
-        next = next
-            .checked_add(n)
-            .ok_or_else(|| invariant("instruction ids"))?;
-        result.push(InstId::new(next - 1));
-    }
-    let map = |val: Value| -> Result<Value, Error> {
-        match val {
-            Value::Inst(i) => result
-                .get(i.index())
-                .map(|&n| Value::Inst(n))
-                .ok_or_else(|| invariant("an operand out of range")),
-            other => Ok(other),
-        }
-    };
-    let mut out = Body::default();
-    for (_, block) in body.blocks.iter() {
-        m.tick(1)?;
-        let start = InstId::new(u32::try_from(out.insts.len()).map_err(|_| invariant("ids"))?);
-        for i in block.inst_ids() {
-            let inst = body
-                .insts
-                .get(i)
-                .ok_or_else(|| invariant("instruction out of range"))?;
-            match decoded(&inst.kind) {
-                Some((shape, call)) => {
-                    let [c, ptr, layer] = call.args.as_ref() else {
-                        return Err(invariant("a rate-map call without three operands"));
-                    };
-                    let (c, ptr, layer) = (map(*c)?, map(*ptr)?, map(*layer)?);
-                    let mut s = Sink {
-                        out: &mut out,
-                        v: &v,
-                    };
-                    s.decode(shape, c, ptr, layer, m)?;
-                }
-                None => {
-                    let mut kind = inst.kind.clone();
-                    let mut failed = None;
-                    kind.for_each_value_mut(|val| match map(*val) {
-                        Ok(n) => *val = n,
-                        Err(e) => {
-                            failed.get_or_insert(e);
-                        }
-                    });
-                    if let Some(e) = failed {
-                        return Err(e);
-                    }
-                    out.push_inst(Inst { ty: inst.ty, kind }, m)?;
-                }
-            }
-            let want = result.get(i.index()).map(|r| r.index() + 1);
-            if want != Some(out.insts.len()) {
-                return Err(invariant("the decoder's length differs from its measure"));
-            }
-        }
-        let end = InstId::new(u32::try_from(out.insts.len()).map_err(|_| invariant("ids"))?);
-        out.blocks.push(
-            Block {
-                start,
-                end,
-                name: block.name,
-            },
-            m,
-        )?;
-    }
-    m.release(result.len().saturating_mul(std::mem::size_of::<InstId>()));
+    let out = rewrite::expand(
+        &body,
+        &mut (),
+        |_, out, (_, inst), renamed, m| {
+            let Some((shape, call)) = decoded(&inst.kind) else {
+                return Ok(Becomes::Itself);
+            };
+            let [c, map, layer] = operands(call)?.map(|v| renamed.value(v));
+            let mut sink = Sink { out, v: &v };
+            sink.decode(shape, c, map, layer, m).map(Becomes::Value)
+        },
+        m,
+    )?;
     // The body the decoders replaced is freed.
     body.release(m);
     Ok(out)

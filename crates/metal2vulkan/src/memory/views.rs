@@ -4,8 +4,9 @@
 //! `StorageBuffer` block `{ u32 words[]; }` (std430, `ArrayStride` 4). It is valid on every
 //! profile, reads and writes every leaf through word composition (`memory::leaf`), and its
 //! `OpArrayLength` is the bound range in words, so the padded byte size is available to the
-//! in-shader containment check. The serializer decorates it `Aliased`: two Metal buffer slots may
-//! be bound to the same memory.
+//! in-shader containment check. The serializer decorates it `Aliased` (two Metal buffer slots may
+//! be bound to the same memory) unless it is the only view of an argument the AIR declares
+//! unaliased (`ModuleBuilder::unaliased_buffer`).
 //!
 //! A slot may also have **narrow views** ([`NarrowView`]): `StorageBuffer { u16[] }` and `{
 //! u8[] }` blocks at the slot's binding (`ModuleBuilder::resource_view`), declared only where the
@@ -13,9 +14,9 @@
 //! `shaderInt16`, `storageBuffer8BitAccess` and `shaderInt8`) and an access of the slot reads or
 //! writes a leaf in one such unit. A unit holds exactly the leaf's bytes, so it is loaded and
 //! stored plainly, without the word's shift or the sub-word store's two atomics (`memory::leaf`).
-//! The binder contract (descriptor bases congruent to the Metal address modulo 16) carries a leaf's
-//! alignment of 1 or 2 to the unit index, and the word view's `OpArrayLength` still contains every
-//! access.
+//! The consumer's contract (descriptor bases congruent to the Metal address modulo 16) carries a
+//! leaf's alignment of 1 or 2 to the unit index, and the word view's `OpArrayLength` still contains
+//! every access.
 //!
 //! A slot may also have a **`uvec4` view** or a **`uvec2` view** ([`VecView`]): `StorageBuffer {
 //! uvec4[] }` or `StorageBuffer { uvec2[] }` at the slot's binding, declared where an access of
@@ -23,7 +24,7 @@
 //! `residual + m` proven a multiple of 16 (8) (`memory::leaf`'s placement: the residual's alignment
 //! is the bind offset's, and `m`'s is its structure's), and the `uvec4` view also where four word
 //! stores of one block at consecutive words of the slot are one 16-byte store at an offset each
-//! invocation finds a multiple of 16 (`lower::access::quad`). The binder's 16-byte-aligned
+//! invocation finds a multiple of 16 (`lower::access::quad`). The consumer's 16-byte-aligned
 //! descriptor bases carry that alignment to the unit index `(residual + m) / 16` or `/ 8`. A bound
 //! range ends at its bind offset plus the buffer's length, rounded up only to
 //! `robustStorageBufferAccessSizeAlignment` (at most 4), so such a unit can straddle the range's
@@ -36,9 +37,7 @@ use crate::pipeline::sym::{ResourceKind, ResourceSlot, SlotRef};
 use crate::spirv::builder::{FunctionBuilder, ModuleBuilder};
 use crate::spirv::error::BResult;
 use crate::spirv::ids::{GlobalId, TypeId, Value};
-use crate::spirv::ir::{
-    natural_layout, BinOp, ConstBits, Constant, ConvOp, LayoutRule, MemAccess, StorageClass, Type,
-};
+use crate::spirv::ir::{natural_layout, BinOp, ConvOp, LayoutRule, MemAccess, StorageClass, Type};
 
 /// A declared view.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,7 +47,7 @@ pub struct View {
     pub u32_ty: TypeId,
 }
 
-/// The least alignment of a Metal buffer slot's descriptor base: the binder starts every view's
+/// The least alignment of a Metal buffer slot's descriptor base: the consumer starts every view's
 /// range at a multiple of `max(minStorageBufferOffsetAlignment, 16)` bytes from the allocation's
 /// start ([`base_alignment`]), so with the allocation's first byte at a 16-byte-aligned Metal
 /// address, a descriptor byte is congruent to its Metal address modulo 16 and a 16-byte leaf whose
@@ -63,10 +62,7 @@ pub fn base_alignment(min_offset: u64) -> u64 {
 }
 
 fn u32_type(mb: &mut ModuleBuilder) -> BResult<TypeId> {
-    mb.ty(Type::Int {
-        width: 32,
-        signed: false,
-    })
+    mb.uint_ty(32)
 }
 
 /// The `Buffer` descriptor binding symbol of `slot`, which every view of the slot is declared at.
@@ -102,10 +98,7 @@ pub fn declare_in(mb: &mut ModuleBuilder, slot: SlotRef, words: Option<u32>) -> 
 /// bytes apart.
 fn uniform_block(mb: &mut ModuleBuilder, elem: TypeId, stride: u32, len: u32) -> BResult<TypeId> {
     let u32_ty = u32_type(mb)?;
-    let len = mb.constant(Constant::Scalar {
-        ty: u32_ty,
-        bits: ConstBits(u64::from(len.max(1))),
-    })?;
+    let len = mb.scalar_const(u32_ty, u64::from(len.max(1)))?;
     let member = mb.ty(Type::Array {
         elem,
         len,
@@ -135,22 +128,17 @@ pub fn declare_at(mb: &mut ModuleBuilder, sym: ResourceSlot) -> BResult<View> {
     Ok(View { global, u32_ty })
 }
 
-fn k(fb: &mut FunctionBuilder<'_>, v: u32) -> BResult<Value> {
-    let c = fb.u32_const(v)?;
-    fb.module().const_value(c)
-}
-
 /// A pointer to word `word` (a `u32` index) of `view`.
 pub fn word_ptr(fb: &mut FunctionBuilder<'_>, view: View, word: Value) -> BResult<Value> {
     let base = fb.module().global_value(view.global)?;
-    let zero = k(fb, 0)?;
+    let zero = fb.u32_value(0)?;
     fb.access_chain(base, &[zero, word])
 }
 
 /// Load word `word` (a `u32` index) of `view`.
 pub fn read_word(fb: &mut FunctionBuilder<'_>, view: View, word: Value) -> BResult<Value> {
     let base = fb.module().global_value(view.global)?;
-    let zero = k(fb, 0)?;
+    let zero = fb.u32_value(0)?;
     let p = fb.access_chain(base, &[zero, word])?;
     fb.load(p, MemAccess::default())
 }
@@ -285,7 +273,7 @@ impl UnitViews {
 
 /// Declare the `uvecN` view (`N = lanes`, 2 or 4) of `slot`, whose word view [`declare`]
 /// declared: `StorageBuffer { uvecN[] }` (std430, `ArrayStride` `4N`). The serializer decorates it
-/// `Aliased` as every storage view of a Metal buffer.
+/// and the word view `Aliased`: they are one memory.
 pub fn declare_vec(mb: &mut ModuleBuilder, slot: SlotRef, lanes: u32) -> BResult<VecView> {
     let sym = binding_symbol(slot);
     let u32_ty = u32_type(mb)?;
@@ -317,7 +305,7 @@ pub fn read_vec(
     ops: MemAccess,
 ) -> BResult<Value> {
     let base = fb.module().global_value(view.global)?;
-    let zero = k(fb, 0)?;
+    let zero = fb.u32_value(0)?;
     let p = fb.access_chain(base, &[zero, index])?;
     fb.load(p, ops)
 }
@@ -331,7 +319,7 @@ pub fn write_vec(
     ops: MemAccess,
 ) -> BResult<()> {
     let base = fb.module().global_value(view.global)?;
-    let zero = k(fb, 0)?;
+    let zero = fb.u32_value(0)?;
     let p = fb.access_chain(base, &[zero, index])?;
     fb.store(p, value, ops)
 }
@@ -374,7 +362,7 @@ pub fn declare_narrow(mb: &mut ModuleBuilder, slot: SlotRef, bytes: u32) -> BRes
 /// A pointer to unit `index` (a `u32` index of `view.bytes`-byte units) of narrow view `view`.
 fn unit_ptr(fb: &mut FunctionBuilder<'_>, view: NarrowView, index: Value) -> BResult<Value> {
     let base = fb.module().global_value(view.global)?;
-    let zero = k(fb, 0)?;
+    let zero = fb.u32_value(0)?;
     fb.access_chain(base, &[zero, index])
 }
 
@@ -416,6 +404,6 @@ pub fn write_unit(
 pub fn storage_bytes(fb: &mut FunctionBuilder<'_>, view: View) -> BResult<Value> {
     let base = fb.module().global_value(view.global)?;
     let len = fb.array_length(base, 0)?;
-    let four = k(fb, 4)?;
+    let four = fb.u32_value(4)?;
     fb.binary(BinOp::IMul, len, four)
 }

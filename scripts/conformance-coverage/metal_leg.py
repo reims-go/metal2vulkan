@@ -29,20 +29,15 @@ resolved against the type its receiver typed to.
 
 A call site also carries where it sits: the function that holds it, and the **gates** around it, so
 a call made only for one step of the case vocabulary is attributed to that step and not to every
-case that encodes any step at all. Two kinds of gate are read, and a call carries every one that
-encloses it:
-
-* a `match` arm's variant, as `Enum::Variant` ([`arms_of`]), which a case satisfies by naming that
-  variant;
-* a guard on one field of the suite's **own** vocabulary, as `field:name` ([`guards_of`]), which a
-  case satisfies by stating that field. One shared encoder sets fifty fields of a descriptor, each
-  behind `if let Some(x) = pass.field`, so without this a case that states one of them reads as
-  reaching all fifty.
+case that encodes any step at all. A gate is a `match` arm's variant, as `Enum::Variant`
+([`arms_of`]), which a case satisfies by naming that variant, and a call carries every one that
+encloses it.
 """
 
 import re
 import sys
 from dataclasses import dataclass, field
+from functools import cache
 from pathlib import Path
 
 #: Rust types that wrap the Metal type a value really is.
@@ -95,6 +90,7 @@ THROUGH = {
 }
 
 
+@cache
 def blanked(text: str) -> str:
     """`text` with comments and string literals replaced by spaces of the same length.
 
@@ -307,8 +303,7 @@ class Call:
     file: str
     #: The function that holds it.
     function: str
-    #: The gates around it, outermost first: a `match` arm's variant as `Enum::Variant`, and a
-    #: guard on one field of the suite's own vocabulary as `field:name`.
+    #: The gates around it, outermost first: a `match` arm's variant as `Enum::Variant`.
     gates: tuple[str, ...]
     #: The Rust name, which is the selector with `:` as `_`.
     rust: str
@@ -349,8 +344,8 @@ class Leg:
     by_uniqueness: list[tuple[str, str, str]] = field(default_factory=list)
     #: Which functions call which, by name, for the reachability closure.
     calls_function: dict[str, set[str]] = field(default_factory=dict)
-    #: The gates each function's calls to other functions sit under, the same two kinds as
-    #: [`Call.gates`][Call]: what a case must name, and what it must state, to reach through here.
+    #: The gates each function's calls to other functions sit under, as [`Call.gates`][Call]:
+    #: what a case must name to reach through here.
     function_gates: dict[tuple[str, str], set[tuple[str, ...]]] = field(default_factory=dict)
 
 
@@ -454,84 +449,6 @@ def arms_of(text: str, start: int, end: int, enums: set[str]) -> list[tuple[int,
                 if name.group(1) in enums:
                     out.append((arrow, body_end, f"{name.group(1)}::{name.group(2)}"))
             i = body_end + 1
-    return out
-
-
-#: How a gate on a field of the suite's own vocabulary is spelled, so a reader of a gate set can
-#: tell it from a `match` arm's `Enum::Variant` and strip it where only the variants are wanted.
-GATE_FIELD = "field:"
-
-#: The `if` conditions whose body is reached only where the field is **stated**, read from the
-#: condition text between `if` and the block it opens. An `Option` unwrapped, one asked whether it
-#: is there, and a collection asked whether it is not empty: in each the field names what the
-#: case had to state for the call inside to happen at all.
-#:
-#: A bare boolean field (`if descriptor.read_only {`) is **not** one of these. Its body is reached
-#: on one of the two values the field can hold, and which value a case states is nowhere in the
-#: text this reads -- the same limit that keeps a field axis from carrying a two-values check --
-#: so reading it as a gate would refuse a case that states the field and sets it false.
-STATED = (
-    # `if let Some(x) = pass.visibility`, `if let Some(depth) = &pass.depth`, and the same with an
-    # adapter on the end: `if let Some(label) = self.pass.label.as_ref()`.
-    re.compile(
-        r"^let\s+(?:Some|Ok)\s*\(.*\)\s*=\s*&?\s*(?:mut\s+)?[A-Za-z_][\w.]*?\.(\w+)\s*"
-        r"(?:\.\s*(?:as_ref|as_deref|as_mut|clone|to_owned)\s*\(\s*\))?$"
-    ),
-    re.compile(r"^&?\s*[A-Za-z_][\w.]*?\.(\w+)\s*\.\s*is_some\s*\(\s*\)$"),
-    re.compile(r"^!\s*&?\s*[A-Za-z_][\w.]*?\.(\w+)\s*\.\s*is_empty\s*\(\s*\)$"),
-)
-
-
-def _condition_end(text: str, start: int, end: int) -> int:
-    """Where the `if` condition that starts at `start` ends: the `{` it opens, or `-1`.
-
-    Only round and square brackets nest here: a `{` at bracket depth zero is the body's, and one
-    inside a call (`if let Some(x) = make(Thing { a: 1 })`) is not.
-    """
-    depth = 0
-    for i in range(start, end):
-        c = text[i]
-        if c in "([":
-            depth += 1
-        elif c in ")]":
-            depth -= 1
-        elif c == "{" and depth == 0:
-            return i
-        elif c == ";" and depth == 0:
-            # A `let .. else` or a statement boundary: this `if` opens no block here.
-            return -1
-    return -1
-
-
-def guards_of(text: str, start: int, end: int) -> list[tuple[int, int, str]]:
-    """Every guard in `text[start:end]` on a field of the suite's own vocabulary, with its span.
-
-    The gate is the **field's name**, as `field:name`, and the span is the guarded block alone: an
-    `else` branch opens its own block, which this one does not cover, so a call Metal makes only
-    where the field is absent carries no gate for it.
-
-    This is what makes an item's attribution per **field** rather than per shared encoder. The
-    Metal leg builds one descriptor in one function, setting each field under its own guard, so
-    every case that calls that encoder reaches every call site in it; the guard says which of them
-    the case's own data could ever have taken.
-
-    The field is read by name and not by the struct it belongs to, because the typing here follows
-    Metal's types and not the suite's. Two vocabulary structs with a field of one name are read as
-    one gate, which is generous in the safe direction: it can let a declaration through, never
-    refuse a true one.
-    """
-    out: list[tuple[int, int, str]] = []
-    for match in re.finditer(r"\bif\s", text[start:end]):
-        at = start + match.end()
-        brace = _condition_end(text, at, end)
-        if brace < 0:
-            continue
-        condition = " ".join(text[at:brace].split())
-        for shape in STATED:
-            found = shape.match(condition)
-            if found:
-                out.append((brace, block(text, brace)[1], GATE_FIELD + found.group(1)))
-                break
     return out
 
 
@@ -703,10 +620,16 @@ class Typing:
         #: Each function of the leg whose declared return is a **tuple**, to that tuple's parts,
         #: which is what types one slot of `let (command_buffer, encoder) = self.pass(..)?`.
         self.returns = returns or {}
+        #: The structs the leg declares, whose fields a pattern may bind by name.
+        self.structs: set[str] = set()
         #: Each name's bindings, as `(offset, declared type, initializer)`, in source order.
         self.bindings: dict[str, list[tuple[int, str, str]]] = {}
         #: Parameters, which hold for the whole body.
         self.names: dict[str, str] = {}
+        #: Each parameter whose declared type is a tuple, to that tuple's parts.
+        self.tuples: dict[str, list[str]] = {}
+        #: Each generic function of the leg that answers what its first argument holds.
+        self.passes: set[str] = set()
         #: Where the expression being typed sits, so a binding after it does not answer it.
         self.at = 0
         #: The closures being typed, so one that calls itself answers nothing rather than looping.
@@ -778,6 +701,10 @@ class Typing:
             name, decl = part.split(":", 1)
             name = name.strip().removeprefix("mut ").strip()
             if IDENT.fullmatch(name):
+                parts = _tuple_parts(decl) if decl.strip().lstrip("&").startswith("(") else []
+                if parts:
+                    self.tuples[name] = parts
+                    continue
                 ty = metal_type(decl)
                 if ty:
                     self.names[name] = ty
@@ -819,6 +746,8 @@ class Typing:
                     # `Ok(..)` and `Some(..)` answer what they hold, as the adapters that unwrap
                     # them answer what they held.
                     return self.expression(expr[open_at + 1 : -1])
+                if head.split("::")[-1].strip() in self.passes:
+                    return self.expression(_split(expr[open_at + 1 : -1])[0])
                 if head.strip() in self.locals:
                     return self.locals[head.strip()]
                 return self.closure_answer(head.strip())
@@ -840,6 +769,10 @@ class Typing:
         else:
             ty = self.name(head)
             steps = steps[1:]
+            if not ty and steps and head in self.bindings:
+                # A field of a value of one of the leg's own structs.
+                ty = self.fields.get(steps[0].split("[")[0], "")
+                steps = steps[1:]
         for step in steps:
             if not ty:
                 return ""
@@ -864,8 +797,9 @@ class Typing:
         annotation is a tuple, the expression's slot where the expression is one, and otherwise the
         slot of the tuple the called function declares it answers. `Some(p)` and `Ok(p)` are
         transparent, as [`THROUGH`] makes the same adapters transparent in an expression. A
-        variant's payload takes the type the enum declares for it. A slot this cannot name binds
-        nothing, rather than binding a name to the whole of what the pattern destructured.
+        variant's payload takes the type the enum declares for it, and a struct's field the type
+        the struct does. A slot this cannot name binds nothing, rather than binding a name to the
+        whole of what the pattern destructured.
         """
         pattern = pattern.strip()
         while True:
@@ -891,6 +825,14 @@ class Typing:
                     decls[i] if len(decls) == len(parts) else "",
                     exprs[i] if len(exprs) == len(parts) else "",
                 )
+            return
+        held = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^{]*>)?\s*\{(.*)\}", pattern, re.S)
+        if held and held.group(1) in self.structs:
+            for part in _split(held.group(2)):
+                name, _, inner = part.partition(":")
+                name = re.sub(r"^\s*(?:ref\s+|mut\s+)*", "", name).strip()
+                if name in self.fields:
+                    self.bind_pattern(at, inner or name, self.fields[name], "")
             return
         held = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_:]*)\s*\((.*)\)", pattern, re.S)
         if not held:
@@ -963,8 +905,11 @@ class Typing:
             self.inside.discard(name)
 
     def tuple_answer(self, expr: str) -> list[str]:
-        """The parts of the tuple a call of one of the leg's own functions answers, or `[]`."""
+        """The parts of the tuple `expr` is, a parameter or a call of one of the leg's own
+        functions, or `[]`."""
         expr = _unsafe_as_parens(" ".join(expr.split())).strip("&*").strip().rstrip("?;").strip()
+        if expr in self.tuples:
+            return self.tuples[expr]
         if not expr.endswith(")"):
             return []
         open_at = _matching(expr)
@@ -985,7 +930,7 @@ class Typing:
         """
         for match in re.finditer(r"\blet\s+([^=;]*?)\s*=(?!=)", text[start:end]):
             at = start + match.end()
-            before = text[: start + match.start()].rstrip()
+            before = text[start : start + match.start()].rstrip()[-len("while") - 1 :]
             block_form = bool(re.search(r"\b(?:if|while)$", before))
             pattern, decl = _annotated(match.group(1))
             stop = _initializer_end(text, at, end, block_form)
@@ -1275,27 +1220,47 @@ OF_ELEMENT = frozenset(
 ) - {"map_err", "or_else", "ok_or_else", "unwrap_or_else", "map_or_else"}
 
 
+def aliases_expanded(text: str) -> str:
+    """`text` with each type alias it declares written out where the alias is used.
+
+    A signature that answers `OpenPass` names a command buffer and an encoder no less than one that
+    spells the two. An array's `;` inside its brackets is not the end of the declaration.
+    """
+    for match in list(re.finditer(r"\btype\s+(\w+)(?:<[^=]*>)?\s*=\s*((?:\[[^\]]*\]|[^;\[])+);", text)):
+        text = re.sub(rf"(?<!type )\b{match.group(1)}\b", lambda _, to=match.group(2): to, text)
+    return text
+
+
 def read_leg(api: Api, src: Path, files: list[str], enums: set[str]) -> Leg:
     """Every Metal call the leg's `files` make, typed."""
     leg = Leg()
     blank = {
-        name: without_test_modules(blanked((src / name).read_text())) for name in files
+        name: aliases_expanded(without_test_modules(blanked((src / name).read_text())))
+        for name in files
     }
     fields: dict[str, str] = {}
     answers: dict[str, str] = {}
     variants: dict[str, str] = {}
     returns: dict[str, list[str]] = {}
     closures: dict[str, str] = {}
+    passes: set[str] = set()
     #: Every function the leg declares, by name: what a bare path handed to a combinator has to be
     #: one of before it is read as an edge ([`HIGHER_ORDER`]).
     declared: set[str] = set()
+    structs: set[str] = set()
     for name, text in blank.items():
         for struct in re.findall(r"\bstruct\s+([A-Za-z_][A-Za-z0-9_]*)", text):
+            structs.add(struct)
             fields.update(struct_fields(text, struct))
         variants.update(variant_fields(text))
         for fn in functions(text, name):
             declared.add(fn.name)
             arrow = fn.signature.rfind("->")
+            # `fn some<T>(made: Option<T>, call: &str) -> Answer<T>`: an adapter of the leg's own.
+            if held := re.match(r"\s*<\s*([A-Z])\b[^(]*\(([^,)]*)", fn.signature[:arrow]):
+                of = re.compile(rf"\b{held.group(1)}\b")
+                if of.search(held.group(2)) and of.search(fn.signature[arrow:]):
+                    passes.add(fn.name)
             if arrow >= 0:
                 ty = metal_type(fn.signature[arrow + 2 :])
                 if ty:
@@ -1310,9 +1275,11 @@ def read_leg(api: Api, src: Path, files: list[str], enums: set[str]) -> Leg:
                     closures[fn.name] = ty
     for name, text in blank.items():
         for fn in functions(text, name):
-            gates = arms_of(text, fn.start, fn.end, enums) + guards_of(text, fn.start, fn.end)
+            gates = arms_of(text, fn.start, fn.end, enums)
             typing = Typing(api, fields, answers, variants, returns)
             typing.closures = closures
+            typing.structs = structs
+            typing.passes = passes
             typing.floor = fn.start
             typing.param_types(fn.signature)
             # Every binding of the body, so a use of a name is typed by the one nearest before it.
@@ -1402,8 +1369,12 @@ def read_leg(api: Api, src: Path, files: list[str], enums: set[str]) -> Leg:
                     # pile rather than `foreign`: `alloc` and `class` are `NSObject`'s and belong
                     # to no Metal container at all, while this is a Metal selector the crate has no
                     # name for, and the caller checks the coverage map for a row of it.
+                    # A receiver that types names the selector's container all the same, so the
+                    # call carries the item it would be, which the caller keeps where the map has it.
                     leg.private.append((name, fn.name, rust, selector))
-                    leg.calls.append(Call(name, fn.name, here, rust, "", None))
+                    ty = typing.typed(recv, at) or ""
+                    item = (ty, selector) if ty else None
+                    leg.calls.append(Call(name, fn.name, here, rust, ty, item))
                     continue
                 ty = typing.typed(recv, at)
                 item = api.binds(ty, rust) if ty else None
@@ -1440,6 +1411,16 @@ def read_leg(api: Api, src: Path, files: list[str], enums: set[str]) -> Leg:
                 if qualifier and qualifier[-1][:1].isupper() and qualifier[-1] != "Self":
                     continue
                 here = tuple(v for lo, hi, v in gates if lo <= at < hi)
+                leg.calls_function.setdefault(fn.name, set()).add(rust)
+                leg.function_gates.setdefault((fn.name, rust), set()).add(here)
+            # A literal of one of Metal's plain structs, which is all the header's inline maker of it
+            # is (`MTLClearColorMake`), and what `objc2-metal` has in its place.
+            for match in re.finditer(r"\b(MTL[A-Za-z0-9]+)\s*\{", text[fn.start : fn.end]):
+                at = fn.start + match.start()
+                if text[:at].rstrip().endswith("->"):
+                    continue
+                here = tuple(v for lo, hi, v in gates if lo <= at < hi)
+                rust = f"{match.group(1)}Make"
                 leg.calls_function.setdefault(fn.name, set()).add(rust)
                 leg.function_gates.setdefault((fn.name, rust), set()).add(here)
             # A function of the leg handed to a combinator as a **value**, which is an edge of the

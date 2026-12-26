@@ -1,18 +1,18 @@
 use sha2::{Digest, Sha256};
-use std::fs;
 use std::path::{Path, PathBuf};
-mod build_support;
 mod product_fingerprint;
-use build_support::hash_files;
-use product_fingerprint::{collect_files, product_fingerprint};
+use product_fingerprint::{
+    collect_files, crate_sources, hash_files, hex, is_test, product_fingerprint,
+};
 
 fn main() {
-    // The product fingerprint (`product_fingerprint.rs`): the translator's and the dev-tools
-    // crate's sources beside this crate in the workspace's crates/, and nothing of this crate.
-    println!(
-        "cargo:rustc-env=METAL2VULKAN_PRODUCT_FINGERPRINT={}",
-        product_fingerprint(Path::new(".."))
-    );
+    // What this script works out, by the name `built!` gives it ([`write_built`]).
+    let mut built: Vec<(&str, String)> = Vec::new();
+
+    // The product fingerprint (`product_fingerprint.rs`): the translator's, the AIR front end's and
+    // the dev-tools crate's sources beside this crate in the workspace's crates/, and nothing of
+    // this crate.
+    built.push(("product", product_fingerprint(Path::new(".."))));
 
     // This crate's own sources (its manifest, this script and its fingerprint modules, and every
     // file under src/): the build
@@ -22,33 +22,19 @@ fn main() {
     let validation = PathBuf::from(".");
     let mut validation_hash = Sha256::new();
     hash_files(&mut validation_hash, &validation, &crate_files(&validation));
-    println!(
-        "cargo:rustc-env=METAL2VULKAN_VALIDATION_FINGERPRINT={}",
-        hex(&validation_hash.finalize())
-    );
+    built.push(("validation", hex(&validation_hash.finalize())));
 
-    // The runtime crate's sources (`metal2vulkan-runtime`: its manifest and the files its module
-    // tree compiles, `build_support::product_files`), through which the engine candidate runs a
-    // case: a row it ran is current only for this build of them
+    // The runtime crate's sources (`metal2vulkan-runtime`), through which the engine candidate runs
+    // a case: a row it ran is current only for this build of them
     // (`candidate::engine::runtime_fingerprint`).
-    let runtime_crate = Path::new("../metal2vulkan-runtime");
-    println!(
-        "cargo:rerun-if-changed={}",
-        runtime_crate.join("src").display()
-    );
-    let mut runtime_crate_files = vec![runtime_crate.join("Cargo.toml")];
-    runtime_crate_files.extend(build_support::product_files(runtime_crate));
-    runtime_crate_files.sort();
+    let runtime_crate_files = crate_sources(Path::new("../metal2vulkan-runtime"));
     let mut runtime_crate_hash = Sha256::new();
     hash_files(
         &mut runtime_crate_hash,
         Path::new(".."),
         &runtime_crate_files,
     );
-    println!(
-        "cargo:rustc-env=METAL2VULKAN_RUNTIME_CRATE_FINGERPRINT={}",
-        hex(&runtime_crate_hash.finalize())
-    );
+    built.push(("runtime_crate", hex(&runtime_crate_hash.finalize())));
 
     // Authoring-capability classification (`triage::ANALYZER_ABI`) reads exactly these files of
     // this crate beside the product: its manifest (which selects the product's features) and the
@@ -102,23 +88,16 @@ fn main() {
         .collect::<Vec<_>>();
     let mut classifier_hash = Sha256::new();
     hash_files(&mut classifier_hash, &validation, &classifier_files);
-    println!(
-        "cargo:rustc-env=METAL2VULKAN_CLASSIFIER_INPUTS={}",
-        classifier_inputs.join(":")
-    );
-    println!(
-        "cargo:rustc-env=METAL2VULKAN_CLASSIFIER_FINGERPRINT={}",
-        hex(&classifier_hash.finalize())
-    );
+    built.push(("classifier_inputs", classifier_inputs.join(":")));
+    built.push(("classifier", hex(&classifier_hash.finalize())));
 
     // The product's runtime: the modules that act on a compiled pipeline after the compile, whose
-    // behaviour C3's currency holds to `metal2vulkan::cache::RUNTIME_VERSION` beside an artifact's
-    // content digest. That is `src/bind` (argument-buffer layouts, the texel decoders, rate maps,
-    // indirect-command records, the heap classes and status words),
+    // behaviour `metal2vulkan::cache::RUNTIME_VERSION` versions. That is `src/bind` (argument-buffer layouts, the texel decoders, rate maps,
+    // the heap classes and status words),
     // the device a run opens and what it enables (`src/device`,
     // `src/ash_interop`), the Vulkan and Metal vocabularies the runtime maps (`src/vk`,
-    // `src/metal`, and the AIR front end's `metal2vulkan-air/src/metal`, whose `MTLDataType`
-    // `metal` re-exports), the record and table formats it writes (indirect commands, the rate
+    // `src/metal`, the operations of their bit sets in `src/flags.rs`, and the AIR front end's
+    // `metal2vulkan-air/src/metal`, whose `MTLDataType` `metal` re-exports), the table formats it writes (the rate
     // map, function tables; the rate map's and function table's words are the AIR front end's
     // `metal2vulkan-air/src/canon` formats), the wide roots, handles and the threadgroup regions'
     // alignment (`src/memory`), the dispatch-region encoding (`src/lower/dispatch.rs`, and the
@@ -130,10 +109,10 @@ fn main() {
     // path is a product file below the workspace's crates/ directory, this crate's parent: those
     // listed here and the Rust sources under `metal2vulkan/src/bind/`, test modules aside
     // (`runtime_files`, so a file added there joins), all sorted as strings. The guard test in
-    // `candidate::engine::artifact` requires this hash to be the one validation pins
+    // `candidate::engine::runtime_sources` requires this hash to be the one validation pins
     // (`runtime-sources.sha256`), and the inputs to be closed over the module files their non-test
     // code reaches (each is an input, or listed there with why a run does not depend on it beyond
-    // the artifact digest).
+    // the compiled pipeline).
     let listed = [
         "metal2vulkan-air/src/canon/function_table.rs",
         "metal2vulkan-air/src/canon/rate_map_data.rs",
@@ -148,16 +127,13 @@ fn main() {
         "metal2vulkan/src/device/enables.rs",
         "metal2vulkan/src/device/function_storage.rs",
         "metal2vulkan/src/device/khronos.rs",
-        "metal2vulkan/src/device/mechanism.rs",
         "metal2vulkan/src/device/metal.rs",
         "metal2vulkan/src/device/mod.rs",
         "metal2vulkan/src/device/profile.rs",
         "metal2vulkan/src/device/requirements.rs",
         "metal2vulkan/src/device/subgroup.rs",
+        "metal2vulkan/src/flags.rs",
         "metal2vulkan/src/float16.rs",
-        "metal2vulkan/src/indirect_commands.rs",
-        "metal2vulkan/src/indirect_commands/descriptor.rs",
-        "metal2vulkan/src/indirect_commands/host.rs",
         "metal2vulkan/src/lower/dispatch.rs",
         "metal2vulkan/src/lower/users.rs",
         "metal2vulkan/src/lower/arith/exact_division.rs",
@@ -180,7 +156,6 @@ fn main() {
         "metal2vulkan/src/metal/mod.rs",
         "metal2vulkan/src/metal/sampler.rs",
         "metal2vulkan/src/metal/state.rs",
-        "metal2vulkan/src/metal/texel_format.rs",
         "metal2vulkan/src/metal/vertex.rs",
         "metal2vulkan/src/pipeline/table.rs",
         "metal2vulkan/src/vk/generated.rs",
@@ -201,58 +176,56 @@ fn main() {
         .collect::<Vec<_>>();
     let mut runtime_hash = Sha256::new();
     hash_files(&mut runtime_hash, &product, &runtime_files);
-    println!(
-        "cargo:rustc-env=METAL2VULKAN_RUNTIME_INPUTS={}",
-        runtime_inputs.join(":")
-    );
-    println!(
-        "cargo:rustc-env=METAL2VULKAN_RUNTIME_FINGERPRINT={}",
-        hex(&runtime_hash.finalize())
-    );
+    built.push(("runtime_inputs", runtime_inputs.join(":")));
+    built.push(("runtime", hex(&runtime_hash.finalize())));
+
+    write_built(&built);
 }
 
-/// This crate's manifest, build script and its fingerprint modules (`product_fingerprint.rs`, its
-/// copy of `build_support.rs`), and every file under its `src/`, sorted.
+/// Writes `built` to `OUT_DIR/built.rs` as the arms of the macro `built!`, which `src/lib.rs`
+/// includes: a string literal each, so `concat!` takes them. A source file and not variables
+/// (`cargo:rustc-env`): an edit to any source here or in the runtime moves one of the
+/// fingerprints, and a compiler cache in front of rustc reads a crate's variables as it reads
+/// its flags, so with one of them changed it hands the compile no incremental state.
+fn write_built(built: &[(&str, String)]) {
+    let mut text = String::from("macro_rules! built {\n");
+    for (name, value) in built {
+        text.push_str(&format!("    ({name}) => {{ {value:?} }};\n"));
+    }
+    text.push_str("}\n");
+    let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"));
+    std::fs::write(out.join("built.rs"), text).expect("write built.rs");
+}
+
+/// This crate's manifest, build script and its fingerprint module, and every file under its `src/`,
+/// sorted. Cargo reruns this script when anything under `src/` changes.
 fn crate_files(root: &Path) -> Vec<PathBuf> {
     let mut files = vec![
         root.join("Cargo.toml"),
         root.join("build.rs"),
         root.join("product_fingerprint.rs"),
-        root.join("build_support.rs"),
     ];
+    println!("cargo:rerun-if-changed={}", root.join("src").display());
     collect_files(&root.join("src"), &mut files);
     files.sort();
     files
 }
 
-/// Every Rust source below `relative` under `product` but test modules (a `tests` directory, a
-/// `tests.rs` or `*_tests.rs` file) and hidden files, pushed as paths relative to `product` with
-/// `/` separators: those of `metal2vulkan/src/bind/`, whose non-test code reads no data file
-/// (its `.txt` files are its tests' measured answers). Cargo reruns this script when anything
-/// under the directory changes, so a file added there joins the runtime's inputs.
+/// Every Rust source below `relative` under `product` but tests ([`is_test`]), pushed as paths
+/// relative to `product` with `/` separators: those of `metal2vulkan/src/bind/`, whose non-test
+/// code reads no data file (its `.txt` files are its tests' measured answers). Cargo reruns this
+/// script when anything under the directory changes, so a file added there joins the runtime's
+/// inputs.
 fn runtime_files(product: &Path, relative: &Path, output: &mut Vec<String>) {
     let directory = product.join(relative);
     println!("cargo:rerun-if-changed={}", directory.display());
-    let entries = fs::read_dir(&directory)
-        .unwrap_or_else(|error| panic!("read {}: {error}", directory.display()));
-    for entry in entries {
-        let entry = entry.expect("directory entry");
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if name.starts_with('.') {
-            continue;
-        }
-        let path = relative.join(&name);
-        if entry.path().is_dir() {
-            if name != "tests" {
-                runtime_files(product, &path, output);
-            }
-        } else if name != "tests.rs" && !name.ends_with("_tests.rs") && name.ends_with(".rs") {
+    let mut files = Vec::new();
+    collect_files(&directory, &mut files);
+    for file in files {
+        let path = file.strip_prefix(product).expect("a file of the product");
+        let tests = (path.components()).any(|part| is_test(&part.as_os_str().to_string_lossy()));
+        if !tests && path.extension().is_some_and(|extension| extension == "rs") {
             output.push(path.to_string_lossy().replace('\\', "/"));
         }
     }
-}
-
-/// `bytes` as lowercase hex, two digits a byte: the form of every digest string here.
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }

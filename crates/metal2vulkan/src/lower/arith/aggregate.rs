@@ -18,6 +18,9 @@
 //!   insertion does, is the null pointer in the result's own representation
 //!   ([`ArithStrategy::Null`]), as such a member of a member-wise phi is (below): the null fat
 //!   pointer, the null handle index, or an arena offset of 0 for an undefined one;
+//! - an `extractvalue` of a pointer member that a constant's or threadgroup global's address
+//!   supplies, or a place in one (a program-scope `constant` passed by reference in a struct), is
+//!   that place's offset ([`ArithStrategy::Place`]), as such an operand of an access is;
 //! - any other `extractvalue` whose member one `insertvalue` of the chain supplies wholly (a heap
 //!   handle loaded from an argument buffer, a handle with several candidates, a buffer, arena,
 //!   or buffer-table pointer, a non-pointer member) is that inserted value itself
@@ -35,7 +38,8 @@
 //! **Member-wise phis**. A `phi` of such an aggregate (MPS's `_MPSKernelInOut` rebuilt in two
 //! branches and merged) is the one exception: it is a SPIR-V composite of its members'
 //! representations ([`phi_type`]), a pointer member's the one every value that can reach it has
-//! (through insertion chains and other member-wise phis; a null or undefined pointer takes any),
+//! (through insertion chains and other member-wise phis; a null or undefined pointer takes any, and
+//! a global's address is its offset, or the fat pointer to it where the member is one),
 //! every other member the arith family's. On each edge the copy into the phi assembles its
 //! incoming aggregate member by member from the values its insertion chain inserted
 //! ([`incoming`], [`Build`]), and an `extractvalue` whose member comes from the phi is a
@@ -58,15 +62,17 @@
 //! - `PointerAggregateOther` too: a member of an aggregate holding no pointer, reached past that
 //!   aggregate's own value; an extraction of a member that insertions supply member by member, or
 //!   of a member that is no pointer of an undefined or null aggregate, where no member-wise phi
-//!   holds it; a pointer constant other than null or undefined (a constant global's address), and
-//!   a null pointer of no representation (a threadgroup or private one); an incoming member that
+//!   holds it; a pointer constant that is neither null or undefined nor a global's address or a
+//!   place in one, and an incoming one the member's representation cannot hold; a null pointer of no
+//!   representation (a threadgroup or private one); an incoming member that
 //!   has no lowered value, or that a member-wise phi holds in another representation; and a
 //!   pointer provenance did not reach;
 //! - `Lowering(Access)`, `HandleClass`: an extraction of a handle of a class other than a
 //!   texture's or a sampler's;
 //! - `Lowering(Access)`, `PointerJoin`: a member-wise phi's pointer member that values of two
-//!   representations reach, or only null and undefined pointers, and an extraction or incoming
-//!   member whose value is in a representation other than the one it is read in;
+//!   representations reach, or only null and undefined pointers of a space whose null no value
+//!   holds, and an extraction or incoming member whose value is in a representation other than the
+//!   one it is read in;
 //! - `Lowering(Access)`, `PointerInAggregate`: a member-wise phi with a vector of pointers as a
 //!   member;
 //! - `AggregateSize`: a member-wise phi nested deeper than [`legal::MAX_DEPTH`] levels or of more
@@ -82,13 +88,13 @@ use crate::air::ir::{
 };
 use crate::budget::Meter;
 use crate::error::{AccessCause, ArithCause, Error, Limit, Unsupported};
+use crate::lower::access::{blob, local, pointer};
 use crate::lower::arith::legal::{self, oversized, LoweredConst};
 use crate::lower::arith::{ArithPlan, ArithStrategy};
 use crate::lower::emit::EmitCx;
 use crate::lower::raytracing;
 use crate::lower::select::SelectCx;
 use crate::memory::handles;
-use crate::memory::leaf::k32;
 use crate::memory::provenance::{HandleClass, Repr};
 use crate::spirv::builder::FunctionBuilder;
 use crate::spirv::error::BResult;
@@ -138,9 +144,19 @@ pub fn select(cx: &mut SelectCx<'_>, at: InstId, inst: &Inst) -> Result<ArithStr
     if is_ptr && null_constant(cx, src, inst.ty) {
         return null_member(cx, at, inst.ty);
     }
-    // The inserted value must be one emission produces (a constant of no lowered form, such as a
-    // constant global's address, has none), in the representation the result has.
     let here = cx.lowered_repr(Value::Inst(at), inst.ty)?;
+    // A global's address is its offset, in the representation its one source gives the result.
+    if let (true, Value::Const(c)) = (is_ptr, src) {
+        if let Some(place) = local::constant_place(cx, c)? {
+            let one = cx.memory.repr(Value::Inst(at)) == cx.memory.repr(src);
+            return match one && here == DemoteTy::ArenaOffset {
+                true => Ok(ArithStrategy::Place(place)),
+                false => Err(joined()),
+            };
+        }
+    }
+    // The inserted value must be one emission produces (a constant of no lowered form has none),
+    // in the representation the result has.
     let there = match src {
         Value::Const(_) if cx.constant(src).is_none() => return Err(other()),
         _ => cx.lowered_repr(src, inst.ty)?,
@@ -479,8 +495,10 @@ fn member_type(
 /// The representation of pointer member `path` (of AIR type `ty`) of member-wise phi `phi`: the
 /// one every value that can reach it has, through the incoming aggregates' insertion chains and
 /// the member-wise phis they come from. A null or undefined pointer takes any representation
-/// ([`Build::Zero`]); a member only they reach, and one two representations reach, are refused
-/// as a join of pointers no one form holds (`PointerJoin`).
+/// ([`Build::Zero`]), and a global's address that of the values beside it, or its offset where
+/// there are none ([`Build::Place`]). A member only null device or constant pointers reach is the
+/// null fat pointer; one only null pointers of another space reach, and one two representations
+/// reach, are refused as a join of pointers no one form holds (`PointerJoin`).
 /// An intersection's primitive-data pointer has no value: the member carries zeros for it, which
 /// nothing reads (its extraction is the ray tracing family's, which reads none), and a member only
 /// primitive-data and null pointers reach is a narrow fat pointer that is always zero.
@@ -494,7 +512,7 @@ fn pointer_member(
     let mut seen: HashSet<(InstId, Vec<u32>)> = HashSet::new();
     let mut work: Vec<(InstId, Vec<u32>)> = vec![(phi, path.to_vec())];
     let mut found: Option<DemoteTy> = None;
-    let mut valueless = false;
+    let (mut valueless, mut placed) = (false, false);
     let mut steps = 0usize;
     while let Some((p, path)) = work.pop() {
         m.tick(1)?;
@@ -519,7 +537,8 @@ fn pointer_member(
                     found = Some(d);
                 }
                 Member::Phi { phi: q, path: r } => work.push((q, r)),
-                Member::Const(_) | Member::Undef | Member::Zero => {}
+                Member::Const(c) => placed |= local::constant_place(cx, c)?.is_some(),
+                Member::Undef | Member::Zero => {}
                 Member::Opaque(cause) => return Err(refused(cause)),
                 // A pointer has no members.
                 Member::Parts => return Err(cx.invariant("a pointer supplied in parts")),
@@ -528,6 +547,8 @@ fn pointer_member(
     }
     found
         .or(valueless.then_some(DemoteTy::FatPtr))
+        .or(placed.then_some(DemoteTy::ArenaOffset))
+        .or(null_pointer(cx, ty).then_some(DemoteTy::FatPtr))
         .ok_or_else(joined)
 }
 
@@ -594,6 +615,9 @@ pub enum Build {
     /// A null or undefined member: the representation's zero (the null fat pointer, the null
     /// handle, arena offset 0 for an undefined arena pointer, the arith zero).
     Zero(DemoteTy),
+    /// A global's address, or a place in one, at offset `at` of what holds it, in representation
+    /// `ty`: that offset, or the fat pointer to it in the constant blob.
+    Place { ty: DemoteTy, at: u32 },
     /// An aggregate member assembled from its members.
     Parts { ty: DemoteTy, parts: Box<[Build]> },
 }
@@ -605,7 +629,7 @@ impl Build {
             Build::Value(v) | Build::Bools { value: v, .. } | Build::Extract { phi: v, .. } => {
                 out.push(*v)
             }
-            Build::Const(_) | Build::Zero(_) => {}
+            Build::Const(_) | Build::Zero(_) | Build::Place { .. } => {}
             Build::Parts { parts, .. } => parts.iter().for_each(|p| p.reads(out)),
         }
     }
@@ -654,7 +678,9 @@ fn build(
     let is_ptr = matches!(cx.entry.module.types().get(ty), Some(Type::Ptr { .. }));
     Ok(match member(cx, v, path)? {
         // An intersection's primitive-data pointer has no value; nothing reads the member.
-        Member::Value(x) if is_ptr && raytracing::is_primitive_data(cx, x) => zero(want)?,
+        Member::Value(x) if is_ptr && raytracing::is_primitive_data(cx, x) => {
+            Build::Zero(want.clone())
+        }
         Member::Value(x) => {
             if !produced(x) {
                 return Err(other());
@@ -685,13 +711,23 @@ fn build(
             }
         }
         Member::Const(c) if is_ptr => match cx.entry.module.consts().get(c).map(|k| &k.value) {
-            Some(Const::Undef | Const::Poison) => zero(want)?,
-            Some(Const::Null) if null_pointer(cx, ty) => zero(want)?,
-            _ => return Err(other()),
+            Some(Const::Undef | Const::Poison) => Build::Zero(want.clone()),
+            Some(Const::Null) if null_pointer(cx, ty) => Build::Zero(want.clone()),
+            _ => {
+                let at = match want {
+                    DemoteTy::ArenaOffset => local::constant_place(cx, c)?,
+                    DemoteTy::FatPtr => blob::constant_offset(cx, c),
+                    _ => None,
+                };
+                Build::Place {
+                    ty: want.clone(),
+                    at: at.ok_or_else(other)?,
+                }
+            }
         },
         Member::Const(c) => Build::Const(member_constant(cx, c, want).ok_or_else(other)?),
-        Member::Undef => zero(want)?,
-        Member::Zero if !is_ptr || null_pointer(cx, ty) => zero(want)?,
+        Member::Undef => Build::Zero(want.clone()),
+        Member::Zero if !is_ptr || null_pointer(cx, ty) => Build::Zero(want.clone()),
         Member::Zero => return Err(other()),
         Member::Opaque(cause) => return Err(refused(cause)),
         // The phi's representation is built from the same AIR type, member by member.
@@ -733,10 +769,7 @@ fn member_constant(cx: &SelectCx<'_>, c: ConstId, want: &DemoteTy) -> Option<Low
 /// representation, which must be a pointer's.
 fn null_member(cx: &SelectCx<'_>, at: InstId, ty: TypeId) -> Result<ArithStrategy, Error> {
     match cx.lowered_repr(Value::Inst(at), ty)? {
-        d @ (DemoteTy::FatPtr
-        | DemoteTy::Address
-        | DemoteTy::HandleIndex
-        | DemoteTy::ArenaOffset) => Ok(ArithStrategy::Null(d)),
+        d if d.is_pointer() => Ok(ArithStrategy::Null(d)),
         _ => Err(other()),
     }
 }
@@ -765,12 +798,6 @@ fn null_pointer(cx: &SelectCx<'_>, ty: TypeId) -> bool {
             space: AddrSpace::Device | AddrSpace::Constant
         })
     )
-}
-
-/// The zero of representation `d` as a [`Build`], where it is one: every representation but a
-/// composite with no zero of its own.
-fn zero(d: &DemoteTy) -> Result<Build, Error> {
-    Ok(Build::Zero(d.clone()))
 }
 
 /// The values the assembly of member-wise phi `phi`'s value on the edge from `from` reads, when
@@ -859,6 +886,7 @@ fn emit_build(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, b: &Build) -> B
             None => Err(cx.fail("a member constant arith does not materialize")),
         },
         Build::Zero(d) => zero_value(cx, fb, d),
+        Build::Place { ty, at } => pointer::place(cx, fb, ty, *at),
         Build::Parts { ty, parts } => {
             let mut xs = Vec::with_capacity(parts.len());
             for p in parts.iter() {
@@ -879,11 +907,9 @@ pub fn null_value(
     fb: &mut FunctionBuilder<'_>,
     d: &DemoteTy,
 ) -> BResult<SValue> {
-    match d {
-        DemoteTy::FatPtr | DemoteTy::Address | DemoteTy::HandleIndex | DemoteTy::ArenaOffset => {
-            zero_value(cx, fb, d)
-        }
-        _ => Err(cx.fail("a null pointer in a representation of no pointer")),
+    match d.is_pointer() {
+        true => zero_value(cx, fb, d),
+        false => Err(cx.fail("a null pointer in a representation of no pointer")),
     }
 }
 
@@ -897,19 +923,12 @@ fn zero_value(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, d: &DemoteTy) -
                 None => Err(cx.fail("a null fat pointer without a value")),
             }
         }
-        DemoteTy::HandleIndex => k32(fb, handles::NULL_HANDLE),
-        DemoteTy::ArenaOffset => k32(fb, 0),
+        DemoteTy::HandleIndex => fb.u32_value(handles::NULL_HANDLE),
+        DemoteTy::ArenaOffset => fb.u32_value(0),
         DemoteTy::Composite(parts)
-            if parts.iter().any(|p| {
-                matches!(
-                    p,
-                    DemoteTy::FatPtr
-                        | DemoteTy::Address
-                        | DemoteTy::HandleIndex
-                        | DemoteTy::ArenaOffset
-                        | DemoteTy::Composite(_)
-                )
-            }) =>
+            if parts
+                .iter()
+                .any(|p| p.is_pointer() || matches!(p, DemoteTy::Composite(_))) =>
         {
             let mut xs = Vec::with_capacity(parts.len());
             for p in parts.iter() {

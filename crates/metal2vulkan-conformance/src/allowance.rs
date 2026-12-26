@@ -7,7 +7,7 @@
 //! into "we match except where we don't": the degrade catalogue and the accepted-difference list
 //! are checked by execution, not by discipline.
 
-use crate::degradation::Degradation;
+use crate::degradation::{self, Degradation};
 use crate::recording::Validated;
 use crate::transcript::{FloatWidth, Value};
 use serde::{Deserialize, Serialize};
@@ -23,7 +23,7 @@ const ACCEPTED_HEADING: &str = "## 10. Accepted differences";
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Justification {
-    /// A degrade notice, by its code (`Degradation::code`). The code must be a kind's, and the
+    /// A degrade notice, by its code (`PrecisionNote::code`). The code must be a kind's, and the
     /// run must have announced it.
     Degradation(String),
     /// An entry of `docs/API.md`'s accepted differences, by the slug of its bold lead-in
@@ -110,7 +110,7 @@ impl Justification {
     /// presents the compression a venue's own answer needs it not to.
     pub fn unjustified(&self, offered: &Offered<'_>) -> Option<Unjustified> {
         let notice = |code: &String| {
-            if !Degradation::ALL.iter().any(|kind| kind.code() == code) {
+            if !degradation::ALL.iter().any(|kind| kind.code() == code) {
                 return Some(Unjustified::NoSuchDegradation(code.clone()));
             }
             if !offered.announced.iter().any(|notice| notice == code) {
@@ -272,6 +272,8 @@ pub enum Loosening {
     Absolute(f64),
     /// The value may be any of these.
     AnyOf(Vec<Value>),
+    /// The value may be any number from the first to the second, both among them.
+    Between(f64, f64),
     /// An integer zero exactly where the recorded one is: any nonzero value stands for any other.
     /// For a value whose contract states only whether it is zero, such as a `Boolean` visibility
     /// result, where Metal's M3 Max writes 1.
@@ -320,6 +322,9 @@ impl Allowance {
         match &self.loosening {
             Loosening::Unchecked => true,
             Loosening::AnyOf(values) => values.contains(actual),
+            Loosening::Between(low, high) => {
+                number(actual).is_some_and(|value| (*low..=*high).contains(&value))
+            }
             Loosening::Nonzero => {
                 let zero = |value: &Value| match *value {
                     Value::Uint(word) => Some(word == 0),
@@ -373,9 +378,9 @@ fn within_ulps(expected: &Value, actual: &Value, ulps: u32) -> bool {
     (ordered(*a) - ordered(*b)).unsigned_abs() <= u128::from(ulps)
 }
 
-/// How far apart two numbers of one kind are, where both are numbers.
-pub fn difference(expected: &Value, actual: &Value) -> Option<f64> {
-    let number = |value: &Value| match *value {
+/// The number `value` is, where it is one.
+fn number(value: &Value) -> Option<f64> {
+    match *value {
         Value::Uint(word) => Some(word as f64),
         Value::Int(word) => Some(word as f64),
         Value::Float { bits, width } => Some(match width {
@@ -384,23 +389,17 @@ pub fn difference(expected: &Value, actual: &Value) -> Option<f64> {
             FloatWidth::Double => f64::from_bits(bits),
         }),
         _ => None,
-    };
+    }
+}
+
+/// How far apart two numbers of one kind are, where both are numbers.
+pub fn difference(expected: &Value, actual: &Value) -> Option<f64> {
     let (a, b) = (number(expected)?, number(actual)?);
     Some((a - b).abs())
 }
 
 /// Whether two numbers of one kind are within `bound` of each other.
 fn within_absolute(expected: &Value, actual: &Value, bound: f64) -> bool {
-    let number = |value: &Value| match *value {
-        Value::Uint(word) => Some(word as f64),
-        Value::Int(word) => Some(word as f64),
-        Value::Float { bits, width } => Some(match width {
-            FloatWidth::Half => half_to_f64(bits as u16),
-            FloatWidth::Single => f32::from_bits(bits as u32) as f64,
-            FloatWidth::Double => f64::from_bits(bits),
-        }),
-        _ => None,
-    };
     match (number(expected), number(actual)) {
         (Some(a), Some(b)) => (a - b).abs() <= bound,
         _ => false,

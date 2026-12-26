@@ -461,9 +461,12 @@ fn descriptor_words(spec: &TextureSpec) -> Vec<u8> {
 /// into a catch-all whose bytes nobody chose.
 fn texture_type(kind: TextureKind) -> &'static str {
     match kind {
+        TextureKind::Type1D => "MTLTextureType1D",
+        TextureKind::Type1DArray => "MTLTextureType1DArray",
         TextureKind::Type2D => "MTLTextureType2D",
         TextureKind::Type2DArray => "MTLTextureType2DArray",
         TextureKind::Cube => "MTLTextureTypeCube",
+        TextureKind::CubeArray => "MTLTextureTypeCubeArray",
         TextureKind::Type3D => "MTLTextureType3D",
         TextureKind::Type2DMultisample => "MTLTextureType2DMultisample",
         TextureKind::Type2DMultisampleArray => "MTLTextureType2DMultisampleArray",
@@ -670,6 +673,14 @@ impl Shape {
         self.subresources()
             .map(|(level, _)| self.level(level).2)
             .sum()
+    }
+
+    /// The declaration of what a new `Private` texture of this shape reads on a venue that
+    /// presents no texture compression: zero in every texel
+    /// ([`crate::replay::without_compression`]).
+    fn fresh_without_compression(&self) -> Allowance {
+        let zeros = vec![0; self.total() as usize];
+        crate::replay::without_compression("fresh", texel_runs(&zeros, self.block.0 as usize))
     }
 
     /// The spec a texture of this shape in `storage` is made from.
@@ -1059,10 +1070,10 @@ impl Case for FreshTexture {
 
     fn allowances(&self) -> Vec<Allowance> {
         let mut allowances = Vec::new();
-        // A new `Private` texture on a device that presents no texture compression holds what
-        // its memory held (the module docs). Expected, not yet run: no such venue replayed it.
+        // A new `Private` texture on a device that presents no texture compression reads zero (the
+        // module docs), and nothing else.
         if self.row.storage == Storage::Private {
-            allowances.push(crate::replay::without_compression("fresh"));
+            allowances.push(self.row.shape.fresh_without_compression());
         }
         // A shape of blocks more than one texel square (`BC1_RGBA`) is a block-compressed
         // texture, whose device decode the runtime announces where it makes it
@@ -1325,9 +1336,9 @@ impl Case for FreshPattern {
         // compressed: the note of the encoding the device's copy keeps, where it is not native
         // (`compressed_blits::kept_encoding_notice`). The pattern's bytes are each format's
         // canonical encoding, so every value still compares exactly.
-        // A new `Private` texture on a device that presents no texture compression holds what its
-        // memory held, never the pattern (the module docs). Expected, not yet run.
-        let mut allowances = vec![crate::replay::without_compression("fresh")];
+        // A new `Private` texture on a device that presents no texture compression reads zero,
+        // never the pattern (the module docs).
+        let mut allowances = vec![self.row.shape().fresh_without_compression()];
         allowances.extend(super::compressed_blits::kept_encoding_notice(
             self.row.format,
         ));
@@ -2030,11 +2041,10 @@ mod tests {
     #[test]
     fn a_row_loosens_the_notices_site_and_a_private_texture_s_fresh_site() {
         let notices = format!("case/{}/*", crate::replay::NOTICES_SITE);
-        let fresh = crate::replay::without_compression("fresh");
         for case in all() {
             for allowance in &case.allowances() {
                 assert!(
-                    allowance.path == notices || *allowance == fresh,
+                    allowance.path == notices || allowance.path == "case/fresh",
                     "{}: {allowance:?}",
                     case.name()
                 );
@@ -2067,6 +2077,7 @@ mod tests {
                 "{}",
                 row.case
             );
+            let fresh = row.shape.fresh_without_compression();
             assert_eq!(allowances.contains(&fresh), private, "{}", row.case);
         }
         // Everything else is held to Metal exactly.
@@ -2086,6 +2097,7 @@ mod tests {
             let kept = row.case == "fresh-pattern-93";
             let allowances = FreshPattern { row }.allowances();
             assert_eq!(allowances.len(), 1 + usize::from(kept), "{}", row.case);
+            let fresh = row.shape().fresh_without_compression();
             assert!(allowances.contains(&fresh), "{}", row.case);
         }
     }

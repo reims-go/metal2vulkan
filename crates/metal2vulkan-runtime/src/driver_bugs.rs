@@ -11,8 +11,8 @@ use ash::vk;
 use crate::floor::DriverBug;
 
 /// One row of [`ROWS`]: `bug` on the drivers of `driver` from version `first` (Vulkan's
-/// `driverVersion`, in the driver's own encoding) up to and not at `fixed`, or every later version
-/// where no fixed driver exists.
+/// `driverVersion`, in the driver's own encoding) up to and not at `fixed`, the fixed version or the
+/// first of another driver branch, or every later version where neither exists.
 struct Row {
     bug: DriverBug,
     driver: vk::DriverId,
@@ -73,10 +73,11 @@ const ROWS: &[Row] = rows! {
     // AMDVLK): on a Radeon RX 6750 XT (1002:73df) at AMD proprietary driver 26.11.2
     // (`feedback_loop: false`, render-pass-object colour attachment reads), fast-linked graphics
     // pipeline libraries hang the GPU queue on multi-pass UI blur/fetch command buffers (filling
-    // the 64-CB in-flight queue with 0 completions; the standalone demote/make repro passes on
-    // 26.11.2, so the trigger is in multi-pass render-pass-object linking). Making every render
-    // pipeline whole (`floor::Capabilities::pipeline_libraries` false) avoids the hang completely.
-    // No fixed driver version is known, so the range stays open.
+    // the 64-CB in-flight queue with 0 completions). Making every render pipeline whole
+    // (`floor::Capabilities::pipeline_libraries` false) avoids the hang completely. The repro named
+    // is the row above's, of its demoted pixels and its makes, and passes on 26.11.2: no minimal
+    // repro shows this hang yet, so its cause is not known beyond linked pipelines under several
+    // render pass objects. No fixed driver version is known, so the range stays open.
     DriverBug {
         bug: DriverBug::PipelineLibraries,
         driver: vk::DriverId::AMD_PROPRIETARY,
@@ -107,6 +108,252 @@ const ROWS: &[Row] = rows! {
         driver: vk::DriverId::MESA_RADV,
         versions: 0..,
         repro: "crates/metal2vulkan-devtools/examples/linear_pitch_repro/main.rs",
+    },
+    // NVIDIA's driver: where memory is allocated with
+    // `VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT` and a buffer and a linear image are
+    // bound over the same range of it, a copy out of the image after a fill through the buffer
+    // reads, in some iterations, bytes other than the fill, where the buffer's own copy reads the
+    // fill in every one. Measured bad: 620.70.06 (an RTX 2080 in 64 of 28,800 iterations, an RTX
+    // 3090 in 2 of 19,200) and 620.85.02 (the RTX 3090 in 5 of 44,000, and in 2,663 of 38,400 with
+    // four processes of the repro at once; the RTX 2080 in none of 20,800). Measured clean:
+    // 615.71.09, on an RTX 5080 Laptop GPU alone (none of 48,800). Without the flag none of 51,200
+    // on the three cards. Not measured: every other version, and an RTX 20 or RTX 30 card on any
+    // version older than 620.70.06, so whether the 5080 is clean by its card or by its version is
+    // not known. The range is the whole of the driver until such a card is measured on an older
+    // one, and open at the end, as no fixed driver is known. There no memory is made with the flag
+    // (`floor::Capabilities::buffer_device_address_capture_replay` false).
+    DriverBug {
+        bug: DriverBug::CaptureReplay,
+        driver: vk::DriverId::NVIDIA_PROPRIETARY,
+        versions: 0..,
+        repro: "crates/metal2vulkan-devtools/examples/capture_replay_repro/main.rs",
+    },
+    // Intel's driver for Windows: while one device of the process lives, no other device of it, of
+    // the same instance or another, makes a buffer with
+    // `VK_BUFFER_CREATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT`: `vkCreateBuffer` answers
+    // `VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS`, which names an asked address the device cannot
+    // give, where none was asked for. On a UHD Graphics 630 at 101.2140 the repro's second device
+    // made none of 64, from the first on, with no `VkBufferOpaqueCaptureAddressCreateInfo` and
+    // with one of address 0 alike, and every one of 64 without the flag; one device alone, and one
+    // made after another was destroyed, made all 64, and 16 of them again at their addresses. So a
+    // process with two devices would have no memory on the second. Not measured: every other
+    // version and card. No fixed driver is known, so the range is the whole of the driver.
+    DriverBug {
+        bug: DriverBug::CaptureReplay,
+        driver: vk::DriverId::INTEL_PROPRIETARY_WINDOWS,
+        versions: 0..,
+        repro: "crates/metal2vulkan-devtools/examples/capture_replay_repro/makes.rs",
+    },
+    // AMD's proprietary driver (Windows): a device is lost at an invalid read of an address whose
+    // bits 40 to 47 are those of the range of memory made with
+    // `VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_CAPTURE_REPLAY_BIT` and whose lower 40 bits look like an
+    // address of ordinary memory. Three reporters had five such faults, on Radeon RX 6000 cards and
+    // on a Radeon 780M at 26.11.2, all with the pool's memory made with the flag: in two of them the
+    // report lists the memory there, in one it is inferred. By AMD's open source (PAL at
+    // c5e800072a32, XGL at e9782eb33ce5), which the Windows driver shares but is another build of:
+    // the flag chooses a range of its own (icd/api/vk_memory.cpp:246), the last 16 GiB of the
+    // address space (src/core/device.cpp:1107-1113, 1148-1163 and 1176-1191), and colour and depth
+    // targets hold an address in two registers, bits 8 to 39 and 40 to 47
+    // (gfx9ColorTargetView.cpp:186-187, gfx9DepthStencilView.cpp:368-371). That one address's half
+    // is paired with another's is inferred: no line shows it. No machine here has the driver, and no
+    // minimal repro shows the fault: the one named, NVIDIA's row's, is the nearest and has not been
+    // run there. No fixed version is known, so the range is the whole of the driver.
+    DriverBug {
+        bug: DriverBug::CaptureReplay,
+        driver: vk::DriverId::AMD_PROPRIETARY,
+        versions: 0..,
+        repro: "crates/metal2vulkan-devtools/examples/capture_replay_repro/main.rs",
+    },
+    // Intel's driver for Windows: `vkCmdCopyImage` between two multisample images copies part of a
+    // stencil, as if its region were not scaled to the samples. On a UHD Graphics 630 at 101.2140
+    // the repro's whole copy of a 64x64 stencil wrote its top left 32x64 texels at 2 samples, 32x32
+    // at 4, 16x32 at 8 and 16x16 at 16, of `D24_UNORM_S8_UINT` and `D32_SFLOAT_S8_UINT` alike,
+    // under full barriers and with no validation message, where the copy of a depth or a colour is
+    // whole; an RTX 5080 Laptop GPU copies every texel. In the runtime the same came of a copy of
+    // one aspect and of both, of the region in one part and in four, in the transfer layouts and in
+    // the general one, and of a slice past the first nothing arrived right. The range starts
+    // at that version, the one measured, 0x19485c: older versions are not measured, and the row
+    // does not claim them. No fixed driver is known, so it is open at the end. There the contents
+    // of a multisample stencil, which pass through such a copy, are refused, and so is a blit's
+    // copy between two such textures.
+    DriverBug {
+        bug: DriverBug::MultisampleStencilCopy,
+        driver: vk::DriverId::INTEL_PROPRIETARY_WINDOWS,
+        versions: 0x0019_485c..,
+        repro: "crates/metal2vulkan-devtools/examples/multisample_stencil_copy_repro.rs",
+    },
+    // Intel's driver for Windows: `vkCmdCopyImage` between two multisample images of different
+    // formats of one size-compatible class loses the device where a texel is 4 bytes. On a UHD
+    // Graphics 630 at 101.2140 five device tests of the runtime lost it, each at its
+    // first command buffer with such a copy, of `R32_UINT` into `R8G8B8A8_UNORM` or
+    // `B8G8R8A8_UNORM`, at 2 samples and at 4. That the copy is the cause is found by elimination,
+    // not by a run of the copy alone: in the same run the same draw through an `R32_UINT` view and
+    // the copy after it between two `R8G8B8A8_UNORM` images of 2, 4, 8 and 16 samples passed
+    // (`tests::texture_contents`, `tests::multisample_copies`), and so did the copies of `R8_UINT`
+    // into `R8_UNORM` and `R8_SNORM` and of `R16_UINT` into `R8G8_UNORM`. Longer texels were not
+    // reached. The repro has not run on that driver, as it is expected to lose the device there; it
+    // copies every texel on lavapipe. The range starts at the version met, and is open at the end,
+    // as no fixed driver is known. There a blit's copy between two multisample textures is refused
+    // where their images are of two formats of 4 bytes a texel or more, the longer ones unmeasured,
+    // and made at 1 and 2 bytes. The runtime's own copies are of one format on every device
+    // (`Plan::passing`).
+    DriverBug {
+        bug: DriverBug::MultisampleFormatCopy,
+        driver: vk::DriverId::INTEL_PROPRIETARY_WINDOWS,
+        versions: 0x0019_485c..,
+        repro: "crates/metal2vulkan-devtools/examples/multisample_format_copy_repro.rs",
+    },
+    // Intel's driver for Windows: `vkCmdResolveImage` into a 3D image writes plane 0 whatever its
+    // region's `dstOffset.z`. On a UHD Graphics 630 at 101.2140, four resolves into planes 0 to 3
+    // left the last one's texels in plane 0 and the other planes as they were: in the
+    // transfer layout and the general one, by `vkCmdResolveImage2`, of one region a command and of
+    // four, and of one submission a plane. A rendering that resolves into a 2D view of each plane
+    // was right there, as was a resolve into a 2D image and a copy of it. The range starts at the
+    // version measured and is open at the end, as no fixed driver is known. There such a resolve is
+    // the rendering's own; everywhere else it is the command's, as NVIDIA's driver 615.71.09 drops
+    // the rendering's.
+    DriverBug {
+        bug: DriverBug::PlaneResolve,
+        driver: vk::DriverId::INTEL_PROPRIETARY_WINDOWS,
+        versions: 0x0019_485c..,
+        repro: "crates/metal2vulkan-devtools/examples/plane_resolve_repro.rs",
+    },
+    // Intel's driver for Windows on the 6th to 10th generation chips: now and then a submission, from
+    // some point to its end, reads another 4 KiB page's bytes for a page, and the next one is right.
+    // Measured on one UHD Graphics 630 at 101.2140, by a program of the repro's reads, eight threads
+    // on one queue with four dispatches a submission: 52 turns read a wrong page in 4,805 million
+    // pages of 4.69 million submissions. With each submission waiting on a timeline semaphore for the
+    // one before it, none did in 3,623 million pages of 3.54 million submissions, so there its rate is
+    // at most a tenth, a page and a submission (95 %). That is what the runtime does where the row
+    // applies (`crate::turns`). It is no proof of a cure, and the cause is not known: it may be the
+    // chip, the driver's page tables or Windows' remapping of the device's memory. The chained runs
+    // were also a lighter load, a quarter of the pages a second, and one submission at a time by
+    // fences met a wrong page once in 785 million, so what the order itself does is not known. The
+    // device was lost there too, seven times, once in a program whose shaders only read; that the
+    // wrong pages are its cause is not shown.
+    // The range is the driver branch those chips have, not a fixed version: Intel's download pages
+    // give them 31.0.101.2145, the 11th to 14th generation 32.0.101.7076 to 7095, and offer Arc
+    // nothing older than 32.0.101.6987. The lower bound comes from news pages, not from Intel: on the
+    // split of July 2022 they name 101.2111 as the first of the branch and 101.3222 beside it for the
+    // newer chips. Vulkan's `driverVersion` holds the last two numbers alone. So the row starts at
+    // 101.2111 (0x19483f) and ends below 101.3000 (0x194bb8), as no version named for a newer chip
+    // is lower. Of the branch 101.2140 alone is measured, not 101.2146, the newest, and no fixed
+    // version is known.
+    DriverBug {
+        bug: DriverBug::WrongPages,
+        driver: vk::DriverId::INTEL_PROPRIETARY_WINDOWS,
+        versions: 0x0019_483f..0x0019_4bb8,
+        repro: "crates/metal2vulkan-devtools/examples/wrong_pages_repro/main.rs",
+        dies: "each_row_applies_to_its_own_driver_alone",
+    },
+    // Qualcomm's driver: an input attachment read by a pipeline with
+    // `VK_PIPELINE_COLOR_BLEND_STATE_CREATE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_BIT_EXT` misses
+    // the colour an earlier draw of the subpass wrote through a pipeline without the flag. Vulkan
+    // asks the flag of the reader alone: its dependency's first scope is the colour writes "by all
+    // previous fragments (as defined by primitive order)" (vkspec 1.4.366,
+    // `VkPipelineColorBlendStateCreateFlagBits`), and the condition for it is "the pipeline
+    // performing the read" (8.10.5, Synchronization Options). On an Adreno 840 at 512.842.3
+    // (0x8034a003), reported in pull request 134, the runtime's reads after a draw without the flag
+    // gave the colour from before it, at every texel of a 48x48 pass of two colours
+    // (`tests::in_place_reads`), and the right one with a by-region barrier before each. The
+    // repro's blended draws missed all 46,080 texels there, none with the barrier or with both
+    // flags. Every other version is unmeasured. The range is the whole of the driver, as a
+    // missed one draws a wrong picture and one too many costs a barrier. No fixed driver is
+    // known. Mesa's Turnip, which drives the same GPUs, has an ID of its own and no row.
+    // On an affected driver such a read records that barrier.
+    DriverBug {
+        bug: DriverBug::RasterOrderWrites,
+        driver: vk::DriverId::QUALCOMM_PROPRIETARY,
+        versions: 0..,
+        repro: "crates/metal2vulkan-devtools/examples/raster_order_repro.rs",
+    },
+    // KosmicKrisp, Mesa's driver over Metal: `vkCmdDrawIndirect` of a tessellated draw of several
+    // instances runs some patches of a later instance on an earlier one's control points, where
+    // `vkCmdDraw` of the same draw is right. On an Apple M3 Max at Mesa 26.3.1 (0x6803001) the repro
+    // counted 8 of 8 indirect draws of 8 instances wrong, and none of 8 direct ones, nor of 8 draws
+    // of 1 instance in either form. By the driver's source, read and not instrumented: the vertex
+    // and control shaders of such a draw run in compute, and an indirect draw's thread counts are
+    // dispatched as threadgroup counts
+    // (`libkk_tess_setup_indirect`, src/kosmickrisp/libkk/kk_tessellation.cl:80-87), so the
+    // invocations past an instance's vertices write over the next instance's. Not measured: every
+    // other version, so the range is the whole of the driver, as a missed one draws a wrong
+    // picture. No fixed driver is known. There an indirect command buffer's patch draws, which
+    // the runtime runs as such indirect draws, are refused. The ID is
+    // `VK_DRIVER_ID_MESA_KOSMICKRISP`, which `ash` does not name.
+    DriverBug {
+        bug: DriverBug::IndirectPatchInstances,
+        driver: vk::DriverId::from_raw(28),
+        versions: 0..,
+        repro: "crates/metal2vulkan-devtools/examples/indirect_patch_instances_repro.rs",
+    },
+    // Qualcomm's driver: even with the by-region barrier before every read, a read through
+    // an input attachment can miss the preceding colour write. On an Adreno 840 (0x8034a003)
+    // each_pixel_reads_the_colour_drawn_inside_its_scissor missed blue at all 1,024 pixels.
+    // A second subpass referencing the inputs read them all right. The first report is of a
+    // loaded attachment on an Adreno 830 (0x80320040). Other versions are unmeasured and no
+    // fixed one is known. A single-sample pass that reads in place keeps the inputs in use
+    // through an empty final subpass.
+    DriverBug {
+        bug: DriverBug::InputAttachmentReads,
+        driver: vk::DriverId::QUALCOMM_PROPRIETARY,
+        versions: 0x8032_0040..,
+        repro: "crates/metal2vulkan-devtools/examples/raster_order_repro.rs",
+    },
+    // Qualcomm's driver: a rendering that loads the samples and ends
+    // without a draw leaves the resolve target unchanged. On an Adreno 840
+    // at 0x8034a003 all 4,096 texels kept the old magenta. A separate image
+    // resolve wrote green to every texel. Earlier versions are unmeasured
+    // and no fixed version is known, so the range stays open.
+    DriverBug {
+        bug: DriverBug::DrawlessResolve,
+        driver: vk::DriverId::QUALCOMM_PROPRIETARY,
+        versions: 0x8034_a003..,
+        repro: "crates/metal2vulkan-devtools/examples/drawless_resolve_repro.rs",
+    },
+    // lavapipe: `subpassLoad` of an input attachment reads layer 0 for the fragments of every
+    // layer where the subpass has no view mask, where Vulkan reads it at the fragment's layer
+    // (vkspec 1.4.366, `VkSubpassDescription`). At Mesa 26.2.4 all 256 texels of the repro's second
+    // layer read the first one's, `gl_Layer` right in both; an RTX 5080 Laptop GPU reads both
+    // right. By the driver's source, read and not built with a change: the read's layer is the
+    // view index, 0 without multiview (`try_lower_input_load`,
+    // src/gallium/frontends/lavapipe/lvp_nir_lower_input_attachments.c), and the same line stands
+    // in 26.3. Not measured: every other version, so the range is the whole of the driver, as a
+    // missed one draws a wrong picture and one too many costs a copy. No fixed driver is known, so
+    // the range stays open. There a pass of more than one layer has no input attachments
+    // (`render_pass::own_inputs`).
+    DriverBug {
+        bug: DriverBug::LayeredInputReads,
+        driver: vk::DriverId::MESA_LLVMPIPE,
+        versions: 0..,
+        repro: "crates/metal2vulkan-devtools/examples/input_attachment_layer_repro.rs",
+    },
+    // NVIDIA's driver: a linear image over device-local memory exported through an opaque handle
+    // reads other bytes than CUDA copied into it from device memory. Measured by the row's author
+    // on Linux, on an RTX 4060 Laptop GPU at 580.196.07: a 3840x2160 `R16_UNORM` linear image in an
+    // opaque fd's allocation, written by `cuMemcpy2D` from device memory with a pattern that
+    // compresses, read none of 8,294,400 texels right through `vkCmdCopyImageToBuffer`, where CUDA
+    // read every one back, and a copy of the same bytes from host memory read right. That the
+    // memory holds them compressed is inferred from those reads. Decoded pictures with green blocks
+    // were reported on an RTX 5060 Laptop GPU at 580.178.04
+    // (https://github.com/steelbrain/reims-vgpu/issues/184), where the row starts; their cause was
+    // not measured there. The repro, a program that writes such memory through CUDA and reads it
+    // through the image, a buffer over the same bytes and CUDA, read right in all 420 cases on an
+    // RTX 5080 Laptop GPU at 615.71.09 and in all 340 it ran on an RTX 2080 at 620.85.02. It has
+    // not run on an affected driver, so whether a buffer reads right there is not measured, nor is
+    // any version below 580.178.04 or between 580.196.07 and 615.71.09. The row ends at 615.71.09,
+    // the first version measured right, not a version known to hold a fix.
+    // There an opaque handle's surface takes the copy form, and an opaque handle's block is in the
+    // Shared memory type, the host's memory on a card with its own (`memory::export`).
+    // NVIDIA's open kernel module compresses no such memory: at 580.196.07
+    // `memmgrComprSupported_IMPL` (src/nvidia/src/kernel/gpu/mem_mgr/mem_mgr.c:1568) allows it for
+    // system memory only on chips that share one memory with the host. That this reads right on an
+    // affected driver is not measured.
+    DriverBug {
+        bug: DriverBug::OpaqueSurfaceCompression,
+        driver: vk::DriverId::NVIDIA_PROPRIETARY,
+        versions: 0x912c_8100..0x99d1_c240,
+        repro: "https://github.com/steelbrain/metal2vulkan/pull/127#issuecomment-7959594511",
+        dies: "each_row_applies_to_its_own_driver_alone",
     },
 };
 

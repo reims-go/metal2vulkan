@@ -17,16 +17,14 @@
 //! `uv` center perspective, `k` center without perspective, `h` centroid, `id` flat, `d` and `v`
 //! center, `a` sample).
 //!
-//! The module is our own: `xcrun metal -S -emit-llvm` of the MSL in [`MODULE`]'s comment,
-//! written with opaque pointers and without its alias metadata. `llvm-as` assembles it; a
-//! missing tool skips visibly. No GPU is used.
+//! The module is our own: `xcrun metal -S -emit-llvm` of the MSL in [`MODULE`]'s comment, written
+//! with opaque pointers and without its alias metadata. `llvm-as` assembles it. No GPU is used.
 
+use crate::pipeline::testing::{check_stages, device};
 use std::collections::BTreeSet;
-use std::path::Path;
 
 use crate::budget::Budget;
 use crate::cache::VariantKey;
-use crate::device::{Device, DeviceDescription};
 use crate::error::{DescriptorError, Error, RuntimeInput};
 use crate::library::Library;
 use crate::metal::{PixelFormat, VertexFormat, VertexStepFunction};
@@ -37,9 +35,7 @@ use crate::pipeline::descriptor::{
 use crate::pipeline::lower_inputs::{LoweringInputs, VertexFetch};
 use crate::pipeline::stage_io::{Interpolation, IoRole};
 use crate::pipeline::sym::VaryingKey;
-use crate::pipeline::testing::AssembleError;
-use crate::pipeline::{RenderPipeline, StageEntries};
-use crate::spirv::testing::check_words_valid;
+use crate::pipeline::StageEntries;
 
 /// The module, from
 ///
@@ -169,28 +165,8 @@ attributes #2 = { nounwind willreturn memory(none) }
 !45 = !{!"Metal", i32 3, i32 1, i32 0}
 "#;
 
-fn module() -> Option<Vec<u8>> {
-    match metal2vulkan_devtools::llvm_assemble_text(MODULE) {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected the module: {why}"),
-    }
-}
-
-fn device(stem: &str) -> Device {
-    device_with(stem)
-}
-
-fn device_with(stem: &str) -> Device {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../metal2vulkan-validation/profiles")
-        .join(format!("{stem}.json"));
-    let text = std::fs::read_to_string(path).expect("profile");
-    let description = DeviceDescription::from_khronos_json(&text, None).expect("description");
-    Device::from_queries(description).expect("device")
+fn module() -> Vec<u8> {
+    metal2vulkan_devtools::llvm_assemble_text(MODULE)
 }
 
 fn function(bc: &[u8], name: &str) -> FunctionDescriptor {
@@ -229,14 +205,6 @@ fn keys(names: &[&str]) -> BTreeSet<VaryingKey> {
         .collect()
 }
 
-/// Every stage of `p` passes L3 on `dev`.
-fn valid(p: &RenderPipeline, dev: &Device, what: &str) {
-    for m in &p.stages {
-        check_words_valid(&m.spirv, &p.requirements, dev.profile())
-            .unwrap_or_else(|e| panic!("{what} {:?}: L3: {e}", m.stage));
-    }
-}
-
 /// Whether the key flow's vertex inputs fetch attribute 0 in fixed function.
 fn fixed_function(inputs: &LoweringInputs) -> bool {
     inputs
@@ -258,9 +226,7 @@ fn fixed_function(inputs: &LoweringInputs) -> bool {
 /// cell makes its key and pipeline, and is compiled and linked.
 #[test]
 fn a_fragment_reads_flat_what_its_vertex_function_writes_alike_at_every_vertex() {
-    let Some(bc) = module() else {
-        return;
-    };
+    let bc = module();
     let budget = Budget::standard();
     let mut pulled = Vec::new();
     for stem in [
@@ -269,7 +235,7 @@ fn a_fragment_reads_flat_what_its_vertex_function_writes_alike_at_every_vertex()
         "lavapipe",
         "moltenvk-m3",
     ] {
-        let dev = device_with(stem);
+        let dev = device(stem);
         for (step, samples) in [
             (VertexStepFunction::PerVertex, 1),
             (VertexStepFunction::PerInstance, 1),
@@ -364,7 +330,7 @@ fn a_fragment_reads_flat_what_its_vertex_function_writes_alike_at_every_vertex()
                 .compile_render_variant(&d, &VariantKey::new(), &budget)
                 .unwrap_or_else(|e| panic!("{what}: {e}"));
             assert_eq!(pipe.key, k.pipeline, "{what}");
-            valid(&pipe, &dev, &what);
+            check_stages(&pipe, &dev, &what);
 
             // The stages compiled on their own link as the pipeline.
             let mut separate = d.clone();
@@ -401,9 +367,7 @@ fn a_fragment_reads_flat_what_its_vertex_function_writes_alike_at_every_vertex()
 /// never a wrong read. One compiled to read fewer of them flat links.
 #[test]
 fn a_fragment_compiled_for_another_vertex_function_is_refused() {
-    let Some(bc) = module() else {
-        return;
-    };
+    let bc = module();
     let budget = Budget::standard();
     let dev = device("nvidia-rtx5080-laptop");
     let reader = function(&bc, "flt_fragment");

@@ -11,12 +11,12 @@
 //! with the successors, distinct switch literals) is checked here; a broken contract is
 //! `Error::Internal(Invariant)`.
 
-use super::cfg::{at, at_mut, invariant, to_u32, with_scratch, Block, Content, Node, Scratch};
+use super::cfg::{at, at_mut, to_u32, with_scratch, Block, Charged, Content, Node};
 use super::cfg::{StructCfg, Term};
 use super::{CfgView, TermShape};
 use crate::air::ir::BlockId;
 use crate::budget::Meter;
-use crate::error::Error;
+use crate::error::{invariant, Error};
 use crate::graph::Cfg;
 
 const NONE: u32 = u32::MAX;
@@ -33,7 +33,7 @@ fn build(
     view: &impl CfgView,
     cfg: &Cfg<BlockId>,
     meter: &mut Meter,
-    scratch: &mut Scratch,
+    scratch: &mut Charged,
 ) -> Result<StructCfg, Error> {
     let count = view.node_count();
     let entry = view.entry();
@@ -101,7 +101,7 @@ impl Grouping {
         b: BlockId,
         map: &[u32],
         meter: &mut Meter,
-        scratch: &mut Scratch,
+        scratch: &mut Charged,
     ) -> Result<Term, Error> {
         self.succ.clear();
         for s in view.successors(b) {
@@ -159,7 +159,7 @@ impl Grouping {
         sel: crate::air::ir::ValueId,
         literals: &[u64],
         meter: &mut Meter,
-        scratch: &mut Scratch,
+        scratch: &mut Charged,
     ) -> Result<Term, Error> {
         // Distinct literals (the view's contract).
         self.literals.clear();
@@ -212,7 +212,7 @@ impl Grouping {
         &mut self,
         literals: &[u64],
         meter: &mut Meter,
-        scratch: &mut Scratch,
+        scratch: &mut Charged,
     ) -> Result<Box<[(Box<[u64]>, Node)]>, Error> {
         let boxed = literals.len().saturating_mul(std::mem::size_of::<u64>());
         meter.charge(boxed)?;

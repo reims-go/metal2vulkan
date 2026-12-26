@@ -1,5 +1,4 @@
 use crate::check::cfg_fact::has_cfg_cycle;
-use crate::hash::sha256_bytes;
 use crate::requirement::{Executor, Limit, ToolingRequirement, UnobservedEffect};
 use crate::source::SourceRow;
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
@@ -14,7 +13,7 @@ use std::path::Path;
 /// bumps it says what changed; this comment keeps no history.
 macro_rules! analyzer_version {
     () => {
-        "structural-triage-v95"
+        "structural-triage-v98"
     };
 }
 
@@ -23,46 +22,28 @@ macro_rules! analyzer_version {
 /// Cache validity follows semantics (AGENTS.md): the key covers exactly what classification reads.
 /// That is the product it calls (`inspect` reflection, the intrinsic and command-encoder
 /// contracts) and this crate's classifier sources, each fingerprinted by the build: the product's
-/// sources, and the validation files named by `METAL2VULKAN_CLASSIFIER_INPUTS`
+/// sources, and the validation files named by `built!(classifier_inputs)`
 /// (`validation/build.rs`). An edit to either invalidates every cached fact with no hand bump to
 /// forget; an edit to any other validation code leaves them current.
 pub const ANALYZER_ABI: &str = concat!(
     analyzer_version!(),
     ":",
-    env!("METAL2VULKAN_PRODUCT_FINGERPRINT"),
+    built!(product),
     ":",
-    env!("METAL2VULKAN_CLASSIFIER_FINGERPRINT")
+    built!(classifier)
 );
-
-const RESOURCE_KINDS: [&str; 13] = [
-    "air.buffer",
-    "air.texture",
-    "air.sampler",
-    "air.imageblock",
-    "air.visible_function_table",
-    "air.intersection_function_table",
-    "air.acceleration_structure",
-    "air.command_buffer",
-    "air.threadgroup_position_in_grid",
-    "air.thread_position_in_grid",
-    "air.thread_position_in_threadgroup",
-    "air.vertex_input",
-    "air.render_target",
-];
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StructuralTriage {
-    pub signature: String,
     pub has_cfg_cycle: bool,
     pub air_calls: BTreeMap<String, usize>,
     pub unrecognized_air_intrinsics: BTreeMap<String, usize>,
-    pub resource_markers: BTreeMap<String, usize>,
-    pub uses_device_addresses: bool,
     pub uses_indirect_commands: bool,
     /// The entry is a fragment function with an explicit imageblock (the reflection's
     /// `fragment_imageblock`: `air.imageblock_data` views of a master layout). Descriptive, like
-    /// `uses_indirect_commands`: every executor runs the family.
+    /// `uses_indirect_commands`: the row's requirement is
+    /// [`ToolingRequirement::FragmentImageblock`].
     #[serde(default)]
     pub fragment_imageblock: bool,
     /// The entry's argument buffers hold a compute or render pipeline-state member (the
@@ -72,9 +53,9 @@ pub struct StructuralTriage {
     pub pipeline_state_members: bool,
     /// The entry is a tile function: a kernel with implicit imageblock attachments (the
     /// reflection's `implicit_imageblock_attachments`, which the checker pairs with render targets
-    /// and `imageblock.implicit_coverage`). Descriptive, like `fragment_imageblock`: every executor
-    /// runs the family, and the focused audit selects it by this fact
-    /// ([`AuditTarget::TileFunctions`]) whatever its requirements.
+    /// and `imageblock.implicit_coverage`). Descriptive, like `fragment_imageblock`: the focused
+    /// audit selects the family by this fact ([`AuditTarget::TileFunctions`]) whatever its
+    /// requirements.
     #[serde(default)]
     pub tile_function: bool,
     /// An object or mesh entry's draw: its stage, its payload, and the stages a row of it needs
@@ -136,6 +117,11 @@ pub struct StructuralTriage {
     /// Descriptive, like `uses_indirect_commands`: kept apart from `tooling_requirements`, and
     /// left out of symbol coverage so no report counts these calls as verified.
     pub unobserved_calls: BTreeMap<String, UnobservedEffect>,
+    /// Why the entry's declared interface could not be read (no function constants are given, so an
+    /// entry that needs one is among them); `None` for an entry that reflects. The facts above that
+    /// come from the interface are then absent, not answered.
+    #[serde(default)]
+    pub unread_interface: Option<String>,
     pub tooling_requirements: Vec<ToolingRequirement>,
 }
 
@@ -200,6 +186,9 @@ pub struct AuthoringCapabilitySummary {
     /// sources are authorable, but their cases do not evidence these effects.
     pub unobserved_effects: BTreeMap<UnobservedEffect, usize>,
     pub unrecognized_air_intrinsics: BTreeMap<String, usize>,
+    /// The classified sources whose interface could not be read, by why
+    /// ([`StructuralTriage::unread_interface`]).
+    pub unread_interfaces: BTreeMap<String, usize>,
 }
 
 /// The classified sources one executor cannot run.
@@ -235,47 +224,6 @@ impl AuthoringCapabilitySummary {
             self.unresolved_sources
         ))
     }
-}
-
-/// Select sources from the versioned triage cache by an exact tooling requirement.
-///
-/// This query touches only SQLite. The caller can then use indexed byte locations to read the
-/// bounded set of source rows it intends to audit.
-pub fn select_cached_requirement(
-    index: &Path,
-    requirement: ToolingRequirement,
-    limit: usize,
-) -> Result<Vec<String>, String> {
-    select_cached_requirement_after(index, requirement, None, limit)
-}
-
-pub fn select_cached_requirement_after(
-    index: &Path,
-    requirement: ToolingRequirement,
-    after: Option<&str>,
-    limit: usize,
-) -> Result<Vec<String>, String> {
-    let connection = Connection::open(index)
-        .map_err(|error| format!("open index {}: {error}", index.display()))?;
-    ensure_cache_table(&connection)?;
-    let mut statement = connection
-        .prepare(
-            "SELECT s.air_sha256 FROM sources s JOIN triage_analysis t USING (air_sha256) \
-             WHERE t.analyzer_abi=?1 AND (?2 IS NULL OR s.air_sha256>?2) AND EXISTS (\
-               SELECT 1 FROM json_each(t.result_json, '$.tooling_requirements') r \
-               WHERE r.value=?3\
-             ) ORDER BY s.air_sha256 LIMIT ?4",
-        )
-        .map_err(|error| format!("prepare cached requirement query: {error}"))?;
-    let hashes = statement
-        .query_map(
-            params![ANALYZER_ABI, after, requirement.as_str(), limit as i64],
-            |row| row.get::<_, String>(0),
-        )
-        .map_err(|error| format!("query cached requirement {requirement}: {error}"))?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| format!("read cached requirement {requirement}: {error}"))?;
-    Ok(hashes)
 }
 
 /// Select a supported structural family for focused regression auditing.
@@ -543,6 +491,21 @@ pub fn authoring_capability_summary(index: &Path) -> Result<AuthoringCapabilityS
         .map_err(|error| format!("query unrecognized AIR intrinsic summary: {error}"))?
         .collect::<Result<BTreeMap<_, _>, _>>()
         .map_err(|error| format!("read unrecognized AIR intrinsic summary: {error}"))?;
+    let mut statement = connection
+        .prepare(
+            "SELECT json_extract(t.result_json, '$.unread_interface') error, count(*) \
+             FROM sources s JOIN triage_analysis t USING (air_sha256) \
+             WHERE t.analyzer_abi=?1 AND error IS NOT NULL \
+             GROUP BY error ORDER BY error",
+        )
+        .map_err(|error| format!("prepare the unread interfaces: {error}"))?;
+    let unread_interfaces = statement
+        .query_map([ANALYZER_ABI], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, usize>(1)?))
+        })
+        .map_err(|error| format!("query the unread interfaces: {error}"))?
+        .collect::<Result<BTreeMap<_, _>, _>>()
+        .map_err(|error| format!("read the unread interfaces: {error}"))?;
     Ok(AuthoringCapabilitySummary {
         total_sources,
         classified_sources,
@@ -553,6 +516,7 @@ pub fn authoring_capability_summary(index: &Path) -> Result<AuthoringCapabilityS
         executor_stops,
         unobserved_effects,
         unrecognized_air_intrinsics,
+        unread_interfaces,
     })
 }
 
@@ -608,61 +572,6 @@ pub fn write_cached<'a>(
     transaction
         .commit()
         .map_err(|error| format!("commit triage cache update: {error}"))
-}
-
-/// Recompute product-owned AIR disposition from cached exact call inventories.
-///
-/// This is the fast path for a lowering/recognition contract change: the structural analyzer has
-/// already paid to parse every source and retained `air_calls` by exact ABI symbol. Reopening AIR
-/// shards would make the index pointless. Keyset batches keep memory bounded independently of
-/// corpus size and avoid holding a SQLite read cursor while committing each update batch.
-pub fn reclassify_cached_air_intrinsics(index: &Path) -> Result<usize, String> {
-    const BATCH: usize = 1024;
-    let mut after = String::new();
-    let mut updated = 0usize;
-    loop {
-        let rows = {
-            let connection = Connection::open(index)
-                .map_err(|error| format!("open index {}: {error}", index.display()))?;
-            ensure_cache_table(&connection)?;
-            let mut statement = connection
-                .prepare(
-                    "SELECT air_sha256, result_json FROM triage_analysis \
-                     WHERE analyzer_abi=?1 AND air_sha256>?2 \
-                     ORDER BY air_sha256 LIMIT ?3",
-                )
-                .map_err(|error| format!("prepare cached AIR reclassification: {error}"))?;
-            let batch = statement
-                .query_map(params![ANALYZER_ABI, after, BATCH as i64], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-                })
-                .map_err(|error| format!("query cached AIR reclassification: {error}"))?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|error| format!("read cached AIR reclassification: {error}"))?;
-            batch
-        };
-        if rows.is_empty() {
-            break;
-        }
-        after = rows.last().expect("nonempty batch").0.clone();
-        let mut classified = Vec::with_capacity(rows.len());
-        for (hash, json) in rows {
-            let mut result: StructuralTriage = serde_json::from_str(&json)
-                .map_err(|error| format!("decode cached triage row {hash}: {error}"))?;
-            result.unrecognized_air_intrinsics =
-                crate::executor_contract::unrecognized_air_intrinsics(&result.air_calls);
-            result.unobserved_calls = crate::executor_contract::unobserved_calls(&result.air_calls);
-            classified.push((hash, result));
-        }
-        write_cached(
-            index,
-            classified
-                .iter()
-                .map(|(hash, result)| (hash.as_str(), result)),
-        )?;
-        updated += classified.len();
-    }
-    Ok(updated)
 }
 
 fn ensure_cache_table(connection: &Connection) -> Result<(), String> {
@@ -728,7 +637,7 @@ pub fn entry_row(source: &SourceRow) -> Result<Cow<'_, SourceRow>, String> {
 
 /// The facts of `source`'s entry ([`entry_row`]).
 pub fn classify(source: &SourceRow) -> Result<StructuralTriage, String> {
-    Ok(classify_inner(&*entry_row(source)?, true))
+    Ok(classify_inner(&*entry_row(source)?))
 }
 
 /// The plain buffers' handles of `source`'s entry ([`entry_row`]), as classification reads them for
@@ -738,7 +647,7 @@ pub fn layoutless_handles(
     source: &SourceRow,
 ) -> Result<Option<crate::executor_contract::layoutless_handles::LayoutlessHandles>, String> {
     let row = entry_row(source)?;
-    Ok(reflect(&row).map(|(_, reflection)| {
+    Ok(reflect(&row).ok().map(|(_, reflection)| {
         crate::executor_contract::layoutless_handles::layoutless_handles(&row.air_ll, &reflection)
     }))
 }
@@ -757,23 +666,14 @@ pub fn layoutless_untraced_steps(
         .unwrap_or_default())
 }
 
-/// Classify corpus-wide support requirements without deriving the expensive per-call structural
-/// signature. The blocker and tooling results are identical to [`classify`].
-pub fn classify_summary(source: &SourceRow) -> Result<StructuralTriage, String> {
-    Ok(classify_inner(&*entry_row(source)?, false))
-}
-
-fn classify_inner(source: &SourceRow, include_signature: bool) -> StructuralTriage {
+fn classify_inner(source: &SourceRow) -> StructuralTriage {
     let cycle = has_cfg_cycle(&source.air_ll);
     let calls = crate::executor_contract::air_call_counts(&source.air_ll);
-    let resource_markers = resource_marker_counts(&source.air_ll);
-    let signature = if include_signature {
-        structural_signature(source, cycle, &calls, &resource_markers)
-    } else {
-        String::new()
-    };
     let unrecognized_air_intrinsics = crate::executor_contract::unrecognized_air_intrinsics(&calls);
-    let reflection = reflect(source);
+    let (reflection, unread_interface) = match reflect(source) {
+        Ok(reflection) => (Some(reflection), None),
+        Err(error) => (None, Some(error)),
+    };
     let tooling_requirements = tooling_requirements(source, &calls, reflection.as_ref());
     let fragment_imageblock = reflection
         .as_ref()
@@ -809,14 +709,11 @@ fn classify_inner(source: &SourceRow, include_signature: bool) -> StructuralTria
         crate::executor_contract::uses_indirect_commands(&source.air_ll, &calls);
     let unobserved_calls = crate::executor_contract::unobserved_calls(&calls);
     let mut result = StructuralTriage {
-        signature,
         has_cfg_cycle: cycle,
         air_calls: calls,
         uses_indirect_commands,
         unobserved_calls,
         unrecognized_air_intrinsics,
-        resource_markers,
-        uses_device_addresses: source.air_ll.contains("inttoptr"),
         fragment_imageblock,
         pipeline_state_members,
         tile_function,
@@ -827,6 +724,7 @@ fn classify_inner(source: &SourceRow, include_signature: bool) -> StructuralTria
         layoutless_buffer_handles,
         fragment_varyings,
         linked_functions,
+        unread_interface,
         tooling_requirements,
     };
     finalize_requirements(&mut result);
@@ -862,13 +760,13 @@ fn finalize_requirements(result: &mut StructuralTriage) {
 
 /// The declared interface of `source`'s entry ([`crate::air::reflect::inspect`], with no
 /// function constants, as the old engine's `inspect` reflected a bare request) and the authored
-/// stage it is, or `None` when the stage is unknown or the entry does not reflect.
+/// stage it is, or why neither is known: the stage's name or the error of the read.
 fn reflect(
     source: &SourceRow,
-) -> Option<(crate::case::Stage, crate::air::reflect::ShaderInterface)> {
-    let stage = crate::case::Stage::from_metadata_label(&source.stage)?;
+) -> Result<(crate::case::Stage, crate::air::reflect::ShaderInterface), String> {
+    let stage = crate::case::Stage::from_metadata_label(&source.stage)
+        .ok_or_else(|| format!("no authored stage {}", source.stage))?;
     crate::air::reflect::inspect(&source.air_ll, stage, &source.entry, &[])
-        .ok()
         .map(|reflection| (stage, reflection))
 }
 
@@ -933,47 +831,6 @@ fn pipeline_state_fields(
     })
 }
 
-fn structural_signature(
-    source: &SourceRow,
-    cycle: bool,
-    calls: &BTreeMap<String, usize>,
-    resource_markers: &BTreeMap<String, usize>,
-) -> String {
-    let accesses = ["air.read", "air.write", "air.read_write", "air.sample"];
-    let mut features = vec![
-        format!("stage={}", source.stage),
-        format!("cycle={cycle}"),
-        format!(
-            "defines={}",
-            source
-                .air_ll
-                .lines()
-                .filter(|line| line.trim_start().starts_with("define "))
-                .count()
-        ),
-    ];
-    for (kind, count) in resource_markers {
-        features.push(format!("{kind}={count}"));
-    }
-    for access in accesses {
-        features.push(format!(
-            "{access}={}",
-            source.air_ll.matches(access).count()
-        ));
-    }
-    for (call, count) in calls {
-        features.push(format!("call:{call}={count}"));
-    }
-    sha256_bytes(features.join("\n").as_bytes())
-}
-
-fn resource_marker_counts(ll: &str) -> BTreeMap<String, usize> {
-    RESOURCE_KINDS
-        .into_iter()
-        .map(|kind| (kind.to_string(), ll.matches(kind).count()))
-        .collect()
-}
-
 /// Where one source's coordinate-mapping calls read their rasterization-rate maps,
 /// from the product's declared reflection and the shared placement
 /// ([`crate::executor_contract::rate_map::rate_map_placement`]). `None` when the source calls no
@@ -987,7 +844,7 @@ fn rasterization_rate_map(source: &SourceRow) -> Option<RateMapAudit> {
     if !maps_coordinates(&crate::executor_contract::air_call_counts(&source.air_ll)) {
         return None;
     }
-    let Some((_, reflection)) = reflect(source) else {
+    let Ok((_, reflection)) = reflect(source) else {
         return Some(RateMapAudit {
             places: Vec::new(),
             unplaced: true,
@@ -1056,6 +913,7 @@ mod tests {
             executor_stops: BTreeMap::new(),
             unobserved_effects: BTreeMap::new(),
             unrecognized_air_intrinsics: BTreeMap::new(),
+            unread_interfaces: BTreeMap::new(),
         };
         // Closed when every row is classified and resolved.
         assert_eq!(summary(10, 10, 0).closure_gap(), None);
@@ -1067,12 +925,23 @@ mod tests {
         assert_eq!(summary(10, 9, 3).closure_gap(), None);
     }
 
+    /// The row of `ll`'s first function, a kernel: declared one of no arguments where the text
+    /// declares no entry.
     fn source(ll: &str) -> SourceRow {
+        let entry = (ll.split_once("define "))
+            .and_then(|(_, define)| define.split_once('@')?.1.split_once('('))
+            .map_or("main", |(name, _)| name);
+        let declared = match ll.contains("!air.") {
+            true => String::new(),
+            false => format!(
+                "\n!air.kernel = !{{!900}}\n!900 = !{{ptr @{entry}, !901, !901}}\n!901 = !{{}}\n"
+            ),
+        };
         SourceRow {
             air_sha256: "11".repeat(32),
             stage: "Kernel".into(),
-            entry: "main".into(),
-            air_ll: ll.into(),
+            entry: entry.into(),
+            air_ll: format!("{ll}{declared}"),
             blob_b64: None,
             lib_sha256s: vec!["22".repeat(32)],
             label: "local/test.ll".into(),
@@ -1088,7 +957,7 @@ mod tests {
         renamed.air_ll = renamed.air_ll.replace("@first", "@renamed");
         let first = classify(&first).unwrap();
         let renamed = classify(&renamed).unwrap();
-        assert_eq!(first.signature, renamed.signature);
+        assert_eq!(first, renamed);
         assert!(first.tooling_requirements.is_empty());
     }
 
@@ -1103,6 +972,48 @@ mod tests {
             BTreeMap::from([("air.future_tensor_op.i32".into(), 2)])
         );
         assert!(result.tooling_requirements.is_empty());
+    }
+
+    /// An entry whose interface does not read is named with its error in the summary. Its row stays
+    /// unresolved where a case needs a stage only the interface tells: a mesh pipeline's.
+    #[test]
+    fn a_row_whose_interface_does_not_read_is_named_with_its_error() {
+        let read = classify(&source("define void @main() { ret void }")).unwrap();
+        assert_eq!(read.tooling_requirements, []);
+        assert_eq!(read.unread_interface, None);
+        let mesh = &[ToolingRequirement::MeshCompanion][..];
+        for (stage, required) in [
+            ("Kernel", &[][..]),
+            ("Vertex", &[][..]),
+            ("Object", mesh),
+            ("Mesh", mesh),
+        ] {
+            // Its text declares no entry `main`.
+            let unread = classify(&SourceRow {
+                stage: stage.into(),
+                air_ll: "define void @main() { ret void }".into(),
+                ..source("define void @main() { ret void }")
+            })
+            .unwrap();
+            assert_eq!(unread.tooling_requirements, required, "{stage}");
+            let error = unread
+                .unread_interface
+                .clone()
+                .expect("why it does not read");
+            let scratch = ScratchDir::new("unread-interface").unwrap();
+            let index = scratch.path().join("index.sqlite");
+            Connection::open(&index)
+                .unwrap()
+                .execute_batch(
+                    "CREATE TABLE sources (air_sha256 TEXT PRIMARY KEY, stage TEXT NOT NULL);\n\
+                     INSERT INTO sources VALUES ('read', 'Kernel'), ('unread', 'Kernel');",
+                )
+                .unwrap();
+            write_cached(&index, [("read", &read), ("unread", &unread)]).unwrap();
+            let summary = authoring_capability_summary(&index).unwrap();
+            assert_eq!(summary.unresolved_sources, required.len(), "{stage}");
+            assert_eq!(summary.unread_interfaces, BTreeMap::from([(error, 1)]));
+        }
     }
 
     #[test]
@@ -1148,46 +1059,11 @@ entry:
 !4 = !{i32 1, !"air.primitive_acceleration_structure", !"air.location_index", i32 5, i32 1, !"air.read"}
 "#,
         );
-        assert!(classify(&row).unwrap().tooling_requirements.is_empty());
-    }
-
-    #[test]
-    fn cached_requirement_selection_never_reads_source_bodies() {
-        let scratch = ScratchDir::new("triage-requirement-selection").unwrap();
-        let index = scratch.path().join("index.sqlite");
-        let connection = Connection::open(&index).unwrap();
-        connection
-            .execute_batch(
-                "CREATE TABLE sources (air_sha256 TEXT PRIMARY KEY, stage TEXT NOT NULL);\n\
-                 CREATE TABLE triage_analysis (\n\
-                   air_sha256 TEXT PRIMARY KEY,\n\
-                   analyzer_abi TEXT NOT NULL,\n\
-                   result_json TEXT NOT NULL\n\
-                 );\n\
-                 INSERT INTO sources VALUES ('a', 'Kernel'), ('b', 'Kernel');",
-            )
-            .unwrap();
-        let mut matching = classify(&source(
-            "define void @main() { ret void }\n!0 = !{i32 0, !\"air.visible_function_table\"}",
-        ))
-        .unwrap();
-        matching.tooling_requirements = vec![ToolingRequirement::IndirectCommandBuffer];
-        let unrelated = classify(&source("define void @main() { ret void }")).unwrap();
-        drop(connection);
-        write_cached(&index, [("a", &matching), ("b", &unrelated)]).unwrap();
+        // The runtime's limit, which closes the row.
         assert_eq!(
-            select_cached_requirement(&index, ToolingRequirement::IndirectCommandBuffer, 200)
-                .unwrap(),
-            ["a"]
+            classify(&row).unwrap().tooling_requirements,
+            [ToolingRequirement::KernelAccelerationStructure]
         );
-        assert!(select_cached_requirement_after(
-            &index,
-            ToolingRequirement::IndirectCommandBuffer,
-            Some("a"),
-            200,
-        )
-        .unwrap()
-        .is_empty());
     }
 
     #[test]
@@ -1239,7 +1115,8 @@ entry:
         command_call.tooling_requirements.clear();
         command_resource.tooling_requirements.clear();
         assert!(visible.tooling_requirements.is_empty());
-        // A fragment imageblock row: its family is described, and no requirement selects it.
+        // A fragment imageblock row: its family is described, and the runtime's limit alone
+        // selects it.
         let mut imageblock_row = source(include_str!(
             "../fixtures/public/fragment_custom_imageblock.ll"
         ));
@@ -1247,12 +1124,15 @@ entry:
         imageblock_row.entry = "fragment_custom_imageblock".into();
         let imageblock = classify(&imageblock_row).unwrap();
         assert!(imageblock.fragment_imageblock);
-        assert!(imageblock.tooling_requirements.is_empty());
+        assert_eq!(
+            imageblock.tooling_requirements,
+            [ToolingRequirement::FragmentImageblock]
+        );
         // A row holding pipeline states: its family is described, and no requirement selects it.
         let pipelines = classify(&source(&pipeline_state_kernel("main"))).unwrap();
         assert!(pipelines.pipeline_state_members);
         assert!(pipelines.tooling_requirements.is_empty());
-        // A tile function row: described, and no requirement selects it.
+        // A tile function row: described, and the runtime's limit alone selects it.
         let mut tile_row = source(include_str!(
             "../fixtures/public/kernel_implicit_imageblock_three_widths.ll"
         ));
@@ -1261,9 +1141,12 @@ entry:
         let tile = classify(&tile_row).unwrap();
         assert!(tile.tile_function);
         assert!(!imageblock.tile_function);
-        assert!(tile.tooling_requirements.is_empty());
-        // A row that maps coordinates through rate maps a pointer array holds: described, and no
-        // requirement selects it.
+        assert_eq!(
+            tile.tooling_requirements,
+            [ToolingRequirement::KernelImageblock]
+        );
+        // A row that maps coordinates through rate maps a pointer array holds: described, and the
+        // runtime's limit alone selects it.
         let mut rate_map_row = source(include_str!(
             "../fixtures/public/kernel_rate_map_pointer_array.ll"
         ));
@@ -1271,7 +1154,10 @@ entry:
         let rate_map = classify(&rate_map_row).unwrap();
         assert!(rate_map.rasterization_rate_map);
         assert!(!tile.rasterization_rate_map);
-        assert!(rate_map.tooling_requirements.is_empty());
+        assert_eq!(
+            rate_map.tooling_requirements,
+            [ToolingRequirement::RasterizationRateMap]
+        );
         // A row that reads a sample-rate feature: described, and no requirement selects it.
         let mut sample_rate_row = source(include_str!("../fixtures/public/engine/sample_rate.ll"));
         sample_rate_row.stage = "Fragment".into();
@@ -1453,7 +1339,7 @@ entry:
         unsupported.unobserved_calls = encoding.unobserved_calls.clone();
         let mut unknown_air = supported.clone();
         unknown_air.unrecognized_air_intrinsics =
-            BTreeMap::from([("air.future_tensor.i32".into(), 3)]);
+            BTreeMap::from([("air.future_operation.i32".into(), 3)]);
         write_cached(
             &index,
             [
@@ -1485,7 +1371,7 @@ entry:
             BTreeMap::from([(UnobservedEffect::IndirectCommandContents, 2)])
         );
         assert_eq!(
-            summary.unrecognized_air_intrinsics["air.future_tensor.i32"],
+            summary.unrecognized_air_intrinsics["air.future_operation.i32"],
             3
         );
         assert_eq!(
@@ -1680,7 +1566,7 @@ entry:
             crate::executor_contract::commands_only(
                 &row.air_ll,
                 &crate::executor_contract::air_call_counts(&row.air_ll),
-                reflect(row).as_ref().map(|(_, reflection)| reflection),
+                reflect(row).as_ref().ok().map(|(_, reflection)| reflection),
             )
         };
         use crate::executor_contract::CommandsOnly;
@@ -1882,21 +1768,24 @@ entry:
         let supported = source(
             "define void @main() { %v = call <2 x half> @air.load.implicit_imageblock.v2f16(i32 0, <2 x i16> zeroinitializer, i32 0, i16 0) ret void }\ndeclare <2 x half> @air.load.implicit_imageblock.v2f16(i32, <2 x i16>, i32, i16)",
         );
-        assert!(classify(&supported)
-            .unwrap()
-            .tooling_requirements
-            .is_empty());
+        // The requirements that keep a row open; the runtime's own limit does not.
+        let gaps = |row: &SourceRow| {
+            let mut requirements = classify(row).unwrap().tooling_requirements;
+            requirements.retain(|requirement| requirement.blocks_closure());
+            requirements
+        };
+        assert_eq!(gaps(&supported), []);
         // A `float2` color's plane is `RG32Float`, which a case authors.
         let float2 = source(
             "define void @main() { %v = call <2 x float> @air.load.implicit_imageblock.v2f32(i32 0, <2 x i16> zeroinitializer, i32 0, i16 0) ret void }\ndeclare <2 x float> @air.load.implicit_imageblock.v2f32(i32, <2 x i16>, i32, i16)",
         );
-        assert!(classify(&float2).unwrap().tooling_requirements.is_empty());
+        assert_eq!(gaps(&float2), []);
 
         let unknown = source(
             "define void @main() { %v = call <3 x half> @air.load.implicit_imageblock.v3f16(i32 0, <2 x i16> zeroinitializer, i32 0, i16 0) ret void }\ndeclare <3 x half> @air.load.implicit_imageblock.v3f16(i32, <2 x i16>, i32, i16)",
         );
         assert_eq!(
-            classify(&unknown).unwrap().tooling_requirements,
+            gaps(&unknown),
             [ToolingRequirement::ImplicitImageblockLiteral]
         );
     }
@@ -1924,7 +1813,10 @@ entry:
              !1 = !{}",
         );
         let triage = classify(&tile).unwrap();
-        assert!(triage.tooling_requirements.is_empty());
+        assert_eq!(
+            triage.tooling_requirements,
+            [ToolingRequirement::KernelImageblock]
+        );
         assert!(triage.unrecognized_air_intrinsics.is_empty());
         assert!(triage.tile_function);
     }
@@ -1942,19 +1834,13 @@ entry:
         };
         assert_eq!(
             ANALYZER_ABI,
-            analyzer_abi(
-                analyzer_version!(),
-                env!("METAL2VULKAN_PRODUCT_FINGERPRINT"),
-                env!("METAL2VULKAN_CLASSIFIER_FINGERPRINT")
-            )
+            analyzer_abi(analyzer_version!(), built!(product), built!(classifier))
         );
         // The build's fingerprints are the product's and the classifier's own sources, hashed as
         // below.
         let crate_root = metal2vulkan_devtools::validation_dir();
 
-        let inputs = env!("METAL2VULKAN_CLASSIFIER_INPUTS")
-            .split(':')
-            .collect::<Vec<_>>();
+        let inputs = built!(classifier_inputs).split(':').collect::<Vec<_>>();
         let product = crate::product_fingerprint::product_fingerprint;
         let classifier = |validation: &Path| {
             let files = inputs
@@ -1962,16 +1848,13 @@ entry:
                 .map(|path| validation.join(path))
                 .collect::<Vec<_>>();
             let mut hash = Sha256::new();
-            crate::build_support::hash_files(&mut hash, validation, &files);
+            crate::product_fingerprint::hash_files(&mut hash, validation, &files);
             crate::hash::hex_encode(hash.finalize())
         };
-        assert_eq!(
-            product(&crate_root.join("..")),
-            env!("METAL2VULKAN_PRODUCT_FINGERPRINT")
-        );
+        assert_eq!(product(&crate_root.join("..")), built!(product));
         assert_eq!(
             classifier(&crate_root),
-            env!("METAL2VULKAN_CLASSIFIER_FINGERPRINT"),
+            built!(classifier),
             "the test hashes the classifier's sources the way the build does"
         );
 
@@ -2026,6 +1909,11 @@ entry:
                 "src/case/sparse.rs",
                 "the authored sparse-texture schema and its checks; classification reads no case \
                  literal",
+            ),
+            (
+                "src/case/metal_values.rs",
+                "the Metal values of the authored names, which the executors take; classification \
+                 reads no case literal",
             ),
             (
                 "src/case/mips.rs",
@@ -2091,15 +1979,16 @@ entry:
 
         // A synthetic crates/ directory, fingerprinted the way this crate's build.rs fingerprints it.
         let scratch = ScratchDir::new("analyzer-key").unwrap();
-        let root = scratch.path();
+        let root = &scratch.path().join("crates");
         let write = |path: &str, text: &str| {
             let path = root.join(path);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, text).unwrap();
         };
+        write("../Cargo.toml", "[workspace]\n");
         write("metal2vulkan/Cargo.toml", "[package]\n");
-        write("metal2vulkan/build.rs", "fn main() {}\n");
-        write("metal2vulkan/build_support.rs", "\n");
+        write("metal2vulkan-air/Cargo.toml", "[package]\n");
+        write("metal2vulkan-air/src/lib.rs", "pub fn read() {}\n");
         write("metal2vulkan/src/lib.rs", "pub fn translate() {}\n");
         write("metal2vulkan-devtools/Cargo.toml", "[package]\n");
         write("metal2vulkan-devtools/src/lib.rs", "pub fn assemble() {}\n");
@@ -2195,31 +2084,6 @@ entry:
             )
             .unwrap();
         assert!(read_cached(&index, &hashes).unwrap().is_empty());
-    }
-
-    #[test]
-    fn cached_air_inventory_reclassifies_without_source_rows() {
-        let scratch = ScratchDir::new("triage-cache-air-reclassify").unwrap();
-        let index = scratch.path().join("index.sqlite");
-        let connection = Connection::open(&index).unwrap();
-        connection
-            .execute_batch(
-                "CREATE TABLE sources (air_sha256 TEXT PRIMARY KEY, stage TEXT NOT NULL);\n\
-                 INSERT INTO sources VALUES ('air', 'Kernel');",
-            )
-            .unwrap();
-        drop(connection);
-        let symbol =
-            "air.simdgroup_matrix_16x16x16_multiply_accumulate.f.f.v8f32.v8f16.v8f16.v8f32";
-        let mut stale = classify(&source("define void @main() { ret void }")).unwrap();
-        stale.air_calls.insert(symbol.into(), 3);
-        stale.unrecognized_air_intrinsics.insert(symbol.into(), 3);
-        write_cached(&index, [("air", &stale)]).unwrap();
-
-        assert_eq!(reclassify_cached_air_intrinsics(&index).unwrap(), 1);
-        let current = read_cached(&index, &["air".into()]).unwrap();
-        assert!(current["air"].unrecognized_air_intrinsics.is_empty());
-        assert_eq!(current["air"].air_calls[symbol], 3);
     }
 
     #[test]
@@ -2357,32 +2221,8 @@ define void @{name}(ptr addrspace(2) %ab, ptr addrspace(1) %out) {{
         let (stage, entry) = crate::air::stage_entry_from_ll(&plain.air_ll).expect("an entry");
         plain.stage = stage.into();
         plain.entry = entry;
-        assert!(reflect(&plain).is_some());
+        assert!(reflect(&plain).is_ok());
         assert!(!classify(&plain).unwrap().pipeline_state_members);
-    }
-
-    /// Every executor runs a fragment function's explicit imageblock (the new
-    /// engine's candidate in the storage image its plan names), so its row carries no
-    /// requirement and stays described by its descriptive fact, which a row without the family
-    /// does not have.
-    #[test]
-    fn a_fragment_imageblock_row_is_described_not_required() {
-        let mut row = source(include_str!(
-            "../fixtures/public/fragment_custom_imageblock.ll"
-        ));
-        let (stage, entry) = crate::air::stage_entry_from_ll(&row.air_ll).expect("an entry");
-        row.stage = stage.into();
-        row.entry = entry;
-        let classified = classify(&row).unwrap();
-        assert_eq!(classified.tooling_requirements, []);
-        assert!(classified.fragment_imageblock);
-        let mut plain = source(include_str!(
-            "../fixtures/public/fragment_constant_color.ll"
-        ));
-        let (stage, entry) = crate::air::stage_entry_from_ll(&plain.air_ll).expect("an entry");
-        plain.stage = stage.into();
-        plain.entry = entry;
-        assert!(!classify(&plain).unwrap().fragment_imageblock);
     }
 
     /// An object or mesh row is described by its draw: its stage, its payload, and the stages a row
@@ -2440,11 +2280,10 @@ define void @{name}(ptr addrspace(2) %ab, ptr addrspace(1) %out) {{
         assert_eq!(fragment.mesh_draw, None);
     }
 
-    /// An object row whose function declares `[[threadgroup(n)]]` arguments carries the
-    /// runtime's limit alone (`mesh_threadgroup_memory`), which closes it: the runtime refuses its
-    /// state at its creation, and its draw needs no stage.
+    /// An object row whose function declares `[[threadgroup(n)]]` arguments carries no
+    /// requirement: both executors set the lengths, and its draw needs no stage.
     #[test]
-    fn an_object_row_with_threadgroup_memory_is_the_runtime_s_limit() {
+    fn an_object_row_with_threadgroup_memory_needs_nothing() {
         for (module, entry) in [
             ("engine/mesh_object_memory.ll", "mesh_object_memory_sums"),
             (
@@ -2453,12 +2292,7 @@ define void @{name}(ptr addrspace(2) %ab, ptr addrspace(1) %out) {{
             ),
         ] {
             let classified = classify(&entry_of(module, entry)).unwrap();
-            assert_eq!(
-                classified.tooling_requirements,
-                [ToolingRequirement::MeshThreadgroupMemory],
-                "{entry}"
-            );
-            assert!(!ToolingRequirement::MeshThreadgroupMemory.blocks_closure());
+            assert_eq!(classified.tooling_requirements, [], "{entry}");
             let draw = classified.mesh_draw.expect("a mesh draw");
             assert!(draw.missing.is_empty(), "{entry}: {:?}", draw.missing);
         }
@@ -2519,24 +2353,43 @@ define void @{name}(ptr addrspace(2) %ab, ptr addrspace(1) %out) {{
         }
     }
 
-    /// A tile function (a kernel's implicit imageblock over render targets) carries
-    /// no requirement and stays described by its descriptive fact, which a kernel without the
-    /// family does not have.
+    /// A family every case of which the engine's candidate refuses, for the runtime builds none of
+    /// it, is its row's requirement too, beside the fact that describes it; a row without the
+    /// family has neither.
     #[test]
-    fn a_tile_function_row_is_described_not_required() {
-        let mut row = source(include_str!(
-            "../fixtures/public/kernel_implicit_imageblock_three_widths.ll"
-        ));
-        row.stage = "Kernel".into();
-        row.entry = "kernel_implicit_imageblock_three_widths".into();
-        let classified = classify(&row).unwrap();
-        assert_eq!(classified.tooling_requirements, []);
-        assert!(classified.tile_function);
-        let mut plain = source(include_str!("../fixtures/public/kernel_imageblock_word.ll"));
-        let (stage, entry) = crate::air::stage_entry_from_ll(&plain.air_ll).expect("an entry");
-        plain.stage = stage.into();
-        plain.entry = entry;
-        assert!(!classify(&plain).unwrap().tile_function);
+    fn a_family_the_runtime_does_not_build_is_its_rows_requirement() {
+        use ToolingRequirement as R;
+        let row = |fixture: &str| {
+            let path = metal2vulkan_devtools::fixtures_dir().join(fixture);
+            let mut row = source(&std::fs::read_to_string(path).unwrap());
+            let (stage, entry) = crate::air::stage_entry_from_ll(&row.air_ll).expect("an entry");
+            row.stage = stage.into();
+            row.entry = entry;
+            classify(&row).unwrap()
+        };
+        let requirements = |row: &StructuralTriage, expected: &[ToolingRequirement]| {
+            assert_eq!(row.tooling_requirements, expected);
+            assert!(!expected
+                .iter()
+                .any(|requirement| requirement.blocks_closure()));
+        };
+        let imageblock = row("fragment_custom_imageblock.ll");
+        requirements(&imageblock, &[R::FragmentImageblock]);
+        assert!(imageblock.fragment_imageblock);
+        let tile = row("kernel_implicit_imageblock_three_widths.ll");
+        requirements(&tile, &[R::KernelImageblock]);
+        assert!(tile.tile_function);
+        let traced = row("kernel_primitive_as_word.ll");
+        requirements(&traced, &[R::KernelAccelerationStructure]);
+        let mapped = row("kernel_rate_map_physical_to_screen.ll");
+        requirements(&mapped, &[R::RasterizationRateMap]);
+        assert!(mapped.rasterization_rate_map);
+        for plain in ["fragment_constant_color.ll", "kernel_imageblock_word.ll"] {
+            let plain = row(plain);
+            requirements(&plain, &[]);
+            assert!(!plain.fragment_imageblock && !plain.tile_function);
+            assert!(!plain.rasterization_rate_map);
+        }
     }
 
     #[test]
@@ -2617,15 +2470,15 @@ entry:
     /// The facts of the whole module text, as a row of the module was once charged: what each
     /// entry's facts must not be.
     fn module_wide(row: &SourceRow) -> StructuralTriage {
-        classify_inner(row, false)
+        classify_inner(row)
     }
 
-    /// The measured misattributions come out per entry. `sampling_completion`'s pixel samplers are
+    /// What a module's entries hold comes out per entry. `sampling_completion`'s pixel samplers are
     /// `sample_pixel_zero`'s and `sample_pixel_nearest`'s, not every entry's:
     /// `sample_mixed_samplers` (one repeat-linear sampler) has none. The cycles of `fragment_rog`
     /// and `fragment_discard_msl22` are `rog_loop`'s and `discard_loop`'s alone.
     #[test]
-    fn the_d119_4_misattributions_are_charged_to_the_entries_that_reach_them() {
+    fn what_several_entries_hold_is_charged_to_the_entries_that_reach_them() {
         let module = "engine/sampling_completion.ll";
         let pixel_samplers = |row: &SourceRow| {
             let (_, interface) = reflect(&entry_row(row).unwrap()).unwrap();
@@ -2675,7 +2528,8 @@ entry:
             ..source(module)
         };
         let calls = |facts: &StructuralTriage| facts.air_calls.keys().cloned().collect::<Vec<_>>();
-        let marker = |facts: &StructuralTriage, kind: &str| facts.resource_markers[kind];
+        let marker =
+            |entry: &str, kind: &str| entry_row(&row(entry)).unwrap().air_ll.matches(kind).count();
         let whole = module_wide(&row("a"));
         assert!(whole.has_cfg_cycle);
         let (a, b, c) = (
@@ -2701,19 +2555,17 @@ entry:
             ["air.a_only", "air.init_call"]
         );
         assert_eq!(
-            (marker(&a, "air.buffer"), marker(&a, "air.texture")),
+            (marker("a", "air.buffer"), marker("a", "air.texture")),
             (1, 0)
         );
         assert_eq!(
-            (marker(&b, "air.buffer"), marker(&b, "air.texture")),
+            (marker("b", "air.buffer"), marker("b", "air.texture")),
             (0, 1)
         );
         assert_eq!(
-            (marker(&c, "air.buffer"), marker(&c, "air.render_target")),
+            (marker("c", "air.buffer"), marker("c", "air.render_target")),
             (0, 1)
         );
-        assert_eq!(marker(&whole, "air.buffer"), 1);
-        assert_eq!(marker(&whole, "air.texture"), 1);
     }
 
     /// The product reflects each entry's projection as it reflects the entry in its module, but
@@ -2752,8 +2604,8 @@ entry:
                 let projected = entry_row(&row).unwrap();
                 assert!(matches!(projected, Cow::Owned(_)), "{module}");
                 let (whole, own) = (reflect(&row), reflect(&projected));
-                assert_eq!(whole.is_some(), own.is_some(), "{module} {}", entry.name);
-                let (Some((_, whole)), Some((_, own))) = (whole, own) else {
+                assert_eq!(whole.is_ok(), own.is_ok(), "{module} {}", entry.name);
+                let (Ok((_, whole)), Ok((_, own))) = (whole, own) else {
                     continue;
                 };
                 reflected += 1;

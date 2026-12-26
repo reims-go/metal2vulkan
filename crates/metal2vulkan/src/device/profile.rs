@@ -28,23 +28,18 @@ pub struct SpirvValidation {
     pub target_envs: Vec<&'static str>,
     /// The `spirv-val` arguments that relax a rule a feature the device enables lifts:
     /// `--scalar-block-layout` (`scalarBlockLayout`), `--uniform-buffer-standard-layout`
-    /// (`uniformBufferStandardLayout`), `--workgroup-scalar-block-layout`
-    /// (`workgroupMemoryExplicitLayoutScalarBlockLayout`), `--allow-localsizeid` (`maintenance4`)
-    /// and `--allow-offset-texture-operand` (`maintenance8`), in that order.
+    /// (`uniformBufferStandardLayout`), `--allow-localsizeid` (`maintenance4`) and
+    /// `--allow-offset-texture-operand` (`maintenance8`), in that order.
     pub relaxations: Vec<&'static str>,
 }
 
 /// The `spirv-val` relaxations, each after the feature whose enablement lifts its rule
 /// ([`SpirvValidation::relaxations`]).
-const SPIRV_VAL_RELAXATIONS: [(VkFeature, &str); 5] = [
+const SPIRV_VAL_RELAXATIONS: [(VkFeature, &str); 4] = [
     (VkFeature::ScalarBlockLayout, "--scalar-block-layout"),
     (
         VkFeature::UniformBufferStandardLayout,
         "--uniform-buffer-standard-layout",
-    ),
-    (
-        VkFeature::WorkgroupMemoryExplicitLayoutScalarBlockLayout,
-        "--workgroup-scalar-block-layout",
     ),
     (VkFeature::Maintenance4, "--allow-localsizeid"),
     (VkFeature::Maintenance8, "--allow-offset-texture-operand"),
@@ -157,8 +152,9 @@ impl DeviceProfile {
     /// the second plane of the texture at index `i` whose format Metal holds in two planes, which
     /// a function lowered for such textures reads beside the texture's own. It is the device's
     /// update-after-bind limits holding the array beside set 1's arrays in one layout: per stage
-    /// and per set, 262,144 sampled images (the sampled-image array's textures and second
-    /// elements, the uniform texel buffers, and the second planes, 65,536 each); per stage, the
+    /// and per set, 262,400 sampled images (the sampled-image array's textures and second
+    /// elements, the uniform texel buffers, and the second planes, 65,536 each, and 256 elements a
+    /// consumer's array may hold past those, whose index it pushes); per stage, the
     /// resources those, 196,608 storage images (the storage-image array's textures and level
     /// elements and the storage texel buffers) and the device's `maxColorAttachments`; and in all
     /// pools those with 24,000 sampler descriptors. A device that answers otherwise holds no such
@@ -177,37 +173,25 @@ impl DeviceProfile {
             IDENTITY_SAMPLER_DESCRIPTORS as SAMPLERS, IDENTITY_STORAGE_IMAGES as STORAGE,
             SECOND_PLANE_SAMPLED_IMAGES as SAMPLED,
         };
-        let l = &self.fields.limits;
-        let resources = (SAMPLED + STORAGE).saturating_add(l.max_color_attachments);
+        let colors = self.fields.limits.max_color_attachments;
+        let resources = (SAMPLED + STORAGE).saturating_add(colors);
         [
             (
                 VkLimit::MaxPerStageDescriptorUpdateAfterBindSampledImages,
                 SAMPLED,
-                l.max_per_stage_descriptor_update_after_bind_sampled_images,
             ),
             (
                 VkLimit::MaxDescriptorSetUpdateAfterBindSampledImages,
                 SAMPLED,
-                l.max_descriptor_set_update_after_bind_sampled_images,
             ),
-            (
-                VkLimit::MaxPerStageUpdateAfterBindResources,
-                resources,
-                l.max_per_stage_update_after_bind_resources,
-            ),
+            (VkLimit::MaxPerStageUpdateAfterBindResources, resources),
             (
                 VkLimit::MaxUpdateAfterBindDescriptorsInAllPools,
                 SAMPLED + STORAGE + SAMPLERS,
-                l.max_update_after_bind_descriptors_in_all_pools,
             ),
         ]
         .into_iter()
-        .find(|&(_, required, available)| available < required)
-        .map(|(limit, required, available)| Capability::Limit {
-            limit,
-            required: u64::from(required),
-            available: u64::from(available),
-        })
+        .find_map(|(limit, required)| self.over(limit, u64::from(required)))
     }
 
     /// Whether a kernel compiled for the profile reaches each constant-space buffer argument that
@@ -242,7 +226,7 @@ impl DeviceProfile {
     /// The alignment of a constant-space argument's uniform descriptor range
     /// ([`binds_constant_buffers`](Self::binds_constant_buffers)), which starts at the argument's
     /// address: `max(minUniformBufferOffsetAlignment, robustUniformBufferAccessSizeAlignment, 16)`.
-    /// A binder reaches an argument bound at an address off it through its storage buffer
+    /// A consumer reaches an argument bound at an address off it through its storage buffer
     /// (`LoweringInputs::storage_constant_buffers`).
     pub fn uniform_base_alignment(&self) -> u64 {
         let l = &self.fields.limits;
@@ -260,7 +244,7 @@ impl DeviceProfile {
         u32::try_from(range / 4).unwrap_or(u32::MAX)
     }
 
-    /// The alignment at which a binder starts a buffer argument's descriptor range in the
+    /// The alignment at which a consumer starts a buffer argument's descriptor range in the
     /// `VkBuffer` it binds: `max(minStorageBufferOffsetAlignment, 16)`. With that buffer's first
     /// byte at a multiple of 16 in the Metal address space, a descriptor byte is congruent to its
     /// Metal address modulo 16, which a view's `uvec4` and `uvec2` units take (`docs/API.md`
@@ -322,9 +306,15 @@ impl DeviceProfile {
         &self.fields.descriptors
     }
 
-    /// The Function storage a thread holds correctly on the device: its measured value, or the
-    /// floor of a device not measured. No Vulkan property states it; Metal states none either.
-    pub fn function_storage(&self) -> FunctionStorage {
+    /// The Function storage a thread holds correctly, in bytes: how much private memory a stage may
+    /// keep a thread (its `thread` variables and arrays, its call stacks, and the constants it
+    /// holds per thread), which a driver backs with scratch memory and past which it can answer
+    /// wrongly or hang with no error. It is the 16 KiB floor on every device: no Vulkan property
+    /// states it, and Metal states none either. A vertex, fragment, object or mesh function may
+    /// keep more, up to the 192 KiB a thread Metal was measured to hold, and records
+    /// `PrecisionNote::FunctionStorageAssumed`; a kernel's more lies in the runtime's memory, but
+    /// for a call stack and a tile function's, which are refused.
+    pub fn function_storage(&self) -> u64 {
         self.fields.function_storage
     }
 
@@ -515,36 +505,10 @@ pub struct ProfileFields {
     /// (`device::derive`). No lowering reads it; it is part of the profile's fingerprint, the
     /// `Debug` text of these fields, which stored observations name.
     pub ycbcr_in_place: bool,
-    /// The Function storage a thread holds correctly (`device::function_storage`): a stage's
-    /// private memory, its call stacks included, may take this much a thread
-    /// (`VkLimit::FunctionStorageBytesPerThread`), and a vertex or fragment function on a device
-    /// not measured more ([`FunctionStorage::Assumed`]).
-    pub function_storage: FunctionStorage,
-}
-
-/// The Function storage a thread holds correctly ([`DeviceProfile::function_storage`]), in bytes:
-/// how much private memory a stage may keep a thread (its `thread` variables and arrays, its call
-/// stacks, and the constants it holds per thread), which a driver backs with scratch memory and
-/// past which it can answer wrongly or hang with no error. Measured per device, since no Vulkan
-/// property states it.
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum FunctionStorage {
-    /// Measured on the device: a thread holds this many bytes correctly.
-    Measured(u64),
-    /// The device was not measured: it holds this many, the floor, with no note. A vertex or
-    /// fragment function may keep more, up to the 192 KiB a thread Metal was measured to hold, and
-    /// records `PrecisionNote::FunctionStorageAssumed`; any other stage past the floor is refused.
-    Assumed(u64),
-}
-
-impl FunctionStorage {
-    /// The bytes a thread holds, measured or assumed.
-    pub fn bytes(self) -> u64 {
-        match self {
-            FunctionStorage::Measured(b) | FunctionStorage::Assumed(b) => b,
-        }
-    }
+    /// The Function storage a thread holds correctly, in bytes (`device::function_storage`): a
+    /// stage's private memory, its call stacks included, may take this much a thread
+    /// (`VkLimit::FunctionStorageBytesPerThread`), and a function's of a render pipeline more.
+    pub function_storage: u64,
 }
 
 /// What the consumer enabled, as the capability vocabulary `Requirements` uses
@@ -609,7 +573,17 @@ pub struct ImageCaps {
     pub robust_image_access2: bool,
     pub sampler_anisotropy: bool,
     pub sampler_mirror_clamp_to_edge: bool,
-    pub compute_derivative_linear: bool,
+}
+
+impl ImageCaps {
+    /// Whether `access`, the feature a storage read or write without a format takes
+    /// (`StorageUse::without_format`), is enabled.
+    pub(crate) fn without_format(&self, access: VkFeature) -> bool {
+        match access {
+            VkFeature::ShaderStorageImageReadWithoutFormat => self.storage_read_without_format,
+            _ => self.storage_write_without_format,
+        }
+    }
 }
 
 /// Descriptor and addressing capabilities ([`DeviceProfile::descriptors`]). Each field is the
@@ -691,7 +665,7 @@ impl Independence {
     }
 
     /// Whether a device with this independence admits a module that needs `required`
-    /// (RuntimeSpirv VUIDs 06289-06292, ported from `src/vulkan/float_controls.rs`).
+    /// (RuntimeSpirv VUIDs 06289-06292).
     pub const fn admits(self, required: Independence) -> bool {
         self.rank() >= required.rank()
     }
@@ -709,18 +683,16 @@ pub struct FloatControls {
     pub rounding_independence: Independence,
 }
 
-/// The device limits the new core consumes (named after `VkPhysicalDeviceLimits` and extension
+/// The device limits the translator consumes (named after `VkPhysicalDeviceLimits` and extension
 /// properties; see `device::requirements::VkLimit`).
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Limits {
     pub max_compute_work_group_size: [u32; 3],
-    pub max_compute_work_group_count: [u32; 3],
     pub max_compute_work_group_invocations: u32,
     pub max_compute_shared_memory_size: u32,
     pub max_push_constants_size: u32,
-    pub max_push_descriptors: u32,
     pub max_bound_descriptor_sets: u32,
     pub max_per_stage_descriptor_samplers: u32,
     pub max_per_stage_descriptor_uniform_buffers: u32,
@@ -728,17 +700,10 @@ pub struct Limits {
     pub max_per_stage_descriptor_sampled_images: u32,
     pub max_per_stage_descriptor_storage_images: u32,
     pub max_per_stage_resources: u32,
-    pub max_descriptor_set_samplers: u32,
     pub max_descriptor_set_uniform_buffers: u32,
     pub max_descriptor_set_storage_buffers: u32,
-    pub max_descriptor_set_sampled_images: u32,
-    pub max_descriptor_set_storage_images: u32,
-    pub max_descriptor_set_update_after_bind_samplers: u32,
     pub max_descriptor_set_update_after_bind_sampled_images: u32,
-    pub max_descriptor_set_update_after_bind_storage_images: u32,
-    pub max_per_stage_descriptor_update_after_bind_samplers: u32,
     pub max_per_stage_descriptor_update_after_bind_sampled_images: u32,
-    pub max_per_stage_descriptor_update_after_bind_storage_images: u32,
     pub max_per_stage_update_after_bind_resources: u32,
     /// `maxUpdateAfterBindDescriptorsInAllPools`: the descriptors of every update-after-bind pool,
     /// which sets 1 and 2 count against ([`DeviceProfile::second_planes`]).
@@ -747,8 +712,6 @@ pub struct Limits {
     pub max_uniform_buffer_range: u32,
     pub min_storage_buffer_offset_alignment: u64,
     pub min_uniform_buffer_offset_alignment: u64,
-    pub min_texel_buffer_offset_alignment: u64,
-    pub max_texel_buffer_elements: u32,
     /// `maxSamplerLodBias`, as the IEEE-754 bits of the `f32` limit (keeps the struct `Eq + Hash`).
     pub max_sampler_lod_bias_bits: u32,
     /// `maxSamplerAnisotropy`, as the IEEE-754 bits of the `f32` limit.
@@ -765,7 +728,6 @@ pub struct Limits {
     pub max_image_dimension_2d: u32,
     pub max_image_dimension_3d: u32,
     pub max_image_dimension_cube: u32,
-    pub max_image_array_layers: u32,
     pub max_vertex_input_attributes: u32,
     pub max_vertex_input_bindings: u32,
     pub max_vertex_input_attribute_offset: u32,
@@ -778,7 +740,6 @@ pub struct Limits {
     pub max_fragment_input_components: u32,
     pub max_fragment_output_attachments: u32,
     pub max_fragment_dual_src_attachments: u32,
-    pub max_fragment_combined_output_resources: u32,
     pub max_color_attachments: u32,
     pub max_clip_distances: u32,
     pub max_cull_distances: u32,
@@ -808,9 +769,6 @@ pub struct Limits {
     /// `maxMultiviewViewCount` (Vulkan 1.1; at least 6 where `multiview` is supported): the
     /// largest view count of a multiview render pass instance, and so of a vertex amplification.
     pub max_multiview_view_count: u32,
-    /// `maxMultiviewInstanceIndex` (Vulkan 1.1; at least 2^27 - 1 where `multiview` is
-    /// supported): the largest instance index of a draw in a multiview render pass instance.
-    pub max_multiview_instance_index: u32,
     /// `framebufferIntegerColorSampleCounts` (Vulkan 1.2): the sample counts every integer color
     /// attachment supports (`framebufferColorSampleCounts` covers the float and fixed-point ones).
     pub framebuffer_integer_color_sample_counts: vk::SampleCountFlags,
@@ -819,39 +777,6 @@ pub struct Limits {
     /// `framebufferNoAttachmentsSampleCounts`: the rasterization sample counts a subpass without
     /// attachments supports.
     pub framebuffer_no_attachments_sample_counts: vk::SampleCountFlags,
-    /// `storageImageSampleCounts`: the sample counts every 2D optimal-tiling storage image
-    /// supports (a multisampled shadow of the stencil).
-    pub storage_image_sample_counts: vk::SampleCountFlags,
-    /// `maxFramebufferWidth`: the widest framebuffer.
-    pub max_framebuffer_width: u32,
-    /// `maxFramebufferHeight`: the tallest framebuffer.
-    pub max_framebuffer_height: u32,
-    /// `maxFramebufferLayers`: the most layers a framebuffer may have.
-    pub max_framebuffer_layers: u32,
-    /// `maxDrawIndexedIndexValue`: the largest index an indexed draw may fetch (`2^32 - 1` with
-    /// `fullDrawIndexUint32`, at least `2^24 - 1` otherwise).
-    pub max_draw_indexed_index_value: u32,
-    /// `maxTessellationPatchSize`: the most control points a patch may have (0 without
-    /// `tessellationShader`).
-    pub max_tessellation_patch_size: u32,
-    /// `maxGeometryInputComponents`: the scalar components of a geometry stage's user inputs per
-    /// vertex (0 without `geometryShader`).
-    pub max_geometry_input_components: u32,
-    /// `maxGeometryOutputComponents`: the scalar components of a geometry stage's user outputs
-    /// per vertex (0 without `geometryShader`).
-    pub max_geometry_output_components: u32,
-    /// `maxGeometryTotalOutputComponents`: the scalar components of every vertex a geometry stage
-    /// emits for one input primitive, together (0 without `geometryShader`).
-    pub max_geometry_total_output_components: u32,
-    /// `supportedDepthResolveModes` (`VkPhysicalDeviceDepthStencilResolveProperties`, Vulkan
-    /// 1.2): the modes a depth attachment may resolve by.
-    pub supported_depth_resolve_modes: vk::ResolveModeFlags,
-    /// `supportedStencilResolveModes`: the modes a stencil attachment may resolve by.
-    pub supported_stencil_resolve_modes: vk::ResolveModeFlags,
-    /// `independentResolveNone`: one aspect may resolve while the other does not.
-    pub independent_resolve_none: bool,
-    /// `independentResolve`: the two aspects may resolve by different modes.
-    pub independent_resolve: bool,
     /// `VkPhysicalDeviceMeshShaderPropertiesEXT`: every limit 0 where `VK_EXT_mesh_shader` is not
     /// exposed.
     pub mesh: MeshLimits,
@@ -921,9 +846,8 @@ pub struct Limits {
 }
 
 /// The limits of `VK_EXT_mesh_shader` (`VkPhysicalDeviceMeshShaderPropertiesEXT`) the task and mesh
-/// stages are held to; the preference hints and the output granularities (which only the output
-/// memory size, not held yet, would read) are not read. Each field is the structure's member of the
-/// same name (`max_mesh_output_vertices` is `maxMeshOutputVertices`).
+/// stages are held to; the preference hints are not read. Each field is the structure's member of
+/// the same name (`max_mesh_output_vertices` is `maxMeshOutputVertices`).
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -947,7 +871,8 @@ pub struct MeshLimits {
     pub max_mesh_output_vertices: u32,
     pub max_mesh_output_primitives: u32,
     pub max_mesh_output_layers: u32,
-    pub max_mesh_multiview_view_count: u32,
+    pub mesh_output_per_vertex_granularity: u32,
+    pub mesh_output_per_primitive_granularity: u32,
 }
 
 impl Limits {

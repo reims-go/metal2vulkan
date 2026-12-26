@@ -1,14 +1,12 @@
 //! A function constant reached through any pointer path is the same constant: omitted, it is
 //! undefined and the function compiles; supplied, its value is what the shader reads.
 //!
-//! The old engine's `tests/function_constant_pointers.rs` (deleted with it in 0.2.0) pinned this
-//! for the paths a front end and
-//! the optimizer produce: a direct load, a bitcast alias, a byte `getelementptr`, a call that
-//! takes the constant's address, and an address kept in a private slot. Before, a path the
-//! specializer did not follow left the load in place and the module read an undefined constant.
-//! The engine specializes in `air::canon`, whose own tests use a direct load
-//! (`a_surviving_value_of_an_unsupplied_constant_is_zero`); these tests run each path
-//! through the public API:
+//! The paths a front end and the optimizer produce: a direct load, a bitcast alias, a byte
+//! `getelementptr`, a call that takes the constant's address, and an address kept in a private
+//! slot. A path the specializer does not follow would leave the load in place, and the module would
+//! read an undefined constant. The engine specializes in `air::canon`, whose own tests use a direct
+//! load (`a_surviving_value_of_an_unsupplied_constant_is_zero`); these tests run each path through
+//! the public API:
 //!
 //! - Without a value, each path compiles.
 //! - With the values 0 and 29, each path compiles, and what the two compiles read differs. Four
@@ -20,23 +18,14 @@
 //!
 //! The old file's third test (a `bitcast` does not stand in for `addrspacecast`, `ptrtoint` or
 //! `inttoptr`) is the IR verifier's rule in the engine, tested in `air::ir::verify`'s tests.
-//!
-//! `llvm-as` assembles the templates; without it the tests skip visibly.
 
-use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
-
-use crate::device::{Device, DeviceDescription};
+use crate::device::Device;
 use crate::error::Error;
 use crate::library::{FunctionConstantValue, FunctionConstantValues, Library};
 use crate::metal::DataType;
-use crate::pipeline::testing::{link_standalone, llvm_assemble, AssembleError};
+use crate::pipeline::testing::{description, link_standalone, llvm_assemble_text, HEADER};
 use crate::pipeline::{FunctionDescriptor, LoweringInputs};
 use crate::Budget;
-
-const HEADER: &str = r#"target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
-target triple = "air64_v28-apple-macosx26.0.0"
-"#;
 
 const TRAILER: &str = r#"!air.version = !{!93}
 !air.language_version = !{!94}
@@ -110,34 +99,8 @@ fn source(lanes: u32, body: &str, helper: &str) -> String {
     format!("{HEADER}\n{text}\n{TRAILER}")
 }
 
-/// `llvm-as` of `text`, through a scratch file that is removed at once. `None` when `llvm-as` is
-/// not installed (the reason is printed).
-fn assemble(text: &str) -> Option<Vec<u8>> {
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let path = std::env::temp_dir().join(format!(
-        "m2v-function-constant-pointers-{}-{}.ll",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::write(&path, text).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-    let assembled = llvm_assemble(&path);
-    std::fs::remove_file(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-    match assembled {
-        Ok(bitcode) => Some(bitcode),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejects an input:\n{why}\n{text}"),
-    }
-}
-
 fn device() -> Device {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../metal2vulkan-validation/profiles/nvidia-rtx5080-laptop.json");
-    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-    let description =
-        DeviceDescription::from_khronos_json(&text, None).expect("nvidia-rtx5080-laptop");
+    let description = description("nvidia-rtx5080-laptop").expect("description");
     Device::from_queries(description).expect("nvidia-rtx5080-laptop")
 }
 
@@ -173,9 +136,7 @@ fn compile(bitcode: &[u8], device: &Device, values: Option<&[u32]>) -> Result<Ou
 fn every_pointer_path_compiles_the_omitted_constant_and_reads_the_supplied_one() {
     let device = device();
     for (label, body, helper) in PATHS {
-        let Some(bitcode) = assemble(&source(2, body, helper)) else {
-            return;
-        };
+        let bitcode = llvm_assemble_text(&source(2, body, helper));
         if let Err(e) = compile(&bitcode, &device, None) {
             panic!("{label}: an omitted constant is undefined, not refused: {e:?}");
         }
@@ -200,7 +161,7 @@ fn a_byte_lane_address_is_the_typed_lane_address() {
         let values = &[11u32, 29, 47, 61][..lanes as usize];
         for lane in 0..lanes {
             let compiled = |path: &str, body: String| {
-                let bitcode = assemble(&source(lanes, &body, ""))?;
+                let bitcode = llvm_assemble_text(&source(lanes, &body, ""));
                 Some(
                     compile(&bitcode, &device, Some(values))
                         .unwrap_or_else(|e| panic!("uint{lanes} lane {lane}, {path}: {e:?}")),

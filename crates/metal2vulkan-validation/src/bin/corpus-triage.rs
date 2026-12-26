@@ -1,12 +1,11 @@
 use metal2vulkan_validation::bitcode_audit::peak_rss_bytes;
 use metal2vulkan_validation::budgets::{BudgetAccumulator, BudgetReport};
 use metal2vulkan_validation::census::{run_authoring_capability_census, AuthoringCensusRun};
-use metal2vulkan_validation::cutover::scope::OutOfScope;
 use metal2vulkan_validation::engine::{self, FailureKind, Outcome};
-use metal2vulkan_validation::executor_contract::layoutless_handles::Unplaced;
 use metal2vulkan_validation::index::{
     default_index_path, reconcile_checkout_rows, select_queue, QueueRow, QueueState,
 };
+use metal2vulkan_validation::out_of_scope::OutOfScope;
 use metal2vulkan_validation::pool::parallel;
 use metal2vulkan_validation::requirement::{ToolingRequirement, UnobservedEffect};
 use metal2vulkan_validation::source::{
@@ -18,12 +17,10 @@ use metal2vulkan_validation::translation_audit::{
     SelectionMode, WorkerMeasure,
 };
 use metal2vulkan_validation::triage::{
-    classify, read_cached, select_cached_audit_target_after, write_cached, AuditTarget,
-    StructuralTriage,
+    classify, read_cached, write_cached, AuditTarget, StructuralTriage,
 };
 use metal2vulkan_validation::worker::{self, alloc::CountingAllocator, WorkerFailure};
-use metal2vulkan_validation::ScratchDir;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufWriter, Write};
 use std::path::PathBuf;
@@ -32,6 +29,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
+mod corpus_triage_families;
 mod corpus_triage_specialization;
 
 const LARGE_TRANSLATION_SOURCE_BYTES: usize = 256 * 1024;
@@ -64,15 +62,8 @@ fn main() {
 #[derive(Clone, Copy)]
 enum AuditKind {
     AuthoringCapabilities,
-    RasterizationRateMaps,
-    SampleRate,
-    UlongTextures,
-    LayoutlessBufferHandles,
-    FragmentVaryings,
-    LinkedFunctions,
-    TileFunctions,
-    MeshDraws,
-    Barriers,
+    /// A focused audit, by its name and target ([`corpus_triage_families::FAMILIES`]).
+    Family((&'static str, AuditTarget)),
     Translation,
     BitcodeReader,
     Budgets,
@@ -94,23 +85,23 @@ impl AuditKind {
     fn parse(value: &str) -> Result<Self, String> {
         match value {
             "authoring-capabilities" => Ok(Self::AuthoringCapabilities),
-            "rasterization-rate-maps" => Ok(Self::RasterizationRateMaps),
-            "sample-rate" => Ok(Self::SampleRate),
-            "ulong-textures" => Ok(Self::UlongTextures),
-            "layoutless-buffer-handles" => Ok(Self::LayoutlessBufferHandles),
-            "fragment-varyings" => Ok(Self::FragmentVaryings),
-            "linked-functions" => Ok(Self::LinkedFunctions),
-            "tile-functions" => Ok(Self::TileFunctions),
-            "mesh-draws" => Ok(Self::MeshDraws),
-            "barriers" => Ok(Self::Barriers),
             "translation" => Ok(Self::Translation),
             "bitcode-reader" => Ok(Self::BitcodeReader),
             "budgets" => Ok(Self::Budgets),
             "specialization" => Ok(Self::Specialization),
             "authored-compile" => Ok(Self::AuthoredCompile),
-            _ => Err(format!(
-                "unknown audit {value:?}; expected authoring-capabilities, rasterization-rate-maps, sample-rate, ulong-textures, layoutless-buffer-handles, fragment-varyings, linked-functions, tile-functions, mesh-draws, barriers, translation, bitcode-reader, budgets, specialization, or authored-compile"
-            )),
+            _ => (corpus_triage_families::FAMILIES.into_iter())
+                .find(|(name, _)| *name == value)
+                .map(Self::Family)
+                .ok_or_else(|| {
+                    let families = corpus_triage_families::FAMILIES.map(|(name, _)| name);
+                    format!(
+                        "unknown audit {value:?}; expected authoring-capabilities, {}, \
+                         translation, bitcode-reader, budgets, specialization, or \
+                         authored-compile",
+                        families.join(", ")
+                    )
+                }),
         }
     }
 }
@@ -170,7 +161,7 @@ fn run() -> Result<(), String> {
             }
             "-h" | "--help" => {
                 println!(
-                    "usage: corpus-triage [--corpus DIR] [--private-corpus DIR] [--index PATH] [--limit N] [--jobs N] [--summary-only] [--audit authoring-capabilities [--reclassify-all] | --audit rasterization-rate-maps|sample-rate|ulong-textures|layoutless-buffer-handles|fragment-varyings|linked-functions|tile-functions|mesh-draws|barriers|bitcode-reader [--after SHA256] | --audit bitcode-reader --library-modules [--after SHA256] | --audit translation --profile P... [--after SHA256] [--current-fingerprint | --retry-failures | --hash-file PATH] | --audit budgets --profile P... | --audit specialization --profile P... [--hash-file PATH] | --audit authored-compile [--expectations PATH] [--bless [--profile P]... | --bless-additions | --case ID... [--profile P]...]]\n\n--audit authored-compile compiles every committed authored case of --corpus without a device, with the requests the engine executor builds for it (its constants, linked modules, bind shape, dispatch, and companion stage), and each kernel case's partial-threadgroups variant (the module the runtime makes with the kernel's state for a dispatchThreads grid that is not a whole number of threadgroups), on each profile of the expectation file (--expectations, by default authored-compile.tsv under the corpus root), each pipeline in a compile worker under the 20-s and 500-MiB ceilings, --jobs cases at once. The file has a row per case and one per kernel case's variant (its case id then /partial_threadgroups), so a refused variant never changes the case's own cell. Each case's outcome on each profile (compiled, or the executor's refusal label), with its variant's, is cached in the index under the product's census key, the executor ABI, the checker that admits a case (this crate's sources, so any edit to them leaves the census cold), and the census's version, so a warm rerun compiles nothing; failures are never cached. It fails on any failed cell (an internal error, a worker stop, a case that does not check or map) and on any difference from the expectation file (a regression, a changed refusal, a newly compiled row, a new or removed row). --bless rewrites the file from the run and prints the differences (never with a failed cell); with --profile it compiles those profiles instead of the file's. --bless-additions (each train's gate step) compiles the file's profiles plus every C3 venue's profile the file lacks (crates/metal2vulkan-validation/cutover/c3-venues.json), fails as a check does on any failed cell and on any changed cell of a row and profile the file holds, writing nothing, and otherwise writes the file with the new rows and profiles added and the removed rows dropped, only when that changes it; its authored-compile-additions line counts what it added and removed. Each case is admitted, prepared, and compiled in its own case worker (a child of this binary under the 500-MiB ceiling, its wall ceiling 20 s plus 80 s per profile), so this process holds only the committed cases and their cells; a case worker reads each private source by the byte range --index records (read only, never repaired), and one the index does not locate by parsing its whole shard (counted as sources_by_range and sources_by_shard). --case ID (repeatable) is a probe: it compiles only those committed cases (on --profile's profiles when named, else the file's), prints an authored-compile-cell line per row and profile with its outcome or failure and what its compiles measured, and compares those cases' rows with the expectation file when it exists; it never blesses.\n\n--audit translation translates each row's retained bitcode (a public .ll row, which retains none, is assembled with llvm-as) with the engine for every --profile P (a committed profile under crates/metal2vulkan-validation/profiles, derived under the default untrusted policy), one profile after another, and records typed outcome classes under a per-profile census key (the product sources, SEMANTICS_VERSION, the lane's version, the profile, and the llvm-as and spirv-val versions; no other validation source); its summary is the non-gating shadow census. Rows stream from the index through the workers, so the parent's memory does not grow with --limit. --jobs defaults to the host's available logical CPU count (the equivalent of nproc). An explicit --jobs N overrides that default. --hash-file reads a whitespace-delimited SHA-256 from the first field of each non-empty line and audits exactly those indexed sources. --audit bitcode-reader decodes each selected row's retained bitcode with the engine's reader and compares its structure with llvm-dis (METAL2VULKAN_LLVM_DIS); it also reports the intrinsic census (calls decoded to air.*/llvm.* and every name kept as an unknown intrinsic, with rows, calls, and whether the decoder lists its family as not decoded) and every function called but declared without a body that is no intrinsic (what the module needs linked), with rows and calls; without --summary-only, each row's such functions too. Without --library-modules it only reads the index. With --library-modules it first syncs the library-module index with the module shards on disk (incrementally: only a new or changed shard is opened, and a warm index opens none), then selects the indexed library modules (the linked dependencies harvest retains apart from the sources) instead of the sources, in module-hash order after --after, at most --limit, reading only the selected modules' byte ranges. --audit bitcode-reader runs each attempt (a row's decode) in its own killable worker under the 20-s and 500-MiB ceilings: a stopped attempt is reported as worker-stopped <outcome> and counted in worker_stopped, beside the workers' peak memory, allocator peak, and slowest time. --audit budgets reports the budget gates of each --profile P from the rows the current engine fingerprint recorded (slowest row, p50/p99 attempt time, peak worker memory and the largest counting-allocator peak a worker reported, and the ledger >= 0.7 x allocator-peak check); a row stopped at the memory ceiling or by a worker abort, or refused at an in-process budget, fails it whatever its measure. It only reads the index and fails when a gate fails. Timeouts are transient and never recorded, so --audit budgets cannot see them; instead --audit translation exits non-zero when its batch has a budget stop (a timeout, OOM, worker abort, or in-process budget refusal) or a row above the 20-s or 500-MiB ceiling (its sampled memory or its allocator peak), after reporting every profile (translation-audit-budgets-failure lines name them). Its outcome classes, shadow census, and batch ledger lines stay non-gating. --audit specialization first plans, in killable workers, every indexed row without a plan under the planner key (the product's sources, the lane's version, the census tools) or whose authored cases changed: the row's declared function constants and their value sets (the authored cases' sets; zero and one, which leave optional constants undefined; zero_defined and one_defined; a strength-2 binary covering array over every constant), kept whole when over the 16-set bound and reported. It plans at most --limit rows, in hash order (a row not yet planned has no set selected; the summaries count them). Then, for each --profile P in turn, it translates each planned set of each planned row, and each row whose current plain engine census outcome (which must cover every indexed row) is needs_input other than a function constant under the inputs set (no constants), at most --limit attempts (whole rows), each attempt in its own killable worker under the 20-s and 500-MiB ceilings, deriving the inputs the row's AIR states (a kernel's stage-input descriptor, a post-tessellation vertex descriptor, tile attachment formats, a storage texture's format, a visible function's retained module). Attempts are recorded in the lane's own table under the profile's engine census key extended by the lane's version; transient outcomes are not recorded. It prints the planning batch and the plans' summary (with the fifth function-constant operand's agreement with \"required\"), then per profile the batch (with its lanes and budgets) and the report over every recorded attempt: rows by plain outcome, outcomes by kind, inputs derived and left with their reasons, refusal classes ranked by rows with their value-dependent rows (ray-tracing classes listed apart), and the recorded attempts' budgets. With --hash-file (read as the translation audit reads it) it plans and attempts only those rows, and prints, per profile, one specialization-row line per selected row: a prefix of its hash, its plain outcome and key, how many sets it was attempted and translated under, under which sets it translates (every, some, none, or unattempted), and every other outcome with the number of sets that reached it. It exits non-zero, after reporting everything, when a planning or attempt worker was stopped at or ran above a ceiling, or an attempt's ledger peak is below 7/10 of its allocator peak (each compile of an attempt is metered and measured on its own, and the attempt's cost is its last compile's)."
+                    "usage: corpus-triage [--corpus DIR] [--private-corpus DIR] [--index PATH] [--limit N] [--jobs N] [--summary-only] [--audit authoring-capabilities [--reclassify-all] | --audit indirect-commands|rasterization-rate-maps|sample-rate|ulong-textures|layoutless-buffer-handles|fragment-varyings|linked-functions|tile-functions|mesh-draws|barriers|bitcode-reader [--after SHA256] | --audit bitcode-reader --library-modules [--after SHA256] | --audit translation --profile P... [--after SHA256] [--current-fingerprint | --retry-failures | --hash-file PATH] | --audit budgets --profile P... | --audit specialization --profile P... [--hash-file PATH] | --audit authored-compile [--expectations PATH] [--bless [--profile P]... | --bless-additions | --case ID... [--profile P]...]]\n\n--audit authored-compile compiles every committed authored case of --corpus without a device, with the requests the engine executor builds for it (its constants, linked modules, bind shape, dispatch, and companion stage), and each kernel case's partial-threadgroups variant (the module the runtime makes with the kernel's state for a dispatchThreads grid that is not a whole number of threadgroups), on each profile of the expectation file (--expectations, by default authored-compile.tsv under the corpus root), each pipeline in a compile worker under the 20-s and 500-MiB ceilings, --jobs cases at once. The file has a row per case and one per kernel case's variant (its case id then /partial_threadgroups), so a refused variant never changes the case's own cell. Each case's outcome on each profile (compiled, or the executor's refusal label), with its variant's, is cached in the index under the product's census key, the executor ABI, the checker that admits a case (this crate's sources, so any edit to them leaves the census cold), and the census's version, so a warm rerun compiles nothing; failures are never cached. It fails on any failed cell (an internal error, a worker stop, a case that does not check or map) and on any difference from the expectation file (a regression, a changed refusal, a newly compiled row, a new or removed row). --bless rewrites the file from the run and prints the differences (never with a failed cell); with --profile it compiles those profiles instead of the file's. --bless-additions (each train's gate step) compiles the file's profiles plus every census profile the file lacks, fails as a check does on any failed cell and on any changed cell of a row and profile the file holds, writing nothing, and otherwise writes the file with the new rows and profiles added and the removed rows dropped, only when that changes it; its authored-compile-additions line counts what it added and removed. Each case is admitted, prepared, and compiled in its own case worker (a child of this binary under the 500-MiB ceiling, its wall ceiling 20 s plus 80 s per profile), so this process holds only the committed cases and their cells; a case worker reads each private source by the byte range --index records (read only, never repaired), and one the index does not locate by parsing its whole shard (counted as sources_by_range and sources_by_shard). --case ID (repeatable) is a probe: it compiles only those committed cases (on --profile's profiles when named, else the file's), prints an authored-compile-cell line per row and profile with its outcome or failure and what its compiles measured, and compares those cases' rows with the expectation file when it exists; it never blesses.\n\n--audit translation translates each row's retained bitcode (a public .ll row, which retains none, is assembled with llvm-as) with the engine for every --profile P (a committed profile under crates/metal2vulkan-validation/profiles, derived under the default untrusted policy), one profile after another, and records typed outcome classes under a per-profile census key (the product sources, SEMANTICS_VERSION, the lane's version, the profile, and the llvm-as and spirv-val versions; no other validation source); its summary is the non-gating shadow census. Rows stream from the index through the workers, so the parent's memory does not grow with --limit. --jobs defaults to the host's available logical CPU count (the equivalent of nproc). An explicit --jobs N overrides that default. --hash-file reads a whitespace-delimited SHA-256 from the first field of each non-empty line and audits exactly those indexed sources. --audit bitcode-reader decodes each selected row's retained bitcode with the engine's reader and compares its structure with llvm-dis (METAL2VULKAN_LLVM_DIS); it also reports the intrinsic census (calls decoded to air.*/llvm.* and every name kept as an unknown intrinsic, with rows, calls, and whether the decoder lists its family as not decoded) and every function called but declared without a body that is no intrinsic (what the module needs linked), with rows and calls; without --summary-only, each row's such functions too. Without --library-modules it only reads the index. With --library-modules it first syncs the library-module index with the module shards on disk (incrementally: only a new or changed shard is opened, and a warm index opens none), then selects the indexed library modules (the linked dependencies harvest retains apart from the sources) instead of the sources, in module-hash order after --after, at most --limit, reading only the selected modules' byte ranges. --audit bitcode-reader runs each attempt (a row's decode) in its own killable worker under the 20-s and 500-MiB ceilings: a stopped attempt is reported as worker-stopped <outcome> and counted in worker_stopped, beside the workers' peak memory, allocator peak, and slowest time. --audit budgets reports the budget gates of each --profile P from the rows the current engine fingerprint recorded (slowest row, p50/p99 attempt time, peak worker memory and the largest counting-allocator peak a worker reported, and the ledger >= 0.7 x allocator-peak check); a row stopped at the memory ceiling or by a worker abort, or refused at an in-process budget, fails it whatever its measure. It only reads the index and fails when a gate fails. Timeouts are transient and never recorded, so --audit budgets cannot see them; instead --audit translation exits non-zero when its batch has a budget stop (a timeout, OOM, worker abort, or in-process budget refusal) or a row above the 20-s or 500-MiB ceiling (its sampled memory or its allocator peak), after reporting every profile (translation-audit-budgets-failure lines name them). Its outcome classes, shadow census, and batch ledger lines stay non-gating. --audit specialization first plans, in killable workers, every indexed row without a plan under the planner key (the product's sources, the lane's version, the census tools) or whose authored cases changed: the row's declared function constants and their value sets (the authored cases' sets; zero and one, which leave optional constants undefined; zero_defined and one_defined; a strength-2 binary covering array over every constant), kept whole when over the 16-set bound and reported. It plans at most --limit rows, in hash order (a row not yet planned has no set selected; the summaries count them). Then, for each --profile P in turn, it translates each planned set of each planned row, and each row whose current plain engine census outcome (which must cover every indexed row) is needs_input other than a function constant under the inputs set (no constants), at most --limit attempts (whole rows), each attempt in its own killable worker under the 20-s and 500-MiB ceilings, deriving the inputs the row's AIR states (a kernel's stage-input descriptor, a post-tessellation vertex descriptor, tile attachment formats, a storage texture's format, a visible function's retained module). Attempts are recorded in the lane's own table under the profile's engine census key extended by the lane's version; transient outcomes are not recorded. It prints the planning batch and the plans' summary (with the fifth function-constant operand's agreement with \"required\"), then per profile the batch (with its lanes and budgets) and the report over every recorded attempt: rows by plain outcome, outcomes by kind, inputs derived and left with their reasons, refusal classes ranked by rows with their value-dependent rows (ray-tracing classes listed apart), and the recorded attempts' budgets. With --hash-file (read as the translation audit reads it) it plans and attempts only those rows, and prints, per profile, one specialization-row line per selected row: a prefix of its hash, its plain outcome and key, how many sets it was attempted and translated under, under which sets it translates (every, some, none, or unattempted), and every other outcome with the number of sets that reached it. It exits non-zero, after reporting everything, when a planning or attempt worker was stopped at or ran above a ceiling, or an attempt's ledger peak is below 7/10 of its allocator peak (each compile of an attempt is metered and measured on its own, and the attempt's cost is its last compile's)."
                 );
                 return Ok(());
             }
@@ -295,37 +286,13 @@ fn run() -> Result<(), String> {
                 }
                 audit_authoring_capabilities(&root, &index, &public, limit, jobs, reclassify_all)
             }
-            AuditKind::RasterizationRateMaps => {
-                audit_rasterization_rate_maps(&root, &index, after.as_deref(), limit, summary_only)
-            }
-            AuditKind::SampleRate => {
-                audit_sample_rate(&root, &index, after.as_deref(), limit, summary_only)
-            }
-            AuditKind::UlongTextures => {
-                audit_ulong_textures(&root, &index, after.as_deref(), limit, summary_only)
-            }
-            AuditKind::LayoutlessBufferHandles => audit_layoutless_buffer_handles(
-                &root,
-                &index,
+            AuditKind::Family(family) => corpus_triage_families::audit(
+                family,
+                (&root, &index),
                 after.as_deref(),
                 limit,
                 summary_only,
             ),
-            AuditKind::FragmentVaryings => {
-                audit_fragment_varyings(&root, &index, after.as_deref(), limit, summary_only)
-            }
-            AuditKind::LinkedFunctions => {
-                audit_linked_functions(&root, &index, after.as_deref(), limit, summary_only)
-            }
-            AuditKind::TileFunctions => {
-                audit_tile_functions(&root, &index, after.as_deref(), limit, summary_only)
-            }
-            AuditKind::MeshDraws => {
-                audit_mesh_draws(&root, &index, after.as_deref(), limit, summary_only)
-            }
-            AuditKind::Barriers => {
-                audit_barriers(&root, &index, after.as_deref(), limit, summary_only)
-            }
             AuditKind::BitcodeReader => audit_bitcode_reader(
                 &root,
                 &index,
@@ -455,14 +422,8 @@ fn run() -> Result<(), String> {
         summary.process(row, result, summary_only);
     }
     println!(
-        "summary\tselected={}\tactionable={}\tsignatures={}",
-        summary.actionable,
-        summary.actionable,
-        if summary_only {
-            "skipped".to_string()
-        } else {
-            summary.signatures.len().to_string()
-        }
+        "summary\tselected={}\tactionable={}",
+        summary.actionable, summary.actionable
     );
     for (stage, count) in summary.stages {
         println!("stage\t{stage}\t{count}");
@@ -472,11 +433,6 @@ fn run() -> Result<(), String> {
     }
     for (effect, count) in summary.unobserved_effects {
         println!("unobserved-effect\t{effect}\t{count}\t{}", effect.reason());
-    }
-    if !summary_only {
-        for (signature, count) in summary.signatures {
-            println!("signature\t{signature}\t{count}");
-        }
     }
     Ok(())
 }
@@ -513,7 +469,7 @@ fn check_profiles(audit: Option<AuditKind>, profiles: &[String]) -> Result<(), S
 /// `--audit authored-compile`: the census over the corpus at `root` (or a probe of `cases`), its
 /// cells cached in `index` (the corpus's by default), compared with `expectations` (the corpus's
 /// `authored-compile.tsv` by default), or blessed into it as `mode` says (an additions bless adds
-/// every committed C3 venue's missing profiles); each case in a case worker of this binary.
+/// the census profiles the file lacks); each case in a case worker of this binary.
 fn audit_authored_compile(
     root: &std::path::Path,
     index: Option<PathBuf>,
@@ -524,9 +480,8 @@ fn audit_authored_compile(
     mode: metal2vulkan_validation::authored_compile::Mode,
 ) -> Result<(), String> {
     use metal2vulkan_validation::authored_compile::{
-        expectations_path, run, venue_profiles, CaseWorkers, Mode, Options, ProfileStem,
+        census_profiles, expectations_path, run, CaseWorkers, Mode, Options, ProfileStem,
     };
-    use metal2vulkan_validation::c3::Venues;
     let index = index.unwrap_or_else(|| default_index_path(root));
     let expectations = expectations.unwrap_or_else(|| expectations_path(root));
     let profiles = if profiles.is_empty() {
@@ -543,9 +498,6 @@ fn audit_authored_compile(
     let absolute = |path: &std::path::Path| {
         std::path::absolute(path).map_err(|error| format!("resolve {}: {error}", path.display()))
     };
-    // The C3 venues' profiles: a bless-additions run adds the file's missing ones, and every
-    // run keeps their cells' artifact digests.
-    let venues = venue_profiles(&Venues::load(&Venues::committed_path())?);
     let compiler = CaseWorkers {
         root: absolute(root)?,
         index: absolute(&index)?,
@@ -562,10 +514,9 @@ fn audit_authored_compile(
             jobs,
             mode,
             required: match mode {
-                Mode::BlessAdditions => venues.clone(),
+                Mode::BlessAdditions => census_profiles(),
                 Mode::Check | Mode::Bless => Vec::new(),
             },
-            artifacts: venues,
         },
         &compiler,
     )?;
@@ -673,6 +624,12 @@ fn audit_authoring_capabilities(
     }
     for (intrinsic, count) in &summary.unrecognized_air_intrinsics {
         println!("unrecognized-air-intrinsic\t{intrinsic}\t{count}");
+    }
+    for (error, count) in &summary.unread_interfaces {
+        println!(
+            "authoring-unread-interface\t{}\t{count}",
+            single_line(error)
+        );
     }
     for line in public.report_lines() {
         println!("{line}");
@@ -1493,23 +1450,11 @@ fn run_worker_process<R: serde::de::DeserializeOwned>(
     lane: WorkerLane<'_>,
     write_input: impl FnOnce(fs::File) -> Result<(), String>,
 ) -> Result<worker::WorkerRun<R>, WorkerFailure> {
-    let scratch = ScratchDir::new("translation-audit-worker").map_err(WorkerFailure::Setup)?;
-    let translation_tmp = scratch.path().join("translation");
-    fs::create_dir(&translation_tmp).map_err(|error| {
-        WorkerFailure::Setup(format!("create {}: {error}", translation_tmp.display()))
-    })?;
     let executable = std::env::current_exe().map_err(|error| {
         WorkerFailure::Setup(format!("resolve corpus-triage executable: {error}"))
     })?;
     let mut command = Command::new(executable);
-    command
-        .arg("--translation-worker")
-        .arg(&translation_tmp)
-        .arg(root)
-        .arg(index)
-        // Every temporary file the worker and its tools create (`llvm-as`, `spirv-val`) lands in
-        // this parent-owned scratch, which is removed on every exit path, a killed worker's too.
-        .env("TMPDIR", &translation_tmp);
+    command.arg("--translation-worker").arg(root).arg(index);
     match lane {
         WorkerLane::Engine(profile) => {
             command.arg(profile);
@@ -1618,23 +1563,21 @@ fn run_translation_worker() -> Result<(), String> {
     metal2vulkan_validation::source::adopt_parent_private_corpus()?;
     worker::alloc::enable_budget(worker::MEMORY_LIMIT_BYTES);
     let started = Instant::now();
-    // Argument 2 is the parent's scratch, which it made the worker's TMPDIR: the tools the worker
-    // runs (`llvm-as`, `spirv-val`) find it there.
     let corpus_root = std::env::args_os()
-        .nth(3)
+        .nth(2)
         .map(PathBuf::from)
         .ok_or("translation worker corpus root is unavailable")?;
     let index = std::env::args_os()
-        .nth(4)
+        .nth(3)
         .map(PathBuf::from)
         .ok_or("translation worker index path is unavailable")?;
-    match std::env::args().nth(5).as_deref() {
+    match std::env::args().nth(4).as_deref() {
         Some(corpus_triage_specialization::PLAN_WORKER) => {
             return corpus_triage_specialization::plan_worker(started)
         }
         Some(corpus_triage_specialization::SET_WORKER) => {
             let profile = std::env::args()
-                .nth(6)
+                .nth(5)
                 .ok_or("specialization worker profile is unavailable")?;
             return corpus_triage_specialization::set_worker(
                 &corpus_root,
@@ -1646,7 +1589,7 @@ fn run_translation_worker() -> Result<(), String> {
         _ => {}
     }
     let profile = std::env::args()
-        .nth(5)
+        .nth(4)
         .ok_or("translation worker profile is unavailable")?;
     let input: engine::RowInput<'static> = serde_json::from_reader(std::io::stdin().lock())
         .map_err(|error| format!("decode translation worker input: {error}"))?;
@@ -1906,7 +1849,7 @@ fn audit_bitcode_reader(
     for (shape, count) in shapes {
         println!("bitcode-reader-shape\t{count}\t{shape}");
     }
-    let listed = |name: &str| metal2vulkan_air::intrinsics::undecoded_family(name).is_some();
+    let listed = |name: &str| metal2vulkan_air::intrinsics::is_undecoded(name);
     println!(
         "bitcode-reader-intrinsics\tair_calls={air_calls}\tllvm_calls={llvm_calls}\tunknown_calls={unknown_calls}\tunknown_names={}\tunlisted_names={}",
         unknown.len(),
@@ -1926,811 +1869,8 @@ fn audit_bitcode_reader(
     Ok(())
 }
 
-/// The focused audit of rasterization-rate maps: the rows whose cached facts describe
-/// the family ([`AuditTarget::RasterizationRateMaps`], independent of any requirement), each
-/// reclassified from its source with where its coordinate-mapping calls read their maps, and how
-/// many carry a tooling requirement (`rasterization_rate_map_placement` among them).
-fn audit_rasterization_rate_maps(
-    root: &std::path::Path,
-    index: &std::path::Path,
-    after: Option<&str>,
-    limit: usize,
-    summary_only: bool,
-) -> Result<(), String> {
-    let hashes =
-        select_cached_audit_target_after(index, AuditTarget::RasterizationRateMaps, after, limit)?;
-    let mut shapes = BTreeMap::<String, usize>::new();
-    let mut requirements = BTreeMap::<String, usize>::new();
-    let mut required_sources = 0usize;
-    for_each_indexed_source_analysis(root, index, &hashes, |source| {
-        let shape = metal2vulkan_validation::triage::audit_rasterization_rate_map(&source)?
-            .ok_or_else(|| {
-                format!(
-                    "{} is described as mapping coordinates through a rate map but calls none",
-                    source.key()
-                )
-            })?
-            .shape();
-        let classified = classify(&source)?;
-        required_sources += usize::from(!classified.tooling_requirements.is_empty());
-        for requirement in &classified.tooling_requirements {
-            *requirements.entry(requirement.to_string()).or_default() += 1;
-        }
-        if !summary_only {
-            let names = classified
-                .tooling_requirements
-                .iter()
-                .map(|requirement| requirement.as_str())
-                .collect::<Vec<_>>();
-            println!(
-                "rate-map\t{}\t{shape}\trequirements={}",
-                source.key(),
-                if names.is_empty() {
-                    "none".into()
-                } else {
-                    names.join(",")
-                }
-            );
-        }
-        *shapes.entry(shape).or_default() += 1;
-        Ok(())
-    })?;
-    println!(
-        "rate-map-summary\tselected={}\tfirst={}\tlast={}\trequired_sources={}\tshapes={}",
-        hashes.len(),
-        hashes.first().map_or("none", String::as_str),
-        hashes.last().map_or("none", String::as_str),
-        required_sources,
-        shapes.len()
-    );
-    for (requirement, count) in requirements {
-        println!("rate-map-requirement\t{requirement}\t{count}");
-    }
-    for (shape, count) in shapes {
-        println!("rate-map-shape\t{count}\t{shape}");
-    }
-    Ok(())
-}
-
-/// The focused audit of sample-rate features: the rows whose cached facts describe the family
-/// ([`AuditTarget::SampleRate`], independent of any requirement), each reclassified from its source
-/// with the features it uses, and how many carry a tooling requirement.
-fn audit_sample_rate(
-    root: &std::path::Path,
-    index: &std::path::Path,
-    after: Option<&str>,
-    limit: usize,
-    summary_only: bool,
-) -> Result<(), String> {
-    let hashes = select_cached_audit_target_after(index, AuditTarget::SampleRate, after, limit)?;
-    let mut shapes = BTreeMap::<String, usize>::new();
-    let mut requirements = BTreeMap::<String, usize>::new();
-    let mut required_sources = 0usize;
-    for_each_indexed_source_analysis(root, index, &hashes, |source| {
-        let classified = classify(&source)?;
-        if classified.sample_rate.is_empty() {
-            return Err(format!(
-                "{} is described as using a sample-rate feature but uses none",
-                source.key()
-            ));
-        }
-        let shape = classified
-            .sample_rate
-            .iter()
-            .map(|feature| {
-                serde_json::to_value(feature)
-                    .ok()
-                    .and_then(|value| value.as_str().map(str::to_owned))
-                    .unwrap_or_else(|| format!("{feature:?}"))
-            })
-            .collect::<Vec<_>>()
-            .join("+");
-        required_sources += usize::from(!classified.tooling_requirements.is_empty());
-        for requirement in &classified.tooling_requirements {
-            *requirements.entry(requirement.to_string()).or_default() += 1;
-        }
-        if !summary_only {
-            let names = classified
-                .tooling_requirements
-                .iter()
-                .map(|requirement| requirement.as_str())
-                .collect::<Vec<_>>();
-            println!(
-                "sample-rate\t{}\t{}\t{shape}\trequirements={}",
-                source.key(),
-                source.stage,
-                if names.is_empty() {
-                    "none".into()
-                } else {
-                    names.join(",")
-                }
-            );
-        }
-        *shapes.entry(shape).or_default() += 1;
-        Ok(())
-    })?;
-    println!(
-        "sample-rate-summary\tselected={}\tfirst={}\tlast={}\trequired_sources={}\tshapes={}",
-        hashes.len(),
-        hashes.first().map_or("none", String::as_str),
-        hashes.last().map_or("none", String::as_str),
-        required_sources,
-        shapes.len()
-    );
-    for (requirement, count) in requirements {
-        println!("sample-rate-requirement\t{requirement}\t{count}");
-    }
-    for (shape, count) in shapes {
-        println!("sample-rate-shape\t{count}\t{shape}");
-    }
-    Ok(())
-}
-
-/// The focused audit of Metal's `ulong` textures: the rows whose cached facts describe the family
-/// ([`AuditTarget::UlongTextures`], independent of any requirement), each reclassified from its
-/// source with its `ulong` texture operations, whether it is a public fixture's row or a private
-/// one, and its requirements.
-fn audit_ulong_textures(
-    root: &std::path::Path,
-    index: &std::path::Path,
-    after: Option<&str>,
-    limit: usize,
-    summary_only: bool,
-) -> Result<(), String> {
-    let hashes = select_cached_audit_target_after(index, AuditTarget::UlongTextures, after, limit)?;
-    let mut operations = BTreeMap::<String, usize>::new();
-    let mut requirements = BTreeMap::<String, usize>::new();
-    let (mut public_rows, mut private_rows) = (0usize, 0usize);
-    for_each_indexed_source_analysis(root, index, &hashes, |source| {
-        let classified = classify(&source)?;
-        let calls =
-            metal2vulkan_validation::executor_contract::ulong_texture_calls(&classified.air_calls)
-                .collect::<Vec<_>>();
-        if !classified.ulong_texture || calls.is_empty() {
-            return Err(format!(
-                "{} is described as operating on a ulong texture but calls no ulong texture \
-                 operation",
-                source.key()
-            ));
-        }
-        let public = metal2vulkan_validation::source::public_source_path(&source.label).is_some();
-        if public {
-            public_rows += 1;
-        } else {
-            private_rows += 1;
-        }
-        for call in &calls {
-            *operations.entry((*call).to_owned()).or_default() += 1;
-        }
-        for requirement in &classified.tooling_requirements {
-            *requirements.entry(requirement.to_string()).or_default() += 1;
-        }
-        if !summary_only {
-            let names = classified
-                .tooling_requirements
-                .iter()
-                .map(|requirement| requirement.as_str())
-                .collect::<Vec<_>>();
-            println!(
-                "ulong-texture\t{}\t{}\t{}\t{}\toperations={}\trequirements={}",
-                source.key(),
-                source.stage,
-                source.entry,
-                if public {
-                    source.label.as_str()
-                } else {
-                    "private"
-                },
-                calls.len(),
-                if names.is_empty() {
-                    "none".into()
-                } else {
-                    names.join(",")
-                }
-            );
-        }
-        Ok(())
-    })?;
-    println!(
-        "ulong-texture-summary\tselected={}\tpublic={public_rows}\tprivate={private_rows}\tfirst={}\tlast={}",
-        hashes.len(),
-        hashes.first().map_or("none", String::as_str),
-        hashes.last().map_or("none", String::as_str),
-    );
-    for (requirement, count) in requirements {
-        println!("ulong-texture-requirement\t{requirement}\t{count}");
-    }
-    for (operation, count) in operations {
-        println!("ulong-texture-operation\t{count}\t{operation}");
-    }
-    Ok(())
-}
-
-/// The focused audit of handles read out of buffers that bind no argument buffer: the rows whose
-/// cached facts describe the family ([`AuditTarget::LayoutlessBufferHandles`], independent of any
-/// requirement), each reclassified from its source, whether it is a public fixture's row or a
-/// private one, and its requirements.
-fn audit_layoutless_buffer_handles(
-    root: &std::path::Path,
-    index: &std::path::Path,
-    after: Option<&str>,
-    limit: usize,
-    summary_only: bool,
-) -> Result<(), String> {
-    let hashes = select_cached_audit_target_after(
-        index,
-        AuditTarget::LayoutlessBufferHandles,
-        after,
-        limit,
-    )?;
-    let mut requirements = BTreeMap::<String, usize>::new();
-    let mut reasons = BTreeMap::<Unplaced, usize>::new();
-    // Rows per step the trace gave up at, over the untraced rows and over the untraced-only ones.
-    let mut steps = BTreeMap::<String, (usize, usize)>::new();
-    let (mut public_rows, mut private_rows, mut unplaced_rows) = (0usize, 0usize, 0usize);
-    let mut untraced_only = 0usize;
-    for_each_indexed_source_analysis(root, index, &hashes, |source| {
-        let classified = classify(&source)?;
-        let handles =
-            metal2vulkan_validation::triage::layoutless_handles(&source)?.unwrap_or_default();
-        if !classified.layoutless_buffer_handles {
-            return Err(format!(
-                "{} is described as reading handles out of a buffer that binds no argument \
-                 buffer but does not",
-                source.key()
-            ));
-        }
-        let public = metal2vulkan_validation::source::public_source_path(&source.label).is_some();
-        if public {
-            public_rows += 1;
-        } else {
-            private_rows += 1;
-        }
-        let unplaced = classified
-            .tooling_requirements
-            .contains(&ToolingRequirement::LayoutlessBufferHandle);
-        if unplaced != handles.unplaced() {
-            return Err(format!(
-                "{}: the requirement and the trace's reasons disagree",
-                source.key()
-            ));
-        }
-        if unplaced {
-            unplaced_rows += 1;
-        }
-        let row_reasons = handles.reasons().collect::<Vec<_>>();
-        for reason in &row_reasons {
-            *reasons.entry(*reason).or_default() += 1;
-        }
-        if row_reasons == [Unplaced::Untraced] {
-            untraced_only += 1;
-        }
-        let row_steps = if row_reasons.contains(&Unplaced::Untraced) {
-            metal2vulkan_validation::triage::layoutless_untraced_steps(&source)?
-        } else {
-            BTreeSet::new()
-        };
-        let only = row_reasons == [Unplaced::Untraced];
-        for step in &row_steps {
-            let counts = steps.entry(step.clone()).or_default();
-            counts.0 += 1;
-            counts.1 += usize::from(only);
-        }
-        for requirement in &classified.tooling_requirements {
-            *requirements.entry(requirement.to_string()).or_default() += 1;
-        }
-        if !summary_only {
-            let names = classified
-                .tooling_requirements
-                .iter()
-                .map(|requirement| requirement.as_str())
-                .collect::<Vec<_>>();
-            let reason_names = row_reasons
-                .iter()
-                .map(|reason| reason.as_str())
-                .collect::<Vec<_>>();
-            println!(
-                "layoutless-buffer-handles\t{}\t{}\t{}\t{}\tunplaced={unplaced}\treasons={}\trequirements={}\tsteps={}",
-                source.key(),
-                source.stage,
-                source.entry,
-                if public {
-                    source.label.as_str()
-                } else {
-                    "private"
-                },
-                if reason_names.is_empty() {
-                    "none".into()
-                } else {
-                    reason_names.join(",")
-                },
-                if names.is_empty() {
-                    "none".into()
-                } else {
-                    names.join(",")
-                },
-                if row_steps.is_empty() {
-                    "none".into()
-                } else {
-                    row_steps.into_iter().collect::<Vec<_>>().join(",")
-                }
-            );
-        }
-        Ok(())
-    })?;
-    println!(
-        "layoutless-buffer-handles-summary\tselected={}\tpublic={public_rows}\tprivate={private_rows}\tunplaced={unplaced_rows}\tuntraced_only={untraced_only}\tfirst={}\tlast={}",
-        hashes.len(),
-        hashes.first().map_or("none", String::as_str),
-        hashes.last().map_or("none", String::as_str),
-    );
-    // Rows by each reason the trace raised for (a row may have several); `untraced_only` above
-    // counts the rows raised only because the trace could not tell.
-    for reason in Unplaced::ALL {
-        println!(
-            "layoutless-buffer-handles-reason\t{}\t{}",
-            reason.as_str(),
-            reasons.get(&reason).copied().unwrap_or(0)
-        );
-    }
-    // Where the trace gave up on the untraced rows' handles (a row may have several steps).
-    for (step, (rows, only)) in steps {
-        println!(
-            "layoutless-buffer-handles-untraced-step\t{step}\trows={rows}\tuntraced_only={only}"
-        );
-    }
-    for (requirement, count) in requirements {
-        println!("layoutless-buffer-handles-requirement\t{requirement}\t{count}");
-    }
-    Ok(())
-}
-
-/// The focused audit of fragment functions' varyings: the rows whose cached facts describe the
-/// family ([`AuditTarget::FragmentVaryings`], independent of any requirement), each reclassified
-/// from its source with the declared types of the varyings it reads, which a case gives authored
-/// values (`varying_values`) or the passthrough's defaults, whether it is a public fixture's row or
-/// a private one, and its requirements.
-fn audit_fragment_varyings(
-    root: &std::path::Path,
-    index: &std::path::Path,
-    after: Option<&str>,
-    limit: usize,
-    summary_only: bool,
-) -> Result<(), String> {
-    let hashes =
-        select_cached_audit_target_after(index, AuditTarget::FragmentVaryings, after, limit)?;
-    let mut types = BTreeMap::<String, usize>::new();
-    let mut requirements = BTreeMap::<String, usize>::new();
-    let (mut public_rows, mut private_rows) = (0usize, 0usize);
-    for_each_indexed_source_analysis(root, index, &hashes, |source| {
-        let classified = classify(&source)?;
-        if classified.fragment_varyings.is_empty() {
-            return Err(format!(
-                "{} is described as a fragment function that reads varyings but reads none",
-                source.key()
-            ));
-        }
-        let public = metal2vulkan_validation::source::public_source_path(&source.label).is_some();
-        if public {
-            public_rows += 1;
-        } else {
-            private_rows += 1;
-        }
-        for ty in &classified.fragment_varyings {
-            *types.entry(ty.clone()).or_default() += 1;
-        }
-        for requirement in &classified.tooling_requirements {
-            *requirements.entry(requirement.to_string()).or_default() += 1;
-        }
-        if !summary_only {
-            let names = classified
-                .tooling_requirements
-                .iter()
-                .map(|requirement| requirement.as_str())
-                .collect::<Vec<_>>();
-            println!(
-                "fragment-varyings\t{}\t{}\t{}\ttypes={}\trequirements={}",
-                source.key(),
-                source.entry,
-                if public {
-                    source.label.as_str()
-                } else {
-                    "private"
-                },
-                classified.fragment_varyings.join(","),
-                if names.is_empty() {
-                    "none".into()
-                } else {
-                    names.join(",")
-                }
-            );
-        }
-        Ok(())
-    })?;
-    println!(
-        "fragment-varyings-summary\tselected={}\tpublic={public_rows}\tprivate={private_rows}\tfirst={}\tlast={}",
-        hashes.len(),
-        hashes.first().map_or("none", String::as_str),
-        hashes.last().map_or("none", String::as_str),
-    );
-    for (requirement, count) in requirements {
-        println!("fragment-varyings-requirement\t{requirement}\t{count}");
-    }
-    for (ty, count) in types {
-        println!("fragment-varyings-type\t{count}\t{ty}");
-    }
-    Ok(())
-}
-
-/// The focused audit of tile functions: the rows whose cached facts describe the family
-/// ([`AuditTarget::TileFunctions`], independent of any requirement), each reclassified from its
-/// source with the implicit-imageblock operations it calls (each texel type names the plane format
-/// a case authors its render target in), whether it is a public fixture's row or a private one,
-/// and its requirements.
-fn audit_tile_functions(
-    root: &std::path::Path,
-    index: &std::path::Path,
-    after: Option<&str>,
-    limit: usize,
-    summary_only: bool,
-) -> Result<(), String> {
-    let hashes = select_cached_audit_target_after(index, AuditTarget::TileFunctions, after, limit)?;
-    let mut operations = BTreeMap::<String, usize>::new();
-    let mut requirements = BTreeMap::<String, usize>::new();
-    let (mut public_rows, mut private_rows) = (0usize, 0usize);
-    for_each_indexed_source_analysis(root, index, &hashes, |source| {
-        let classified = classify(&source)?;
-        if !classified.tile_function {
-            return Err(format!(
-                "{} is described as a tile function but has no implicit imageblock attachment",
-                source.key()
-            ));
-        }
-        let calls = classified
-            .air_calls
-            .keys()
-            .filter(|name| name.contains(".implicit_imageblock."))
-            .collect::<Vec<_>>();
-        let public = metal2vulkan_validation::source::public_source_path(&source.label).is_some();
-        if public {
-            public_rows += 1;
-        } else {
-            private_rows += 1;
-        }
-        for call in &calls {
-            *operations.entry((*call).clone()).or_default() += 1;
-        }
-        for requirement in &classified.tooling_requirements {
-            *requirements.entry(requirement.to_string()).or_default() += 1;
-        }
-        if !summary_only {
-            let names = classified
-                .tooling_requirements
-                .iter()
-                .map(|requirement| requirement.as_str())
-                .collect::<Vec<_>>();
-            println!(
-                "tile-function\t{}\t{}\t{}\toperations={}\trequirements={}",
-                source.key(),
-                source.entry,
-                if public {
-                    source.label.as_str()
-                } else {
-                    "private"
-                },
-                calls.len(),
-                if names.is_empty() {
-                    "none".into()
-                } else {
-                    names.join(",")
-                }
-            );
-        }
-        Ok(())
-    })?;
-    println!(
-        "tile-function-summary\tselected={}\tpublic={public_rows}\tprivate={private_rows}\tfirst={}\tlast={}",
-        hashes.len(),
-        hashes.first().map_or("none", String::as_str),
-        hashes.last().map_or("none", String::as_str),
-    );
-    for (requirement, count) in requirements {
-        println!("tile-function-requirement\t{requirement}\t{count}");
-    }
-    for (operation, count) in operations {
-        println!("tile-function-operation\t{count}\t{operation}");
-    }
-    Ok(())
-}
-
-/// The focused audit of barriers: the rows whose cached facts describe the family
-/// ([`AuditTarget::Barriers`], independent of any requirement), each reclassified from its source
-/// with its calls of each barrier (either AIR form), whether it is a public fixture's row or a
-/// private one, and its requirements. Each row line's second field begins with the row's
-/// SHA-256, so the rows feed `--audit translation --hash-file`.
-fn audit_barriers(
-    root: &std::path::Path,
-    index: &std::path::Path,
-    after: Option<&str>,
-    limit: usize,
-    summary_only: bool,
-) -> Result<(), String> {
-    const NAMES: [&str; 2] = ["air.wg.barrier", "air.simdgroup.barrier"];
-    let hashes = select_cached_audit_target_after(index, AuditTarget::Barriers, after, limit)?;
-    let mut calls = BTreeMap::<&str, (usize, usize)>::new();
-    let mut requirements = BTreeMap::<String, usize>::new();
-    let (mut public_rows, mut private_rows) = (0usize, 0usize);
-    for_each_indexed_source_analysis(root, index, &hashes, |source| {
-        let classified = classify(&source)?;
-        let counts = NAMES.map(|name| classified.air_calls.get(name).copied().unwrap_or(0));
-        if counts == [0, 0] {
-            return Err(format!(
-                "{} is described as calling a barrier but calls none",
-                source.key()
-            ));
-        }
-        let public = metal2vulkan_validation::source::public_source_path(&source.label).is_some();
-        if public {
-            public_rows += 1;
-        } else {
-            private_rows += 1;
-        }
-        for (name, count) in NAMES.into_iter().zip(counts) {
-            if count > 0 {
-                let entry = calls.entry(name).or_default();
-                entry.0 += 1;
-                entry.1 += count;
-            }
-        }
-        for requirement in &classified.tooling_requirements {
-            *requirements.entry(requirement.to_string()).or_default() += 1;
-        }
-        if !summary_only {
-            let names = classified
-                .tooling_requirements
-                .iter()
-                .map(|requirement| requirement.as_str())
-                .collect::<Vec<_>>();
-            println!(
-                "barrier\t{}\t{}\t{}\twg={}\tsimdgroup={}\trequirements={}",
-                source.key(),
-                source.entry,
-                if public {
-                    source.label.as_str()
-                } else {
-                    "private"
-                },
-                counts[0],
-                counts[1],
-                if names.is_empty() {
-                    "none".into()
-                } else {
-                    names.join(",")
-                }
-            );
-        }
-        Ok(())
-    })?;
-    println!(
-        "barrier-summary\tselected={}\tpublic={public_rows}\tprivate={private_rows}\tfirst={}\tlast={}",
-        hashes.len(),
-        hashes.first().map_or("none", String::as_str),
-        hashes.last().map_or("none", String::as_str),
-    );
-    for (requirement, count) in requirements {
-        println!("barrier-requirement\t{requirement}\t{count}");
-    }
-    for (name, (rows, count)) in calls {
-        println!("barrier-call\t{rows}\t{count}\t{name}");
-    }
-    Ok(())
-}
-
-/// The focused audit of object and mesh functions: the rows whose cached facts describe the family
-/// ([`AuditTarget::MeshDraws`], independent of any requirement), each reclassified from its source
-/// with its stage, its payload, the stages a row of it needs that nothing supplies (which generated
-/// stage would let a case draw it), whether it is a public fixture's row or a private one, and its
-/// requirements. The summary counts the rows by stage, by the stages they need, and by the set of
-/// stages each needs.
-fn audit_mesh_draws(
-    root: &std::path::Path,
-    index: &std::path::Path,
-    after: Option<&str>,
-    limit: usize,
-    summary_only: bool,
-) -> Result<(), String> {
-    let hashes = select_cached_audit_target_after(index, AuditTarget::MeshDraws, after, limit)?;
-    let mut stages = BTreeMap::<String, usize>::new();
-    let mut missing = BTreeMap::<String, usize>::new();
-    let mut needs = BTreeMap::<String, usize>::new();
-    let mut requirements = BTreeMap::<String, usize>::new();
-    let (mut public_rows, mut private_rows) = (0usize, 0usize);
-    let names = |stages: &[metal2vulkan_validation::case::Stage]| {
-        if stages.is_empty() {
-            "none".to_string()
-        } else {
-            stages
-                .iter()
-                .map(|stage| stage.entry_list())
-                .collect::<Vec<_>>()
-                .join(",")
-        }
-    };
-    for_each_indexed_source_analysis(root, index, &hashes, |source| {
-        let classified = classify(&source)?;
-        let Some(draw) = &classified.mesh_draw else {
-            return Err(format!(
-                "{} is described as an object or mesh function but reflects no mesh draw",
-                source.key()
-            ));
-        };
-        let public = metal2vulkan_validation::source::public_source_path(&source.label).is_some();
-        if public {
-            public_rows += 1;
-        } else {
-            private_rows += 1;
-        }
-        let stage = draw.stage.entry_list().to_string();
-        *stages.entry(stage.clone()).or_default() += 1;
-        for needed in &draw.missing {
-            *missing.entry(needed.entry_list().to_string()).or_default() += 1;
-        }
-        *needs
-            .entry(format!("{stage}:{}", names(&draw.missing)))
-            .or_default() += 1;
-        for requirement in &classified.tooling_requirements {
-            *requirements.entry(requirement.to_string()).or_default() += 1;
-        }
-        if !summary_only {
-            let names_of = classified
-                .tooling_requirements
-                .iter()
-                .map(|requirement| requirement.as_str())
-                .collect::<Vec<_>>();
-            println!(
-                "mesh-draw\t{}\t{}\t{}\tstage={stage}\tpayload={}\tmissing={}\trequirements={}",
-                source.key(),
-                source.entry,
-                if public {
-                    source.label.as_str()
-                } else {
-                    "private"
-                },
-                match (draw.payload, draw.payload_size) {
-                    (false, _) => "none".to_string(),
-                    (true, Some(size)) => size.to_string(),
-                    (true, None) => "unsized".to_string(),
-                },
-                names(&draw.missing),
-                if names_of.is_empty() {
-                    "none".into()
-                } else {
-                    names_of.join(",")
-                }
-            );
-        }
-        Ok(())
-    })?;
-    println!(
-        "mesh-draw-summary\tselected={}\tpublic={public_rows}\tprivate={private_rows}\tfirst={}\tlast={}",
-        hashes.len(),
-        hashes.first().map_or("none", String::as_str),
-        hashes.last().map_or("none", String::as_str),
-    );
-    for (stage, count) in stages {
-        println!("mesh-draw-stage\t{stage}\t{count}");
-    }
-    for (stage, count) in missing {
-        println!("mesh-draw-missing\t{stage}\t{count}");
-    }
-    for (need, count) in needs {
-        println!("mesh-draw-needs\t{need}\t{count}");
-    }
-    for (requirement, count) in requirements {
-        println!("mesh-draw-requirement\t{requirement}\t{count}");
-    }
-    Ok(())
-}
-
-/// The focused audit of entries that link visible functions: the rows whose cached facts describe
-/// the family ([`AuditTarget::LinkedFunctions`], independent of any requirement), each reclassified
-/// from its source with the symbols it references, the public linked modules (owned MSL under
-/// `validation/fixtures/public/linked/`) that define each, whether it is a public fixture's row or
-/// a private one, and its requirements.
-fn audit_linked_functions(
-    root: &std::path::Path,
-    index: &std::path::Path,
-    after: Option<&str>,
-    limit: usize,
-    summary_only: bool,
-) -> Result<(), String> {
-    let hashes =
-        select_cached_audit_target_after(index, AuditTarget::LinkedFunctions, after, limit)?;
-    let mut definers = BTreeMap::<String, Vec<String>>::new();
-    for module in metal2vulkan_validation::library_module::public_library_modules()? {
-        for function in
-            metal2vulkan_validation::library_module::defined_function_names(&module.air_ll)
-        {
-            definers
-                .entry(function)
-                .or_default()
-                .push(module.label.clone());
-        }
-    }
-    let mut symbols = BTreeMap::<String, usize>::new();
-    let mut requirements = BTreeMap::<String, usize>::new();
-    let (mut public_rows, mut private_rows) = (0usize, 0usize);
-    for_each_indexed_source_analysis(root, index, &hashes, |source| {
-        let classified = classify(&source)?;
-        if classified.linked_functions.is_empty() {
-            return Err(format!(
-                "{} is described as referencing visible functions but references none",
-                source.key()
-            ));
-        }
-        let public = metal2vulkan_validation::source::public_source_path(&source.label).is_some();
-        if public {
-            public_rows += 1;
-        } else {
-            private_rows += 1;
-        }
-        for symbol in &classified.linked_functions {
-            *symbols.entry(symbol.clone()).or_default() += 1;
-        }
-        for requirement in &classified.tooling_requirements {
-            *requirements.entry(requirement.to_string()).or_default() += 1;
-        }
-        if !summary_only {
-            let names = classified
-                .tooling_requirements
-                .iter()
-                .map(|requirement| requirement.as_str())
-                .collect::<Vec<_>>();
-            let covered = classified
-                .linked_functions
-                .iter()
-                .filter(|symbol| definers.contains_key(*symbol))
-                .count();
-            println!(
-                "linked-functions\t{}\t{}\t{}\tsymbols={}\tpublic_defined={covered}\trequirements={}",
-                source.key(),
-                source.entry,
-                if public {
-                    source.label.as_str()
-                } else {
-                    "private"
-                },
-                classified.linked_functions.join(","),
-                if names.is_empty() {
-                    "none".into()
-                } else {
-                    names.join(",")
-                }
-            );
-        }
-        Ok(())
-    })?;
-    println!(
-        "linked-functions-summary\tselected={}\tpublic={public_rows}\tprivate={private_rows}\tfirst={}\tlast={}",
-        hashes.len(),
-        hashes.first().map_or("none", String::as_str),
-        hashes.last().map_or("none", String::as_str),
-    );
-    for (requirement, count) in requirements {
-        println!("linked-functions-requirement\t{requirement}\t{count}");
-    }
-    for (symbol, count) in symbols {
-        let modules = definers
-            .get(&symbol)
-            .map_or_else(|| "none".to_string(), |labels| labels.join(","));
-        println!("linked-functions-symbol\t{count}\t{symbol}\tpublic_modules={modules}");
-    }
-    Ok(())
-}
-
 #[derive(Default)]
 struct TriageSummary {
-    signatures: BTreeMap<String, usize>,
     actionable: usize,
     requirements: BTreeMap<ToolingRequirement, usize>,
     unobserved_effects: BTreeMap<UnobservedEffect, usize>,
@@ -2745,9 +1885,6 @@ impl TriageSummary {
         }
         for effect in result.unobserved_effects() {
             *self.unobserved_effects.entry(effect).or_default() += 1;
-        }
-        if !summary_only {
-            *self.signatures.entry(result.signature.clone()).or_default() += 1;
         }
         self.actionable += 1;
         if !summary_only {
@@ -2772,10 +1909,9 @@ fn actionable_line(source: &QueueRow, result: &StructuralTriage) -> String {
         .collect::<Vec<_>>()
         .join(",");
     format!(
-        "actionable\t{}\t{}\t{}\t{}\t{}\tunobserved={}",
+        "actionable\t{}\t{}\t{}\t{}\tunobserved={}",
         source.air_sha256,
         source.stage,
-        result.signature,
         source.entry,
         if requirements.is_empty() {
             "authoring_review"
@@ -2802,6 +1938,7 @@ fn required(args: &mut impl Iterator<Item = String>, flag: &str) -> Result<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+    use metal2vulkan_validation::ScratchDir;
     use std::sync::atomic::AtomicUsize;
 
     #[test]
@@ -2814,12 +1951,9 @@ mod tests {
             state: QueueState::Unplanned,
         };
         let mut result = StructuralTriage {
-            signature: "sig".into(),
             has_cfg_cycle: false,
             air_calls: BTreeMap::new(),
             unrecognized_air_intrinsics: BTreeMap::new(),
-            resource_markers: BTreeMap::new(),
-            uses_device_addresses: false,
             uses_indirect_commands: false,
             fragment_imageblock: false,
             pipeline_state_members: false,
@@ -2832,9 +1966,10 @@ mod tests {
             fragment_varyings: Vec::new(),
             linked_functions: Vec::new(),
             unobserved_calls: BTreeMap::new(),
+            unread_interface: None,
             tooling_requirements: Vec::new(),
         };
-        let prefix = format!("actionable\t{}\tKernel\tsig\tmain", "11".repeat(32));
+        let prefix = format!("actionable\t{}\tKernel\tmain", "11".repeat(32));
         assert_eq!(
             actionable_line(&row, &result),
             format!("{prefix}\tauthoring_review\tunobserved=none")
@@ -3354,7 +2489,7 @@ mod tests {
     /// is transient `tooling`.
     #[test]
     fn engine_worker_translates_retained_bitcode_and_assembles_public_text() {
-        use metal2vulkan_devtools::{engine_dir, llvm_assemble, AssembleError};
+        use metal2vulkan_devtools::{engine_dir, llvm_assemble};
         let profile = engine::load_profile("runtime-floor").unwrap();
         let text = fs::read_to_string(engine_dir().join("store_const.ll")).unwrap();
         let mut source = metal2vulkan_validation::source::SourceRow {
@@ -3378,14 +2513,7 @@ mod tests {
             }
             result
         };
-        let bitcode = match llvm_assemble(&engine_dir().join("store_const.ll")) {
-            Ok(bytes) => bytes,
-            Err(AssembleError::Missing(why)) => {
-                eprintln!("SKIPPED: {why}");
-                return;
-            }
-            Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected store_const.ll: {why}"),
-        };
+        let bitcode = llvm_assemble(&engine_dir().join("store_const.ll"));
         let result = run(&source);
         assert_eq!(result.air_sha256, source.air_sha256);
         assert_eq!(result.attempt.outcome.key(), "no_bitcode", "{result:?}");

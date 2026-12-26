@@ -15,19 +15,17 @@
 //!   with the texture argument `plain` (whose select takes the round trip of `scene`'s member);
 //! - `gmm_samplers`: a select of the two sampler members' addresses, the sampler loaded through it.
 //!
-//! Each kernel compiles and validates on every committed profile with `has_scene` false, and
-//! `gmm_pointers` and `gmm_samplers` with it true too: with it true, `gmm_samplers` merges the
-//! members of two present argument buffers (roots of two parameters). With it true,
-//! `gmm_textures`'s third merge mixes the bound texture `plain` with a texture `scene` holds, a
-//! static candidate with a heap handle, which `memory::handles::domain` does not take: that
-//! refusal, at the use of the merge, is pinned. `gmm_pointers` computes, on the CPU interpreter,
+//! Each kernel compiles and validates on every committed profile with `has_scene` false and true:
+//! with it true, `gmm_samplers` merges the members of two present argument buffers (roots of two
+//! parameters), and `gmm_textures`'s third merge mixes the bound texture `plain` with a texture
+//! `scene` holds. `gmm_pointers` computes, on the CPU interpreter,
 //! what a null `scene` gives and what a present one gives. A fourth kernel of our own,
 //! `gmm_sampler_merges`,
 //! added to the fixture's text, loads each sampler member in its own block and merges the two by a
 //! phi, and loads both again and merges them by a select: a sampler loaded through the null `scene`
 //! meets an argument buffer's sampler, held as its resource ID, in both.
 //!
-//! `llvm-as` assembles the fixture; without it the tests skip visibly. No GPU is used.
+//! No GPU is used.
 
 use std::collections::BTreeMap;
 
@@ -39,27 +37,15 @@ use crate::pipeline::compile::{compile_bitcode, EntryRef};
 use crate::pipeline::lower_inputs::LoweringInputs;
 use crate::pipeline::sym::{ResourceKind, ResourceSlot, Stage};
 use crate::pipeline::testing::{
-    engine_dir, link_and_validate, llvm_assemble, meter, profile, typed_module_specialized,
-    AssembleError, Scratch,
+    engine_dir, link_and_validate, llvm_assemble, meter, profile, typed_module_specialized, Scratch,
 };
 use crate::spirv::interp::{run, Buffer, Config, Order, Resources};
 use crate::spirv::testing::committed_profiles;
 
 const STEM: &str = "gmm_gated_members_merged";
 
-fn assemble() -> Option<Vec<u8>> {
-    assemble_path(&engine_dir().join(format!("{STEM}.ll")))
-}
-
-fn assemble_path(ll: &std::path::Path) -> Option<Vec<u8>> {
-    match llvm_assemble(ll) {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected {}: {why}", ll.display()),
-    }
+fn assemble() -> Vec<u8> {
+    llvm_assemble(&engine_dir().join(format!("{STEM}.ll")))
 }
 
 /// `gmm_sampler_merges`, a kernel of `gmm_samplers`' arguments: `scene`'s and `fallback`'s
@@ -107,7 +93,7 @@ define void @gmm_sampler_merges(ptr addrspace(2) noundef readonly align 4 %0, pt
 "#;
 
 /// The fixture with [`SAMPLER_MERGES`] added as a kernel of `gmm_samplers`' arguments.
-fn assemble_with_sampler_merges() -> Option<Vec<u8>> {
+fn assemble_with_sampler_merges() -> Vec<u8> {
     let text = std::fs::read_to_string(engine_dir().join(format!("{STEM}.ll"))).expect("read");
     let kernels = "!air.kernel = !{!9, !23, !27}";
     let flags = "!llvm.module.flags = ";
@@ -122,7 +108,7 @@ fn assemble_with_sampler_merges() -> Option<Vec<u8>> {
     let scratch = Scratch::new("m2v-gated-members-merged");
     let ll = scratch.path().join("m.ll");
     std::fs::write(&ll, text).expect("write");
-    assemble_path(&ll)
+    llvm_assemble(&ll)
 }
 
 /// A sampler loaded through the null `scene` meets `fallback`'s sampler, held as its resource
@@ -130,9 +116,7 @@ fn assemble_with_sampler_merges() -> Option<Vec<u8>> {
 /// `has_scene` false and true.
 #[test]
 fn a_null_sampler_merged_with_an_argument_buffers_sampler_compiles() {
-    let Some(bc) = assemble_with_sampler_merges() else {
-        return;
-    };
+    let bc = assemble_with_sampler_merges();
     let mut failed = Vec::new();
     for (stem, p) in committed_profiles().expect("profiles") {
         for on in [false, true] {
@@ -183,20 +167,18 @@ fn compile(
     )
 }
 
-/// Every kernel compiles and validates on every committed profile with `has_scene` false, and
-/// `gmm_pointers` and `gmm_samplers` with it true. Each outcome is printed before any is judged,
-/// so one run names every refusal.
+/// Every kernel compiles and validates on every committed profile, with `has_scene` false and
+/// true. Each outcome is printed before any is judged, so one run names every refusal.
 #[test]
 fn gated_off_members_merged_with_present_ones_compile_on_every_profile() {
-    let Some(bc) = assemble() else {
-        return;
-    };
+    let bc = assemble();
     let mut failed = Vec::new();
     for (stem, p) in committed_profiles().expect("profiles") {
         for (kernel, on) in [
             ("gmm_pointers", false),
             ("gmm_pointers", true),
             ("gmm_textures", false),
+            ("gmm_textures", true),
             ("gmm_samplers", false),
             ("gmm_samplers", true),
         ] {
@@ -211,49 +193,6 @@ fn gated_off_members_merged_with_present_ones_compile_on_every_profile() {
         }
     }
     assert!(failed.is_empty(), "{}", failed.join("\n"));
-}
-
-/// With `has_scene` true, `gmm_textures`'s `c` merges the bound texture `plain`, a static
-/// candidate, with a texture member of `scene`, a heap handle: `memory::handles::domain` takes a
-/// handle of the one domain or the other, so the first use of `c`, its `is_null_texture`
-/// (instruction 23 of block 0), is refused as `ArgumentBufferTextures`, not implemented, on every
-/// committed profile. The uses of `a` (a member of either argument buffer) and of `b` (either
-/// member of `scene`) before it are taken.
-#[test]
-fn a_bound_texture_merged_with_an_argument_buffers_texture_is_refused_at_its_use() {
-    let Some(bc) = assemble() else {
-        return;
-    };
-    for (stem, p) in committed_profiles().expect("profiles") {
-        let Err(e) = compile(&bc, "gmm_textures", true, &p) else {
-            panic!("{stem}: gmm_textures, has_scene true: compiled");
-        };
-        eprintln!("{stem}: gmm_textures, has_scene true: {e}");
-        let crate::error::Error::Unsupported(u) = &e else {
-            panic!("{stem}: {e}");
-        };
-        assert_eq!(
-            (&u.feature, &u.needs),
-            (
-                &crate::error::Feature::ArgumentBufferTextures,
-                &crate::error::Needs::NotImplemented
-            ),
-            "{stem}: {e}"
-        );
-        assert_eq!(
-            u.symbol.as_ref().map(|s| s.to_string()).as_deref(),
-            Some("air.is_null_texture_2d"),
-            "{stem}: {e}"
-        );
-        assert_eq!(
-            u.location
-                .as_ref()
-                .and_then(|l| l.in_function())
-                .map(|(_, b, i)| (b, i)),
-            Some((Some(0), Some(23))),
-            "{stem}: {e}"
-        );
-    }
 }
 
 /// The address `bind` gives the `Detail` that `fallback`'s nested member points at: outside
@@ -281,7 +220,7 @@ fn detail_bytes(tint: [f32; 4]) -> Vec<u8> {
 /// `(1, 2, 3, 4)` and, with `has_scene` true, `scene`'s at one whose tint is `(11, 12, 13, 14)`,
 /// on the CPU interpreter in both scheduling orders.
 fn run_pointers(on: bool, mode: u32) -> Vec<[f32; 4]> {
-    let bc = assemble().expect("llvm-as");
+    let bc = assemble();
     let p = profile("gate-lavapipe").expect("profile");
     let (plan, m) = typed_module_specialized(&bc, "gmm_pointers", &p, &constants(on))
         .unwrap_or_else(|e| panic!("has_scene {on}: {e}"));
@@ -366,9 +305,6 @@ fn run_pointers(on: bool, mode: u32) -> Vec<[f32; 4]> {
 /// `out[3]` and `out[4]` which way the phi's branch went.
 #[test]
 fn a_gated_off_nested_address_merges_with_a_present_one() {
-    if assemble().is_none() {
-        return;
-    }
     let (nine, tint, none) = ([9.0; 4], [1.0, 2.0, 3.0, 4.0], [5.0; 4]);
     let (then, other) = ([1.0; 4], [2.0; 4]);
     assert_eq!(
@@ -394,9 +330,6 @@ fn a_gated_off_nested_address_merges_with_a_present_one() {
 /// `out[0]` says which of them equal `fallback`'s address (`scene`'s never does).
 #[test]
 fn a_present_nested_address_merges_with_the_other_present_one() {
-    if assemble().is_none() {
-        return;
-    }
     let (nine, fallback, scene) = ([9.0; 4], [1.0, 2.0, 3.0, 4.0], [11.0, 12.0, 13.0, 14.0]);
     let (then, other) = ([1.0; 4], [2.0; 4]);
     assert_eq!(

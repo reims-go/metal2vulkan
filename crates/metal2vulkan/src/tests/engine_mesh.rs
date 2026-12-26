@@ -4,7 +4,8 @@
 //! and fragment functions the Metal probes ran; `engine/mesh_gated` and
 //! `engine/mesh_amplified` what Apple's VFX particle meshes declare (members and an
 //! amplification id under function constants, a primitive's render target slice and viewport);
-//! `engine/mesh_simd` object and mesh functions of SIMD-group and quad-group operations.
+//! `engine/mesh_simd` object and mesh functions of SIMD-group and quad-group operations; and
+//! `mesh_memory/mesh_memory` a mesh function whose outputs fill the device's output memory.
 //! Each mesh function that lowers compiles, on every committed profile whose device lists
 //! `VK_EXT_mesh_shader` (which enables it with `taskShader` and `meshShader`, beside
 //! `multiDrawIndirect`), to a `MeshEXT`
@@ -12,8 +13,6 @@
 //! counts and topology, initializes its outputs and culls past its count, its threadgroup memory
 //! is its workgroup's, and its stage interface lists its user outputs, per vertex or per
 //! primitive. What does not lower yet is refused typed. No GPU is used.
-//!
-//! `llvm-as` assembles the fixtures; a missing tool skips visibly.
 
 use crate::budget::SPIRV_WORDS;
 use crate::device::requirements::{VkExtension, VkFeature};
@@ -22,20 +21,12 @@ use crate::error::{Capability, Error, Feature, Needs};
 use crate::library::{FunctionArtifact, FunctionConstantValues};
 use crate::pipeline::compile::{compile_bitcode, EntryRef};
 use crate::pipeline::lower_inputs::LoweringInputs;
-use crate::pipeline::testing::{engine_dir, llvm_assemble, meter, AssembleError};
+use crate::pipeline::stage_io::StageBuiltin;
+use crate::pipeline::testing::{
+    description, engine_dir, engine_fixture, llvm_assemble, meter, spirv_insts,
+};
 use crate::spirv::testing::threadgroup_profiles;
 use std::sync::Arc;
-
-pub(super) fn fixture(stem: &str) -> Option<Vec<u8>> {
-    match llvm_assemble(&engine_dir().join(format!("{stem}.ll"))) {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected {stem}.ll: {why}"),
-    }
-}
 
 pub(super) fn compile(
     bc: &[u8],
@@ -64,8 +55,7 @@ fn compile_with(
 
 /// Whether committed profile `stem`'s device lists `VK_EXT_mesh_shader`.
 fn lists_mesh_shader(stem: &str) -> bool {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../metal2vulkan-validation/profiles");
+    let dir = metal2vulkan_devtools::profiles_dir();
     std::fs::read_to_string(dir.join(format!("{stem}.json")))
         .is_ok_and(|t| t.contains("\"VK_EXT_mesh_shader\""))
 }
@@ -90,9 +80,7 @@ fn refusing_profiles() -> Vec<(String, DeviceProfile)> {
 /// `VK_EXT_mesh_shader` and each of [`MESH_FEATURES`] the profile lacks.
 #[test]
 fn without_the_extension_mesh_and_object_functions_are_refused() {
-    let (Some(order), Some(outputs)) = (fixture("mesh_order"), fixture("mesh_outputs")) else {
-        return;
-    };
+    let (order, outputs) = (engine_fixture("mesh_order"), engine_fixture("mesh_outputs"));
     for (stem, p) in refusing_profiles() {
         let mut missing = vec![Capability::Extension(VkExtension::ExtMeshShader)];
         for feature in MESH_FEATURES {
@@ -122,11 +110,8 @@ fn without_the_extension_mesh_and_object_functions_are_refused() {
 
 /// A device of committed profile `stem`.
 pub(super) fn device(stem: &str) -> crate::device::Device {
-    use crate::device::{Device, DeviceDescription};
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join(format!("../metal2vulkan-validation/profiles/{stem}.json"));
-    let text = std::fs::read_to_string(path).expect("profile");
-    let desc = DeviceDescription::from_khronos_json(&text, None).expect("description");
+    use crate::device::Device;
+    let desc = description(stem).expect("description");
     Device::from_queries(desc).expect("device")
 }
 
@@ -137,9 +122,7 @@ fn without_the_extension_a_mesh_pipeline_is_refused() {
     use crate::budget::Budget;
     use crate::library::Library;
     use crate::pipeline::descriptor::{FunctionDescriptor, MeshPipelineDescriptor, StageSource};
-    let Some(draws) = fixture("mesh_draws") else {
-        return;
-    };
+    let draws = engine_fixture("mesh_draws");
     let draws = Library::from_air(&draws).expect("library");
     let stage = |name: &str| {
         StageSource::Function(FunctionDescriptor::new(
@@ -176,7 +159,7 @@ const MESH_FEATURES: [VkFeature; 3] = [
 
 /// The device of committed profile `stem` without `feature`.
 fn device_without(stem: &str, feature: VkFeature) -> crate::device::Device {
-    let mut desc = crate::pipeline::testing::description(stem).unwrap_or_else(|e| panic!("{e}"));
+    let mut desc = description(stem).unwrap_or_else(|e| panic!("{e}"));
     assert!(
         desc.features.remove(&feature),
         "{stem} lists no {feature:?}"
@@ -193,13 +176,11 @@ fn without_any_one_mesh_feature_mesh_stages_are_refused_naming_it() {
     use crate::budget::Budget;
     use crate::library::Library;
     use crate::pipeline::descriptor::{FunctionDescriptor, MeshPipelineDescriptor, StageSource};
-    let (Some(order), Some(outputs), Some(draws)) = (
-        fixture("mesh_order"),
-        fixture("mesh_outputs"),
-        fixture("mesh_draws"),
-    ) else {
-        return;
-    };
+    let (order, outputs, draws) = (
+        engine_fixture("mesh_order"),
+        engine_fixture("mesh_outputs"),
+        engine_fixture("mesh_draws"),
+    );
     let library = Library::from_air(&draws).expect("library");
     let stage = |name: &str| {
         StageSource::Function(FunctionDescriptor::new(
@@ -267,13 +248,11 @@ fn a_device_without_draw_indirect_count_takes_mesh_stages() {
     use crate::budget::Budget;
     use crate::library::Library;
     use crate::pipeline::descriptor::{FunctionDescriptor, MeshPipelineDescriptor, StageSource};
-    let (Some(order), Some(outputs), Some(draws)) = (
-        fixture("mesh_order"),
-        fixture("mesh_outputs"),
-        fixture("mesh_draws"),
-    ) else {
-        return;
-    };
+    let (order, outputs, draws) = (
+        engine_fixture("mesh_order"),
+        engine_fixture("mesh_outputs"),
+        engine_fixture("mesh_draws"),
+    );
     let library = Library::from_air(&draws).expect("library");
     let stage = |name: &str| {
         StageSource::Function(FunctionDescriptor::new(
@@ -321,7 +300,7 @@ fn a_device_without_draw_indirect_count_takes_mesh_stages() {
 /// mesh_draws' mesh render pipeline on every committed profile whose device lists
 /// `VK_EXT_mesh_shader` with all of [`MESH_FEATURES`], with and without its object function,
 /// rasterizing into two `RGBA32Uint` colors: each profile's stem, the object function's name where
-/// the pipeline has one, the device and the pipeline. `None` where `llvm-as` is missing.
+/// the pipeline has one, the device and the pipeline.
 fn mesh_draws_pipelines() -> Option<
     Vec<(
         String,
@@ -335,7 +314,7 @@ fn mesh_draws_pipelines() -> Option<
     use crate::pipeline::descriptor::{
         ColorAttachmentDescriptor, FunctionDescriptor, MeshPipelineDescriptor, StageSource,
     };
-    let draws = fixture("mesh_draws")?;
+    let draws = engine_fixture("mesh_draws");
     let library = Library::from_air(&draws).expect("library");
     let stage = |name: &str| {
         StageSource::Function(FunctionDescriptor::new(
@@ -406,9 +385,8 @@ fn pushed(p: &crate::pipeline::RenderPipeline, stage: crate::pipeline::sym::Stag
 /// An object function reads its draw's three group counts, Metal's
 /// `MTLDispatchThreadgroupsIndirectArguments`, at the address its draw pushes
 /// (`PushField::GroupCountsAddress`), and its threadgroup size, threads per grid and partial flag
-/// from its pushed region (`PushField::DispatchRegion`): no 32-byte record holds them
-/// (`PushField::ReplayRegionAddress`), so the counts need nothing beside them, as an indirect
-/// buffer holds them. On every committed profile with the mesh stages.
+/// from its pushed region (`PushField::DispatchRegion`): the counts need nothing beside them, as an
+/// indirect buffer holds them. On every committed profile with the mesh stages.
 #[test]
 fn an_object_function_reads_its_group_counts_at_an_address() {
     let Some(pipelines) = mesh_draws_pipelines() else {
@@ -419,16 +397,42 @@ fn an_object_function_reads_its_group_counts_at_an_address() {
             continue;
         }
         let fields = pushed(p, crate::pipeline::sym::Stage::Object);
-        for (field, held) in [
-            ("GroupCountsAddress", true),
-            ("DispatchRegion", true),
-            ("ReplayRegionAddress", false),
-        ] {
-            assert_eq!(
+        for field in ["GroupCountsAddress", "DispatchRegion"] {
+            assert!(
                 fields.iter().any(|f| f == field),
-                held,
                 "{stem}: {field} in {fields:?}"
             );
+        }
+    }
+}
+
+/// An object function runs its grid in one form of its own, so one asked for a kernel's
+/// partial-threadgroups variant (`LoweringInputs::partial_threadgroups`) is refused, naming its
+/// cause, `OtherForm`, on every committed profile with the mesh stages.
+#[test]
+fn an_object_function_refuses_partial_threadgroups() {
+    let bc = engine_fixture("mesh_draws");
+    let mut inputs = LoweringInputs::new();
+    inputs.partial_threadgroups = true;
+    for (stem, p) in threadgroup_profiles().expect("committed profiles") {
+        if !lists_mesh_shader(&stem) {
+            continue;
+        }
+        let compiled = compile_bitcode(
+            &bc,
+            EntryRef::Name("mesh_draws_object"),
+            &FunctionConstantValues::defaults(),
+            &p,
+            &inputs,
+            &mut meter(),
+            SPIRV_WORDS,
+        );
+        match compiled {
+            Err(Error::Unsupported(u)) => {
+                assert_eq!(u.feature, Feature::PartialThreadgroups, "{stem}");
+                assert!(u.to_string().contains("OtherForm"), "{stem}: {u}");
+            }
+            other => panic!("{stem}: {:?}", other.map(|_| ())),
         }
     }
 }
@@ -479,10 +483,10 @@ fn a_mesh_pipeline_states_its_thread_maxima_by_metal_s_rule() {
     use crate::budget::Budget;
     use crate::library::Library;
     use crate::pipeline::descriptor::{FunctionDescriptor, MeshPipelineDescriptor, StageSource};
-    let (Some(limits), Some(outputs)) = (fixture("mesh_pipeline_limits"), fixture("mesh_outputs"))
-    else {
-        return;
-    };
+    let (limits, outputs) = (
+        engine_fixture("mesh_pipeline_limits"),
+        engine_fixture("mesh_outputs"),
+    );
     let stem = (threadgroup_profiles()
         .expect("committed profiles")
         .into_iter())
@@ -588,13 +592,191 @@ fn a_mesh_pipeline_states_its_thread_maxima_by_metal_s_rule() {
     }
 }
 
+/// A mesh descriptor's required size of more than 1024 threads is refused for either stage, as
+/// Metal's descriptor validation ends the process at it (`mesh_pipeline_limits.m`), one of
+/// 2^64 + 4 threads, which 64 bits count as 4, among them; one of 1024 is made. On the first
+/// committed profile whose device lists the mesh stages.
+#[test]
+fn a_mesh_descriptor_s_required_size_past_metal_s_limit_is_refused() {
+    use crate::budget::Budget;
+    use crate::error::{DescriptorError, MeshPipelineProblem};
+    use crate::library::Library;
+    use crate::pipeline::descriptor::{FunctionDescriptor, MeshPipelineDescriptor, StageSource};
+    use crate::pipeline::sym::Stage;
+    let limits = engine_fixture("mesh_pipeline_limits");
+    let stem = (threadgroup_profiles()
+        .expect("committed profiles")
+        .into_iter())
+    .map(|(stem, _)| stem)
+    .find(|stem| lists_mesh_shader(stem))
+    .expect("a committed profile lists the extension");
+    let dev = device(&stem);
+    let library = Library::from_air(&limits).expect("library");
+    let function = |name: &str| {
+        StageSource::Function(FunctionDescriptor::new(
+            library.function(name).expect("function"),
+        ))
+    };
+    for stage in [Stage::Object, Stage::Mesh] {
+        for (size, threads) in [
+            ([32, 32, 1], None),
+            ([2048, 1, 1], Some(2048)),
+            ([769_546, 494_770, 48_448_661], Some(u64::MAX)),
+        ] {
+            let mut d = MeshPipelineDescriptor::new(function("mesh_pipeline_limits_mesh"));
+            d.object = Some(function("mesh_pipeline_limits_object"));
+            d.rasterization_enabled = false;
+            match stage {
+                Stage::Object => d.required_threads_per_object_threadgroup = Some(size),
+                _ => d.required_threads_per_mesh_threadgroup = Some(size),
+            }
+            let got = match dev.compile_mesh_pipeline(&d, &Budget::standard()) {
+                Ok(_) => None,
+                Err(Error::InvalidDescriptor(DescriptorError::MeshPipeline { problem })) => {
+                    Some(problem)
+                }
+                Err(other) => panic!("{stem} {stage:?} {size:?}: {other:?}"),
+            };
+            let want = threads.map(|threads| MeshPipelineProblem::RequiredOverLimit {
+                stage,
+                threads,
+                limit: 1024,
+            });
+            assert_eq!(got, want, "{stem} {stage:?} {size:?}");
+        }
+    }
+}
+
+/// The bytes a mesh function's outputs take are held to the device's (`mesh_memory`, whose outputs
+/// take exactly the 32,768 bytes every committed profile with the extension allows, where its small
+/// outputs share locations and it writes no primitive ID). It draws behind a fragment function that
+/// reads its outputs, and behind none; behind one that reads `[[primitive_id]]`, which adds 16
+/// bytes at each of its 128 primitives, the pipeline is `Unsupported{MeshShading}` naming
+/// `maxMeshOutputMemorySize`, as it is of a mesh function compiled alone, which writes the ID for
+/// any fragment function. A mesh function compiled without the ID is `NeedsInput(PrimitiveId)`
+/// behind a fragment function that reads it.
+#[test]
+fn a_mesh_functions_outputs_are_held_to_the_devices_output_memory() {
+    use crate::budget::Budget;
+    use crate::device::requirements::VkLimit;
+    use crate::error::RuntimeInput;
+    use crate::library::Library;
+    use crate::pipeline::descriptor::{
+        ColorAttachmentDescriptor, FunctionDescriptor, MeshPipelineDescriptor, StageSource,
+    };
+    use crate::spirv::testing::check_words_valid;
+    let path = metal2vulkan_devtools::fixtures_dir().join("mesh_memory/mesh_memory.ll");
+    let air = llvm_assemble(&path);
+    let library = Library::from_air(&air).expect("library");
+    let descriptor =
+        |name: &str| FunctionDescriptor::new(library.function(name).expect("function"));
+    let stage = |name: &str| StageSource::Function(descriptor(name));
+    let mut met = 0;
+    for (stem, _) in threadgroup_profiles().expect("committed profiles") {
+        if !lists_mesh_shader(&stem) {
+            continue;
+        }
+        met += 1;
+        let dev = device(&stem);
+        assert_eq!(
+            dev.profile().limits().mesh.max_mesh_output_memory_size,
+            32768,
+            "{stem}"
+        );
+        let past = Needs::AnyOf(vec![vec![Capability::Limit {
+            limit: VkLimit::MaxMeshOutputMemorySize,
+            required: 32768 + 16 * 128,
+            available: 32768,
+        }]]);
+        let compiled = |mesh: StageSource, fragment: Option<&str>| {
+            let mut d = MeshPipelineDescriptor::new(mesh);
+            d.rasterization_enabled = fragment.is_some();
+            d.fragment = fragment.map(stage);
+            for slot in d.color_attachments.iter_mut().take(2) {
+                *slot = Some(ColorAttachmentDescriptor::new(
+                    crate::metal::PixelFormat::RGBA32Uint,
+                ));
+            }
+            dev.compile_mesh_pipeline(&d, &Budget::standard())
+        };
+        let mesh = || stage("mesh_memory_mesh");
+        for fragment in [None, Some("mesh_memory_fragment")] {
+            let p =
+                compiled(mesh(), fragment).unwrap_or_else(|e| panic!("{stem} {fragment:?}: {e}"));
+            for m in &p.stages {
+                check_words_valid(&m.spirv, &p.requirements, dev.profile())
+                    .unwrap_or_else(|e| panic!("{stem} {fragment:?} {:?}: L3: {e}", m.stage));
+            }
+        }
+        let alone = |inputs: &LoweringInputs| {
+            StageSource::Compiled(
+                dev.compile_function(&descriptor("mesh_memory_mesh"), inputs, &Budget::standard())
+                    .unwrap_or_else(|e| panic!("{stem}: {e}")),
+            )
+        };
+        for (mesh, fragment) in [
+            (mesh(), "mesh_memory_fragment_id"),
+            (alone(&LoweringInputs::new()), "mesh_memory_fragment"),
+        ] {
+            match compiled(mesh, Some(fragment)) {
+                Err(Error::Unsupported(u)) => assert_eq!(
+                    (u.feature, &u.needs),
+                    (Feature::MeshShading, &past),
+                    "{stem} {fragment}"
+                ),
+                other => panic!("{stem} {fragment}: {:?}", other.map(|_| ())),
+            }
+        }
+        let mut without = LoweringInputs::new();
+        without.unread_primitive_id = true;
+        match compiled(alone(&without), Some("mesh_memory_fragment_id")) {
+            Err(Error::NeedsInput(RuntimeInput::PrimitiveId)) => {}
+            other => panic!("{stem}: {:?}", other.map(|_| ())),
+        }
+    }
+    assert!(met > 0, "no committed profile lists the extension");
+}
+
+/// A mesh render pipeline's state names the list of what its mesh function emits
+/// (`GraphicsState::topology`): lines of `engine/mesh_lines`, triangles and points of
+/// `engine/mesh_outputs`, rasterization disabled, on the first committed profile whose device lists
+/// the mesh stages.
+#[test]
+fn a_mesh_pipeline_states_what_its_mesh_function_emits() {
+    use crate::budget::Budget;
+    use crate::library::Library;
+    use crate::pipeline::descriptor::{FunctionDescriptor, MeshPipelineDescriptor, StageSource};
+    use crate::vk::PrimitiveTopology as T;
+    let (lines, outputs) = (engine_fixture("mesh_lines"), engine_fixture("mesh_outputs"));
+    let stem = (threadgroup_profiles()
+        .expect("committed profiles")
+        .into_iter())
+    .map(|(stem, _)| stem)
+    .find(|stem| lists_mesh_shader(stem))
+    .expect("a committed profile lists the extension");
+    let dev = device(&stem);
+    let lines = Library::from_air(&lines).expect("library");
+    let outputs = Library::from_air(&outputs).expect("library");
+    for (library, mesh, want) in [
+        (&lines, "mesh_lines_mesh", T::LINE_LIST),
+        (&outputs, "mesh_outputs_triangles", T::TRIANGLE_LIST),
+        (&outputs, "mesh_outputs_points", T::POINT_LIST),
+    ] {
+        let function = library.function(mesh).expect("function");
+        let mut d =
+            MeshPipelineDescriptor::new(StageSource::Function(FunctionDescriptor::new(function)));
+        d.rasterization_enabled = false;
+        let p = (dev.compile_mesh_pipeline(&d, &Budget::standard()))
+            .unwrap_or_else(|e| panic!("{stem} {mesh}: {e}"));
+        assert_eq!(p.graphics.topology, want, "{stem} {mesh}");
+    }
+}
+
 /// The opcodes of module `words`, after its header.
 fn opcodes(words: &[u32]) -> Vec<u32> {
     let mut ops = Vec::new();
-    let mut at = 5;
-    while let Some(&first) = words.get(at) {
-        ops.push(first & 0xffff);
-        at += ((first >> 16) as usize).max(1);
+    for inst in spirv_insts(words) {
+        ops.push(inst[0] & 0xffff);
     }
     ops
 }
@@ -613,11 +795,9 @@ fn opcodes(words: &[u32]) -> Vec<u32> {
 fn object_and_mesh_simdgroups_run_on_their_stages_subgroups() {
     use crate::device::requirements::{VkLimit, VkProperty};
     use crate::pipeline::sym::Stage;
-    use crate::pipeline::testing::link_and_validate;
+    use crate::pipeline::testing::{engine_fixture, link_and_validate};
     use crate::pipeline::RuntimeFact;
-    let Some(bc) = fixture("mesh_simd") else {
-        return;
-    };
+    let bc = engine_fixture("mesh_simd");
     let quads = [
         crate::spv::Op::GroupNonUniformQuadBroadcast as u32,
         crate::spv::Op::GroupNonUniformQuadSwap as u32,
@@ -696,14 +876,12 @@ fn object_and_mesh_simdgroups_run_on_their_stages_subgroups() {
 /// primitive's.
 #[test]
 fn every_store_into_the_primitive_indices_is_a_whole_element() {
-    use crate::pipeline::testing::link_and_validate;
-    let (Some(draws), Some(order), Some(outputs)) = (
-        fixture("mesh_draws"),
-        fixture("mesh_order"),
-        fixture("mesh_outputs"),
-    ) else {
-        return;
-    };
+    use crate::pipeline::testing::{engine_fixture, link_and_validate};
+    let (draws, order, outputs) = (
+        engine_fixture("mesh_draws"),
+        engine_fixture("mesh_order"),
+        engine_fixture("mesh_outputs"),
+    );
     let mut checked = 0;
     for (stem, p) in threadgroup_profiles().expect("committed profiles") {
         if !lists_mesh_shader(&stem) {
@@ -784,4 +962,71 @@ fn index_stores(words: &[u32]) -> Result<usize, String> {
         }
     }
     Ok(stores)
+}
+
+/// A point mesh whose vertex sizes are computed has one clip distance past its own, which drops a
+/// point of a size not greater than 0 (`mesh_point_sizes`); one whose sizes are the constant 3
+/// (`mesh_outputs_points`), and a line mesh, have their own only.
+#[test]
+fn a_computed_size_of_a_mesh_point_takes_a_clip_distance() {
+    use crate::pipeline::testing::link_and_validate;
+    let (sizes, outputs) = (
+        engine_fixture("mesh_point_sizes"),
+        engine_fixture("mesh_outputs"),
+    );
+    let mut checked = 0;
+    for (stem, p) in threadgroup_profiles().expect("committed profiles") {
+        if !lists_mesh_shader(&stem) {
+            continue;
+        }
+        for (bc, entry, own) in [
+            (&sizes, "mesh_point_sizes", Some(1)),
+            (&outputs, "mesh_outputs_points", Some(2)),
+            (&outputs, "mesh_outputs_lines", None),
+        ] {
+            let what = format!("{stem} {entry}");
+            let a = compile(bc, entry, &p).unwrap_or_else(|e| panic!("{what}: {e}"));
+            link_and_validate(&a, &p).unwrap_or_else(|e| panic!("{what}: L3: {e}"));
+            let distances = a.interface.io.builtins.iter().find_map(|b| match b {
+                StageBuiltin::ClipDistance { count } => Some(*count),
+                _ => None,
+            });
+            assert_eq!(distances, own, "{what}");
+            checked += 1;
+        }
+    }
+    assert!(checked > 0, "no committed profile compiled them");
+}
+
+/// Memory ordered at `thread_scope_simdgroup` in an object function: Metal's simdgroup is 32
+/// consecutive threads, which may span subgroups where the driver picks the size, so the fence is a
+/// `Workgroup` one on every committed profile that makes the function, as a kernel's is
+/// (`lower::sync::barrier::scope_on`).
+#[test]
+fn an_object_function_s_simdgroup_fence_orders_its_workgroup() {
+    let path = engine_dir().join("mesh_barrier.ll");
+    let text = std::fs::read_to_string(&path).expect("the fixture");
+    let entry = "  %5 = icmp eq i32 %2, 0\n  br i1 %5, label %6, label %13\n";
+    assert_eq!(text.matches(entry).count(), 1);
+    let text = text.replace(
+        entry,
+        &format!("  call void @air.atomic.fence(i32 1, i32 4, i32 4)\n{entry}"),
+    ) + "\ndeclare void @air.atomic.fence(i32, i32, i32)\n";
+    let bc = crate::pipeline::testing::llvm_assemble_text(&text);
+    let mut made = 0;
+    for (stem, p) in threadgroup_profiles().expect("profiles") {
+        let Ok(a) = compile(&bc, "mesh_barrier_object", &p) else {
+            continue;
+        };
+        let (_, words) = crate::pipeline::testing::link_standalone(&a, &p)
+            .unwrap_or_else(|e| panic!("{stem}: {e}"));
+        let text = crate::spirv::testing::spirv_dis(&words);
+        let fences: Vec<&str> = (text.lines())
+            .filter_map(|l| l.trim().strip_prefix("OpMemoryBarrier "))
+            .filter_map(|l| l.split_whitespace().next())
+            .collect();
+        assert_eq!(fences, ["%uint_2"], "{stem} ({:?})", a.subgroup);
+        made += 1;
+    }
+    assert!(made > 0, "no profile made the object function");
 }

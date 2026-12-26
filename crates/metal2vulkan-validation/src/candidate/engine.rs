@@ -31,19 +31,16 @@
 //! back as a typed `ExecutorError::DeviceCrash`.
 
 use crate::acceptance::{LinkedLibrary, PipelineRequest, RequestFunction};
-use crate::c3::{AnswerGap, ReviewedList, VenueProfile, Venues, VENUE_PROFILE};
+use crate::answer_gaps::{AnswerGap, AnswerGaps};
 use crate::case::out_of_bounds::{OutOfBoundsResource, OutOfBoundsTarget};
 use crate::case::{
     ArgumentBufferSamplerResource, AuthoredCase, OutputSelection, SamplerResource, Stage,
 };
-use crate::check::admission::{
-    admit, AdmittedCase, ExecutionRequest, ExecutorError, NotSupported, VenueMismatch,
-};
+use crate::check::admission::{admit, AdmittedCase, ExecutionRequest, ExecutorError, NotSupported};
 use crate::check::interface::AirInterface;
 use crate::check::CheckedCase;
 use crate::companion::{Companion, Spelling};
 use crate::coverage::ExecutedCensus;
-use crate::cutover::List as _;
 use crate::engine::{bounded_detail, Outcome, RowSource};
 use crate::executor_contract::out_of_bounds::{self, OutOfBoundsRun, TargetRun};
 use crate::executor_contract::stage_inputs;
@@ -66,7 +63,7 @@ use crate::worker::compile::{
     compile_compute_request, compile_render_request, CompileWorker, NotCompiled, WorkerCompile,
     WorkerDevice,
 };
-use crate::worker::device::{DeviceInput, DeviceOutcome, DeviceRun, OpenedDevice, VenueRun};
+use crate::worker::device::{DeviceInput, DeviceOutcome, DeviceRun, OpenedDevice};
 use crate::worker::WorkerFailure;
 use base64::Engine as _;
 use metal2vulkan::bind::{Dispatch, DrawCall, StageInRegion};
@@ -82,19 +79,20 @@ use std::path::Path;
 use std::time::Duration;
 
 pub mod argument_buffers;
-pub mod artifact;
 pub mod graphics;
 pub mod guards;
 pub mod mesh;
 pub mod resources;
+#[cfg(test)]
+mod runtime_sources;
 #[cfg(test)]
 pub(crate) mod tests;
 pub mod variants;
 
 use variants::KernelGrid;
 
-/// The executor ABI of engine candidate observations. Every recorded candidate row, the
-/// authored compile census and the C3 records key on it, so a bump makes every recorded row stale.
+/// The executor ABI of engine candidate observations. Every recorded candidate row and
+/// the authored compile census key on it, so a bump makes every recorded row stale.
 ///
 /// Bump it whenever what the executor enables, binds, submits, reads back, or records changes, or
 /// how it decides a match. A change no recorded row can observe (a case kind no earlier executor
@@ -128,6 +126,9 @@ pub struct ComputeCase {
     /// Metal buffer index: an out-of-bounds target of that data is its
     /// `OutOfBoundsResource::AttributeBuffer`.
     pub stage_input_locations: BTreeMap<u32, u32>,
+    /// The stride each slot of a dynamic stage-input layout is bound with
+    /// (`stage_inputs::bound_strides`).
+    pub bound_strides: BTreeMap<u32, u32>,
     /// Initial bytes of each argument-buffer buffer, by `(owner Metal index, field offset)`:
     /// a buffer the owner's argument buffer points to (loaded pointers). The run writes its guest
     /// address into the owner's bytes at the field offset, the pointer Metal's argument encoder
@@ -153,7 +154,7 @@ pub struct ComputeCase {
     /// sets none.
     pub imageblock: Option<[u32; 2]>,
     pub dispatch: Dispatch,
-    pub output: ComputeOutput,
+    pub output: FunctionOutput,
     /// The case's out-of-bounds targets: each buffer target is allocated inside a guard of its
     /// reach, and the run records how the compiled module contains each target
     /// (`executor_contract::out_of_bounds::OutOfBoundsRun`).
@@ -195,9 +196,9 @@ impl ComputeCase {
     }
 }
 
-/// Which bytes of the run are the observation.
+/// Which bytes of one function's resources are the observation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ComputeOutput {
+pub enum FunctionOutput {
     /// The empty byte sequence.
     None,
     /// `length` bytes at `offset` of the buffer bound at Metal index `binding`.
@@ -206,8 +207,8 @@ pub enum ComputeOutput {
         offset: u64,
         length: u64,
     },
-    /// A region of the texture bound at Metal index `binding`, in the case's spelling
-    /// ([`resources::select_texture`]).
+    /// A region of the texture bound at Metal index `binding`, in the case's spelling (a
+    /// texture-array element's is the texture at its slot).
     Texture {
         binding: u32,
         origin: [u32; 3],
@@ -222,7 +223,7 @@ pub enum ComputeOutput {
         length: u64,
     },
     /// A region of the argument-buffer texture at `field_offset` of the buffer bound at Metal
-    /// index `owner`, in the case's spelling ([`resources::select_texture`]).
+    /// index `owner`, in the case's spelling.
     ArgumentBufferTexture {
         owner: u32,
         field_offset: u32,
@@ -231,14 +232,84 @@ pub enum ComputeOutput {
     },
 }
 
+impl FunctionOutput {
+    /// The output `output` selects of the case's own function, `None` where it is one of the pass
+    /// the function draws in (a render target, the depth/stencil attachment, an imageblock).
+    pub fn of(output: &OutputSelection) -> Result<Option<FunctionOutput>, String> {
+        Ok(Some(match *output {
+            OutputSelection::None => FunctionOutput::None,
+            OutputSelection::Buffer {
+                binding,
+                offset,
+                length,
+            } => FunctionOutput::Buffer {
+                binding,
+                offset,
+                length,
+            },
+            OutputSelection::DeviceBufferArrayElement {
+                binding,
+                element,
+                offset,
+                length,
+            } => FunctionOutput::Buffer {
+                binding: array_element_slot(binding, element)
+                    .ok_or("a device-buffer-array element slot overflows")?,
+                offset,
+                length,
+            },
+            OutputSelection::Texture {
+                binding,
+                origin,
+                dimensions,
+            } => FunctionOutput::Texture {
+                binding,
+                origin,
+                dimensions,
+            },
+            // The element is the texture bound at its slot (`resources::bound_textures`).
+            OutputSelection::TextureArrayElement {
+                binding,
+                element,
+                origin,
+                dimensions,
+            } => FunctionOutput::Texture {
+                binding: resources::texture_array_slot(binding, element)
+                    .ok_or("a texture-array element slot overflows")?,
+                origin,
+                dimensions,
+            },
+            OutputSelection::ArgumentBufferBuffer {
+                buffer_binding,
+                field_offset,
+                offset,
+                length,
+            } => FunctionOutput::ArgumentBufferBuffer {
+                owner: buffer_binding,
+                field_offset,
+                offset,
+                length,
+            },
+            OutputSelection::ArgumentBufferTexture {
+                buffer_binding,
+                field_offset,
+                origin,
+                dimensions,
+            } => FunctionOutput::ArgumentBufferTexture {
+                owner: buffer_binding,
+                field_offset,
+                origin,
+                dimensions,
+            },
+            _ => return Ok(None),
+        }))
+    }
+}
+
 /// What one engine run produced on a device.
 #[derive(Clone, Debug)]
 pub struct ComputeRun {
     pub output: Vec<u8>,
-    /// SHA-256 of the pipeline's SPIR-V bytes (before specialization), where the executor
-    /// compiled it itself; `None` for a run through the runtime, which keeps its modules to
-    /// itself.
-    pub spv_sha256: Option<String>,
     /// [`engine_fingerprint`] of the profile the case compiled for, or [`runtime_fingerprint`]
     /// for a run through the runtime.
     pub translator_fingerprint: String,
@@ -259,7 +330,6 @@ pub struct ComputeRun {
 pub struct RefusedOn {
     pub environment: serde_json::Value,
     pub translator_fingerprint: String,
-    pub artifact: Option<artifact::ExecutedArtifact>,
 }
 
 /// What one run on an opened device came to: the run, or why it produced none; and, for a typed
@@ -319,102 +389,20 @@ pub fn compute_case(
         .dispatch
         .as_ref()
         .ok_or_else(|| gap("a kernel case without a dispatch"))?;
-    let output =
-        match case.output {
-            OutputSelection::None => ComputeOutput::None,
-            OutputSelection::Buffer {
-                binding,
-                offset,
-                length,
-            } => ComputeOutput::Buffer {
-                binding,
-                offset,
-                length,
-            },
-            OutputSelection::Texture {
-                binding,
-                origin,
-                dimensions,
-            } => ComputeOutput::Texture {
-                binding,
-                origin,
-                dimensions,
-            },
-            // The element is the texture bound at its slot (`resources::bound_textures`).
-            OutputSelection::TextureArrayElement {
-                binding,
-                element,
-                origin,
-                dimensions,
-            } => ComputeOutput::Texture {
-                binding: resources::texture_array_slot(binding, element)
-                    .ok_or_else(|| gap("a texture-array element slot overflows"))?,
-                origin,
-                dimensions,
-            },
-            OutputSelection::DeviceBufferArrayElement {
-                binding,
-                element,
-                offset,
-                length,
-            } => ComputeOutput::Buffer {
-                binding: array_element_slot(binding, element)
-                    .ok_or_else(|| gap("a device-buffer-array element slot overflows"))?,
-                offset,
-                length,
-            },
-            OutputSelection::ArgumentBufferBuffer {
-                buffer_binding,
-                field_offset,
-                offset,
-                length,
-            } => ComputeOutput::ArgumentBufferBuffer {
-                owner: buffer_binding,
-                field_offset,
-                offset,
-                length,
-            },
-            OutputSelection::ArgumentBufferTexture {
-                buffer_binding,
-                field_offset,
-                origin,
-                dimensions,
-            } => ComputeOutput::ArgumentBufferTexture {
-                owner: buffer_binding,
-                field_offset,
-                origin,
-                dimensions,
-            },
-            _ => return Err(gap(
-                "an output other than a buffer range, an argument-buffer buffer range, a region \
-                 of a texture, a texture-array element, or an argument-buffer texture",
-            )),
-        };
+    let output = FunctionOutput::of(&case.output)
+        .map_err(|error| gap(&error))?
+        .ok_or_else(|| gap("an output that is no resource of a kernel's"))?;
     let resources =
         LiteralResources::prepare(case).map_err(|error| gap(&format!("resources: {error}")))?;
     let constants = function_constants(&resources)?;
-    let mut buffers = BTreeMap::new();
-    let elements = resources
-        .device_buffer_arrays
-        .into_iter()
-        .flat_map(|array| {
-            let binding = array.binding;
-            array
-                .elements
-                .into_iter()
-                .map(move |element| (array_element_slot(binding, element.index), element.bytes))
-        });
-    for (binding, bytes) in resources
-        .buffers
-        .into_iter()
-        .map(|buffer| (Some(buffer.binding), buffer.bytes))
-        .chain(elements)
-    {
-        let binding = binding.ok_or_else(|| gap("a device-buffer-array element slot overflows"))?;
-        if buffers.insert(binding, bytes).is_some() {
-            return Err(gap(&format!("buffer {binding} bound twice")));
-        }
-    }
+    let graphics::StageResources {
+        mut buffers,
+        argument_buffer_buffers,
+        argument_buffer_textures,
+        argument_buffer_samplers,
+        textures,
+        samplers,
+    } = graphics::stage_resources(case, &resources)?;
     let fetches = match case.kernel_stage_inputs.is_empty() {
         true => Vec::new(),
         false => stage_inputs::authored(&case.kernel_stage_inputs, interface)
@@ -422,9 +410,6 @@ pub fn compute_case(
     };
     let mut stage_input_locations = BTreeMap::new();
     for fetch in &fetches {
-        if fetch.dynamic {
-            return Err(gap("a stage input of a dynamic stride"));
-        }
         let Some(input) =
             (resources.kernel_stage_inputs.iter()).find(|input| input.location == fetch.location)
         else {
@@ -439,23 +424,6 @@ pub fn compute_case(
     let stage_in_region = stage_input
         .is_some()
         .then(|| stage_inputs::region(dispatch.stage_in_region, dispatch.grid));
-    let argument_buffer_buffers =
-        argument_buffers::embed(&mut buffers, &resources.argument_buffer_buffers)
-            .map_err(|error| gap(&error))?;
-    let argument_buffer_textures =
-        argument_buffers::embed_textures(&mut buffers, &resources.argument_buffer_textures)
-            .map_err(|error| gap(&error))?;
-    let argument_buffer_samplers =
-        argument_buffers::embed_samplers(&mut buffers, &case.argument_buffer_samplers)
-            .map_err(|error| gap(&error))?;
-    let textures = resources::bound_textures(&resources.textures, &resources.texture_arrays)
-        .map_err(|error| gap(&error))?;
-    let mut samplers = BTreeMap::new();
-    for sampler in &case.samplers {
-        if samplers.insert(sampler.binding, sampler.clone()).is_some() {
-            return Err(gap(&format!("sampler {} bound twice", sampler.binding)));
-        }
-    }
     let mut threadgroup_lengths = BTreeMap::new();
     for memory in &case.threadgroup_memory {
         threadgroup_lengths.insert(memory.binding, memory.length);
@@ -467,6 +435,7 @@ pub fn compute_case(
         stage_input,
         stage_in_region,
         stage_input_locations,
+        bound_strides: stage_inputs::bound_strides(&fetches),
         argument_buffer_buffers,
         argument_buffer_textures,
         argument_buffer_samplers,
@@ -497,9 +466,8 @@ pub fn compute_case(
 
 /// Refuse the families of `case`'s own literals that stop this executor
 /// (`executor_contract::case_requirements`): argument-buffer intersection-function tables, linked
-/// intersection functions, the runtime's limits (a render stage's function tables, acceleration
-/// structures and intersection-function tables, implicit imageblocks, stage inputs of a dynamic
-/// stride, rate maps, sparse textures, texture buffers and dynamic vertex strides among them), and
+/// intersection functions, the runtime's limits (acceleration structures and intersection-function
+/// tables, implicit imageblocks, rate maps and sparse textures among them), and
 /// the render executor's own (device buffer
 /// arrays, a vertex case's depth/stencil attachment, a rasterization-disabled vertex case's render
 /// targets; it draws a tessellation case's patches). The checker computed them with the source's
@@ -789,7 +757,7 @@ pub fn runs_render_through_runtime(case: &graphics::RenderCase) -> bool {
         index_buffer: _,
         out_of_bounds,
         cull_mode: _,
-        output,
+        output: _,
         companion: _,
         raster_sample_count: _,
     } = case;
@@ -809,17 +777,6 @@ pub fn runs_render_through_runtime(case: &graphics::RenderCase) -> bool {
         && out_of_bounds
             .iter()
             .all(|target| matches!(target.resource, OutOfBoundsResource::AttributeBuffer { .. }))
-        && matches!(
-            output,
-            graphics::RenderOutput::None
-                | graphics::RenderOutput::Buffer { .. }
-                | graphics::RenderOutput::Texture { .. }
-                | graphics::RenderOutput::ArgumentBufferTexture { .. }
-                | graphics::RenderOutput::ArgumentBufferBuffer { .. }
-                | graphics::RenderOutput::RenderTarget { .. }
-                | graphics::RenderOutput::Depth { .. }
-                | graphics::RenderOutput::Stencil { .. }
-        )
 }
 
 /// A draw through the runtime ([`runs_render_through_runtime`]) of `prepared`'s render case
@@ -860,6 +817,7 @@ fn run_render_on_runtime(prepared: &PreparedCase, render: &graphics::RenderCase)
             bitcode: &own,
             companion: companion.as_deref(),
             linked: &prepared.linked,
+            tables: &primary.linked_functions.visible,
             buffers: &buffers,
             texture_usages: &texture_usages,
             member_usages: &member_usages,
@@ -907,6 +865,8 @@ fn run_mesh_on_runtime(prepared: &PreparedCase, mesh: &mesh::MeshCase) -> RunAtt
             bitcode: &own,
             companion: companion.as_deref(),
             linked: &prepared.linked,
+            // Metal's encoder has no object or mesh setter for one, so no case authors one.
+            tables: &[],
             buffers: &buffers,
             texture_usages: &texture_usages,
             member_usages: &member_usages,
@@ -920,12 +880,14 @@ fn run_mesh_on_runtime(prepared: &PreparedCase, mesh: &mesh::MeshCase) -> RunAtt
 /// case, and for a mesh draw that takes no generated stage), the modules its own function links, its own stage's buffers' bytes by Metal index (each
 /// bound buffer padded to its declared size, as the oracle makes it), the usage of each texture
 /// slot its own stage binds (`runtime_texture_usages`) and of each argument-buffer texture by its
-/// field (`runtime_member_usages`), and the float reductions it executes
-/// (`check::interface::float_reductions`).
+/// field (`runtime_member_usages`), the float reductions it executes
+/// (`check::interface::float_reductions`), and the visible-function tables its own stage binds,
+/// each entry naming a function of `linked`.
 pub struct RuntimeDraw<'a> {
     pub bitcode: &'a [u8],
     pub companion: Option<&'a [u8]>,
     pub linked: &'a [LinkedModule],
+    pub tables: &'a [ResolvedFunctionTable],
     pub buffers: &'a BTreeMap<u32, Vec<u8>>,
     pub texture_usages: &'a BTreeMap<u32, metal2vulkan::metal::TextureUsage>,
     pub member_usages: &'a BTreeMap<argument_buffers::FieldKey, metal2vulkan::metal::TextureUsage>,
@@ -970,10 +932,9 @@ pub fn is_engine_slot(environment_id: &str) -> bool {
 
 /// How a compiled module contains each of `targets` (`out_of_bounds::containment`: its slot's
 /// form and `profile`'s encodings), or `None` for a case without targets: the run's
-/// out-of-bounds facts, before what its guards count (`TargetRun::escaped`,
-/// `TargetRun::past_end`). A target whose accesses the module checks nowhere
-/// (`out_of_bounds::Check::Unchecked`) refuses the run, so it is decided before anything is
-/// submitted, before the executor's context executes.
+/// out-of-bounds facts, before what its guards count (`TargetRun::escaped`). A target whose
+/// accesses the module checks nowhere (`out_of_bounds::Check::Unchecked`) refuses the run, so it is
+/// decided before anything is submitted, before the executor's context executes.
 pub(crate) fn out_of_bounds_run(
     profile: &DeviceProfile,
     module: &out_of_bounds::ModuleFacts<'_>,
@@ -993,7 +954,6 @@ pub(crate) fn out_of_bounds_run(
                 mechanism: contained.mechanism,
                 written: contained.written,
                 escaped: None,
-                past_end: None,
             })
         })
         .collect::<Result<Vec<_>, ExecutorError>>()?;
@@ -1248,8 +1208,6 @@ pub enum CompileFailure {
     /// The worker compiled nothing: the product's typed outcome, or inputs the tool does not
     /// build.
     NotCompiled(NotCompiled),
-    /// The compile's digest could not be made ([`artifact::CaseArtifact::record`]).
-    Artifact(ExecutorError),
 }
 
 impl From<CompileFailure> for ExecutorError {
@@ -1257,7 +1215,6 @@ impl From<CompileFailure> for ExecutorError {
         match failure {
             CompileFailure::Stopped(failure) => worker_stopped(failure),
             CompileFailure::NotCompiled(refusal) => not_compiled(refusal),
-            CompileFailure::Artifact(error) => error,
         }
     }
 }
@@ -1400,11 +1357,7 @@ pub fn prepare_case(
 }
 
 /// [`prepare_case`] for the authored compile census (`authored_compile`): a case whose only stop
-/// is an object or mesh function's threadgroup memory argument, whose state the runtime refuses at
-/// its creation after the translator's compile ([`ToolingRequirement::MeshThreadgroupMemory`]), is
-/// prepared too, its draw mapped ([`mesh::mesh_case`]), so [`case_compile`] compiles the pipeline
-/// the translator compiles for it. A run's preparation refuses such a case before any device, its
-/// device worker's included. A case whose only stop is a handle read out of a plain buffer that
+/// is a handle read out of a plain buffer that
 /// no case places ([`ToolingRequirement::LayoutlessBufferHandle`]) is prepared too, marked
 /// ([`PreparedCase::layoutless_raised`]), so the census can probe whether the translator lowers
 /// it: the census's cell keeps the requirement's refusal.
@@ -1422,10 +1375,7 @@ fn prepare(
     compile_only: bool,
 ) -> Result<PreparedCase, ExecutorError> {
     let checked = admitted.into_checked_for(ExecutionRequest::EngineCandidate { device })?;
-    let mut requirements = checked.requirements();
-    if compile_only {
-        requirements.remove(&ToolingRequirement::MeshThreadgroupMemory);
-    }
+    let requirements = checked.requirements();
     let layoutless = BTreeSet::from([ToolingRequirement::LayoutlessBufferHandle]);
     let layoutless_raised = match crate::executor_contract::require_executor(
         &requirements,
@@ -1491,30 +1441,21 @@ enum PlannedPipeline<'a> {
 }
 
 impl CaseCompile<'_> {
-    /// Compile in `worker` for `device` as the runtime compiles it and record it in `artifact` as
-    /// the executor's run records it (the pipeline's content), keeping only whether it compiled
-    /// and what the worker measured: the pipeline is dropped here.
+    /// Compile in `worker` for `device` as the runtime compiles it, keeping only whether it
+    /// compiled and what the worker measured: the pipeline is dropped here.
     pub fn compile(
         &self,
         worker: &CompileWorker,
         device: &WorkerDevice,
-        artifact: &mut artifact::CaseArtifact,
     ) -> (Result<(), CompileFailure>, Option<crate::worker::Measured>) {
-        let mut record = |content| artifact.record(content).map_err(CompileFailure::Artifact);
         match &self.pipeline {
             PlannedPipeline::Compute { request, libraries } => {
                 let attempt = compute_attempt(worker, device, libraries, request);
-                let result = attempt
-                    .result
-                    .and_then(|pipeline| record(pipeline.content_digest()));
-                (result, attempt.measured)
+                (attempt.result.map(drop), attempt.measured)
             }
             PlannedPipeline::Render { request, libraries } => {
                 let attempt = render_attempt(worker, device, request, libraries);
-                let result = attempt
-                    .result
-                    .and_then(|pipeline| record(pipeline.content_digest()));
-                (result, attempt.measured)
+                (attempt.result.map(drop), attempt.measured)
             }
         }
     }
@@ -1527,14 +1468,12 @@ impl CaseCompile<'_> {
     /// a kernel that observes its partition on emulated simdgroups where the case's threadgroup
     /// ends in a partial simdgroup of the variant (the module the runtime lowers at the first such
     /// dispatch), and for one that does not, or a case whose own dispatch is a ragged grid, the
-    /// module [`CaseCompile::compile`] compiles too, compiled again: two compiles of one module,
-    /// recorded in `artifact` as [`CaseCompile::compile`] records the case's own. `None` for a
-    /// draw, which has no such variant.
+    /// module [`CaseCompile::compile`] compiles too, compiled again: two compiles of one module.
+    /// `None` for a draw, which has no such variant.
     pub fn compile_partial_threadgroups(
         &self,
         worker: &CompileWorker,
         device: &WorkerDevice,
-        artifact: &mut artifact::CaseArtifact,
     ) -> Option<(Result<(), CompileFailure>, Option<crate::worker::Measured>)> {
         let PlannedPipeline::Compute { request, libraries } = &self.pipeline else {
             return None;
@@ -1555,10 +1494,7 @@ impl CaseCompile<'_> {
             grid: KernelGrid::Ragged,
         };
         let attempt = compute_attempt(worker, device, libraries, &ragged);
-        let result = attempt.result.and_then(|pipeline| {
-            (artifact.record(pipeline.content_digest())).map_err(CompileFailure::Artifact)
-        });
-        Some((result, attempt.measured))
+        Some((attempt.result.map(drop), attempt.measured))
     }
 }
 
@@ -1595,26 +1531,7 @@ pub fn case_compile(prepared: &PreparedCase) -> Result<CaseCompile<'_>, Executor
 /// The device worker's half of [`execute_prepared`] (`worker::device`): admit and prepare `input`'s
 /// case again, require the parent's checked input, then open the device, compile in a compile
 /// worker of this executable, bind, execute, and read back.
-///
-/// A run recorded under a C3 venue first holds the device to the venue's profile
-/// ([`checked_venue`]): on any difference nothing runs, and the run or refusal of a device that is
-/// the profile's records it ([`VenueProfile::record`]).
 pub(crate) fn run_on_device(input: &DeviceInput) -> DeviceOutcome {
-    let venue = match checked_venue(input) {
-        Ok(venue) => venue,
-        Err(error) => {
-            return DeviceOutcome {
-                result: Err(error),
-                refused_on: None,
-            }
-        }
-    };
-    let recorded = |mut environment: serde_json::Value| {
-        if let (Some(venue), Some(object)) = (&venue, environment.as_object_mut()) {
-            object.insert(VENUE_PROFILE.into(), venue.record());
-        }
-        environment
-    };
     // What the attempt cost in time, read around the attempt itself: the case's compiles, its
     // device work and its readback, with the worker's own admission and preparation of the case
     // outside it, so the figure is the case on the device and nothing else. The clock is the one
@@ -1631,17 +1548,15 @@ pub(crate) fn run_on_device(input: &DeviceInput) -> DeviceOutcome {
             DeviceOutcome {
                 result: attempt.result.map(|run| DeviceRun {
                     output: run.output,
-                    spv_sha256: run.spv_sha256,
                     translator_fingerprint: run.translator_fingerprint,
-                    environment: recorded(run.environment),
+                    environment: run.environment,
                     comparison: run.comparison,
                     census: run.census,
                     timing,
                 }),
                 refused_on: attempt.refused_on.map(|opened| OpenedDevice {
-                    environment: recorded(opened.environment),
+                    environment: opened.environment,
                     translator_fingerprint: opened.translator_fingerprint,
-                    artifact: opened.artifact,
                     timing,
                 }),
             }
@@ -1651,38 +1566,6 @@ pub(crate) fn run_on_device(input: &DeviceInput) -> DeviceOutcome {
             refused_on: None,
         },
     }
-}
-
-/// The committed profile of the C3 venue `input`'s run records under, held to the device the run
-/// opens (`platform::venue_check`): `None` for a run no venue's, the profile when the device's
-/// identity is one the venue allows and its translation key is the profile's, and
-/// [`ExecutorError::VenueMismatch`] naming every difference otherwise. Description members that
-/// differ while the key holds are no translation's input: they are written to stderr (which the
-/// runner relays) and the run proceeds.
-fn checked_venue(input: &DeviceInput) -> Result<Option<VenueProfile>, ExecutorError> {
-    let Some(venue) = &input.venue else {
-        return Ok(None);
-    };
-    let profile = VenueProfile::committed(&venue.profile)?;
-    let check = super::platform::venue_check(input.device, &profile, &venue.allowed)?;
-    if !check.stops.is_empty() {
-        return Err(ExecutorError::VenueMismatch(VenueMismatch {
-            environment_id: venue.environment_id.clone(),
-            profile: venue.profile.clone(),
-            differences: check.stops,
-        }));
-    }
-    if !check.unread.is_empty() {
-        eprintln!(
-            "venue {}: the device differs from profile {} in {} member(s) no translation reads \
-             (the run proceeds): {}",
-            venue.environment_id,
-            venue.profile,
-            check.unread.len(),
-            check.unread.join("; ")
-        );
-    }
-    Ok(Some(profile))
 }
 
 /// The device worker's admission and preparation of `input`'s case, checked against the parent's
@@ -1763,22 +1646,6 @@ pub fn execute_prepared(
     // The device half runs in a device worker: a driver fault ends the worker, and comes back as
     // `ExecutorError::DeviceCrash`, never as this process's death.
     let restricted_to = super::requested_restriction();
-    // A run on the device as it is under a C3 venue's environment is that venue's evidence, held
-    // to its committed profile; a restricted run's slot is no venue's.
-    let venue = match restricted_to {
-        Some(_) => None,
-        None => Venues::load(&Venues::committed_path())?
-            .venue_of(environment_id)
-            .map(|venue| VenueRun {
-                environment_id: environment_id.into(),
-                profile: venue.profile.clone(),
-                allowed: venue
-                    .devices
-                    .iter()
-                    .map(|device| device.identity.clone())
-                    .collect(),
-            }),
-    };
     let input = DeviceInput {
         root: root.to_path_buf(),
         case: case.clone(),
@@ -1786,7 +1653,6 @@ pub fn execute_prepared(
         input_sha256: checked.primary.input_sha256.clone(),
         wait_timeout_ms: u64::try_from(wait_timeout().as_millis()).unwrap_or(u64::MAX),
         restricted_to,
-        venue,
         source_index: crate::source::source_index(),
     };
     let DeviceOutcome { result, refused_on } = crate::worker::device::execute(worker, &input);
@@ -1805,7 +1671,6 @@ pub fn execute_prepared(
                     environment: opened.environment,
                     executor_abi: ENGINE_EXECUTOR_ABI.into(),
                     refusal: Refusal::of(&not_supported),
-                    artifact: opened.artifact,
                     timing: Some(opened.timing),
                 })?;
             }
@@ -1831,14 +1696,13 @@ pub fn execute_prepared(
         run.census.out_of_bounds.as_ref(),
     );
     let (status, held_open_by) = difference_status(&checked, &judgement, || {
-        ReviewedList::load(&ReviewedList::committed_path())
+        AnswerGaps::load(&AnswerGaps::committed_path())
     })?;
     let observation = CandidateObservation {
         case_id: case.case_id.clone(),
         air_sha256: case.air_sha256.clone(),
         input_sha256: checked.primary.input_sha256.clone(),
         golden_output_sha256: metal.metal_output_sha256.clone(),
-        spv_sha256: run.spv_sha256.clone(),
         translator_fingerprint: run.translator_fingerprint.clone(),
         candidate_output_sha256,
         output_b64: base64::engine::general_purpose::STANDARD.encode(&run.output),
@@ -1857,7 +1721,6 @@ pub fn execute_prepared(
     let dependencies = CandidateDependencies {
         case,
         metal: &metal,
-        spv_sha256: run.spv_sha256.as_deref(),
         translator_fingerprint: &run.translator_fingerprint,
         environment_id: &slot,
         executor_abi: ENGINE_EXECUTOR_ABI,
@@ -1870,20 +1733,18 @@ pub fn execute_prepared(
 }
 
 /// The status of a run of `checked` whose words were judged `judgement`, and the answer gap that
-/// holds it open: a match; or, for a difference of outputs of one length, the C3 reviewed list's
+/// holds it open: a match; or, for a difference of outputs of one length, the committed list's
 /// answer gap first (`list`, read only then): where the list holds the case under a gap its
 /// structure meets ([`AnswerGap::met_by`]), a noted or a mismatching verdict is a mismatch naming
-/// the gap (the user's decision of 2026-10-06), as C3 reads a mismatch's reason from the list
-/// before the row's words (`ReviewedList::holding_open`, the one lookup both make). Otherwise a
-/// mismatch is held open by the gap whose note reaches every word no note excuses
-/// ([`AnswerGap::held_by_words`]), if one does, and a noted verdict is a noted difference. Outputs
-/// of different lengths, or a run whose out-of-bounds targets escaped, are a mismatch the list
-/// holds open under no gap. Which venues' devices have the gap is C3's to judge; here the case's
-/// difference is a mismatch on every device, which hides none.
+/// the gap. Otherwise a mismatch is held open by the gap whose note reaches every word no note
+/// excuses ([`AnswerGap::held_by_words`]), if one does, and a noted verdict is a noted difference.
+/// Outputs of different lengths, or a run whose out-of-bounds targets escaped, are a mismatch the
+/// list holds open under no gap. The case's difference is a mismatch on every device, one whose
+/// driver answers as Metal does included, which hides none.
 pub fn difference_status(
     checked: &CheckedCase,
     judgement: &Judgement,
-    list: impl FnOnce() -> Result<ReviewedList, String>,
+    list: impl FnOnce() -> Result<AnswerGaps, String>,
 ) -> Result<(CandidateStatus, Option<AnswerGap>), String> {
     let verdict = judgement.verdict();
     if verdict == Verdict::Match {
@@ -1904,67 +1765,13 @@ pub fn difference_status(
     })
 }
 
-/// The bytes of `output` from the final buffer contents and the final texture contents, by Metal
-/// index, and the final argument-buffer buffer and texture contents, by `(owner, field offset)`.
-pub fn select_output(
-    output: ComputeOutput,
-    buffers: &BTreeMap<u32, Vec<u8>>,
-    embedded: &BTreeMap<(u32, u32), Vec<u8>>,
-    textures: &BTreeMap<u32, LiteralTexture>,
-    embedded_textures: &BTreeMap<(u32, u32), LiteralTexture>,
-) -> Result<Vec<u8>, String> {
-    match output {
-        ComputeOutput::None => Ok(Vec::new()),
-        ComputeOutput::Texture {
-            binding,
-            origin,
-            dimensions,
-        } => {
-            let texture = textures
-                .get(&binding)
-                .ok_or_else(|| format!("output texture {binding} is not bound"))?;
-            resources::select_texture(texture, origin, dimensions)
-        }
-        ComputeOutput::Buffer {
-            binding,
-            offset,
-            length,
-        } => {
-            let bytes = buffers
-                .get(&binding)
-                .ok_or_else(|| format!("output buffer {binding} is not bound"))?;
-            select_range(bytes, offset, length, &format!("buffer {binding}"))
-        }
-        ComputeOutput::ArgumentBufferBuffer {
-            owner,
-            field_offset,
-            offset,
-            length,
-        } => {
-            let what = format!("argument-buffer buffer {owner}+{field_offset}");
-            let bytes = embedded
-                .get(&(owner, field_offset))
-                .ok_or_else(|| format!("output {what} is not bound"))?;
-            select_range(bytes, offset, length, &what)
-        }
-        ComputeOutput::ArgumentBufferTexture {
-            owner,
-            field_offset,
-            origin,
-            dimensions,
-        } => {
-            let texture = embedded_textures
-                .get(&(owner, field_offset))
-                .ok_or_else(|| {
-                    format!("output argument-buffer texture {owner}+{field_offset} is not bound")
-                })?;
-            resources::select_texture(texture, origin, dimensions)
-        }
-    }
-}
-
 /// `length` bytes at `offset` of `bytes`, the final contents of `what`.
-fn select_range(bytes: &[u8], offset: u64, length: u64, what: &str) -> Result<Vec<u8>, String> {
+pub(super) fn select_range(
+    bytes: &[u8],
+    offset: u64,
+    length: u64,
+    what: &str,
+) -> Result<Vec<u8>, String> {
     let start = usize::try_from(offset).map_err(|_| "output offset overflows")?;
     let end = offset
         .checked_add(length)

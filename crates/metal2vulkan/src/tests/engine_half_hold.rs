@@ -13,12 +13,13 @@
 //! summed four times in a loop that writes each partial sum to a thread array, plus that array's
 //! third element.
 //!
-//! Under the same controls a `half` division and square root are the device's 16-bit `OpFDiv` and
-//! `Sqrt` (`lower::arith::divide`, `lower::arith::math`), recording `NativeDivision` and
-//! `NativeTranscendentals`; on lavapipe the `float` ones rounded. A second kernel divides a `half2` and
-//! a `half`, a divisor past `2^14` and a denormal one among them (each scaled into Vulkan's range
-//! for the 16-bit quotient), and takes a square root. `llvm-as` assembles the modules; without it
-//! the tests skip visibly.
+//! Under the same controls a `half` square root is the device's 16-bit `Sqrt`
+//! (`lower::arith::math`) and a `half` division the device's `float` `OpFDiv` of the widened
+//! operands, rounded once (`lower::arith::divide`), recording `NativeTranscendentals` and
+//! `NativeDivision`; on lavapipe the `float` ones rounded. A second kernel divides a `half2` and
+//! a `half`, a divisor past `2^14` and a denormal one among them, and takes a square root.
+
+use std::collections::BTreeSet;
 
 use crate::air::{self, SpecRequest};
 use crate::device::DeviceProfile;
@@ -26,10 +27,10 @@ use crate::lower::arith::narrow::quantize_form;
 use crate::lower::emit::emit_module;
 use crate::lower::select::{select, LowerInputs};
 use crate::lower::simd::WidestPin;
-use crate::memory::static_root::analyze_memory;
+use crate::memory::plan::analyze_memory;
 use crate::pipeline::sym::{ResourceKind, ResourceSlot, Stage};
 use crate::pipeline::testing::{
-    compile, link_and_validate, llvm_assemble, meter, profile, AssembleError, Scratch,
+    compile, description, link_and_validate, llvm_assemble_text, meter, profile,
 };
 use crate::pipeline::PrecisionNote;
 use crate::spirv::builder::QuantizeForm;
@@ -184,24 +185,9 @@ const RESULT: f32 = 33.25;
 const DIVIDE_INPUTS: [f32; 4] = [2.0, 0.25, 32768.0, 1.0 / 65536.0];
 const QUOTIENTS: [f32; 5] = [8.0, 2.828_125, 1.0 / 16384.0, 4096.0, 1_073_741_824.0];
 
-/// The bitcode of module `src`, or `None` (skipped visibly) without `llvm-as`.
-fn bitcode_of(src: &str) -> Option<Vec<u8>> {
-    let scratch = Scratch::new("m2v-half-hold");
-    let ll = scratch.path().join("half_hold.ll");
-    std::fs::write(&ll, src).expect("write");
-    match llvm_assemble(&ll) {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(t)) => {
-            eprintln!("SKIPPED: {t}");
-            None
-        }
-        Err(AssembleError::Rejected(e)) => panic!("llvm-as rejected the module: {e}"),
-    }
-}
-
-/// The kernel's bitcode, or `None` (skipped visibly) without `llvm-as`.
-fn bitcode() -> Option<Vec<u8>> {
-    bitcode_of(KERNEL)
+/// The kernel's bitcode.
+fn bitcode() -> Vec<u8> {
+    llvm_assemble_text(KERNEL)
 }
 
 /// The kernel's module for `p`, and its push range's end.
@@ -224,11 +210,12 @@ fn emitted_entry(bitcode: &[u8], entry: &str, p: &DeviceProfile) -> (TypedModule
         &spec,
         &memory,
         p,
-        (&LowerInputs::new(), WidestPin::Weighed),
+        (&LowerInputs::new(), &BTreeSet::new(), WidestPin::Weighed),
         &mut m,
     )
     .expect("select");
-    let module = emit_module(&spec, &plan, &mut m).expect("emit").module;
+    let mut module = emit_module(&spec, &plan, &mut m).expect("emit").module;
+    module.rederive().expect("the module's records");
     let push = plan.push.push_range.map_or(4, |(_, end)| end as usize);
     (module, push)
 }
@@ -390,9 +377,7 @@ fn shape(m: &TypedModule) -> Shape {
 /// is held. Each answers the exact result on the interpreter.
 #[test]
 fn half_values_are_held_at_16_bits_under_the_float_controls() {
-    let Some(bc) = bitcode() else {
-        return;
-    };
+    let bc = bitcode();
     for stem in ["intel-irisxe-rplp-anv", "amd-780m-radv", "lavapipe"] {
         let p = profile(stem).expect("profile");
         assert_eq!(quantize_form(&p), QuantizeForm::Controlled, "{stem}");
@@ -419,17 +404,18 @@ fn half_values_are_held_at_16_bits_under_the_float_controls() {
     assert_eq!(quantize_form(&p), QuantizeForm::Converted);
     let (m, push) = emitted(&bc, &p);
     let s = shape(&m);
+    assert_eq!(s.exact_narrowings, 0, "lavapipe without RTE: {s:?}");
     assert!(
-        s.dots == 0 && s.mixes == 0 && s.narrow_vars == 0,
-        "lavapipe: {s:?}"
+        s.dots == 1 && s.mixes == 1 && s.wide_vars == 0 && s.narrow_vars >= 1,
+        "lavapipe without RTE: {s:?}"
     );
-    assert_eq!(interpret(&m, push), RESULT, "lavapipe");
+    assert_eq!(interpret(&m, push), RESULT, "lavapipe without RTE");
 }
 
-/// Lavapipe's profile without 16-bit `RoundingModeRTE`: `shaderFloat16` with no 16-bit float
-/// controls, so its `half` rounds through the conversion alone (`QuantizeForm::Converted`).
+/// Lavapipe's profile without 16-bit `RoundingModeRTE`: `shaderFloat16`, but a `half` conversion's
+/// rounding the device's (`QuantizeForm::Converted`).
 fn converted_lavapipe() -> DeviceProfile {
-    let mut desc = crate::pipeline::testing::description("lavapipe").expect("profile");
+    let mut desc = description("lavapipe").expect("profile");
     desc.float_controls.f16.rounding_rte = false;
     crate::device::Device::from_queries(desc)
         .expect("device")
@@ -438,25 +424,21 @@ fn converted_lavapipe() -> DeviceProfile {
 }
 
 /// On the Iris Xe and RADV (the 16-bit float controls) a `half` division, on two lanes and on
-/// one, and a `half` square root are the device's 16-bit `OpFDiv` and `Sqrt`, none at 32 bits and
-/// no exact half narrowed, and an undefined `float` vector stays one (no widening of its 16-bit
-/// twin), recording `NativeDivision` and `NativeTranscendentals` and passing L3; a
-/// divisor past `2^14` and a denormal one are scaled into Vulkan's range exactly; so too on
-/// lavapipe, under those controls without `DenormPreserve`. On lavapipe's description without
-/// 16-bit `RoundingModeRTE` (the conversion alone) they are the `float` instructions. Each answers
-/// the exact results on the interpreter.
+/// one, is the device's `OpFDiv` at 32 bits, none at 16, and a `half` square root its 16-bit
+/// `Sqrt`; no exact half is narrowed, and an undefined `float` vector stays one (no widening of its 16-bit
+/// twin), recording `NativeDivision` and `NativeTranscendentals` and passing L3; so too on
+/// lavapipe, under those controls without `DenormPreserve`, and on lavapipe's description without
+/// 16-bit `RoundingModeRTE`. Each answers the exact results on the interpreter.
 #[test]
-fn half_division_and_sqrt_are_16_bit_under_the_float_controls() {
-    let Some(bc) = bitcode_of(DIVIDE) else {
-        return;
-    };
+fn with_16_bit_floats_half_divides_at_32_bits_and_takes_its_root_at_16() {
+    let bc = llvm_assemble_text(DIVIDE);
     for stem in ["intel-irisxe-rplp-anv", "amd-780m-radv", "lavapipe"] {
         let p = profile(stem).expect("profile");
         assert_eq!(quantize_form(&p), QuantizeForm::Controlled, "{stem}");
         let (m, push) = emitted_entry(&bc, "half_divide", &p);
         let s = shape(&m);
         assert_eq!(s.exact_narrowings, 0, "{stem}: {s:?}");
-        assert_eq!((s.divides, s.sqrts), ([2, 0], [1, 0]), "{stem}: {s:?}");
+        assert_eq!((s.divides, s.sqrts), ([0, 2], [1, 0]), "{stem}: {s:?}");
         // The `float` vector's undefined base stays an undefined `float` vector.
         assert!(
             s.wide_undefs >= 1 && s.undef_widenings == 0,
@@ -480,7 +462,7 @@ fn half_division_and_sqrt_are_16_bit_under_the_float_controls() {
     assert_eq!(quantize_form(&p), QuantizeForm::Converted);
     let (m, push) = emitted_entry(&bc, "half_divide", &p);
     let s = shape(&m);
-    assert_eq!((s.divides, s.sqrts), ([0, 2], [0, 1]), "lavapipe: {s:?}");
+    assert_eq!((s.divides, s.sqrts), ([0, 2], [1, 0]), "lavapipe: {s:?}");
     assert_eq!(
         interpret_on(&m, push, &DIVIDE_INPUTS, 5),
         QUOTIENTS,

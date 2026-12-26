@@ -23,10 +23,11 @@
 use crate::budget::Meter;
 use crate::error::Error;
 use crate::ir::Value;
-use crate::ir::{AddrSpace, Align, Block, Body, Const, ConstId, Constant, FuncId, Idx, Inst};
+use crate::ir::{AddrSpace, Align, Body, Const, ConstTable, Constant, FuncId, Inst};
 use crate::ir::{InstId, InstKind, Layout, ModuleParts, Type, TypeId, TypeLayouts, TypeTable};
 
-use super::rewrite::invariant;
+use super::pieces::Bytes;
+use super::rewrite::{self, entry_params, invariant, Becomes};
 
 /// The most members an access is split into.
 pub(super) const MAX_MEMBERS: usize = 256;
@@ -64,19 +65,6 @@ struct Split {
     members: (usize, usize),
     /// A speculative load's (`InstKind::Load`'s `speculative`): each member's load is too.
     speculative: bool,
-}
-
-impl Split {
-    /// The instructions the split access becomes: per member a load and an `insertvalue` (a
-    /// store: an `extractvalue` and a store), and an address at a distance other than 0.
-    fn emitted(&self, members: &[Member]) -> u64 {
-        members
-            .get(self.members.0..self.members.1)
-            .unwrap_or_default()
-            .iter()
-            .map(|p| 2 + u64::from(p.at != 0))
-            .sum()
-    }
 }
 
 /// Append `ty`'s members at distance `at` and indices `path` to `out`; `false` when `ty` is not
@@ -236,38 +224,28 @@ fn split_of(
     }))
 }
 
-/// The types and constants the split accesses are built from.
-struct Vocab<'a> {
-    i8t: TypeId,
-    void: TypeId,
-    /// Each distance's `i64` constant, sorted by distance.
-    offsets: &'a [(u64, ConstId)],
-    /// Each split load's type's `undef`, sorted by type.
-    undefs: &'a [(TypeId, ConstId)],
-}
-
-/// Emit split access `s` into `out`, its operands `(ptr, val)` mapped to the output.
+/// Emit split access `s` into `out`, its operands `(ptr, val)` mapped to the output, and say what
+/// it became: a load, the aggregate its last `insertvalue` makes.
 fn emit(
     out: &mut Body,
     s: &Split,
     members: &[Member],
     (ptr, val): (Value, Option<Value>),
-    v: &Vocab<'_>,
+    consts: &mut ConstTable,
+    (bytes, void): (Bytes, TypeId),
     m: &mut Meter,
-) -> Result<(), Error> {
+) -> Result<Becomes, Error> {
     let members = members
         .get(s.members.0..s.members.1)
         .ok_or_else(|| invariant("a split's members"))?;
     let mut agg = match val {
         Some(_) => None,
-        None => Some(Value::Const(
-            v.undefs
-                .binary_search_by_key(&s.ty, |(t, _)| *t)
-                .ok()
-                .and_then(|k| v.undefs.get(k))
-                .map(|(_, c)| *c)
-                .ok_or_else(|| invariant("a split load's undef"))?,
-        )),
+        None => {
+            let value = Const::Undef;
+            Some(Value::Const(
+                consts.intern(Constant { ty: s.ty, value }, m)?,
+            ))
+        }
     };
     for p in members {
         m.tick(1)?;
@@ -292,41 +270,13 @@ fn emit(
             )?),
             None => None,
         };
-        let address = if p.at == 0 {
-            ptr
-        } else {
-            let off = v
-                .offsets
-                .binary_search_by_key(&p.at, |(a, _)| *a)
-                .ok()
-                .and_then(|k| v.offsets.get(k))
-                .map(|(_, c)| *c)
-                .ok_or_else(|| invariant("a member's distance"))?;
-            Value::Inst(out.push_inst(
-                Inst {
-                    ty: s.ptr_ty,
-                    kind: InstKind::Gep {
-                        src_ty: v.i8t,
-                        base: ptr,
-                        indices: Box::new([Value::Const(off)]),
-                        inbounds: true,
-                    },
-                },
-                m,
-            )?)
-        };
+        let address = bytes.past(out, consts, (s.ptr_ty, ptr), p.at, m)?;
         match (part, agg) {
             (Some(part), _) => {
                 out.push_inst(
                     Inst {
-                        ty: v.void,
-                        kind: InstKind::Store {
-                            val: Value::Inst(part),
-                            ptr: address,
-                            align,
-                            volatile: false,
-                            atomic: None,
-                        },
+                        ty: void,
+                        kind: InstKind::store(Value::Inst(part), address, align),
                     },
                     m,
                 )?;
@@ -361,7 +311,7 @@ fn emit(
             (None, None) => return Err(invariant("a split load without its aggregate")),
         }
     }
-    Ok(())
+    Ok(agg.map_or(Becomes::Nothing, Becomes::Value))
 }
 
 /// Split every aggregate access of `body`, the body of entry `func` (the module docs).
@@ -371,15 +321,8 @@ pub(super) fn expand(
     func: FuncId,
     m: &mut Meter,
 ) -> Result<Body, Error> {
-    let params: Vec<TypeId> = match parts.funcs.get(func).and_then(|f| parts.types.get(f.ty)) {
-        Some(Type::Function { params, .. }) => params.to_vec(),
-        _ => return Err(invariant("the entry's type is not a function")),
-    };
-    let ty_of = |v: Value| match v {
-        Value::Inst(i) => body.insts.get(i).map(|n| n.ty),
-        Value::Arg(n) => params.get(n.index()).copied(),
-        Value::Const(k) => parts.consts.ty(k),
-    };
+    let params = entry_params(parts, func)?.to_vec();
+    let ty_of = |v: Value| body.value_ty(&parts.consts, &params, v);
     let aggregate = |t: Option<TypeId>| {
         matches!(
             t.and_then(|t| parts.types.get(t)),
@@ -418,7 +361,7 @@ pub(super) fn expand(
 }
 
 /// `body` with each access of `splits` (sorted by instruction) replaced by its members' accesses,
-/// in its place, interning the constants they use.
+/// in its place.
 fn rebuild(
     body: Body,
     parts: &mut ModuleParts,
@@ -426,151 +369,27 @@ fn rebuild(
     members: &[Member],
     m: &mut Meter,
 ) -> Result<Body, Error> {
-    let i8t = parts.types.intern(Type::Int(8), m)?;
-    let i64t = parts.types.intern(Type::Int(64), m)?;
-    let void = parts.types.intern(Type::Void, m)?;
-    let mut ats: Vec<u64> = Vec::new();
-    let mut tys: Vec<TypeId> = Vec::new();
-    for (_, s) in splits {
-        if s.val.is_none() {
-            m.reserve(&mut tys, 1)?;
-            tys.push(s.ty);
-        }
-        for p in members.get(s.members.0..s.members.1).unwrap_or_default() {
-            m.tick(1)?;
-            if p.at != 0 {
-                m.reserve(&mut ats, 1)?;
-                ats.push(p.at);
-            }
-        }
-    }
-    ats.sort_unstable();
-    ats.dedup();
-    tys.sort_unstable();
-    tys.dedup();
-    let mut offsets: Vec<(u64, ConstId)> = Vec::new();
-    m.reserve(&mut offsets, ats.len())?;
-    for &at in &ats {
-        let c = parts.consts.intern(
-            Constant {
-                ty: i64t,
-                value: Const::Int(at),
-            },
-            m,
-        )?;
-        offsets.push((at, c));
-    }
-    let mut undefs: Vec<(TypeId, ConstId)> = Vec::new();
-    m.reserve(&mut undefs, tys.len())?;
-    for &ty in &tys {
-        let c = parts.consts.intern(
-            Constant {
-                ty,
-                value: Const::Undef,
-            },
-            m,
-        )?;
-        undefs.push((ty, c));
-    }
-    let v = Vocab {
-        i8t,
-        void,
-        offsets: &offsets,
-        undefs: &undefs,
-    };
-    let built = rebuild_with(&body, splits, members, &v, m);
-    m.release(
-        ats.capacity() * std::mem::size_of::<u64>()
-            + tys.capacity() * std::mem::size_of::<TypeId>()
-            + offsets.capacity() * std::mem::size_of::<(u64, ConstId)>()
-            + undefs.capacity() * std::mem::size_of::<(TypeId, ConstId)>(),
+    let types = (
+        Bytes::new(&mut parts.types, m)?,
+        parts.types.intern(Type::Void, m)?,
     );
-    let built = built?;
+    let split = |i: InstId| {
+        let k = splits.binary_search_by_key(&i, |(c, _)| *c).ok()?;
+        splits.get(k).map(|(_, s)| s)
+    };
+    let built = rewrite::expand(
+        &body,
+        &mut parts.consts,
+        |consts, out, (i, _), renamed, m| {
+            let Some(s) = split(i) else {
+                return Ok(Becomes::Itself);
+            };
+            let operands = (renamed.value(s.ptr), s.val.map(|v| renamed.value(v)));
+            emit(out, s, members, operands, consts, types, m)
+        },
+        m,
+    )?;
     // The body the splits replaced is freed.
     body.release(m);
     Ok(built)
-}
-
-/// [`rebuild`] over the interned vocabulary `v`.
-fn rebuild_with(
-    body: &Body,
-    splits: &[(InstId, Split)],
-    members: &[Member],
-    v: &Vocab<'_>,
-    m: &mut Meter,
-) -> Result<Body, Error> {
-    let split = |i: InstId| {
-        splits
-            .binary_search_by_key(&i, |(c, _)| *c)
-            .ok()
-            .and_then(|k| splits.get(k))
-            .map(|(_, s)| s)
-    };
-    // Each old instruction's id in the output: a split access's is its expansion's last.
-    let mut result = Vec::new();
-    m.reserve(&mut result, body.insts.len())?;
-    let mut next = 0u64;
-    for (i, _) in body.insts.iter() {
-        m.tick(1)?;
-        let n = split(i).map_or(1, |s| s.emitted(members));
-        if n == 0 {
-            return Err(invariant("a split without members"));
-        }
-        next = next
-            .checked_add(n)
-            .ok_or_else(|| invariant("instruction ids"))?;
-        let last = u32::try_from(next - 1).map_err(|_| invariant("instruction ids"))?;
-        result.push(InstId::new(last));
-    }
-    let map = |val: Value| -> Result<Value, Error> {
-        match val {
-            Value::Inst(i) => result
-                .get(i.index())
-                .map(|&n| Value::Inst(n))
-                .ok_or_else(|| invariant("an operand out of range")),
-            other => Ok(other),
-        }
-    };
-    let mut out = Body::default();
-    for (_, block) in body.blocks.iter() {
-        m.tick(1)?;
-        let start = InstId::new(u32::try_from(out.insts.len()).map_err(|_| invariant("ids"))?);
-        for i in block.inst_ids() {
-            let inst = body
-                .insts
-                .get(i)
-                .ok_or_else(|| invariant("instruction out of range"))?;
-            if let Some(s) = split(i) {
-                let operands = (map(s.ptr)?, s.val.map(map).transpose()?);
-                emit(&mut out, s, members, operands, v, m)?;
-            } else {
-                let mut kind = inst.kind.clone();
-                let mut failed = None;
-                kind.for_each_value_mut(|val| match map(*val) {
-                    Ok(n) => *val = n,
-                    Err(e) => {
-                        failed.get_or_insert(e);
-                    }
-                });
-                if let Some(e) = failed {
-                    return Err(e);
-                }
-                out.push_inst(Inst { ty: inst.ty, kind }, m)?;
-            }
-            if result.get(i.index()).map(|r| r.index() + 1) != Some(out.insts.len()) {
-                return Err(invariant("a split's length differs from its measure"));
-            }
-        }
-        let end = InstId::new(u32::try_from(out.insts.len()).map_err(|_| invariant("ids"))?);
-        out.blocks.push(
-            Block {
-                start,
-                end,
-                name: block.name,
-            },
-            m,
-        )?;
-    }
-    m.release(result.len().saturating_mul(std::mem::size_of::<InstId>()));
-    Ok(out)
 }

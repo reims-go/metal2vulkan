@@ -1,5 +1,5 @@
 //! A fragment function's color outputs to Apple's extended-range attachments
-//! (`LoweringInputs::extended_range_colors`).
+//! (`ColorForm::Raw`).
 //!
 //! Such an attachment holds the format's raw texels
 //! (`metal::format::ExtendedRange::raw_format`), so the function writes each `float` or `half`
@@ -25,35 +25,35 @@
 //! refuses it (`ColorAttachment`). So is a blend into a bfloat attachment, whatever the function
 //! writes there (`InvalidDescriptor(ColorAttachment)`: Metal's pipeline validation asserts that
 //! the format is not blendable). A `bfloat` output is refused before, as Metal's compiler rejects
-//! it. A blend into a raw `BGRA10_XR_sRGB` or `RGB10A8_2P_XR10_sRGB` attachment is not
-//! implemented on any device (`Feature::Format`, `fetch::codes_round_the_tile`).
-//! `BGR10_XR`, `BGR10_XR_sRGB`, `BGRA10_XR` and
-//! `RGB10A8_2P_XR10`, held as the UNORM codes of their bits, are not attachments of this module,
-//! and blend as `pipeline::extended_blend` says (`stage_io::extended_unorm_color`). A padded form's blend would be the function's own, over an
-//! ordered read of the attachment, which is not built: it is refused on every device
-//! (`fetch::computed_write_refused`). A dual-source second output to such an attachment is stored
-//! nowhere, as an unblended write reads none.
+//! it. A blend into a raw `RGB10A8_2P_XR10_sRGB` attachment is not
+//! implemented on any device (`FormatCause::ExtendedRangeBlend`).
+//! `BGR10_XR`, `BGRA10_XR`, their `_sRGB` twins and `RGB10A8_2P_XR10`, held as the UNORM codes of their bits, are not attachments of this module,
+//! and blend as `pipeline::extended_blend` says (`stage_io::extended_unorm_color`). A padded form's
+//! blend would be the function's own, over an ordered read of the attachment, which is not built: it
+//! is refused on every device by the same cause. A dual-source second output to such an attachment
+//! is stored nowhere, as an unblended write reads none.
 
-use crate::error::{DescriptorError, Error, Feature, MetalAnswer, Unsupported};
+use super::word_color::lane_or;
+use crate::error::{DescriptorError, Error, Feature, FormatCause, MetalAnswer, Unsupported};
 use crate::lower::arith::extended_range;
 use crate::lower::arith::texel_round::{self, HalfRounding};
 use crate::lower::arith::{FloatFmt, Form, Held};
 use crate::lower::select::SelectCx;
 use crate::metal::format::ExtendedRange;
-use crate::pipeline::lower_inputs::ExtendedRangeColor;
+use crate::pipeline::lower_inputs::{ColorForm, ExtendedRangeColor};
 use crate::pipeline::stage_io::{IoNumeric, IoType};
 use crate::pipeline::sym::Stage;
 use crate::spirv::builder::FunctionBuilder;
 use crate::spirv::error::BResult;
 use crate::spirv::ids::Value;
-use crate::spirv::ir::{ConstBits, Constant, Type};
+use crate::spirv::ir::Type;
 
 /// Plan output `f` (dual-source `index`) of a fragment function to color attachment `color`: where
-/// `LoweringInputs::extended_range_colors` lists the attachment and the output is `float` or
-/// `half`, record the attachment on the interface (`StageIo::extended_range_colors`) and the
-/// encode each return stores (`StageIoPlan::extended`), and give the type of the raw texel the
-/// output variable is declared with (`StageIo::declared_type`). `None` where the output is stored
-/// as it is: another attachment's, or an integer output (see the module docs).
+/// the attachment holds raw texels (`ColorForm::Raw`) and the output is `float` or `half`, record
+/// the attachment on the interface (`StageIo::held_colors`) and the encode each return stores
+/// (`StageIoPlan::extended`), and give the type of the raw texel the output variable is declared
+/// with (`StageIo::declared_type`). `None` where the output is stored as it is: another
+/// attachment's, or an integer output (see the module docs).
 pub(super) fn plan(
     cx: &mut SelectCx<'_>,
     color: u32,
@@ -63,7 +63,7 @@ pub(super) fn plan(
     if cx.stage != Stage::Fragment {
         return Ok(None);
     }
-    let Some(e) = cx.inputs.extended_range_colors.get(&color).copied() else {
+    let Some(e) = cx.inputs.held(color).raw() else {
         return Ok(None);
     };
     let Some(fmt) = f.float_fmt() else {
@@ -83,24 +83,15 @@ pub(super) fn plan(
         };
         return Err(Error::InvalidDescriptor(invalid));
     }
-    // A blend into an `_sRGB` twin of Apple's extended-range forms, held raw, whatever the device
-    // orders.
-    if e.blended && crate::lower::fragment::fetch::codes_round_the_tile(e.form) {
-        return Err(Unsupported::not_implemented(Feature::Format).into());
-    }
-    // A padded form's blend, which the function would compute over an ordered read of the
-    // attachment.
+    // A blend into the two-plane `_sRGB` form, held raw, and a padded form's,
+    // which the function would compute over an ordered read of the attachment.
     if e.blended {
-        return Err(crate::lower::fragment::fetch::computed_write_refused().into());
+        return Err(Unsupported::format_use(FormatCause::ExtendedRangeBlend).into());
     }
     if !matches!(fmt, FloatFmt::F32 | FloatFmt::Half) {
         return Err(Unsupported::not_implemented(Feature::Format).into());
     }
-    cx.families
-        .stage_io
-        .interface
-        .extended_range_colors
-        .insert(color, e);
+    cx.families.stage_io.interface.hold(color).form = ColorForm::Raw(e);
     cx.families.arith.converts(e.form);
     cx.families.stage_io.extended.insert(color, e);
     Ok(Some(IoType {
@@ -214,27 +205,14 @@ pub(crate) fn held(
 /// Output `x` (form `f`) as a `vec4` of `f32` lanes: a color lane the output lacks 0, a missing
 /// alpha 1.
 fn four_lanes(fb: &mut FunctionBuilder<'_>, f: Form, x: Value) -> BResult<Value> {
-    Ok(match f.lanes {
-        4 => x,
-        lanes => {
-            let f32_ = fb.module().ty(Type::Float { width: 32 })?;
-            let v4 = fb.module().ty(Type::Vector { elem: f32_, len: 4 })?;
-            let mut parts = Vec::with_capacity(4);
-            for lane in 0..4u8 {
-                parts.push(match lane < lanes {
-                    true if lanes == 1 => x,
-                    true => fb.composite_extract(x, &[u32::from(lane)])?,
-                    false => {
-                        let fill: f32 = if lane == 3 { 1.0 } else { 0.0 };
-                        let c = fb.module().constant(Constant::Scalar {
-                            ty: f32_,
-                            bits: ConstBits(u64::from(fill.to_bits())),
-                        })?;
-                        fb.module().const_value(c)?
-                    }
-                });
-            }
-            fb.composite_construct(v4, &parts)?
-        }
-    })
+    if f.lanes == 4 {
+        return Ok(x);
+    }
+    let f32_ = fb.f32_ty()?;
+    let v4 = fb.module().ty(Type::Vector { elem: f32_, len: 4 })?;
+    let mut parts = Vec::with_capacity(4);
+    for (lane, fill) in (0u32..).zip([0.0, 0.0, 0.0, 1.0]) {
+        parts.push(lane_or(fb, (f, x), lane, fill)?);
+    }
+    fb.composite_construct(v4, &parts)
 }

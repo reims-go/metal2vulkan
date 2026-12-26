@@ -281,140 +281,28 @@ pub enum InstKind {
     Unreachable,
 }
 
-/// Every [`InstKind`] discriminant, for exhaustiveness tests and census tables.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Opcode {
-    /// A binary operation (`InstKind::BinOp`).
-    BinOp,
-    /// `fneg` (`InstKind::FNeg`).
-    FNeg,
-    /// A cast (`InstKind::Cast`).
-    Cast,
-    /// `icmp` (`InstKind::ICmp`).
-    ICmp,
-    /// `fcmp` (`InstKind::FCmp`).
-    FCmp,
-    /// `select` (`InstKind::Select`).
-    Select,
-    /// `freeze` (`InstKind::Freeze`).
-    Freeze,
-    /// `extractelement` (`InstKind::ExtractElement`).
-    ExtractElement,
-    /// `insertelement` (`InstKind::InsertElement`).
-    InsertElement,
-    /// `shufflevector` (`InstKind::ShuffleVector`).
-    ShuffleVector,
-    /// `extractvalue` (`InstKind::ExtractValue`).
-    ExtractValue,
-    /// `insertvalue` (`InstKind::InsertValue`).
-    InsertValue,
-    /// `alloca` (`InstKind::Alloca`).
-    Alloca,
-    /// `load` (`InstKind::Load`).
-    Load,
-    /// `store` (`InstKind::Store`).
-    Store,
-    /// `getelementptr` (`InstKind::Gep`).
-    Gep,
-    /// `atomicrmw` (`InstKind::AtomicRmw`).
-    AtomicRmw,
-    /// `cmpxchg` (`InstKind::CmpXchg`).
-    CmpXchg,
-    /// `fence` (`InstKind::Fence`).
-    Fence,
-    /// `call` (`InstKind::Call`).
-    Call,
-    /// `phi` (`InstKind::Phi`).
-    Phi,
-    /// `ret` (`InstKind::Ret`).
-    Ret,
-    /// An unconditional `br` (`InstKind::Br`).
-    Br,
-    /// A conditional `br` (`InstKind::CondBr`).
-    CondBr,
-    /// `switch` (`InstKind::Switch`).
-    Switch,
-    /// `unreachable` (`InstKind::Unreachable`).
-    Unreachable,
-}
-
-impl Opcode {
-    /// Every opcode.
-    #[cfg(test)]
-    pub const ALL: [Opcode; 26] = [
-        Opcode::BinOp,
-        Opcode::FNeg,
-        Opcode::Cast,
-        Opcode::ICmp,
-        Opcode::FCmp,
-        Opcode::Select,
-        Opcode::Freeze,
-        Opcode::ExtractElement,
-        Opcode::InsertElement,
-        Opcode::ShuffleVector,
-        Opcode::ExtractValue,
-        Opcode::InsertValue,
-        Opcode::Alloca,
-        Opcode::Load,
-        Opcode::Store,
-        Opcode::Gep,
-        Opcode::AtomicRmw,
-        Opcode::CmpXchg,
-        Opcode::Fence,
-        Opcode::Call,
-        Opcode::Phi,
-        Opcode::Ret,
-        Opcode::Br,
-        Opcode::CondBr,
-        Opcode::Switch,
-        Opcode::Unreachable,
-    ];
-
-    /// Whether instructions of this opcode end a block.
-    pub fn is_terminator(self) -> bool {
-        matches!(
-            self,
-            Opcode::Ret | Opcode::Br | Opcode::CondBr | Opcode::Switch | Opcode::Unreachable
-        )
-    }
-}
-
 impl InstKind {
-    /// The discriminant of this instruction.
-    pub fn opcode(&self) -> Opcode {
+    /// The `air.*` intrinsic this instruction calls: its declaration, its operation, and the call.
+    pub(crate) fn air_call(&self) -> Option<(FuncId, AirIntrinsic, &Call)> {
         match self {
-            InstKind::BinOp { .. } => Opcode::BinOp,
-            InstKind::FNeg { .. } => Opcode::FNeg,
-            InstKind::Cast { .. } => Opcode::Cast,
-            InstKind::ICmp { .. } => Opcode::ICmp,
-            InstKind::FCmp { .. } => Opcode::FCmp,
-            InstKind::Select { .. } => Opcode::Select,
-            InstKind::Freeze(_) => Opcode::Freeze,
-            InstKind::ExtractElement { .. } => Opcode::ExtractElement,
-            InstKind::InsertElement { .. } => Opcode::InsertElement,
-            InstKind::ShuffleVector { .. } => Opcode::ShuffleVector,
-            InstKind::ExtractValue { .. } => Opcode::ExtractValue,
-            InstKind::InsertValue { .. } => Opcode::InsertValue,
-            InstKind::Alloca { .. } => Opcode::Alloca,
-            InstKind::Load { .. } => Opcode::Load,
-            InstKind::Store { .. } => Opcode::Store,
-            InstKind::Gep { .. } => Opcode::Gep,
-            InstKind::AtomicRmw { .. } => Opcode::AtomicRmw,
-            InstKind::CmpXchg { .. } => Opcode::CmpXchg,
-            InstKind::Fence(_) => Opcode::Fence,
-            InstKind::Call(_) => Opcode::Call,
-            InstKind::Phi { .. } => Opcode::Phi,
-            InstKind::Ret(_) => Opcode::Ret,
-            InstKind::Br { .. } => Opcode::Br,
-            InstKind::CondBr { .. } => Opcode::CondBr,
-            InstKind::Switch { .. } => Opcode::Switch,
-            InstKind::Unreachable => Opcode::Unreachable,
+            InstKind::Call(call) => match call.callee {
+                Callee::Air { decl, op } => Some((decl, op, call)),
+                _ => None,
+            },
+            _ => None,
         }
     }
 
     /// Whether this instruction ends a block.
     pub fn is_terminator(&self) -> bool {
-        self.opcode().is_terminator()
+        matches!(
+            self,
+            InstKind::Ret(_)
+                | InstKind::Br { .. }
+                | InstKind::CondBr { .. }
+                | InstKind::Switch { .. }
+                | InstKind::Unreachable
+        )
     }
 
     /// The heap bytes the operation holds outside its arena slot: a call's boxed payload with its
@@ -581,6 +469,88 @@ impl InstKind {
         }
     }
 
+    /// `a op b`, without flags.
+    pub fn bin(op: BinOp, a: Value, b: Value) -> InstKind {
+        InstKind::BinOp {
+            op,
+            flags: IntFlags::NONE,
+            fmf: FastMath::NONE,
+            a,
+            b,
+        }
+    }
+
+    /// `c ? t : f`, without flags.
+    pub fn select(c: Value, t: Value, f: Value) -> InstKind {
+        InstKind::Select {
+            c,
+            t,
+            f,
+            fmf: FastMath::NONE,
+        }
+    }
+
+    /// The cast `op` of `v`.
+    pub(crate) fn cast(op: CastOp, v: Value) -> InstKind {
+        InstKind::Cast { op, v }
+    }
+
+    /// `icmp pred a, b`.
+    pub(crate) fn icmp(pred: IntPredicate, a: Value, b: Value) -> InstKind {
+        InstKind::ICmp { pred, a, b }
+    }
+
+    /// An allocation of `count` elements of type `ty`.
+    pub(crate) fn alloca(ty: TypeId, count: Value, align: Option<Align>) -> InstKind {
+        InstKind::Alloca { ty, count, align }
+    }
+
+    /// A plain load from `ptr`: not volatile, not atomic, and without a range.
+    pub fn load(ptr: Value, align: Option<Align>) -> InstKind {
+        InstKind::Load {
+            ptr,
+            align,
+            volatile: false,
+            atomic: None,
+            range: None,
+            speculative: false,
+        }
+    }
+
+    /// A plain store of `val` to `ptr`: not volatile and not atomic.
+    pub fn store(val: Value, ptr: Value, align: Option<Align>) -> InstKind {
+        InstKind::Store {
+            val,
+            ptr,
+            align,
+            volatile: false,
+            atomic: None,
+        }
+    }
+
+    /// [`Call::plain`].
+    pub fn call(callee: Callee, args: impl Into<Box<[Value]>>) -> InstKind {
+        InstKind::Call(Box::new(Call::plain(callee, args)))
+    }
+
+    /// Replace each value operand by what `f` makes of it, in the order of
+    /// [`InstKind::for_each_value`]. The first error ends the walk.
+    pub fn try_map_values<E>(
+        &mut self,
+        mut f: impl FnMut(Value) -> Result<Value, E>,
+    ) -> Result<(), E> {
+        let mut failed = None;
+        self.for_each_value_mut(|v| {
+            if failed.is_none() {
+                match f(*v) {
+                    Ok(n) => *v = n,
+                    Err(e) => failed = Some(e),
+                }
+            }
+        });
+        failed.map_or(Ok(()), Err)
+    }
+
     /// The successor blocks of a terminator, in operand order (duplicates kept: a switch with
     /// two cases to one block has two edges). Empty for non-terminators.
     /// Allocation-free: the CFG of a body is walked through this on every build.
@@ -598,6 +568,29 @@ impl InstKind {
             .chain(cases.iter().map(|&(_, b)| b))
     }
 
+    /// Rename each block a terminator goes to by `f`, in [`InstKind::successors`]' order; nothing
+    /// to a non-terminator, a PHI's incoming blocks among them. The first error ends the walk.
+    pub fn try_map_successors<E>(
+        &mut self,
+        mut f: impl FnMut(BlockId) -> Result<BlockId, E>,
+    ) -> Result<(), E> {
+        match self {
+            InstKind::Br { dest, .. } => *dest = f(*dest)?,
+            InstKind::CondBr { t, f: e, .. } => {
+                *t = f(*t)?;
+                *e = f(*e)?;
+            }
+            InstKind::Switch { default, cases, .. } => {
+                *default = f(*default)?;
+                for (_, b) in cases.iter_mut() {
+                    *b = f(*b)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     /// The loop hints attached to a terminator.
     pub fn loop_hints(&self) -> Option<&LoopHints> {
         match self {
@@ -607,6 +600,12 @@ impl InstKind {
             _ => None,
         }
     }
+}
+
+/// The block a `switch` over `cases`, else to `default`, goes to for value `x`.
+pub(crate) fn switch_dest(default: BlockId, cases: &[(u64, BlockId)], x: u64) -> BlockId {
+    let case = cases.iter().find(|&&(case, _)| case == x);
+    case.map_or(default, |&(_, dest)| dest)
 }
 
 /// A call instruction's payload.
@@ -627,6 +626,18 @@ pub struct Call {
 }
 
 impl Call {
+    /// A call of `callee` with `args`, without flags, a marker, attributes or a range.
+    pub fn plain(callee: Callee, args: impl Into<Box<[Value]>>) -> Call {
+        Call {
+            callee,
+            args: args.into(),
+            fmf: FastMath::NONE,
+            tail: TailKind::None,
+            attrs: None,
+            range: None,
+        }
+    }
+
     /// The heap bytes the call holds beyond its own box: its arguments, its boxed attributes with
     /// their lists, and its range. Every field is named, so a new one must be counted or shown to
     /// be held inline (`no_heap`).

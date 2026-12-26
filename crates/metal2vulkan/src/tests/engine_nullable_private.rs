@@ -10,17 +10,15 @@
 //!   with null's (`access.private.pointer_compare`).
 //! - On the CPU interpreter it writes what the M3 Max writes (`nullable_private.m`), on every
 //!   committed profile.
-//!
-//! `llvm-as` assembles the fixture; a missing tool skips visibly.
 
 use std::collections::BTreeMap;
 
 use crate::pipeline::interface::PushLoc;
-use crate::pipeline::sym::{PushField, ResourceKind, ResourceSlot, Stage};
+use crate::pipeline::sym::PushField;
 use crate::pipeline::testing::{
-    compile, engine_dir, link_and_validate, llvm_assemble, typed_module, AssembleError,
+    compile, engine_dir, interp_buffer, link_and_validate, llvm_assemble, typed_module,
 };
-use crate::spirv::interp::{run, Buffer, Config, Resources};
+use crate::spirv::interp::{run, Config, Resources};
 use crate::spirv::testing::committed_profiles;
 
 const KERNEL: &str = "nullable_private";
@@ -44,34 +42,15 @@ const METAL: [[f32; WORDS]; THREADS as usize] = [
     [15.0, 17.0, 19.0, -1.0, 3.0, 6.0, 25.5, 1.0],
 ];
 
-fn fixture() -> Option<Vec<u8>> {
-    match llvm_assemble(&engine_dir().join(format!("{KERNEL}.ll"))) {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected {KERNEL}: {why}"),
-    }
-}
-
-fn buffer(index: u32, bytes: Vec<u8>) -> Buffer {
-    Buffer {
-        slot: Some(ResourceSlot {
-            stage: Stage::Kernel,
-            kind: ResourceKind::Buffer,
-            index,
-        }),
-        address: None,
-        bytes,
-    }
+fn fixture() -> Vec<u8> {
+    llvm_assemble(&engine_dir().join(format!("{KERNEL}.ll")))
 }
 
 /// A pointer that is an array element or null compares with null, and reads and writes the
 /// element where it is not null, as Metal's does, on every committed profile.
 #[test]
 fn a_thread_pointer_that_may_be_null_answers_as_metal() {
-    let Some(bc) = fixture() else { return };
+    let bc = fixture();
     let input: Vec<u8> = (0..16u16)
         .flat_map(|i| (f32::from(i) + 0.5).to_le_bytes())
         .collect();
@@ -99,8 +78,8 @@ fn a_thread_pointer_that_may_be_null_answers_as_metal() {
         }
         let res = Resources {
             buffers: vec![
-                buffer(0, vec![0; 4 * WORDS * THREADS as usize]),
-                buffer(1, input.clone()),
+                interp_buffer(0, vec![0; 4 * WORDS * THREADS as usize]),
+                interp_buffer(1, input.clone()),
             ],
             push: vec![0u8; plan.push.push_range.map_or(0, |(_, end)| end as usize)],
             spec: BTreeMap::from(crate::pipeline::threadgroup_constants([THREADS, 1, 1])),

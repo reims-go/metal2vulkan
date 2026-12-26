@@ -16,19 +16,21 @@
 //! names stay diagnostics; no decision branches on them.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use crate::budget::Meter;
 use crate::error::Error;
 use crate::intrinsics::{AgxOp, LlvmIntrinsic, Template};
-use crate::ir::{Arena, Block, Body, Call, CallAttrs, Callee, Const, ConstExpr, ConstId};
+use crate::ir::{Arena, Body, Call, CallAttrs, Callee, Const, ConstExpr, ConstId};
 use crate::ir::{ConstTable, Constant, FnAttrs, FuncId, Function, Global, GlobalId, Idx};
-use crate::ir::{Inst, InstKind, ParamAttrs, Section, Sym, Symbols, Type, TypeId};
+use crate::ir::{InstKind, ParamAttrs, Section, Sym, Symbols, Type, TypeId};
 use crate::ir::{TypeTable, Value};
 
-use super::rewrite::{filled, invariant};
+use super::link::Item;
+use super::rewrite::{filled, hold, invariant};
 
 /// Call `f` on every constant, function, and type an instruction names directly.
-pub(super) fn inst_refs(
+fn inst_refs(
     kind: &InstKind,
     ty: TypeId,
     mut on_const: impl FnMut(ConstId),
@@ -65,6 +67,112 @@ pub(super) fn inst_refs(
     }
 }
 
+/// Items of one kind, each recorded once, in the order they were first reached.
+pub(super) struct Kept<I> {
+    /// By id: whether the item was reached.
+    pub keep: Vec<bool>,
+    pub order: Vec<I>,
+}
+
+impl<I: Idx> Kept<I> {
+    fn new(n: usize, m: &mut Meter, held: &mut usize) -> Result<Kept<I>, Error> {
+        // An item is pushed at most once, so the order never grows past `n`.
+        let mut order = Vec::new();
+        m.reserve_exact(&mut order, n)?;
+        *held = held.saturating_add(n.saturating_mul(std::mem::size_of::<I>()));
+        let keep = filled(m, held, n, false)?;
+        Ok(Kept { keep, order })
+    }
+
+    /// Record item `i`; whether it was not reached before.
+    fn reach(&mut self, i: I) -> bool {
+        match self.keep.get_mut(i.index()) {
+            Some(k) if !*k => {
+                *k = true;
+                self.order.push(i);
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+/// The functions and globals item `root` reaches, itself included: through the calls and constants
+/// of its body or its initializer, and those of the initializers they name; and, where `bodies`,
+/// through the bodies of the functions it reaches too. A body's functions come in the order it
+/// calls them, then what its constants name, depth first in the order it names them and each
+/// constant its parts.
+pub(super) fn reached(
+    (funcs, globals, consts): (
+        &Arena<FuncId, Function>,
+        &Arena<GlobalId, Global>,
+        &ConstTable,
+    ),
+    root: Item,
+    bodies: bool,
+    m: &mut Meter,
+    held: &mut usize,
+) -> Result<(Kept<FuncId>, Kept<GlobalId>), Error> {
+    let mut kept_f = Kept::new(funcs.len(), m, held)?;
+    let mut kept_g = Kept::new(globals.len(), m, held)?;
+    let mut keep_c = filled(m, held, consts.len(), false)?;
+    let mut stack: Vec<ConstId> = Vec::new();
+    let found = match root {
+        Item::Func(f) => kept_f.reach(f),
+        Item::Global(g) => {
+            stack.extend(globals.get(g).and_then(|g| g.init));
+            kept_g.reach(g)
+        }
+    };
+    if !found {
+        return Err(invariant("the root out of range"));
+    }
+    let mut next = 0usize;
+    loop {
+        while let Some(c) = stack.pop() {
+            m.tick(1)?;
+            let k = consts
+                .get(c)
+                .ok_or_else(|| invariant("constant out of range"))?;
+            match keep_c.get_mut(c.index()) {
+                Some(kept) if !*kept => *kept = true,
+                _ => continue,
+            }
+            hold(m, held, std::mem::size_of_val(k.value.children()))?;
+            stack.extend(k.value.children().iter().rev());
+            match k.value {
+                Const::GlobalAddr(g) if kept_g.reach(g) => {
+                    stack.extend(globals.get(g).and_then(|g| g.init));
+                }
+                Const::FuncAddr(f) => {
+                    kept_f.reach(f);
+                }
+                _ => {}
+            }
+        }
+        let Some(&f) = kept_f.order.get(next).filter(|_| bodies || next == 0) else {
+            return Ok((kept_f, kept_g));
+        };
+        next += 1;
+        m.tick(1)?;
+        let body = funcs.get(f).and_then(|f| f.body.as_ref());
+        for inst in body.into_iter().flat_map(|b| b.insts.values()) {
+            m.tick(1)?;
+            inst_refs(
+                &inst.kind,
+                inst.ty,
+                |c| stack.push(c),
+                |f| {
+                    kept_f.reach(f);
+                },
+                |_| {},
+            );
+        }
+        // The walk pops the last pushed first.
+        stack.reverse();
+    }
+}
+
 /// How symbols map from the source parts to the destination.
 pub(super) enum Syms<'a> {
     /// The destination keeps the source's symbol table (pruning).
@@ -72,7 +180,7 @@ pub(super) enum Syms<'a> {
     /// Every symbol is interned into `into` on first use (linking a module into another).
     Import {
         from: &'a Symbols,
-        into: Symbols,
+        into: &'a mut Symbols,
         map: Vec<Option<Sym>>,
     },
 }
@@ -81,7 +189,7 @@ impl<'a> Syms<'a> {
     /// Symbols of `from` interned into `into`, with the map charged to `held`.
     pub fn import(
         from: &'a Symbols,
-        into: Symbols,
+        into: &'a mut Symbols,
         m: &mut Meter,
         held: &mut usize,
     ) -> Result<Syms<'a>, Error> {
@@ -132,8 +240,7 @@ pub(super) fn bodies(types: &TypeTable, m: &mut Meter, held: &mut usize) -> Resu
                 out.entry((fields.clone(), *packed))
             {
                 let bytes = body_bytes(fields);
-                m.charge(bytes)?;
-                *held = held.saturating_add(bytes);
+                m.hold::<u8>(held, bytes)?;
                 e.insert(id);
             }
         }
@@ -220,15 +327,15 @@ pub(super) struct Renumber<'a> {
     old_types: &'a TypeTable,
     old_consts: &'a ConstTable,
     /// The destination tables.
-    pub types: TypeTable,
-    pub consts: ConstTable,
+    types: &'a mut TypeTable,
+    consts: &'a mut ConstTable,
     tmap: Vec<Option<TypeId>>,
     cmap: Vec<Option<ConstId>>,
     gmap: &'a [Option<GlobalId>],
     fmap: &'a [Option<FuncId>],
-    pub syms: Syms<'a>,
+    syms: Syms<'a>,
     /// When merging (linking), the destination's identified structs by body.
-    pub bodies: Option<Bodies>,
+    bodies: Option<&'a mut Bodies>,
 }
 
 impl<'a> Renumber<'a> {
@@ -237,7 +344,7 @@ impl<'a> Renumber<'a> {
     /// `syms`. The memo tables are charged to `held`.
     pub fn new(
         (old_types, old_consts): (&'a TypeTable, &'a ConstTable),
-        (types, consts): (TypeTable, ConstTable),
+        (types, consts): (&'a mut TypeTable, &'a mut ConstTable),
         (gmap, fmap): (&'a [Option<GlobalId>], &'a [Option<FuncId>]),
         syms: Syms<'a>,
         m: &mut Meter,
@@ -260,7 +367,7 @@ impl<'a> Renumber<'a> {
     /// This renumbering, making each identified struct of the source the destination's struct
     /// of `bodies` with the same body when there is one (LLVM's IR linker does so), and adding
     /// the structs it interns to `bodies`.
-    pub fn merging(self, bodies: Bodies) -> Renumber<'a> {
+    pub fn merging(self, bodies: &'a mut Bodies) -> Renumber<'a> {
         Renumber {
             bodies: Some(bodies),
             ..self
@@ -275,7 +382,7 @@ impl<'a> Renumber<'a> {
     pub fn pair(&mut self, src: TypeId, dst: TypeId, m: &mut Meter) -> Result<bool, Error> {
         let tmap = &self.tmap;
         let known = |t: TypeId| tmap.get(t.index()).copied().flatten();
-        let Some(pairs) = isomorphism((self.old_types, &self.types), (src, dst), known, m)? else {
+        let Some(pairs) = isomorphism((self.old_types, &*self.types), (src, dst), known, m)? else {
             return Ok(false);
         };
         for (s, d) in pairs {
@@ -292,6 +399,11 @@ impl<'a> Renumber<'a> {
 
     /// The new id of old type `t`. Iterative: types nest as deep as the input makes them.
     pub fn ty(&mut self, t: TypeId, m: &mut Meter) -> Result<TypeId, Error> {
+        // Nearly every ask repeats one.
+        if let Some(known) = self.tmap.get(t.index()).copied().flatten() {
+            m.tick(1)?;
+            return Ok(known);
+        }
         let mut stack = vec![(t, false)];
         while let Some((cur, expanded)) = stack.pop() {
             m.tick(1)?;
@@ -379,6 +491,10 @@ impl<'a> Renumber<'a> {
 
     /// The new id of old constant `c`, children first.
     pub fn constant(&mut self, c: ConstId, m: &mut Meter) -> Result<ConstId, Error> {
+        if let Some(known) = self.cmap.get(c.index()).copied().flatten() {
+            m.tick(1)?;
+            return Ok(known);
+        }
         let mut stack = vec![(c, false)];
         while let Some((cur, expanded)) = stack.pop() {
             m.tick(1)?;
@@ -419,6 +535,11 @@ impl<'a> Renumber<'a> {
                         .flatten()
                         .ok_or_else(|| invariant("function not kept"))?,
                 ),
+                // Numbered apart from every other of the table it goes to.
+                Const::Unmodeled(record, _) => {
+                    let n = u32::try_from(self.consts.len());
+                    Const::Unmodeled(*record, n.map_err(|_| invariant("constants past u32"))?)
+                }
                 Const::Expr(ConstExpr::Cast { op, ops: [v] }) => Const::Expr(ConstExpr::Cast {
                     op: *op,
                     ops: [map(*v)?],
@@ -514,17 +635,16 @@ impl<'a> Renumber<'a> {
     }
 
     /// Old function `f`, and its body, in the destination.
-    pub fn function(&mut self, f: &Function, m: &mut Meter) -> Result<Function, Error> {
+    pub fn function(&mut self, f: Function, m: &mut Meter) -> Result<Function, Error> {
         let ty = self.ty(f.ty, m)?;
         let ret_attrs = self.param_attrs(&f.ret_attrs, m)?;
         let mut params = Vec::with_capacity(f.params.len());
-        for p in f.params.iter() {
-            let mut p = p.clone();
+        for mut p in f.params {
             p.attrs = self.param_attrs(&p.attrs, m)?;
             p.name = p.name.map(|s| self.sym(s, m)).transpose()?;
             params.push(p);
         }
-        let body = f.body.as_ref().map(|b| self.body(b, m)).transpose()?;
+        let body = (f.body).map(|b| self.body(Arc::unwrap_or_clone(b), m).map(Arc::new));
         Ok(Function {
             name: self.sym(f.name, m)?,
             ty,
@@ -535,37 +655,34 @@ impl<'a> Renumber<'a> {
             attrs: self.fn_attrs(&f.attrs, m)?,
             ret_attrs,
             params: params.into_boxed_slice(),
-            body,
+            body: body.transpose()?,
             section: self.section(f.section, m)?,
             align: f.align,
         })
     }
 
-    fn body(&mut self, b: &Body, m: &mut Meter) -> Result<Body, Error> {
-        let mut blocks = Arena::new();
-        for block in b.blocks.values() {
-            let name = block.name.map(|s| self.sym(s, m)).transpose()?;
-            blocks.push(Block { name, ..*block }, m)?;
+    /// `b`, renumbered where it lies; it gives back the room its rewrites left.
+    fn body(&mut self, mut b: Body, m: &mut Meter) -> Result<Body, Error> {
+        b.blocks.shrink(m);
+        b.insts.shrink(m);
+        for block in b.blocks.values_mut() {
+            block.name = block.name.map(|s| self.sym(s, m)).transpose()?;
         }
-        let mut out = Body {
-            blocks,
-            insts: Arena::new(),
-        };
-        for inst in b.insts.values() {
+        let mut consts = Vec::new();
+        for inst in b.insts.values_mut() {
             m.tick(1)?;
-            let mut kind = inst.kind.clone();
+            let kind = &mut inst.kind;
             let mut failed = None;
-            let mut consts = Vec::new();
+            consts.clear();
             kind.for_each_value(|v| {
                 if let Value::Const(c) = v {
                     consts.push(c);
                 }
             });
-            let mut mapped = Vec::with_capacity(consts.len());
-            for c in consts {
-                mapped.push(self.constant(c, m)?);
+            for c in &mut consts {
+                *c = self.constant(*c, m)?;
             }
-            let mut next = mapped.into_iter();
+            let mut next = consts.iter().copied();
             kind.for_each_value_mut(|v| {
                 if let Value::Const(_) = v {
                     match next.next() {
@@ -579,16 +696,15 @@ impl<'a> Renumber<'a> {
             if let Some(e) = failed {
                 return Err(e);
             }
-            match &mut kind {
+            match kind {
                 InstKind::Alloca { ty, .. } => *ty = self.ty(*ty, m)?,
                 InstKind::Gep { src_ty, .. } => *src_ty = self.ty(*src_ty, m)?,
                 InstKind::Call(call) => self.call(call, m)?,
                 _ => {}
             }
-            let ty = self.ty(inst.ty, m)?;
-            out.push_inst(Inst { ty, kind }, m)?;
+            inst.ty = self.ty(inst.ty, m)?;
         }
-        Ok(out)
+        Ok(b)
     }
 
     /// `op` with its symbol renumbered: an unmodeled AGX operation is the one that keeps its

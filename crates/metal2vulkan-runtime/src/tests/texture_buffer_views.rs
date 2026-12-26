@@ -18,22 +18,25 @@
 //!   which holds `R16Sint` as words: each view raises the gauge of texture buffers held as words
 //!   by one, and its dispatch reads through the words;
 //! - a swizzle that changes the read is `Gap::TextureBufferSwizzle` naming it, on a view and on a
-//!   texture buffer's descriptor; a view in another format Metal views it in, or as another type,
-//!   `Gap::TextureView` of `TextureViewKind::TextureBuffer`; one in a format Metal does not view it
-//!   in `Refusal::TextureViewFormat`; one past its one level or slice `Refusal::TextureViewRange`.
+//!   texture buffer's descriptor; a view as another type `Gap::TextureView` of
+//!   `TextureViewKind::TextureBuffer`; one in a format Metal does not view it in
+//!   `Refusal::TextureViewFormat`; one past its one level or slice `Refusal::TextureViewRange`;
+//! - a view in another format of the same bytes a texel, `RGBA8Unorm` and `R32Uint` texture buffers
+//!   viewed as `RGBA8Sint`, `RG16Sint` and `R32Sint`, the second without `PixelFormatView`: each
+//!   reads the bytes as the view's format does.
 //!
 //! The device's gauges read zero once each test's device is gone (`each_device`), every view's
-//! buffer view freed with it. `llvm-as` assembles the fixture; without it the tests skip visibly.
+//! buffer view freed with it.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
-mod on_device {
+pub(crate) mod on_device {
     use crate::tests::command::on_device::{
-        each_device_in_both_forms, each_device_with, finished, within,
+        each_device_in_both_forms, each_device_with, ran, within,
     };
-    use crate::tests::labels::Label;
+    use crate::tests::draw::on_device::kernel_state;
     use crate::tests::managed::on_device::new_managed;
     use crate::tests::texture_buffers::on_device::{
-        described, library, no_formatless_texel_buffers, state,
+        described, library, no_formatless_texel_buffers,
     };
     use crate::{
         Buffer, ComputePipelineState, Device, DispatchType, Error, Gap, IndexClass, MemoryClass,
@@ -122,9 +125,7 @@ mod on_device {
         let threads = u32::try_from(THREADS).expect("threads");
         (encoder.dispatch_threadgroups([1, 1, 1], [threads, 1, 1])).expect("the dispatch");
         encoder.end_encoding();
-        command_buffer.commit().expect("a commit");
-        finished("texture buffer views", &command_buffer);
-        assert_eq!(command_buffer.error(), None);
+        ran("texture buffer views", &command_buffer);
         let contents = out.contents().expect("a Shared buffer");
         // SAFETY: the buffer is alive, Shared, of `THREADS` int4s, and no work in flight writes it.
         let words =
@@ -133,7 +134,11 @@ mod on_device {
     }
 
     /// A texture buffer's descriptor: `width` texels of `pixel_format`, of `usage`.
-    fn descriptor(pixel_format: PixelFormat, width: u32, usage: TextureUsage) -> TextureDescriptor {
+    pub(crate) fn descriptor(
+        pixel_format: PixelFormat,
+        width: u32,
+        usage: TextureUsage,
+    ) -> TextureDescriptor {
         let mut d = TextureDescriptor::new(TextureType::TextureBuffer, pixel_format, width, 1);
         d.usage = usage;
         d
@@ -302,38 +307,105 @@ mod on_device {
         parent_held.words
     }
 
-    /// `tbv_read_int`'s state, or None where `llvm-as` is missing.
-    fn kernel_library() -> Option<crate::Library> {
+    /// `tbv_read_int`'s state.
+    fn kernel_library() -> crate::Library {
         let name = "tbv_read_int.ll";
-        library(name, llvm_assemble(&engine_dir().join(name)))
+        library(llvm_assemble(&engine_dir().join(name)))
     }
 
     #[test]
     fn every_device_reads_a_texture_buffer_through_its_views() {
-        let Some(library) = kernel_library() else {
-            return;
-        };
-        each_device_in_both_forms(Label::TextureBufferViews, |name, _, device| {
-            let kernel = state(&device, &library, "tbv_read_int");
+        let library = kernel_library();
+        each_device_in_both_forms(|name, _, device| {
+            let kernel = kernel_state(&device, &library, "tbv_read_int");
             run(name, &device, &kernel, (&r32(), 1));
             run(name, &device, &kernel, (&r16(), 101));
             refusals(name, &device, 201);
+            casts(name, &device, &kernel, 301);
         });
     }
 
     #[test]
     fn views_of_a_texture_buffer_held_as_words_read_through_the_words() {
-        let Some(library) = kernel_library() else {
-            return;
-        };
+        let library = kernel_library();
         let edit = described(no_formatless_texel_buffers);
-        each_device_with(Label::TextureBufferViewsAsWords, edit, |name, _, device| {
-            let kernel = state(&device, &library, "tbv_read_int");
+        each_device_with(edit, |name, _, device| {
+            let kernel = kernel_state(&device, &library, "tbv_read_int");
             assert!(
                 run(name, &device, &kernel, (&r16(), 1)),
                 "{name}: R16Sint is held as words without formatless texel buffers"
             );
+            casts(name, &device, &kernel, 101);
         });
+    }
+
+    /// Views of texture buffers of four texels in other formats of the same bytes a texel: each
+    /// reads the parent's bytes as its own format does, and a view of a view in the first's format
+    /// what the parent's bytes hold there.
+    fn casts(name: &str, device: &Device, kernel: &ComputePipelineState, first: u32) {
+        const TEXELS: usize = 4;
+        let _grant = (device.grant_indices(IndexClass::Texture, first, 64))
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+        let block = (device.take_block(MemoryClass::Shared, 16 << 10)).expect("a block");
+        let data = (device.new_buffer(block.id, 0, LEN, Some(0))).expect("a buffer");
+        let out =
+            (device.new_buffer(block.id, OUT_AT, 16 * THREADS as u64, Some(1))).expect("a buffer");
+        let texels: [[u8; 4]; TEXELS] = [
+            [0x01, 0x80, 0xff, 0x7f],
+            [0x78, 0x56, 0x34, 0x12],
+            [0x00, 0x00, 0x00, 0x80],
+            [0xfe, 0xff, 0xff, 0xff],
+        ];
+        let contents = data.contents().expect("a Shared buffer");
+        // SAFETY: the buffer is alive, Shared, of `LEN` bytes, and no work reaches it.
+        let bytes = unsafe { std::slice::from_raw_parts_mut(contents.as_ptr(), LEN as usize) };
+        bytes[..4 * TEXELS].copy_from_slice(texels.as_flattened());
+        type Reads = fn([u8; 4]) -> [i32; 4];
+        let views: [(PixelFormat, Reads); 3] = [
+            (PixelFormat::RGBA8Sint, |t| t.map(|b| i32::from(b as i8))),
+            (PixelFormat::RG16Sint, |t| {
+                let [a, b, c, d] = t;
+                let [red, green] = [[a, b], [c, d]].map(|half| i32::from(i16::from_le_bytes(half)));
+                [red, green, 0, 1]
+            }),
+            (PixelFormat::R32Sint, |t| [i32::from_le_bytes(t), 0, 0, 1]),
+        ];
+        let kind = TextureType::TextureBuffer;
+        let mut index = first;
+        // Metal makes the views without `PixelFormatView` too; its validation layer asks for it.
+        let plain = USAGE.difference(TextureUsage::PIXEL_FORMAT_VIEW);
+        for (parent_format, usage) in [
+            (PixelFormat::RGBA8Unorm, USAGE),
+            (PixelFormat::R32Uint, plain),
+        ] {
+            let d = descriptor(parent_format, TEXELS as u32, usage);
+            let parent = (data.new_texture(&d, Some(index), 0, 4 * TEXELS as u64))
+                .unwrap_or_else(|error| panic!("{name}: {parent_format:?}: {error}"));
+            index += 1;
+            let mut last = parent.clone();
+            for (format, reads) in views {
+                // Of the parent, then of the view before, in yet another format.
+                for of in [&parent, &last.clone()] {
+                    let what = format!("{name}: {parent_format:?} viewed as {format:?}");
+                    let view = (of.new_texture_view(format, kind, 0..1, 0..1, Some(index)))
+                        .unwrap_or_else(|error| panic!("{what}: {error}"));
+                    index += 1;
+                    let d = view.descriptor();
+                    assert_eq!(
+                        (d.texture_type, d.pixel_format, d.width),
+                        (kind, format, TEXELS as u32),
+                        "{what}"
+                    );
+                    let read = read(device, kernel, &view, &out);
+                    assert_eq!(read[..TEXELS], texels.map(reads), "{what}");
+                    last = view;
+                }
+            }
+        }
+        println!(
+            "{name}: {} views of texture buffers in other formats",
+            index - first - 2
+        );
     }
 
     /// What Metal refuses of a texture buffer's view, and the swizzles not built.
@@ -382,8 +454,6 @@ mod on_device {
                 })
             )
         };
-        let other = texels.new_texture_view(PixelFormat::R32Uint, kind, 0..1, 0..1, next);
-        assert!(gap(refused(other)), "{name}: another format");
         let typed = texels.new_texture_view(format, TextureType::Type1D, 0..1, 0..1, next);
         assert!(gap(refused(typed)), "{name}: another type");
         assert!(matches!(

@@ -28,15 +28,13 @@
 use crate::allowance::{Allowance, Justification, Loosening};
 use crate::case::{Abort, Case, Failure, Handle, Input, MetalSource, Side};
 use crate::degradation::Degradation;
-use crate::fixture::{Fixture, METAL_TEXT, RUNTIME_TEXT};
+use crate::fixture::Fixture;
 use crate::recording::ShaderRef;
 use crate::render::{
     ColorState, PassColor, RenderPass, RenderPipelineSpec, RenderStep, TargetSpec,
 };
 use crate::replay::NOTICES_SITE;
-use crate::transcript::{
-    Aspect, ByteLayout, Digest, Element, Gaps, Node, Observed, Region, Sites, Value,
-};
+use crate::transcript::{Aspect, ByteLayout, Element, Gaps, Node, Observed, Sites, Value};
 use metal2vulkan::metal::{ColorWriteMask, PixelFormat};
 
 /// The owned fixture whose vertex function is Metal's fullscreen triangle at the depth a vertex
@@ -68,6 +66,14 @@ struct Subject {
     /// The notice a draw in a pass that loads this format announces where the device's store is
     /// not Metal's.
     notice: Degradation,
+}
+
+impl Subject {
+    /// The element of the target a device that keeps the host's codes holds.
+    fn kept(&self) -> Value {
+        let size = self.element.size() as usize;
+        (self.element.read(&self.code[..size])).expect("the element of a written code")
+    }
 }
 
 /// The six signed normalized formats Metal's tile store rewrites, each with its channel's minimum
@@ -180,24 +186,14 @@ fn filled(texel: u32, code: &[u8]) -> Vec<u8> {
 /// names the row and the channel inside it rather than a byte offset.
 fn target_layout(texel: u32, element: Element) -> ByteLayout {
     let row_pitch = texel * SIDE;
-    ByteLayout {
-        region: Region::Texture {
-            level: 0,
-            slice: 0,
-            aspect: Aspect::Color,
-            sample: 0,
-            origin: [0, 0, 0],
-            size: [SIDE, SIDE, 1],
-        },
+    ByteLayout::image(
+        Aspect::Color,
+        [SIDE, SIDE],
         element,
-        row_offset: 0,
-        row_elements: row_pitch / element.size(),
+        row_pitch / element.size(),
         row_pitch,
-        rows: SIDE,
-        image_pitch: row_pitch * SIDE,
-        images: 1,
-        gaps: Gaps::Compared,
-    }
+        Gaps::Compared,
+    )
 }
 
 impl SnormTileStore {
@@ -291,7 +287,8 @@ impl Case for SnormTileStore {
     }
 
     fn allowances(&self) -> Vec<Allowance> {
-        // The drawn texels are loosened by the one kind that explains a differing texel: the
+        // Each drawn element may be the code the host wrote, kept, and no other in place of
+        // Metal's, by the one kind that explains a differing texel: the
         // notice the fast default announces where the device's store is not Metal's. The notices
         // site is loosened by every kind a pass of this family may announce, because which one
         // fires is the device's and the policy's answer rather than the case's. Nothing else is
@@ -299,7 +296,7 @@ impl Case for SnormTileStore {
         // no draw left are exact.
         let mut allowances = vec![Allowance::new(
             "case/drawn/texels",
-            Loosening::Unchecked,
+            Loosening::AnyOf(vec![self.subject.kept()]),
             Justification::notice(self.subject.notice),
         )];
         for kind in PASS_NOTICES {
@@ -314,44 +311,25 @@ impl Case for SnormTileStore {
 
     fn shaders(&self) -> Result<Vec<ShaderRef>, String> {
         let fixture = self.fixture();
-        [RUNTIME_TEXT, METAL_TEXT]
-            .into_iter()
-            .map(|extension| {
-                Ok(ShaderRef {
-                    fixture: format!("{}{extension}", fixture.name),
-                    entry: format!("{VERTEX}+{FRAGMENT}"),
-                    source_sha256: crate::sha256_hex(fixture.text(extension)?.as_bytes()),
-                })
-            })
-            .collect()
+        fixture.shaders(&[&format!("{VERTEX}+{FRAGMENT}")])
     }
 
     fn inputs(&self) -> Result<Vec<Input>, String> {
         let fixture = self.fixture();
         let colors = self.color_state();
         let target = TargetSpec::plain(self.subject.format, [SIDE, SIDE]).shared();
-        Ok(vec![
-            Input {
-                name: "air".to_owned(),
-                digest: Digest::sha256(fixture.text(RUNTIME_TEXT)?.as_bytes()),
-            },
-            Input {
-                name: "air-typed".to_owned(),
-                digest: Digest::sha256(fixture.text(METAL_TEXT)?.as_bytes()),
-            },
+        let mut inputs = fixture.inputs()?;
+        inputs.extend([
             Input::bytes("render-pipeline", &self.pipeline_spec(&colors).words()),
             Input::bytes("target", &target.words()),
             Input::bytes("texels", &filled(self.subject.texel, self.subject.code)),
             Input::bytes("buffer:0", &DEPTH.to_le_bytes()),
-        ])
+        ]);
+        Ok(inputs)
     }
 
     fn run(&self, side: &mut dyn Side, sites: &mut Sites) -> Result<(), Abort> {
-        let loaded = self.fixture().loaded().map_err(|why| Abort {
-            at: "library".to_owned(),
-            failure: Failure::named("FixtureNotRead", why),
-        })?;
-        let library = crate::case::made(sites, "library", side.library(&loaded.source()))?;
+        let library = self.fixture().library(side, sites, "library")?;
         let colors = self.color_state();
         let state = crate::case::made(
             sites,
@@ -404,7 +382,7 @@ mod tests {
     //! Apple's store moved or the table was never Metal's, and the test says which format.
 
     use super::*;
-    use crate::recording::Recording;
+    use crate::recording::only_outcome;
     use crate::transcript::Transcript;
 
     /// The code Metal's store leaves in place of a signed normalized minimum: the code above it.
@@ -412,19 +390,6 @@ mod tests {
         let mut raised = code.to_vec();
         raised[0] += 1;
         raised
-    }
-
-    /// The one outcome of `name`'s recorded Metal answer. A case of this family is settled, so its
-    /// runs folded into one.
-    fn only_outcome(name: &str) -> Transcript {
-        let recording: Recording = crate::recording::read(name)
-            .unwrap_or_else(|why| panic!("{name}: no recording ({why})"));
-        let answer = recording
-            .answers
-            .first()
-            .unwrap_or_else(|| panic!("{name}: no answer"));
-        assert_eq!(answer.outcomes.len(), 1, "{name}: more than one outcome");
-        answer.outcomes[0].transcript.clone()
     }
 
     /// The bytes the site at `path` of `transcript` holds.
@@ -499,7 +464,13 @@ mod tests {
             );
             assert_eq!(case.metal_source(), MetalSource::Run);
             case.shaders().unwrap();
+            let kept = Loosening::AnyOf(vec![case.subject.kept()]);
             for allowance in case.allowances() {
+                assert!(
+                    allowance.path != "case/drawn/texels" || allowance.loosening == kept,
+                    "{}: {allowance:?}",
+                    case.name()
+                );
                 assert!(
                     allowance.path == "case/drawn/texels"
                         || allowance.path == format!("case/{NOTICES_SITE}/*"),

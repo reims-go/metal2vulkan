@@ -47,12 +47,12 @@
 
 use crate::allowance::Allowance;
 use crate::case::{
-    call, made, Abort, Bindings, Case, Failure, Handle, Input, MetalSource, SamplerSpec, Side,
-    TextureRole, TextureSpec,
+    call, made, Abort, Bindings, Case, Handle, Input, MetalSource, SamplerSpec, Side, TextureRole,
+    TextureSpec,
 };
-use crate::fixture::{Fixture, METAL_TEXT, RUNTIME_TEXT};
+use crate::fixture::Fixture;
 use crate::recording::ShaderRef;
-use crate::transcript::{ByteLayout, Digest, Element, Gaps, Node, Observed, Region, Sites, Value};
+use crate::transcript::{ByteLayout, Element, Gaps, Node, Observed, Region, Sites, Value};
 use metal2vulkan::metal::{PixelFormat, SamplerAddressMode, SamplerMinMagFilter};
 
 /// The fixture the case runs, whose entry point is its own name.
@@ -289,45 +289,26 @@ impl Case for NearestPositions {
     }
 
     fn allowances(&self) -> Vec<Allowance> {
-        // Two declarations and no tolerance: its samples are through a runtime sampler slot, which
+        // One declaration and no tolerance: its samples are through a runtime sampler slot, which
         // the runtime's pipelines note as scaled (`crate::replay::pixel_sampler_scaling_notice`
-        // holds why, and the run it rests on), and its kernel holds SIMD-group access pairs
-        // (`crate::replay::simdgroup_access_order_notice`). They loosen the notices site alone,
-        // so every value this case reads still compares exactly.
-        vec![
-            crate::replay::pixel_sampler_scaling_notice(),
-            crate::replay::simdgroup_access_order_notice(),
-        ]
+        // holds why, and the run it rests on). It loosens the notices site alone, so every value
+        // this case reads still compares exactly.
+        vec![crate::replay::pixel_sampler_scaling_notice()]
     }
 
     fn shaders(&self) -> Result<Vec<ShaderRef>, String> {
-        let mut shaders = Vec::new();
-        for extension in [RUNTIME_TEXT, METAL_TEXT] {
-            shaders.push(ShaderRef {
-                fixture: format!("{}{extension}", FIXTURE.name),
-                entry: FIXTURE.entry.to_owned(),
-                source_sha256: crate::sha256_hex(FIXTURE.text(extension)?.as_bytes()),
-            });
-        }
-        Ok(shaders)
+        FIXTURE.shaders(&[FIXTURE.entry])
     }
 
     fn inputs(&self) -> Result<Vec<Input>, String> {
-        let mut inputs = vec![
-            Input {
-                name: "air".to_owned(),
-                digest: Digest::sha256(FIXTURE.text(RUNTIME_TEXT)?.as_bytes()),
-            },
-            Input {
-                name: "air-typed".to_owned(),
-                digest: Digest::sha256(FIXTURE.text(METAL_TEXT)?.as_bytes()),
-            },
+        let mut inputs = FIXTURE.inputs()?;
+        inputs.extend([
             Input::bytes("buffer:0", &coords()),
             Input::bytes("buffer:1", &vec![FILL; output_bytes()]),
             Input::bytes("texture:float", &float_texels()),
             Input::bytes("texture:uint", &small_texels()),
             Input::bytes("texture:int", &small_texels()),
-        ];
+        ]);
         for row in ROWS {
             inputs.push(Input::bytes(
                 format!("sampler:{}", row.name),
@@ -338,11 +319,7 @@ impl Case for NearestPositions {
     }
 
     fn run(&self, side: &mut dyn Side, sites: &mut Sites) -> Result<(), Abort> {
-        let loaded = FIXTURE.loaded().map_err(|why| Abort {
-            at: "library".to_owned(),
-            failure: Failure::named("FixtureNotRead", why),
-        })?;
-        let library = made(sites, "library", side.library(&loaded.source()))?;
+        let library = FIXTURE.library(side, sites, "library")?;
         let pipeline = made(
             sites,
             "pipeline",
@@ -534,18 +511,11 @@ mod tests {
     ///
     /// The rule is fitted, the case carries Metal's bytes, and this test says whether the two
     /// agree. It reads the recording rather than
-    /// a device, so it runs where there is no GPU at all; where no recording is in the tree yet it
-    /// says so and stops, since a test that silently passes on a missing file proves nothing.
+    /// a device, so it runs where there is no GPU at all.
     #[test]
     fn metal_s_recorded_samples_are_the_fitted_rule_s_texels() {
         let case = NearestPositions;
-        let Ok(recording) = crate::recording::read(case.name()) else {
-            println!(
-                "{}: no recording in the tree yet, so nothing to cross-check",
-                case.name()
-            );
-            return;
-        };
+        let recording = crate::recording::read(case.name()).unwrap_or_else(|e| panic!("{e}"));
         let us = lane_us();
         let row = (0.5 * HEIGHT as f32).floor();
         let mut checked = 0usize;
@@ -602,10 +572,7 @@ mod tests {
     #[test]
     fn metal_s_clamp_to_zero_border_test_has_one_crossing_a_ladder() {
         let case = NearestPositions;
-        let Ok(recording) = crate::recording::read(case.name()) else {
-            println!("{}: no recording in the tree yet", case.name());
-            return;
-        };
+        let recording = crate::recording::read(case.name()).unwrap_or_else(|e| panic!("{e}"));
         let lanes = lane_us().len();
         let ladder = edge_us();
         for recorded in &recording.answers {
@@ -667,10 +634,7 @@ mod tests {
     #[test]
     fn metal_flushes_a_subnormal_coordinate_to_the_first_texel() {
         let case = NearestPositions;
-        let Ok(recording) = crate::recording::read(case.name()) else {
-            println!("{}: no recording in the tree yet", case.name());
-            return;
-        };
+        let recording = crate::recording::read(case.name()).unwrap_or_else(|e| panic!("{e}"));
         let first = lane_us().len() + 2 * EDGE_RUNGS as usize;
         let mut rows = 0usize;
         for recorded in &recording.answers {
@@ -728,10 +692,7 @@ mod tests {
     #[test]
     fn metal_reads_a_texel_at_the_three_coordinates_just_below_zero() {
         let case = NearestPositions;
-        let Ok(recording) = crate::recording::read(case.name()) else {
-            println!("{}: no recording in the tree yet", case.name());
-            return;
-        };
+        let recording = crate::recording::read(case.name()).unwrap_or_else(|e| panic!("{e}"));
         let us = us();
         // The three lanes are the coordinate one, two and three units in the last place below
         // `+0.0`, which `f32::next_down` reaches from `+0.0` and nothing else in the set does.

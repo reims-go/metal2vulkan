@@ -21,15 +21,14 @@ use std::ops::Range;
 
 use super::cfg::{Content, Node, StructCfg, Term};
 use super::irreducible;
-use super::loops::{LoopNest, Loops};
+use super::loops::{LoopGraph, Loops};
 use super::prune;
 use super::testkit::generate::{self, Rng};
 use super::testkit::interp::{check_trace_equivalence, describe};
 use super::testkit::TestCfg;
 use super::{prepare, Prepared};
-use crate::air::ir::BlockId;
 use crate::budget::{output_blocks_cap, Budget, Meter, IRREDUCIBLE_DEPTH};
-use crate::error::{Error, Feature, Limit, Needs};
+use crate::error::{Error, Limit};
 use crate::graph::{Cfg, DomTree, Graph, LoopForest};
 
 mod loop_exits_cases;
@@ -99,24 +98,40 @@ fn check_loops(sc: &StructCfg, loops: &Loops) {
     let mut m = meter();
     let cfg = Cfg::build(sc, &mut m).unwrap();
     let dom = DomTree::compute(&cfg, &mut m).unwrap();
-    let natural = LoopForest::compute(&cfg, &mut m).unwrap();
-    assert!(natural.is_reducible_graph());
-    assert_eq!(
-        natural.len(),
-        loops.len(),
-        "P2 must not create or drop loops"
-    );
-    for l in loops.loops() {
-        let h = loops.header(l).unwrap();
-        assert_eq!(loops.loop_of_header(h), Some(l));
-        let blocks: BTreeSet<Node> = loops.blocks(l).collect();
-        assert_eq!(blocks.len(), loops.blocks(l).len(), "a block listed twice");
-        // The loop is the natural loop of the same header: no exit tail joins it.
-        let nl = natural.loop_of_header(h).expect("header of a natural loop");
-        let natural_blocks: BTreeSet<Node> = natural.blocks(nl).collect();
-        assert_eq!(blocks, natural_blocks, "{l:?} is not its natural loop");
+    assert!(loops.forest.is_reducible_graph());
+    // The order the later passes take the loops in: a preorder walk whose siblings come by
+    // ascending RPO of their headers, last to first.
+    let mut walk = Vec::new();
+    let mut stack: Vec<_> = loops.top_level().collect();
+    stack.reverse();
+    while let Some(l) = stack.pop() {
+        walk.push(l);
+        let nested: Vec<_> = loops.children(l).collect();
+        assert!(nested.iter().all(|&c| loops.forest.parent(c) == Some(l)));
+        let rpo = |&c: &_| cfg.rpo_number(loops.forest.header(c));
+        assert!(nested.is_sorted_by_key(rpo));
+        stack.extend(nested.into_iter().rev());
+    }
+    assert_eq!(walk.len(), loops.forest.len(), "a loop no walk reaches");
+    walk.reverse();
+    assert_eq!(loops.innermost_first().collect::<Vec<_>>(), walk);
+    for l in loops.forest.loops() {
+        let h = loops.forest.header(l);
+        assert_eq!(loops.forest.loop_of_header(h), Some(l));
+        let blocks: BTreeSet<Node> = loops.forest.blocks(l).collect();
+        assert_eq!(
+            blocks.len(),
+            loops.forest.blocks(l).len(),
+            "a block listed twice"
+        );
+        let own: Vec<Node> = loops.own_blocks(l).collect();
+        assert!(own.is_sorted_by_key(|&b| cfg.rpo_number(b)));
+        let of_loop = |b: &&Node| loops.forest.innermost(**b) == Some(l);
+        let expected: BTreeSet<Node> = blocks.iter().filter(of_loop).copied().collect();
+        assert_eq!(own.iter().copied().collect::<BTreeSet<_>>(), expected);
+        assert_eq!(own.len(), expected.len(), "an own block listed twice");
         for &b in &blocks {
-            assert!(loops.contains(l, b));
+            assert!(loops.forest.contains(l, b));
             assert!(dom.dominates(h, b), "{h:?} does not dominate member {b:?}");
             if b != h {
                 for p in cfg.predecessors(b) {
@@ -128,9 +143,9 @@ fn check_loops(sc: &StructCfg, loops: &Loops) {
                 }
             }
         }
-        if let Some(p) = loops.parent(l) {
-            assert!(loops.loop_contains(p, l));
-            assert!(blocks.iter().all(|&b| loops.contains(p, b)));
+        if let Some(p) = loops.forest.parent(l) {
+            assert!(loops.forest.loop_contains(p, l));
+            assert!(blocks.iter().all(|&b| loops.forest.contains(p, b)));
         }
         // Exit targets: exactly the successors outside the loop, in RPO.
         let mut exits: Vec<Node> = blocks
@@ -144,10 +159,14 @@ fn check_loops(sc: &StructCfg, loops: &Loops) {
         assert_eq!(loops.exits(l).collect::<Vec<_>>(), exits);
     }
     for (n, _) in sc.blocks() {
-        let member_of: Vec<_> = loops.loops().filter(|&l| loops.contains(l, n)).collect();
-        match loops.innermost(n) {
+        let member_of: Vec<_> = loops
+            .forest
+            .loops()
+            .filter(|&l| loops.forest.contains(l, n))
+            .collect();
+        match loops.forest.innermost(n) {
             None => assert!(member_of.is_empty()),
-            Some(i) => assert!(member_of.iter().all(|&l| loops.loop_contains(l, i))),
+            Some(i) => assert!(member_of.iter().all(|&l| loops.forest.loop_contains(l, i))),
         }
     }
 }
@@ -167,7 +186,7 @@ fn check(g: &TestCfg, seeds: Range<u64>) -> Result<(), Error> {
 
     let (n0, e0) = (sc.len() as u64, sc.edge_count() as u64);
     let depth = irreducible_depth(&sc);
-    if let Err(e) = irreducible::resolve(&mut sc, g, &mut m) {
+    if let Err(e) = irreducible::resolve(&mut sc, &mut m) {
         assert_eq!(
             m.ledger(),
             sc.ledger_bytes() as u64,
@@ -194,8 +213,8 @@ fn check(g: &TestCfg, seeds: Range<u64>) -> Result<(), Error> {
     }
 
     let before = describe(&sc);
-    let nest = LoopNest::compute(&sc, &mut m).unwrap();
-    let loops = nest.finish(&sc, &mut m).unwrap();
+    let graph = LoopGraph::of(&sc, &mut m).unwrap();
+    let loops = Loops::of(&sc, graph, &mut m).unwrap();
     assert_eq!(describe(&sc), before, "P2 changed an edge");
     assert_eq!(
         m.ledger(),
@@ -421,44 +440,20 @@ fn irreducible_nesting_beyond_the_cap_is_refused() {
 }
 
 #[test]
-fn tangled_irreducible_regions_are_refused_at_the_block() {
-    // bb0 -> {bb1, bb2}, bb1 <-> bb2, bb2 -> bb3.
-    let ladder = generate::irreducible_ladder(1);
-    for tangled in [1u32, 2] {
-        let g = ladder.clone().with_tangled(&[tangled]);
-        let err = check(&g, 0..1).unwrap_err();
-        let Error::Unsupported(u) = err else {
-            panic!("expected Unsupported, got {err:?}");
-        };
-        assert_eq!(u.feature, Feature::IrreducibleConvergent);
-        assert_eq!(u.needs, Needs::NotRepresentable);
-        let expected = super::CfgView::location(&g, BlockId::new(tangled));
-        assert_eq!(u.location, Some(expected));
-    }
-    // Tangled code outside the irreducible cycle is fine.
-    check_ok(&ladder.clone().with_tangled(&[0, 3]), 0..3);
-    // And tangled code in reducible loops is never refused by P1.
-    check_ok(
-        &generate::break_tail_ladder(3).with_tangled(&[0, 1, 2, 3]),
-        0..3,
-    );
-}
-
-#[test]
 fn output_cap_is_checked_before_allocating() {
     let g = generate::irreducible_ladder(3);
     let mut m = meter();
     let mut sc = prune::prune(&g, &mut m).unwrap();
     let (len, bytes) = (sc.len(), sc.ledger_bytes());
     assert_eq!(
-        irreducible::resolve_capped(&mut sc, &g, &mut m, len as u64 + 2),
-        Err(Error::LimitExceeded(Limit::OutputBlocks))
+        irreducible::resolve_capped(&mut sc, &mut m, len as u64 + 2).err(),
+        Some(Error::LimitExceeded(Limit::OutputBlocks))
     );
     assert_eq!(sc.len(), len, "a refused round added nodes");
     assert_eq!(sc.ledger_bytes(), bytes);
     assert_eq!(m.ledger(), bytes as u64);
     // The standard cap is far above what dispatch needs.
-    irreducible::resolve(&mut sc, &g, &mut m).unwrap();
+    irreducible::resolve(&mut sc, &mut m).unwrap();
 }
 
 /// Run `prepare` under a sweep of ledger and work caps: every refusal leaves the ledger empty.
@@ -570,7 +565,7 @@ fn deep_graphs_do_not_recurse() {
     let g = TestCfg::from_successors(&succ);
     let mut m = meter();
     let p = prepare(&g, &mut m).unwrap();
-    assert_eq!(p.loops.len(), depth as usize);
+    assert_eq!(p.loops.forest.len(), depth as usize);
     p.release(&mut m);
 }
 

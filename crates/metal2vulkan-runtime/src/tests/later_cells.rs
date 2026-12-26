@@ -15,15 +15,12 @@
 //!
 //! On a device without the attachment feedback loop each make makes the class's pipeline of both
 //! render pass object forms (`RenderCompiled::make_formed`), so twice as many are made.
-//!
-//! `llvm-as` assembles the fixture; without it a device test skips visibly.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
     use crate::render::{Raster, WAITING};
     use crate::tests::command::on_device::each_device;
     use crate::tests::draw::on_device::{descriptor, examples, forms, state};
-    use crate::tests::labels::Label;
     use crate::PixelFormat;
     use ash::vk;
     use std::sync::mpsc;
@@ -35,11 +32,9 @@ mod on_device {
 
     #[test]
     fn a_draw_of_points_makes_its_pipeline_during_another_threads_make_of_lines() {
-        let Some(library) = examples() else {
-            return;
-        };
+        let library = examples();
         let plain = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
-        each_device(Label::LaterCellsPoints, |name, _, device| {
+        each_device(|name, _, device| {
             let counters = device.counters();
             let state = state(name, &device, &plain);
             let compiled = &*state.inner.compiled;
@@ -95,11 +90,9 @@ mod on_device {
 
     #[test]
     fn a_draw_of_lines_during_another_threads_make_of_lines_waits_for_it() {
-        let Some(library) = examples() else {
-            return;
-        };
+        let library = examples();
         let plain = descriptor(&library, "colored_fragment", PixelFormat::RGBA8Unorm);
-        each_device(Label::LaterCellsLines, |name, _, device| {
+        each_device(|name, _, device| {
             let counters = device.counters();
             let state = state(name, &device, &plain);
             let compiled = &*state.inner.compiled;

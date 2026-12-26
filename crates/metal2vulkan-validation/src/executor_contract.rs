@@ -16,10 +16,11 @@ pub mod tessellation;
 
 pub use depth_stencil::{depth_stencil_test, DepthStencilTest, DrawDepthStencil};
 
+use self::rate_map::MapPlace;
 use crate::air::reflect::{
     ResourceKind, ShaderInterface, ShaderStage, TextureFormat as ReflectedTextureFormat,
 };
-use crate::case::indirect_commands::{CommandDescriptor, RenderDraws};
+use crate::case::indirect_commands::CommandDescriptor;
 use crate::case::out_of_bounds::OutOfBoundsResource;
 use crate::case::{
     AuthoredCase, DeviceBufferArrayResource, OutputSelection, Primitive, Stage, TextureFormat,
@@ -61,12 +62,12 @@ pub fn unrecognized_air_intrinsics(calls: &BTreeMap<String, usize>) -> BTreeMap<
 pub fn air_intrinsic_is_known(name: &str) -> bool {
     use metal2vulkan::Budget;
     use metal2vulkan_air::budget::Meter;
-    use metal2vulkan_air::intrinsics::{classify, undecoded_family, undecoded_feature, DeclClass};
+    use metal2vulkan_air::intrinsics::{classify, is_undecoded, undecoded_feature, DeclClass};
     use metal2vulkan_air::ir::{Symbols, Type, TypeTable};
     if !name.starts_with("air.") {
         return false;
     }
-    if undecoded_family(name).is_some() || undecoded_feature(name.as_bytes()).is_some() {
+    if is_undecoded(name) || undecoded_feature(name.as_bytes()).is_some() {
         return true;
     }
     let mut meter = Meter::new(&Budget::default());
@@ -275,8 +276,8 @@ pub fn indirect_command_requirement(
 /// a stage-in region, an imageblock size, or a fragment buffer alone changes no value a replayed
 /// command writes unless its template reads it, which the module does not decide. The engine's
 /// candidate executes no command: every indirect command buffer a case holds carries a requirement
-/// that stops it, a runtime limit or, for the shape the runtime builds,
-/// [`ToolingRequirement::IndirectIndexedDraws`] ([`case_requirements`]).
+/// that stops it, a runtime limit or, for a shape the runtime makes,
+/// [`ToolingRequirement::IndirectRenderCommands`] ([`case_requirements`]).
 fn replay_observes_commands(
     calls: &BTreeMap<String, usize>,
     reflection: Option<&ShaderInterface>,
@@ -690,10 +691,11 @@ pub fn unsupported_reflection_requirements(
 /// ([`indirect_command_requirement`]).
 ///
 /// The engine's candidate: the families of the reflected interface it does not run
-/// ([`engine_source_requirements`]), an object or mesh function's threadgroup memory argument,
-/// whose state the runtime refuses ([`mesh::mesh_threadgroup_memory_requirement`]), and
-/// rasterization-rate map data the literal cannot place
-/// ([`rate_map::rate_map_placement_requirement`]).
+/// ([`engine_source_requirements`]), a mesh function's threadgroup memory argument,
+/// whose state the runtime refuses ([`mesh::mesh_threadgroup_memory_requirement`]), a
+/// rasterization-rate map the entry maps coordinates through, which its case authors at each place
+/// whose argument the function constants keep ([`rate_map::rate_map_placement`]), and one the
+/// literal cannot place.
 ///
 /// The Metal oracle: a compute kernel that samples with a `min_lod_clamp`, whose pipeline Apple's
 /// compiler cannot build ([`min_lod_clamp::kernel_min_lod_clamp_requirement`]).
@@ -707,9 +709,17 @@ pub fn unsupported_source_requirements(
     let mut requirements = unsupported_reflection_requirements(reflection);
     requirements.extend(engine_source_requirements(reflection));
     requirements.extend(mesh::mesh_threadgroup_memory_requirement(reflection));
-    requirements.extend(rate_map::rate_map_placement_requirement(
-        source_ll, reflection,
-    ));
+    let maps = rate_map::rate_map_placement(source_ll, reflection);
+    requirements.extend(maps.requirement());
+    // The placement reads every call of the text. An argument the function constants turn off is
+    // not in the reflection, and no case binds a map there.
+    let bound = |place: &MapPlace| {
+        let (MapPlace::Buffer { param } | MapPlace::ArgumentBufferMember { param, .. }) = *place;
+        (reflection.bindings.iter()).any(|binding| binding.param_index == Some(param))
+    };
+    if maps.places.iter().any(bound) {
+        requirements.insert(ToolingRequirement::RasterizationRateMap);
+    }
     requirements.extend(min_lod_clamp::kernel_min_lod_clamp_requirement(
         source_ll, reflection,
     ));
@@ -736,8 +746,10 @@ pub fn unsupported_source_requirements(
 /// - [`ToolingRequirement::RenderAccelerationStructure`]: a vertex or fragment function's
 ///   acceleration-structure or intersection-function-table argument (the checker requires every
 ///   bound one);
-/// - [`ToolingRequirement::RenderFunctionTable`]: a vertex or fragment function's
-///   visible-function-table argument, which the runtime's render pipeline state does not read.
+/// - [`ToolingRequirement::KernelAccelerationStructure`]: a kernel's;
+/// - [`ToolingRequirement::KernelImageblock`]: a tile function's implicit imageblock, whose
+///   coverage the checker requires;
+/// - [`ToolingRequirement::FragmentImageblock`]: a fragment function's imageblock.
 ///
 /// A post-tessellation vertex function is none of them: the candidate draws its patches as the
 /// oracle does (`tessellation`); nor is a fragment function's color input, whose render target the
@@ -747,9 +759,8 @@ pub fn unsupported_source_requirements(
 /// the source's ([`case_requirements`]): an argument-buffer intersection-function table (the
 /// checker does not require one), a linked intersection function (the case's acceleration
 /// structures are opaque triangles, which call none), a vertex case's depth/stencil attachment or
-/// a rasterization-disabled vertex case's render targets, and the families the runtime builds no
-/// call for: a kernel's function table, imageblock, acceleration structure or stage input of a
-/// dynamic stride, and a fragment function's imageblock among them.
+/// a rasterization-disabled vertex case's render targets, and the shapes the runtime builds no call
+/// for that only a case's literals name.
 pub fn engine_source_requirements(reflection: &ShaderInterface) -> BTreeSet<ToolingRequirement> {
     let render = matches!(
         reflection.stage,
@@ -759,6 +770,7 @@ pub fn engine_source_requirements(reflection: &ShaderInterface) -> BTreeSet<Tool
     // has no object or mesh setter for an acceleration structure or a function table, so no case
     // authors one at those stages (`case::MeshDraw`).
     let drawn = render || matches!(reflection.stage, ShaderStage::Object | ShaderStage::Mesh);
+    let kernel = reflection.stage == ShaderStage::Kernel;
     let device_buffer_array = reflection.bindings.iter().any(|binding| {
         binding.kind == ResourceKind::Buffer
             && binding
@@ -766,8 +778,6 @@ pub fn engine_source_requirements(reflection: &ShaderInterface) -> BTreeSet<Tool
                 .as_deref()
                 .is_some_and(crate::air::meta::is_device_buffer_array_type_name)
     });
-    let function_table = (reflection.bindings.iter())
-        .any(|binding| binding.kind == ResourceKind::VisibleFunctionTable);
     let acceleration_structure = reflection.bindings.iter().any(|binding| {
         matches!(
             binding.kind,
@@ -786,8 +796,16 @@ pub fn engine_source_requirements(reflection: &ShaderInterface) -> BTreeSet<Tool
             ToolingRequirement::RenderAccelerationStructure,
         ),
         (
-            render && function_table,
-            ToolingRequirement::RenderFunctionTable,
+            kernel && acceleration_structure,
+            ToolingRequirement::KernelAccelerationStructure,
+        ),
+        (
+            kernel && !reflection.implicit_imageblock_attachments.is_empty(),
+            ToolingRequirement::KernelImageblock,
+        ),
+        (
+            reflection.fragment_imageblock.is_some(),
+            ToolingRequirement::FragmentImageblock,
         ),
     ]
     .into_iter()
@@ -798,24 +816,28 @@ pub fn engine_source_requirements(reflection: &ShaderInterface) -> BTreeSet<Tool
 /// The families of an authored case's own literals that an executor does not run: what the new
 /// engine's candidate refuses before it maps a case. The source's families are
 /// [`engine_source_requirements`]'s, each of which a case authors is also named here, so a case
-/// that was checked against an older reflection is refused all the same; and an object or mesh
+/// that was checked against an older reflection is refused all the same; and a mesh
 /// function's threadgroup memory argument ([`mesh::mesh_threadgroup_memory_requirement`]), which
-/// the source's reflection alone raises, so the authored compile census, which sets that one
-/// aside, still maps the case (`engine::prepare_compile`). A depth outside `[0, 1]` the
+/// the source's reflection alone raises. A depth outside `[0, 1]` the
 /// case gives a depth image is the runtime's limit on every device
 /// ([`depth_range::depth_range_requirement`]), and so are an indexed draw past its index buffer
 /// (its out-of-bounds target, [`ToolingRequirement::IndexBufferPastEnd`]) and a depth/stencil
 /// attachment of both aspects ([`ToolingRequirement::SeparateDepthStencil`]). So are the families
 /// the runtime builds no call for, or refuses at creation on every device: a kernel's implicit
-/// imageblock, acceleration structure or stage input of a dynamic stride, a sparse texture, a
-/// fragment function's imageblock, a rasterization-rate map, a vertex buffer's dynamic stride, an indirect command buffer of any form but kernel-encoded indexed
-/// draws that inherit the pipeline state and bind their own buffers (its compute commands, its
-/// other draw types, its other inheritance, or a command the host encodes), and a pipeline state
-/// an argument buffer holds.
+/// imageblock or acceleration structure, a sparse texture, a fragment function's imageblock, a
+/// rasterization-rate map, an indirect command buffer of compute commands or mesh draws, and a
+/// pipeline state an argument buffer holds; and an indirect command buffer of other render
+/// commands, which the runtime makes and the candidate does not map.
 pub fn case_requirements(case: &AuthoredCase) -> BTreeSet<ToolingRequirement> {
     let render = matches!(case.stage, Stage::Vertex | Stage::Fragment);
     let kernel = case.stage == Stage::Kernel;
     let drawn = render || case.stage.is_mesh_pipeline_stage();
+    let render_commands = |mesh: bool| {
+        case.command_buffers.iter().any(|buffer| {
+            matches!(&buffer.descriptor, CommandDescriptor::Render { draws, .. }
+                if draws.mesh() == mesh)
+        })
+    };
     let linked = |entries: &[crate::case::IntersectionFunctionTableEntry]| {
         entries.iter().any(|entry| {
             matches!(
@@ -848,10 +870,6 @@ pub fn case_requirements(case: &AuthoredCase) -> BTreeSet<ToolingRequirement> {
                 && (!case.acceleration_structures.is_empty()
                     || !case.intersection_function_tables.is_empty()),
             ToolingRequirement::RenderAccelerationStructure,
-        ),
-        (
-            render && !case.visible_function_tables.is_empty(),
-            ToolingRequirement::RenderFunctionTable,
         ),
         (
             case.stage == Stage::Vertex && case.depth_stencil.is_some(),
@@ -899,14 +917,6 @@ pub fn case_requirements(case: &AuthoredCase) -> BTreeSet<ToolingRequirement> {
             ToolingRequirement::KernelAccelerationStructure,
         ),
         (
-            kernel
-                && case
-                    .kernel_stage_inputs
-                    .iter()
-                    .any(|input| input.dynamic_stride),
-            ToolingRequirement::DynamicStageInStride,
-        ),
-        (
             case.render_pass_rate_map.is_some()
                 || case
                     .buffers
@@ -919,48 +929,19 @@ pub fn case_requirements(case: &AuthoredCase) -> BTreeSet<ToolingRequirement> {
             ToolingRequirement::RasterizationRateMap,
         ),
         (
-            case.vertex_inputs.iter().any(|input| input.dynamic_stride),
-            ToolingRequirement::DynamicVertexStride,
-        ),
-        (
             case.command_buffers
                 .iter()
                 .any(|buffer| matches!(buffer.descriptor, CommandDescriptor::Compute { .. })),
             ToolingRequirement::IndirectComputeCommands,
         ),
+        (render_commands(true), ToolingRequirement::IndirectMeshDraws),
         (
-            case.command_buffers.iter().any(|buffer| {
-                matches!(&buffer.descriptor, CommandDescriptor::Render { draws, .. }
-                    if *draws != INDEXED_DRAWS_ALONE)
-            }),
-            ToolingRequirement::IndirectDrawTypes,
-        ),
-        (
-            case.command_buffers.iter().any(|buffer| {
-                matches!(buffer.descriptor, CommandDescriptor::Render { .. })
-                    && (!buffer.inherit_pipeline_state || buffer.inherit_buffers)
-            }),
-            ToolingRequirement::IndirectCommandInheritance,
-        ),
-        (
-            case.command_buffers
-                .iter()
-                .any(|buffer| !buffer.commands.is_empty()),
-            ToolingRequirement::HostEncodedIndirectCommands,
+            render_commands(false),
+            ToolingRequirement::IndirectRenderCommands,
         ),
         (
             !case.pipeline_states.is_empty(),
             ToolingRequirement::ArgumentBufferPipelineState,
-        ),
-        (
-            case.command_buffers.iter().any(|buffer| {
-                matches!(&buffer.descriptor, CommandDescriptor::Render { draws, .. }
-                    if *draws == INDEXED_DRAWS_ALONE)
-                    && buffer.inherit_pipeline_state
-                    && !buffer.inherit_buffers
-                    && buffer.commands.is_empty()
-            }),
-            ToolingRequirement::IndirectIndexedDraws,
         ),
     ]
     .into_iter()
@@ -968,17 +949,6 @@ pub fn case_requirements(case: &AuthoredCase) -> BTreeSet<ToolingRequirement> {
     .chain(depth_range::depth_range_requirement(case))
     .collect()
 }
-
-/// The one draw type the runtime's indirect command buffer holds: indexed draws alone
-/// ([`ToolingRequirement::IndirectDrawTypes`] for any other).
-const INDEXED_DRAWS_ALONE: RenderDraws = RenderDraws {
-    primitives: false,
-    indexed: true,
-    patches: false,
-    indexed_patches: false,
-    mesh_threadgroups: false,
-    mesh_threads: false,
-};
 
 /// Every requirement of `case` against its source: what the source's structure raises
 /// ([`unsupported_source_requirements`]), what its mesh draw needs ([`mesh::mesh_requirements`]),
@@ -2702,7 +2672,7 @@ define float @frag() { ret float 5.000000e-01 }
     #[test]
     fn the_intrinsic_contract_is_the_engines_table() {
         let filled = "air.simdgroup_matrix_8x8_init_filled.v64f32.f32";
-        let unknown = "air.future_tensor.i32";
+        let unknown = "air.future_operation.i32";
         let calls = BTreeMap::from([(filled.to_string(), 1), (unknown.to_string(), 2)]);
         assert_eq!(
             unrecognized_air_intrinsics(&calls),
@@ -2840,17 +2810,14 @@ entry:
                 format: crate::air::reflect::TextureFormat::Rgba8,
                 access: ResourceAccess::ReadWrite,
             });
-        // The candidate runs a kernel's implicit imageblock as a tile pipeline.
-        assert!(engine_source_requirements(&tile).is_empty());
+        only(&tile, ToolingRequirement::KernelImageblock);
 
         let ll = include_str!("../fixtures/public/fragment_custom_imageblock.ll");
         let imageblock =
             crate::air::reflect::inspect_stage(ll, crate::case::Stage::Fragment).unwrap();
-        // The candidate runs a fragment function's explicit imageblock.
-        assert!(imageblock.fragment_imageblock.is_some());
-        assert!(engine_source_requirements(&imageblock).is_empty());
+        only(&imageblock, ToolingRequirement::FragmentImageblock);
 
-        // A device-buffer array and an acceleration structure are render families only.
+        // A device-buffer array is a render family only; an acceleration structure is one of each.
         let buffer = kernel.bindings[0].clone();
         let mut vertex = crate::air::reflect::interface_from_vertex(
             &crate::air::meta::VertMeta::default(),
@@ -2873,11 +2840,6 @@ entry:
                 "intersection_function_table<triangle_data>",
                 ToolingRequirement::RenderAccelerationStructure,
             ),
-            (
-                ResourceKind::VisibleFunctionTable,
-                "visible_function_table<WordOp>",
-                ToolingRequirement::RenderFunctionTable,
-            ),
         ] {
             let mut binding = buffer.clone();
             binding.kind = kind;
@@ -2899,7 +2861,14 @@ entry:
             );
             let mut compute = kernel.clone();
             compute.bindings.push(binding);
-            assert!(engine_source_requirements(&compute).is_empty(), "{kind:?}");
+            assert_eq!(
+                engine_source_requirements(&compute),
+                BTreeSet::from_iter(
+                    (requirement == ToolingRequirement::RenderAccelerationStructure)
+                        .then_some(ToolingRequirement::KernelAccelerationStructure)
+                ),
+                "{kind:?}"
+            );
         }
 
         vertex.tessellation = Some(TessellationInterface {
@@ -3010,19 +2979,16 @@ entry:
         let mut fragment = traced.clone();
         fragment.stage = Stage::Fragment;
         only(&fragment, ToolingRequirement::RenderAccelerationStructure);
-        // A kernel's function table is no limit (the runtime makes and binds it); a vertex or
-        // fragment function's is the runtime's.
+        // A function table is no limit at any of the three stages: the runtime makes and binds it.
         let mut tabled = kernel.clone();
         tabled.visible_function_tables = vec![crate::case::FunctionTableResource {
             binding: 1,
             size: 1,
             entries: Vec::new(),
         }];
-        assert!(case_requirements(&tabled).is_empty());
-        for stage in [Stage::Vertex, Stage::Fragment] {
-            let mut drawn = tabled.clone();
-            drawn.stage = stage;
-            only(&drawn, ToolingRequirement::RenderFunctionTable);
+        for stage in [Stage::Kernel, Stage::Vertex, Stage::Fragment] {
+            tabled.stage = stage;
+            assert!(case_requirements(&tabled).is_empty(), "{stage:?}");
         }
         let mut arrays = kernel.clone();
         arrays.device_buffer_arrays = vec![device_buffer_array(0, 1, &[0])];
@@ -3030,8 +2996,7 @@ entry:
         let mut mesh = arrays.clone();
         mesh.stage = Stage::Mesh;
         only(&mesh, ToolingRequirement::RenderDeviceBufferArray);
-        // An object case's threadgroup memory is no family of the case's literals: its function's
-        // reflection raises the runtime's refusal of it (`mesh_threadgroup_memory`).
+        // Both executors set an object case's threadgroup memory lengths.
         let mut object = kernel.clone();
         object.threadgroup_memory = vec![crate::case::ThreadgroupMemoryResource {
             binding: 0,
@@ -3126,12 +3091,13 @@ entry:
             dynamic_stride,
             bytes_b64: "AAAAAA==".into(),
         };
-        // The engine candidate runs a kernel's stage inputs and its stage-in region through the
-        // runtime; only a layout of a dynamic stride stops it (`DynamicStageInStride`: the
-        // candidate does not yet bind a slot with the stride form).
+        // The engine candidate runs a kernel's stage inputs, of a fixed or a dynamic stride, and
+        // its stage-in region through the runtime.
         let mut staged = kernel.clone();
-        staged.kernel_stage_inputs = vec![input(false)];
-        assert!(case_requirements(&staged).is_empty());
+        for dynamic in [false, true] {
+            staged.kernel_stage_inputs = vec![input(dynamic)];
+            assert!(case_requirements(&staged).is_empty(), "{dynamic}");
+        }
         let mut region = staged.clone();
         region.dispatch = Some(Dispatch {
             grid: [1, 1, 1],
@@ -3142,16 +3108,13 @@ entry:
             }),
         });
         assert!(case_requirements(&region).is_empty());
-        let mut dynamic = kernel.clone();
-        dynamic.kernel_stage_inputs = vec![input(true)];
-        only(&dynamic, ToolingRequirement::DynamicStageInStride);
         let mut fetched = kernel.clone();
         fetched.stage = Stage::Vertex;
         fetched.vertex_observation = Some(VertexObservation::Position);
-        fetched.vertex_inputs = vec![input(false)];
-        assert!(case_requirements(&fetched).is_empty());
-        fetched.vertex_inputs = vec![input(true)];
-        only(&fetched, ToolingRequirement::DynamicVertexStride);
+        for dynamic in [false, true] {
+            fetched.vertex_inputs = vec![input(dynamic)];
+            assert!(case_requirements(&fetched).is_empty(), "{dynamic}");
+        }
         let mut blocked = kernel.clone();
         blocked.stage = Stage::Fragment;
         blocked.fragment_imageblock = Some(FragmentImageblockResource {
@@ -3191,72 +3154,55 @@ entry:
             &disabled,
             ToolingRequirement::RasterizationDisabledRenderTarget,
         );
-        // What the runtime builds of an indirect command buffer: kernel-encoded indexed draws that
-        // inherit the pipeline state and bind their own buffers, which the engine's candidate does
-        // not map. Its compute commands, its other draw types, its other inheritance and a command
-        // the host encodes are each the runtime's limit, and so is a pipeline state an argument
-        // buffer holds.
-        use crate::case::indirect_commands::{CommandDescriptor, HostCommand, RenderDraws};
-        let indexed = crate::case::indirect_commands::CommandBufferResource {
-            inherit_pipeline_state: true,
-            descriptor: CommandDescriptor::Render {
-                draws: INDEXED_DRAWS_ALONE,
-                max_vertex_buffer_bind_count: 1,
-                max_fragment_buffer_bind_count: 0,
-                max_object_buffer_bind_count: 0,
-                max_mesh_buffer_bind_count: 0,
-                support_dynamic_attribute_stride: false,
-            },
-            ..command_buffer(None)
-        };
+        // An indirect command buffer of compute commands or of mesh draws is the runtime's limit;
+        // one of other render commands, whatever they inherit and whoever encodes them, is the
+        // candidate's; and a pipeline state an argument buffer holds is the runtime's.
+        use crate::case::indirect_commands::RenderDraws;
         let mut encoding = kernel.clone();
-        encoding.command_buffers = vec![indexed.clone()];
-        only(&encoding, ToolingRequirement::IndirectIndexedDraws);
         encoding.command_buffers = vec![command_buffer(None)];
         only(&encoding, ToolingRequirement::IndirectComputeCommands);
-        for draws in [
-            RenderDraws::default(),
-            RenderDraws {
-                patches: true,
-                ..INDEXED_DRAWS_ALONE
-            },
-            RenderDraws {
-                indexed: false,
-                mesh_threads: true,
-                ..INDEXED_DRAWS_ALONE
-            },
+        let indexed = RenderDraws {
+            indexed: true,
+            ..RenderDraws::default()
+        };
+        for (draws, requirement) in [
+            (indexed, ToolingRequirement::IndirectRenderCommands),
+            (
+                RenderDraws {
+                    patches: true,
+                    ..RenderDraws::default()
+                },
+                ToolingRequirement::IndirectRenderCommands,
+            ),
+            (
+                RenderDraws {
+                    mesh_threads: true,
+                    ..indexed
+                },
+                ToolingRequirement::IndirectMeshDraws,
+            ),
+            (
+                RenderDraws {
+                    mesh_threadgroups: true,
+                    ..RenderDraws::default()
+                },
+                ToolingRequirement::IndirectMeshDraws,
+            ),
         ] {
-            let mut drawn = indexed.clone();
-            if let CommandDescriptor::Render { draws: allowed, .. } = &mut drawn.descriptor {
-                *allowed = draws;
-            }
-            encoding.command_buffers = vec![drawn];
-            only(&encoding, ToolingRequirement::IndirectDrawTypes);
-        }
-        for (inherit_pipeline_state, inherit_buffers) in [(false, false), (true, true)] {
             encoding.command_buffers =
                 vec![crate::case::indirect_commands::CommandBufferResource {
-                    inherit_pipeline_state,
-                    inherit_buffers,
-                    ..indexed.clone()
+                    descriptor: CommandDescriptor::Render {
+                        draws,
+                        max_vertex_buffer_bind_count: 1,
+                        max_fragment_buffer_bind_count: 0,
+                        max_object_buffer_bind_count: 0,
+                        max_mesh_buffer_bind_count: 0,
+                        support_dynamic_attribute_stride: false,
+                    },
+                    ..command_buffer(None)
                 }];
-            only(&encoding, ToolingRequirement::IndirectCommandInheritance);
+            only(&encoding, requirement);
         }
-        encoding.command_buffers = vec![crate::case::indirect_commands::CommandBufferResource {
-            commands: vec![HostCommand {
-                index: 0,
-                action: None,
-                barrier: false,
-                pipeline: None,
-                buffers: Vec::new(),
-                threadgroup_memory_lengths: Vec::new(),
-                stage_in_region: None,
-                vertex_buffers: Vec::new(),
-                fragment_buffers: Vec::new(),
-            }],
-            ..indexed
-        }];
-        only(&encoding, ToolingRequirement::HostEncodedIndirectCommands);
         let mut holding = kernel.clone();
         holding
             .pipeline_states
@@ -3351,7 +3297,7 @@ entry:
             )
         );
 
-        // A case of an object or mesh function with threadgroup memory stays Metal-qualified:
+        // A case of a mesh function with a threadgroup memory argument stays Metal-qualified:
         // the checker takes it, and the candidate refuses it. Beside a requirement that stops the
         // candidate outright, only that one is named.
         assert_eq!(evidence_gap(&set(&[R::MeshThreadgroupMemory])), None);

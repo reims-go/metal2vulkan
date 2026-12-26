@@ -80,7 +80,7 @@ use crate::spirv::builder::ops::ray::RayInit;
 use crate::spirv::builder::FunctionBuilder;
 use crate::spirv::error::BResult;
 use crate::spirv::ids::{DemoteTy, TypeId, Value as SValue};
-use crate::spirv::ir::{BinOp, ConstBits, Constant, GlslOp, RayQueryValue, Type as SType, UnOp};
+use crate::spirv::ir::{BinOp, Constant, GlslOp, RayQueryValue, Type as SType, UnOp};
 
 /// `CullBackFacingTrianglesKHR`.
 const CULL_BACK: u32 = 0x10;
@@ -113,7 +113,7 @@ pub fn emit(
         | RayTracingStrategy::PrimitiveData
         | RayTracingStrategy::UnreadStore => Ok(()),
         RayTracingStrategy::Intersect(p) => intersect(cx, fb, at, p),
-        // The binder's count of the bound structure.
+        // The consumer's count of the bound structure.
         RayTracingStrategy::InstanceCount(slot) => {
             let x = cx.push_field(fb, PushField::InstanceCount(*slot))?;
             define(cx, at, x)
@@ -148,26 +148,17 @@ fn operand(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, v: Value) -> BResu
 }
 
 fn u32c(fb: &mut FunctionBuilder<'_>, v: u32) -> BResult<SValue> {
-    let c = fb.u32_const(v)?;
-    fb.module().const_value(c)
+    fb.u32_value(v)
 }
 
 fn bool_c(fb: &mut FunctionBuilder<'_>, b: bool) -> BResult<SValue> {
     let ty = fb.module().ty(SType::Bool)?;
-    let c = fb.module().constant(Constant::Scalar {
-        ty,
-        bits: ConstBits(u64::from(b)),
-    })?;
-    fb.module().const_value(c)
+    fb.scalar_value(ty, u64::from(b))
 }
 
 fn f32c(fb: &mut FunctionBuilder<'_>, bits: u32) -> BResult<SValue> {
-    let ty = fb.module().ty(SType::Float { width: 32 })?;
-    let c = fb.module().constant(Constant::Scalar {
-        ty,
-        bits: ConstBits(u64::from(bits)),
-    })?;
-    fb.module().const_value(c)
+    let ty = fb.f32_ty()?;
+    fb.scalar_value(ty, u64::from(bits))
 }
 
 /// `a == k` for a `u32` value `a`.
@@ -247,12 +238,11 @@ fn ray_valid(
     tmin: SValue,
     tmax: SValue,
 ) -> BResult<SValue> {
-    let f32_ = fb.module().ty(SType::Float { width: 32 })?;
+    let f32_ = fb.f32_ty()?;
     let vec3 = fb.module().ty(SType::Vector { elem: f32_, len: 3 })?;
-    let inf = fb.module().constant(Constant::Scalar {
-        ty: f32_,
-        bits: ConstBits(u64::from(f32::INFINITY.to_bits())),
-    })?;
+    let inf = fb
+        .module()
+        .scalar_const(f32_, u64::from(f32::INFINITY.to_bits()))?;
     let inf3 = fb.module().constant(Constant::Composite {
         ty: vec3,
         parts: vec![inf; 3].into(),
@@ -377,26 +367,23 @@ fn intersect(
     // A multi-level intersector also carries out the hit and its instance's two ids.
     let levels = p.levels.is_some();
     let (no, nought) = (bool_c(fb, false)?, u32c(fb, 0)?);
-    let mut fault = None;
     let merged = fb.if_(
-        &mut fault,
+        cx,
         go,
-        Box::new(
-            move |fb: &mut FunctionBuilder<'_>, fault: &mut Option<ResultField>| {
-                fb.ray_query_initialize(query, ray)?;
-                traverse(fb, query, table)?;
-                let (record, hit) = committed(fb, query, &fields, ccw, record_ty, fault)?;
-                let mut out = vec![record];
-                if levels {
-                    let id = fb.ray_query_get(query, RayQueryValue::InstanceId, true)?;
-                    let user = fb.ray_query_get(query, RayQueryValue::InstanceCustomIndex, true)?;
-                    out.extend([hit, id, user]);
-                }
-                Ok(ArmEnd::FallThrough(out))
-            },
-        ),
+        Box::new(move |fb: &mut FunctionBuilder<'_>, cx: &mut EmitCx<'_>| {
+            fb.ray_query_initialize(query, ray)?;
+            traverse(fb, query, table)?;
+            let (record, hit) = committed(cx, fb, query, &fields, ccw, record_ty)?;
+            let mut out = vec![record];
+            if levels {
+                let id = fb.ray_query_get(query, RayQueryValue::InstanceId, true)?;
+                let user = fb.ray_query_get(query, RayQueryValue::InstanceCustomIndex, true)?;
+                out.extend([hit, id, user]);
+            }
+            Ok(ArmEnd::FallThrough(out))
+        }),
         Some(Box::new(
-            move |_: &mut FunctionBuilder<'_>, _: &mut Option<ResultField>| {
+            move |_: &mut FunctionBuilder<'_>, _: &mut EmitCx<'_>| {
                 let mut out = vec![zero];
                 if levels {
                     out.extend([no, nought, nought]);
@@ -405,11 +392,6 @@ fn intersect(
             },
         )),
     )?;
-    if let Some(f) = fault {
-        return Err(cx.fail(format!(
-            "an intersect record field {f:?} this family refuses"
-        )));
-    }
     match merged.0.first() {
         Some(x) => define(cx, at, *x)?,
         None => return Err(cx.fail("an intersect traversal without a result")),
@@ -421,8 +403,8 @@ fn intersect(
         return Err(cx.fail("a multi-level traversal without its ids"));
     };
     let (hit, id, user) = (*hit, *id, *user);
-    // A hit traversed one instance (the binder builds one level): Metal writes its ids at the first
-    // element of each array; a miss writes none.
+    // A hit traversed one instance (the consumer builds one level): Metal writes its ids at the
+    // first element of each array; a miss writes none.
     fb.if_(
         cx,
         hit,
@@ -555,12 +537,12 @@ fn traverse(
 /// The record of the committed intersection's `fields` (each with its member's lowered type), or
 /// zero when nothing was committed, and whether something was.
 fn committed(
+    cx: &mut EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,
     query: SValue,
     fields: &[(ResultField, TypeId)],
     ccw: SValue,
     record_ty: TypeId,
-    fault: &mut Option<ResultField>,
 ) -> BResult<(SValue, SValue)> {
     let get = |fb: &mut FunctionBuilder<'_>, v| fb.ray_query_get(query, v, true);
     let mut parts = Vec::with_capacity(fields.len());
@@ -602,28 +584,18 @@ fn committed(
             }
             // A hit traversed the one instance level a Vulkan top-level structure holds; a miss is
             // zero with every other field.
-            ResultField::InstanceCount => {
-                let one = fb.module().constant(Constant::Scalar {
-                    ty: *member,
-                    bits: ConstBits(1),
-                })?;
-                fb.module().const_value(one)?
-            }
+            ResultField::InstanceCount => fb.scalar_value(*member, 1)?,
             ResultField::PrimitiveData | ResultField::CurveParameter => {
-                *fault = Some(*f);
-                let zero = fb.module().constant(Constant::Null { ty: record_ty })?;
-                let zero = fb.module().const_value(zero)?;
-                let no = bool_c(fb, false)?;
-                return Ok((zero, no));
+                return Err(cx.fail(format!(
+                    "an intersect record field {f:?} this family refuses"
+                )))
             }
         };
         parts.push(x);
     }
     let record = fb.composite_construct(record_ty, &parts)?;
     let Some(kind) = kind else {
-        *fault = Some(ResultField::Type);
-        let no = bool_c(fb, false)?;
-        return Ok((record, no));
+        return Err(cx.fail("an intersect record without its type"));
     };
     let none = u32c(fb, 0)?;
     let hit = fb.binary(BinOp::INotEqual, kind, none)?;

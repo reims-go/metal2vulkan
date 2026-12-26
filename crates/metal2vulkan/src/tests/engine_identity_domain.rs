@@ -13,15 +13,12 @@
 //!   offset 16 reads word 3;
 //! - on lavapipe, whose kernels bind their buffers as storage views of the whole buffer at a
 //!   pushed bind offset, the same kernels at bind offset 16 read word 3.
-//!
-//! `llvm-as` assembles the kernels; without it the tests skip visibly.
 
 use std::collections::BTreeMap;
 
 use super::engine_word_phases::{bounds_word, identity_profiles, slot_word};
-use crate::pipeline::interface::PushLoc;
 use crate::pipeline::sym::{PushField, ResourceKind, ResourceSlot, Stage};
-use crate::pipeline::testing::{compile_kept, profile, AssembleError};
+use crate::pipeline::testing::{compile_kept, profile};
 use crate::spirv::interp::{run, Buffer, Config, Resources};
 
 /// Where the interpreter holds `data`, `out`, `k` and the zero range.
@@ -75,15 +72,8 @@ fn kernels() -> String {
     text
 }
 
-fn assemble() -> Option<Vec<u8>> {
-    match metal2vulkan_devtools::llvm_assemble_text(&kernels()) {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected the kernels: {why}"),
-    }
+fn assemble() -> Vec<u8> {
+    metal2vulkan_devtools::llvm_assemble_text(&kernels())
 }
 
 /// `data`'s 32 bytes.
@@ -103,24 +93,17 @@ fn identity_run(bc: &[u8], entry: &str, bind: u64, k: i32) -> u32 {
         .find(|(stem, _)| stem == "lavapipe")
         .expect("lavapipe");
     let (_, plan, module) = compile_kept(bc, entry, &p).unwrap_or_else(|e| panic!("{entry}: {e}"));
-    let mut push = vec![0u8; plan.push.push_range.map_or(0, |(_, end)| end as usize)];
-    for f in &plan.push.fields {
-        let PushLoc::Push { offset } = f.loc else {
-            panic!("{stem} {entry}: {f:?} spilled");
-        };
-        let o = offset as usize;
-        match f.field {
-            PushField::SlotGuestBase(s) => {
-                let at = [DATA + bind, OUT, K][s.index as usize];
-                push[o..o + 8].copy_from_slice(&slot_word(at).to_le_bytes());
-            }
-            PushField::SlotBounds(s) if s.index == 0 => {
-                push[o..o + 8].copy_from_slice(&bounds_word(4 * WORDS as usize, bind))
-            }
-            PushField::ZeroAddress => push[o..o + 8].copy_from_slice(&ZERO.to_le_bytes()),
-            _ => panic!("{stem} {entry}: unexpected push field {f:?}"),
+    let push = super::identity_harness::push_block(&plan, |field| match field {
+        PushField::ZeroAddress => Some(ZERO.to_le_bytes().to_vec()),
+        PushField::SlotGuestBase(s) => {
+            let at = [DATA + bind, OUT, K][s.index as usize];
+            Some(slot_word(at).to_le_bytes().to_vec())
         }
-    }
+        PushField::SlotBounds(s) if s.index == 0 => {
+            Some(bounds_word(4 * WORDS as usize, bind).to_vec())
+        }
+        _ => None,
+    });
     let buffer = |address: u64, bytes: Vec<u8>| Buffer {
         slot: None,
         address: Some(address),
@@ -147,22 +130,13 @@ fn identity_run(bc: &[u8], entry: &str, bind: u64, k: i32) -> u32 {
 fn bound_run(bc: &[u8], entry: &str, bind: u64, k: i32) -> u32 {
     let p = profile("lavapipe").unwrap_or_else(|e| panic!("{e}"));
     let (_, plan, module) = compile_kept(bc, entry, &p).unwrap_or_else(|e| panic!("{entry}: {e}"));
-    let mut push = vec![0u8; plan.push.push_range.map_or(0, |(_, end)| end as usize)];
-    for f in &plan.push.fields {
-        let PushLoc::Push { offset } = f.loc else {
-            panic!("{entry}: {f:?} spilled");
-        };
-        let o = offset as usize;
-        match f.field {
-            // The residual: the range starts at the buffer's start.
-            PushField::SlotBindOffset(s) => {
-                let residual = if s.index == 0 { bind as u32 } else { 0 };
-                push[o..o + 4].copy_from_slice(&residual.to_le_bytes());
-            }
-            field if super::identity_harness::fills(field) => {}
-            _ => panic!("{entry}: unexpected push field {f:?}"),
+    let push = super::identity_harness::push_block(&plan, |field| match field {
+        PushField::SlotBindOffset(s) => {
+            let residual = if s.index == 0 { bind as u32 } else { 0 };
+            Some(residual.to_le_bytes().to_vec())
         }
-    }
+        _ => None,
+    });
     let buffer = |index: u32, bytes: Vec<u8>| Buffer {
         slot: Some(ResourceSlot {
             stage: Stage::Kernel,
@@ -189,9 +163,7 @@ fn bound_run(bc: &[u8], entry: &str, bind: u64, k: i32) -> u32 {
 
 #[test]
 fn an_access_before_the_bind_offset_reads_the_buffer_under_the_identity_domains() {
-    let Some(bc) = assemble() else {
-        return;
-    };
+    let bc = assemble();
     // Each form's run-time kernel and the `k` that reads 4 bytes before the bind offset.
     for (run, constant, k) in [
         ("run_words", "const_words", -1),
@@ -213,9 +185,7 @@ fn an_access_before_the_bind_offset_reads_the_buffer_under_the_identity_domains(
 
 #[test]
 fn an_access_before_the_bind_offset_reads_the_buffer_through_a_bound_view() {
-    let Some(bc) = assemble() else {
-        return;
-    };
+    let bc = assemble();
     for (entry, k) in [
         ("run_words", -1),
         ("const_words", 0),

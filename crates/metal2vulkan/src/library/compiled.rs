@@ -13,7 +13,9 @@ use std::sync::Arc;
 use crate::cache::{write_hex, Hash256};
 use crate::device::requirements::Requirements;
 use crate::device::subgroup::SubgroupRequirement;
-use crate::pipeline::artifact::{ModuleStats, PrecisionNote, Reconvergence, StrategyCensus};
+use crate::pipeline::artifact::{
+    ConstantData, KernelBuffers, ModuleStats, PrecisionNote, StrategyCensus,
+};
 use crate::pipeline::facts::RuntimeFact;
 use crate::pipeline::interface::{AttributeFetch, SlotInterface, StageInterface};
 use crate::pipeline::lower_inputs::VertexFetch;
@@ -169,11 +171,6 @@ impl CompiledFunction {
         &self.0.strategies
     }
 
-    /// The reconvergence the function's module relies on (`StageModule::reconvergence`).
-    pub fn reconvergence(&self) -> Reconvergence {
-        self.0.reconvergence
-    }
-
     /// What the function's module contains: its functions, blocks, instructions, structured
     /// constructs and loops, as its linked stage states them (`StageModule::stats`). Linking the
     /// function resolves its symbols and adds no instruction, so these are the counts of the
@@ -198,9 +195,9 @@ impl CompiledFunction {
     /// otherwise in another partition of its grid into threadgroups, as it holds threadgroup
     /// memory, a barrier, a fence or atomic of threadgroup or simdgroup scope, a simdgroup or quad
     /// function, or reads a builtin of the partition. Decided from its AIR alone. A kernel that
-    /// does not runs any grid in threadgroups of a consumer's choosing (`LoweringInputs`'s
-    /// `flat_grid`); one that does runs a grid that is not a whole number of threadgroups on its
-    /// partial-threadgroups variant (`partial_threadgroups`) or split. `true` for a function that
+    /// does not runs any grid in threadgroups of a consumer's choosing; one that does runs a grid
+    /// that is not a whole number of threadgroups on its partial-threadgroups variant
+    /// (`LoweringInputs::partial_threadgroups`) or split. `true` for a function that
     /// is not a kernel.
     pub fn observes_threadgroup_partition(&self) -> bool {
         !self.0.kernel.partition_oblivious
@@ -219,14 +216,15 @@ impl CompiledFunction {
 
     /// Where a fragment function linked after this vertex function pushes its fields on
     /// `Device::from_queries`' profile (`LoweringInputs::push_base`): this function's push end, a
-    /// multiple of 4; where it pushes nothing, 24 for a post-tessellation function (past its
-    /// pipeline's control stage's push range) and 0 for any other. Each fragment field is placed
+    /// multiple of 4; where it pushes nothing, 24 for a post-tessellation function, 32 for one that
+    /// states no count of control points (past its pipeline's control stage's push range) and 0 for
+    /// any other. Each fragment field is placed
     /// at the next offset aligned to it, so a four-byte field may take the bytes below an
     /// eight-byte one. A consumer compiling a render pipeline's fragment function on its own
     /// compiles it under this offset.
     pub fn fragment_push_base(&self) -> u32 {
         let interface = &self.0.interface;
-        crate::lower::push::fragment_base(&interface.push, interface.tessellation.is_some())
+        crate::lower::push::fragment_base(&interface.push, interface.tessellation)
     }
 
     /// Whether the function is a vertex function whose module writes its `[[point_size]]`
@@ -306,15 +304,12 @@ pub struct FunctionArtifact {
     /// Runtime facts the function depends on.
     pub facts: Vec<RuntimeFact>,
     pub subgroup: SubgroupRequirement,
-    pub reconvergence: Reconvergence,
     pub precision: Vec<PrecisionNote>,
     pub strategies: StrategyCensus,
     /// What the finalize verifier counted of the module: what its linked stage states as
     /// `StageModule::stats`.
     pub stats: ModuleStats,
     pub requirements: Requirements,
-    /// Specialization and variant bits the function can take.
-    pub variant_bits: u32,
     /// The fingerprint of the profile it was compiled for: a pipeline links it only for that
     /// profile (`DescriptorError::ForeignCompiledFunction`), and a cache load only on a device of
     /// that profile.
@@ -326,13 +321,9 @@ pub struct FunctionArtifact {
     /// compiled function answers its reflection without its AIR. `None` where a binding's answer
     /// is unmeasured (the reflection refuses it).
     pub(crate) reflection: Option<crate::reflection::StageReflection>,
-    /// What the stage may store through each slot its arguments bind, from the entry the function
-    /// compiled (`reflection::entry_slot_writes` over it), so a pipeline of the compiled function
-    /// answers it without its AIR. Never absent: the answer reads each parameter's role, declared
-    /// access and slot alone and derives no type description, so no unmeasured argument type can
-    /// take it away, and a per-slot gap is one undetermined answer among the others
-    /// (`SlotWritability::Unknown`).
-    pub(crate) slot_writes: Vec<crate::reflection::SlotWrite>,
+    /// The constant data the function reads at `PushField::ConstantDataAddress`
+    /// (`StageModule::constant_data`).
+    pub constant_data: Option<ConstantData>,
 }
 
 /// What a kernel's `ComputePipelineMetalInfo`, and an object or mesh function's checks against its
@@ -359,19 +350,13 @@ pub struct KernelFacts {
     /// threadgroup memory, no barrier, no fence or atomic of threadgroup or simdgroup scope, no
     /// simdgroup or quad function, and no builtin of the partition.
     pub partition_oblivious: bool,
-    /// The kernel observes its threadgroup partition through its simdgroups alone: its only
-    /// observations are barriers of simdgroup execution scope, fences and atomics of simdgroup
-    /// scope, simdgroup and quad functions, `is_uniform`, the simdgroup size, and the builtins
-    /// `thread_index_in_simdgroup`, `thread_index_in_quadgroup` and `threads_per_simdgroup`. It
-    /// computes the same in any partition that keeps its threadgroups, so a one-dimensional
-    /// dispatch of the call's threadgroups may run flat (`LoweringInputs::call_threadgroups`).
-    /// `false` for a kernel that does not observe its partition
-    /// ([`partition_oblivious`](Self::partition_oblivious)). Decided as that one is.
-    pub partition_simdgroups: bool,
     /// The kernel reads an image and loads, stores and updates atomically nothing in device
     /// memory (`pipeline::compile`'s `images`): it samples, gathers or reads a texture, and no
     /// load, store or atomic, and no call but a texture or sampler operation, goes through a
     /// pointer into the `device` address space. Loads of `constant` memory and texture writes are
     /// allowed. Decided from the entry's AIR alone; `false` for a function that is not a kernel.
     pub image_only: bool,
+    /// How the kernel uses the buffers of its slots (`pipeline::compile`'s `buffers`). No part of
+    /// the translation reads it. Zero for a function that is not a kernel.
+    pub buffers: KernelBuffers,
 }

@@ -27,6 +27,24 @@
 //! `xr2p_read_float` reads back — the whole read rather than a rounded alpha byte, since the read
 //! is Metal's answer.
 //!
+//! Two more cases draw the same sources into the `BGR10_XR` target under a blend whose color's
+//! destination factor is the source's color or one minus it (`SOURCE_COLOR_BLENDS`): screen
+//! (`xr-blend-bgr10xr-screen`, one and one minus the source's color) and modulate
+//! (`xr-blend-bgr10xr-modulate`, zero and the source's color), each added for color and alpha
+//! alike. A device with `dualSrcBlend` blends their codes reading that factor from a second output,
+//! and one without it in the fragment function (`pipeline::extended_blend::takes_shader_blend`).
+//!
+//! Seven more draw the same sources into the `BGRA10_XR` target under a blend that reads the
+//! destination's alpha or color in a factor, or subtracts the source from the destination
+//! (`DESTINATION_BLENDS`): no Vulkan blend of the codes gives those, so the fragment function
+//! computes Metal's over the destination it reads
+//! (`pipeline::extended_blend::takes_shader_blend`), on a device that orders that read.
+//!
+//! Four more draw them into the `BGR10_XR` target under a blend that no Vulkan blend of its codes
+//! gives either (`DECODED_BLENDS`): a destination color factor, a reverse subtraction, and the
+//! saturated source alpha as the destination's factor, which is zero where the destination's alpha
+//! is one, so the target stores the source.
+//!
 //! Four more cases ([`raw_masked`]) draw the same sources into the `BGR10_XR` target's same
 //! destination under a write mask of some of its channels, and record what Metal's store leaves in
 //! the two top bits under a mask ([`RawMaskedDraw`]).
@@ -48,10 +66,10 @@ use crate::render::{
     RenderStep, RenderWork, TargetSpec,
 };
 use crate::transcript::{Node, Observed, Sites, Value};
-use metal2vulkan::metal::{BlendFactor, ColorWriteMask};
+use metal2vulkan::metal::{BlendFactor, BlendOperation, ColorWriteMask};
 
 use super::extended_range_targets::{
-    blend_notices, codes_and_padding, fixture, fixture_inputs, half_bytes, not_read, padding_apart,
+    blend_notices, codes_and_padding, fixture, fixture_inputs, half_bytes, padding_apart,
     padding_layout, program, read_layout, shader_refs, shape, texel_layout, Format, FILLS,
     FILL_HALF, FORMATS, HEIGHT, PLANES, READ_FLOAT, VERTEX, WIDTH,
 };
@@ -153,7 +171,104 @@ const BLENDS: [(&str, BlendFactor); 3] = [
     ("premul", BlendFactor::OneMinusSourceAlpha),
 ];
 
-/// A case: one format blended under one of the three blends.
+/// The `BGR10_XR` blends whose color's destination factor is the source's color or one minus it:
+/// a case's name, and its source and destination factors, added for color and alpha alike.
+const SOURCE_COLOR_BLENDS: [(&str, &str, BlendFactor, BlendFactor); 2] = [
+    (
+        "xr-blend-bgr10xr-screen",
+        "screen",
+        BlendFactor::One,
+        BlendFactor::OneMinusSourceColor,
+    ),
+    (
+        "xr-blend-bgr10xr-modulate",
+        "modulate",
+        BlendFactor::Zero,
+        BlendFactor::SourceColor,
+    ),
+];
+
+/// A blend of one equation for color and alpha alike.
+const fn both(source: BlendFactor, destination: BlendFactor, operation: BlendOperation) -> Blend {
+    let equation = (source, destination, operation);
+    Blend::separate(equation, equation)
+}
+
+/// The `BGR10_XR` blends whose equation needs the destination's decoded color or the difference
+/// from it: a case's name, its blend's name, and the blend.
+const DECODED_BLENDS: [(&str, &str, Blend); 4] = {
+    use BlendFactor as F;
+    const ADD: BlendOperation = BlendOperation::Add;
+    [
+        (
+            "xr-blend-bgr10xr-multiply",
+            "multiply",
+            both(F::DestinationColor, F::Zero, ADD),
+        ),
+        (
+            "xr-blend-bgr10xr-exclusion",
+            "exclusion",
+            both(F::OneMinusDestinationColor, F::OneMinusSourceColor, ADD),
+        ),
+        (
+            "xr-blend-bgr10xr-reverse",
+            "reverse",
+            both(F::One, F::One, BlendOperation::ReverseSubtract),
+        ),
+        (
+            "xr-blend-bgr10xr-saturated-destination",
+            "saturated-destination",
+            both(F::One, F::SourceAlphaSaturated, ADD),
+        ),
+    ]
+};
+
+/// The `BGRA10_XR` blends of the destination's own alpha and color: a case's name, its blend's
+/// name, and the blend.
+const DESTINATION_BLENDS: [(&str, &str, Blend); 7] = {
+    use BlendFactor as F;
+    const ADD: BlendOperation = BlendOperation::Add;
+    [
+        (
+            "xr-blend-bgra10xr-dest-over",
+            "dest-over",
+            both(F::OneMinusDestinationAlpha, F::One, ADD),
+        ),
+        (
+            "xr-blend-bgra10xr-source-in",
+            "source-in",
+            both(F::DestinationAlpha, F::Zero, ADD),
+        ),
+        (
+            "xr-blend-bgra10xr-source-atop",
+            "source-atop",
+            both(F::DestinationAlpha, F::OneMinusSourceAlpha, ADD),
+        ),
+        (
+            "xr-blend-bgra10xr-multiply",
+            "multiply",
+            both(F::DestinationColor, F::Zero, ADD),
+        ),
+        (
+            "xr-blend-bgra10xr-exclusion",
+            "exclusion",
+            both(F::OneMinusDestinationColor, F::OneMinusSourceColor, ADD),
+        ),
+        (
+            "xr-blend-bgra10xr-saturated",
+            "saturated",
+            both(F::SourceAlphaSaturated, F::One, ADD),
+        ),
+        (
+            "xr-blend-bgra10xr-reverse",
+            "reverse",
+            both(F::One, F::One, BlendOperation::ReverseSubtract),
+        ),
+    ]
+};
+
+/// A case: one format blended under one of the three blends, `BGR10_XR` under one of
+/// `SOURCE_COLOR_BLENDS` or `DECODED_BLENDS`, or `BGRA10_XR` under one of `DESTINATION_BLENDS`.
 pub struct ExtendedRangeBlend {
     name: &'static str,
     format: Format,
@@ -209,6 +324,27 @@ pub fn all() -> Vec<ExtendedRangeBlend> {
             });
         }
     }
+    for (name, blend_name, source, destination) in SOURCE_COLOR_BLENDS {
+        cases.push(ExtendedRangeBlend {
+            name,
+            format: bgr10(),
+            blend: Blend::added(source, destination),
+            blend_name,
+        });
+    }
+    for (blends, format) in [
+        (&DECODED_BLENDS[..], bgr10()),
+        (&DESTINATION_BLENDS[..], FORMATS[0]),
+    ] {
+        for &(name, blend_name, blend) in blends {
+            cases.push(ExtendedRangeBlend {
+                name,
+                format,
+                blend,
+                blend_name,
+            });
+        }
+    }
     cases
 }
 
@@ -254,7 +390,8 @@ impl Case for ExtendedRangeBlend {
         let mut allowances = vec![crate::replay::notice_allowance(
             Degradation::HalfOutputFastMathBlend.code(),
         )];
-        // A `BGR10_XR` or `BGRA10_XR` target's blend of its codes (`blend_notices`).
+        // An extended-range target's blend, of its codes or, into `BGR10_XR_sRGB`, in linear light
+        // (`blend_notices`).
         allowances.extend(blend_notices(self.format.format, Some(&self.blend)));
         allowances
     }
@@ -294,10 +431,7 @@ impl Case for ExtendedRangeBlend {
 
     fn run(&self, side: &mut dyn Side, sites: &mut Sites) -> Result<(), Abort> {
         let (plane, alpha) = destination(&self.format);
-        let fills = fixture(FILLS, VERTEX)
-            .loaded()
-            .map_err(|why| not_read("library/fills", why))?;
-        let library = made(sites, "library/fills", side.library(&fills.source()))?;
+        let library = fixture(FILLS, VERTEX).library(side, sites, "library/fills")?;
         let colors = self.colors();
         let pipeline = made(
             sites,
@@ -313,10 +447,7 @@ impl Case for ExtendedRangeBlend {
         // would otherwise be rewritten by the kernel's own conversion.
         let mut planes_library = None;
         if !alpha.is_empty() {
-            let planes = fixture(PLANES, WRITE_FLOAT)
-                .loaded()
-                .map_err(|why| not_read("library/planes", why))?;
-            let held = made(sites, "library/planes", side.library(&planes.source()))?;
+            let held = fixture(PLANES, WRITE_FLOAT).library(side, sites, "library/planes")?;
             planes_library = Some(held);
             let write = made(
                 sites,
@@ -563,10 +694,7 @@ impl Case for RawMaskedDraw {
     fn run(&self, side: &mut dyn Side, sites: &mut Sites) -> Result<(), Abort> {
         let format = bgr10();
         let (plane, _) = destination(&format);
-        let fills = fixture(FILLS, VERTEX)
-            .loaded()
-            .map_err(|why| not_read("library/fills", why))?;
-        let library = made(sites, "library/fills", side.library(&fills.source()))?;
+        let library = fixture(FILLS, VERTEX).library(side, sites, "library/fills")?;
         let colors = self.colors();
         let pipeline = made(
             sites,
@@ -714,7 +842,13 @@ mod tests {
             .map(|case| (case.format.format.as_raw(), case.blend.words()))
             .collect();
         assert_eq!(asked.len(), cases.len());
-        assert_eq!(cases.len(), FORMATS.len() * BLENDS.len());
+        assert_eq!(
+            cases.len(),
+            FORMATS.len() * BLENDS.len()
+                + SOURCE_COLOR_BLENDS.len()
+                + DECODED_BLENDS.len()
+                + DESTINATION_BLENDS.len()
+        );
     }
 
     /// The three blends differ in the one field they are meant to: the destination factor, on the

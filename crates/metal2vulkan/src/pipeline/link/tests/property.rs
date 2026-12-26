@@ -38,14 +38,13 @@ const VTS: [(IoNumeric, u8); 6] = [
 fn resources(b: &mut ModuleBuilder, rng: &mut Rng, stage: Stage) {
     let mut buffers = BTreeSet::new();
     for _ in 0..rng.below(6) {
-        buffers.insert(rng.below(31) as u32);
+        buffers.insert(rng.below(30) as u32);
     }
     for i in buffers {
         ssbo(b, res(stage, ResourceKind::Buffer, i));
     }
     if rng.below(2) == 0 {
-        let directory = ResourceKind::Synthetic(SyntheticBinding::FunctionTableDirectory);
-        ubo(b, res(stage, directory, 0), 1 + rng.below(4));
+        ubo(b, res(stage, ResourceKind::Buffer, 30), 1 + rng.below(4));
     }
     let u = u32_ty(b);
     for i in 0..rng.below(3) as u32 {
@@ -136,7 +135,7 @@ fn check_linked(l: &Linked, stages: &[&FunctionArtifact], what: &str) {
 
 #[test]
 fn random_pipelines_link_and_relocate_only_their_literals() {
-    let p = profile("moltenvk-m3");
+    let p = profile("moltenvk-m3").expect("profile");
     let mut rng = Rng(0x2545_f491_4f6c_dd1d);
     for round in 0..48 {
         let what = format!("round {round}");

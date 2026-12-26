@@ -1,9 +1,10 @@
 //! Sparse conditional constant propagation.
 //!
 //! One standard algorithm (Wegman–Zadeck) per function: an SSA worklist and a flow worklist over
-//! executable edges, a lattice per instruction, and folding by [`Folder`]. Three facts are
+//! executable edges, a lattice per instruction, and folding by [`Folder`]. These facts are
 //! added:
 //!
+//! - `air.get_simdgroup_size` is 32 ([`SIMD_WIDTH`]).
 //! - `air.is_function_constant_defined(@g)` folds to whether `@g`'s constant was supplied, and a
 //!   load from a bound (supplied) function constant folds to its value, like any load from a
 //!   constant global with a known initializer.
@@ -11,7 +12,9 @@
 //!   [`Lat::Fc`]: the constant is undefined, and so is every pure operation on it but these: an
 //!   `and` with zero, an `or` with all ones and a `mul` by zero are that constant, a `select` on
 //!   an undefined condition is its false arm, and `air.normalize_function_constant_predicate`
-//!   makes it 0. A branch on an undefined condition takes its false way (its zero case or
+//!   makes it 0. An `insertelement`, `insertvalue` or `shufflevector` of one and of constants leaves
+//!   only the lanes or members it fills undefined, so it is the constant with zero there
+//!   ([`Folder::parts`]). A branch on an undefined condition takes its false way (its zero case or
 //!   default), and a pure instruction computing one is replaced by its type's zero (a pointer is
 //!   kept), so a use that survives (a store of it, a call argument, a return value) reads zero.
 //!   An operation that also reads a value only the run knows, and a PHI, keep what the run
@@ -55,25 +58,31 @@
 //! order, and the fixed point, the folds, and the dead blocks are the same. Every meet, the
 //! index, and both worklists are metered.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::borrow::Cow;
+use std::collections::{BTreeSet, HashMap};
 
 use crate::budget::{vec_bytes, Meter};
 use crate::error::{AbiError, CanonError, DiagName, Error, InputError, InputErrorKind};
 use crate::error::{IntrinsicError, Location};
 use crate::intrinsics::MathFn;
 use crate::intrinsics::{AirIntrinsic, Bound, FunctionConstant, LlvmIntOp, LlvmIntrinsic, Math};
-use crate::ir::{Arena, BlockId, Body, Call, Callee, Const, ConstId, ConstTable, Constant, Global};
-use crate::ir::{ArgIdx, BinOp, FastMath, GlobalId, Idx, InstId, InstKind, Type, TypeId, Value};
+use crate::ir::inst::switch_dest;
+use crate::ir::{
+    Arena, Block, BlockId, Body, Call, Callee, Const, ConstId, ConstTable, Constant, Global,
+};
+use crate::ir::{
+    ArgIdx, BinOp, FastMath, FuncId, Function, GlobalId, Idx, InstId, InstKind, Type, TypeId,
+    Users, Value,
+};
 
-use super::const_loads;
-use super::fold::{FloatClass, Folder};
-use super::rewrite::{apply, filled, invariant, scoped, BodyEdit};
+use super::fold::{FloatClass, Folder, Parts};
+use super::rewrite::{apply, filled, hold, invariant, scoped, BodyEdit};
 
 /// What an undefined value is undefined by: the unsupplied function constant of this index, or
 /// an operation the IR leaves undefined (a static initializer's integer division or remainder by
 /// zero), which no constant names. A value undefined by both is the constant's: the lowest
 /// constant orders first.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) enum Undefined {
     Constant(u32),
     Ir,
@@ -88,6 +97,16 @@ pub(super) struct FcState {
     /// static initializer derived from an unsupplied one, whose reads are tainted the same way but
     /// which `air.is_function_constant_defined` may not name.
     pub decl: bool,
+    /// A global a static initializer left undefined in part: its other parts hold values and its
+    /// undefined ones zero, so it is read as any constant global, and a read of it names `index`.
+    pub partial: bool,
+}
+
+impl FcState {
+    /// Whether the global has no value at all, so that every read of it is undefined.
+    pub(super) fn undefined(&self) -> bool {
+        !self.supplied && !self.partial
+    }
 }
 
 /// The SCCP lattice: `Top`, then each constant and the undefined value (`Fc`, one more value, of
@@ -95,8 +114,8 @@ pub(super) struct FcState {
 /// index into the solver's [`Sets`]), then `Bottom`. The flat meet ([`meet`]) meets two
 /// different values as `Bottom`; the meet that keeps a few constants ([`union`]) meets
 /// constants and sets as their union while it holds at most [`SET`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Lat {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum Lat {
     Top,
     Const(ConstId),
     Set(u32),
@@ -180,9 +199,7 @@ impl Sets {
                 if let Some(&k) = self.index.get(&set) {
                     return Ok(Lat::Set(k));
                 }
-                let bytes = std::mem::size_of::<(Members, Members, u32)>() * 2;
-                m.charge(bytes)?;
-                *held = held.saturating_add(bytes);
+                hold(m, held, std::mem::size_of::<(Members, Members, u32)>() * 2)?;
                 let k = u32::try_from(self.list.len()).map_err(|_| invariant("sets past u32"))?;
                 self.list.push(set);
                 self.index.insert(set, k);
@@ -199,7 +216,7 @@ thread_local! {
     static MEETS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-fn meet(a: Lat, b: Lat) -> Lat {
+pub(super) fn meet(a: Lat, b: Lat) -> Lat {
     #[cfg(test)]
     MEETS.with(|n| n.set(n.get().saturating_add(1)));
     match (a, b) {
@@ -260,19 +277,19 @@ pub(super) struct Context<'a> {
     pub name: DiagName,
 }
 
-/// SCCP's rebuilt body, and the unsupplied constants (by index) whose undefined values it reads:
-/// an instruction it keeps uses one, or a branch or `select` was decided on one.
-#[derive(Debug, PartialEq)]
-pub(super) struct Rebuilt {
-    pub body: Body,
-    pub reads: BTreeSet<u32>,
-}
-
-/// Run SCCP over `body` and rebuild it. The solver's scope ends with its edit, so its tables are
-/// back in the ledger before the new body is built: the rebuild holds only the body it reads,
-/// the edit, and the body it builds (with the solver held too, a 1.9M-instruction body that folds
-/// nothing passed the ledger here).
-pub(super) fn run(body: &Body, cx: &mut Context<'_>, m: &mut Meter) -> Result<Rebuilt, Error> {
+/// Run SCCP over `body`, which it rewrites: the unsupplied constants (by index) whose undefined
+/// values the body it leaves reads, as an instruction it keeps uses one, or a branch or `select`
+/// was decided on one. The solver's scope ends with its edit, so its tables are back in the ledger
+/// before the body is rewritten: the rewrite holds the body and the edit (with the solver held too,
+/// a 1.9M-instruction body that folds nothing passed the ledger here).
+#[inline(never)]
+pub(super) fn run(
+    body: &mut Body,
+    cx: &mut Context<'_>,
+    m: &mut Meter,
+) -> Result<BTreeSet<u32>, Error> {
+    #[cfg(test)]
+    let before = body.clone();
     let out = scoped(m, |m, edit_held| {
         let (edit, reads) = scoped(m, |m, held| {
             let mut s = Solver::new(body, cx, m, held)?;
@@ -280,15 +297,12 @@ pub(super) fn run(body: &Body, cx: &mut Context<'_>, m: &mut Meter) -> Result<Re
             s.check(cx)?;
             s.edit(cx, m, edit_held)
         })?;
-        Ok(Rebuilt {
-            body: apply(body, &edit, &|c| c, m)?,
-            reads,
-        })
+        apply(body, &edit, &|c| c, m)?;
+        Ok(reads)
     });
-    // Every SCCP a unit test runs is also solved by meeting each PHI's entries in full at every
-    // visit, as before, and must agree.
+    // Every SCCP a unit test runs is solved again with each PHI's slot checked at every visit.
     #[cfg(test)]
-    tests::agrees_with_the_full_meet(body, cx, &out);
+    tests::solves_alike_with_its_slots_checked(&before, cx, (&*body, &out));
     out
 }
 
@@ -360,6 +374,304 @@ pub(super) fn facts(
     Ok(Facts { of })
 }
 
+/// Per constant of the module, what leaves it undefined, for [`Demand`]: one table for every
+/// body, charged to `held`. Empty where every function constant is supplied.
+pub(super) fn undefined_constants(
+    consts: &ConstTable,
+    fcs: &HashMap<GlobalId, FcState>,
+    m: &mut Meter,
+    held: &mut usize,
+) -> Result<Vec<Option<Undefined>>, Error> {
+    match fcs.values().any(FcState::undefined) {
+        true => const_taints(consts, fcs, FcState::undefined, m, held),
+        false => Ok(Vec::new()),
+    }
+}
+
+/// SCCP's answers about single values of a function not inlined yet, each computed when it is
+/// asked for with what it depends on and nothing else ([`super::live`]).
+///
+/// An answer never says more than SCCP over the inlined body will: an argument holds what
+/// every call was found to pass, a call's result varies unless its function is one block, and a
+/// PHI whose value depends on itself varies. Two answers that a value still unknown here could
+/// change are not given: that of a float operation one constant operand decides (another operand
+/// that turns out a NaN decides it instead), and that of a branch on `undef`, left to the inlined
+/// body's check.
+pub(super) struct Demand<'b> {
+    solver: Solver<'b>,
+    funcs: &'b Arena<FuncId, Function>,
+    /// The calls whose results were asked for already.
+    returns: &'b mut Returns,
+    /// How many calls deep in the body asked about first this one is.
+    depth: usize,
+    /// The values being computed, each with how many of its operands were asked for.
+    work: Vec<(InstId, usize)>,
+}
+
+/// What each call of a one-block function returns, by the function and what its arguments hold: a
+/// flag's accessor, or a field's of a word of flags. One table serves every body of a module.
+#[derive(Default)]
+pub(super) struct Returns {
+    of: HashMap<(FuncId, Vec<Lat>), Lat>,
+    /// What the ledger was charged for them.
+    pub(super) bytes: usize,
+}
+
+/// The most calls deep an answer is looked for; the result of a deeper call varies.
+const CALLS: usize = 8;
+
+impl<'b> Demand<'b> {
+    /// Over `body`, whose arguments hold `args` (those past its end vary), one of the module's
+    /// functions `funcs`, with its [`undefined_constants`].
+    pub(super) fn new(
+        (body, args): (&'b Body, &'b [Lat]),
+        funcs: &'b Arena<FuncId, Function>,
+        taint: &'b [Option<Undefined>],
+        returns: &'b mut Returns,
+        m: &mut Meter,
+        held: &mut usize,
+    ) -> Result<Demand<'b>, Error> {
+        let solver = Solver {
+            body,
+            block_of: Vec::new(),
+            users: Users::default(),
+            args,
+            taint: Cow::Borrowed(taint),
+            part: Vec::new(),
+            val: filled(m, held, body.insts.len(), Lat::Top)?,
+            sets: Sets::default(),
+            exec: Vec::new(),
+            edges: Edges::default(),
+            phis: Phis::default(),
+            flow: Vec::new(),
+            ssa: Vec::new(),
+            called: true,
+            #[cfg(test)]
+            check_slots: false,
+        };
+        Ok(Demand {
+            solver,
+            funcs,
+            returns,
+            depth: 0,
+            work: Vec::new(),
+        })
+    }
+
+    /// The one successor of terminator `kind` its condition decides on, `None` where more than
+    /// one can follow. `open` tells whether a PHI's entry from a block can be the one it takes.
+    pub(super) fn taken(
+        &mut self,
+        kind: &InstKind,
+        cx: &mut Context<'_>,
+        open: impl Fn(InstId, BlockId) -> bool,
+        m: &mut Meter,
+        held: &mut usize,
+    ) -> Result<Option<BlockId>, Error> {
+        let cond = match kind {
+            InstKind::Br { dest, .. } => return Ok(Some(*dest)),
+            InstKind::CondBr { c, .. } => *c,
+            InstKind::Switch { v, .. } => *v,
+            _ => return Ok(None),
+        };
+        self.value(cond, cx, open, m, held)?;
+        let Decision::Taken(x) = self.solver.decide(cond, cx) else {
+            return Ok(None);
+        };
+        Ok(dest(kind, x))
+    }
+
+    /// What an argument passed `v` holds: a constant or an undefined value, or else it varies.
+    pub(super) fn passed(
+        &mut self,
+        v: Value,
+        cx: &mut Context<'_>,
+        open: impl Fn(InstId, BlockId) -> bool,
+        m: &mut Meter,
+        held: &mut usize,
+    ) -> Result<Lat, Error> {
+        self.value(v, cx, open, m, held).map(outside)
+    }
+
+    /// The value of `v`.
+    fn value(
+        &mut self,
+        v: Value,
+        cx: &mut Context<'_>,
+        open: impl Fn(InstId, BlockId) -> bool,
+        m: &mut Meter,
+        held: &mut usize,
+    ) -> Result<Lat, Error> {
+        self.ask(v, m, held)?;
+        while let Some((i, asked)) = self.work.pop() {
+            m.tick(1)?;
+            let kind = match self.solver.body.insts.get(i) {
+                Some(inst) => &inst.kind,
+                None => return Err(invariant("instruction out of range")),
+            };
+            // The operand to compute first, and how many are asked for with it.
+            let next = match kind {
+                InstKind::Phi { incoming, .. } => {
+                    let mut rest = incoming.iter().enumerate().skip(asked);
+                    let entry = |&(_, &(_, from)): &(usize, &(Value, BlockId))| open(i, from);
+                    let varies = asked
+                        .checked_sub(1)
+                        .and_then(|k| incoming.get(k))
+                        .is_some_and(|&(v, _)| merged(self.solver.lat(v)) == Lat::Bottom);
+                    let next = rest.find(entry).filter(|_| !varies);
+                    // Until it is computed, a PHI asked for by its own operands varies.
+                    let lat = match (next, varies) {
+                        (Some(_), _) | (None, true) => Lat::Bottom,
+                        (None, false) => self.phi(i, incoming, &open, m, held)?,
+                    };
+                    if let Some(slot) = self.solver.val.get_mut(i.index()) {
+                        *slot = lat;
+                    }
+                    next.map(|(k, &(v, _))| (v, k + 1))
+                }
+                InstKind::Call(call) if self.one_block(call).is_some() => {
+                    match call.args.get(asked) {
+                        Some(&v) => Some((v, asked + 1)),
+                        None => {
+                            let lat = self.returned(call, cx, m)?;
+                            self.solver.set(i, lat, m, held)?;
+                            None
+                        }
+                    }
+                }
+                _ => {
+                    let mut operands = (None, None);
+                    let mut k = 0;
+                    kind.for_each_value(|v| {
+                        match k {
+                            _ if k + 1 == asked => operands.0 = Some(v),
+                            _ if k == asked => operands.1 = Some(v),
+                            _ => {}
+                        }
+                        k += 1;
+                    });
+                    let last = operands.0.map(|v| self.solver.lat(v));
+                    // [`Solver::visit`] gives the answer once the operands it needs are computed: one
+                    // that varies leaves any operation but a `select` varying, and an address in an
+                    // unsupplied constant's global is that whatever its indices.
+                    let varies = last == Some(Lat::Bottom);
+                    let varies = varies && !matches!(kind, InstKind::Select { .. });
+                    let based = asked == 1 && matches!(last, Some(Lat::Fc(_)));
+                    let based = based && matches!(kind, InstKind::Gep { .. });
+                    match operands.1 {
+                        _ if varies => {
+                            self.solver.set(i, Lat::Bottom, m, held)?;
+                            None
+                        }
+                        Some(v) if !based => Some((v, asked + 1)),
+                        _ => {
+                            self.solver.visit(i, cx, m, held)?;
+                            None
+                        }
+                    }
+                }
+            };
+            if let Some((v, asked)) = next {
+                room(&mut self.work, 1, m, held)?;
+                self.work.push((i, asked));
+                self.ask(v, m, held)?;
+            } else if self.solver.lat(Value::Inst(i)) == Lat::Top {
+                // An operand not asked for leaves no answer: the value varies.
+                self.solver.set(i, Lat::Bottom, m, held)?;
+            }
+        }
+        Ok(self.solver.lat(v))
+    }
+
+    /// Put `v` on the work list where it is an instruction not asked for yet.
+    fn ask(&mut self, v: Value, m: &mut Meter, held: &mut usize) -> Result<(), Error> {
+        if let (Value::Inst(i), Lat::Top) = (v, self.solver.lat(v)) {
+            room(&mut self.work, 1, m, held)?;
+            self.work.push((i, 0));
+        }
+        Ok(())
+    }
+
+    /// The function of one block `call` calls and what it returns, where its result is looked for.
+    fn one_block(&self, call: &Call) -> Option<(FuncId, &'b Body, Value)> {
+        let Callee::Direct(f) = call.callee else {
+            return None;
+        };
+        let body = self.funcs.get(f)?.body.as_ref()?;
+        let last = body.insts.ids().last()?;
+        match body.insts.get(last).map(|i| &i.kind) {
+            Some(InstKind::Ret(Some(v))) if body.blocks.len() == 1 && self.depth < CALLS => {
+                Some((f, body, *v))
+            }
+            _ => None,
+        }
+    }
+
+    /// What `call` of a one-block function returns, its arguments' values computed.
+    fn returned(&mut self, call: &Call, cx: &mut Context<'_>, m: &mut Meter) -> Result<Lat, Error> {
+        let Some((f, body, v)) = self.one_block(call) else {
+            return Ok(Lat::Bottom);
+        };
+        let args = call.args.iter().map(|&v| outside(self.solver.lat(v)));
+        let key = (f, args.collect::<Vec<_>>());
+        if let Some(&lat) = self.returns.of.get(&key) {
+            return Ok(lat);
+        }
+        let lat = scoped(m, |m, held| {
+            let (funcs, taint) = (self.funcs, &*self.solver.taint);
+            let mut inner = Demand::new((body, &key.1), funcs, taint, self.returns, m, held)?;
+            inner.depth = self.depth + 1;
+            inner.value(v, cx, no_phi, m, held)
+        })?;
+        // Its one return is an entry of the PHI that takes the call's place.
+        let lat = merged(lat);
+        let bytes = (std::mem::size_of::<((FuncId, Vec<Lat>), Lat)>() + vec_bytes(&key.1)) * 2;
+        m.charge(bytes)?;
+        self.returns.bytes += bytes;
+        self.returns.of.insert(key, lat);
+        Ok(lat)
+    }
+
+    /// The value of PHI `i`, whose `open` entries' values are computed.
+    fn phi(
+        &mut self,
+        i: InstId,
+        incoming: &[(Value, BlockId)],
+        open: &impl Fn(InstId, BlockId) -> bool,
+        m: &mut Meter,
+        held: &mut usize,
+    ) -> Result<Lat, Error> {
+        m.tick(units(incoming.len()))?;
+        // As [`Phis`] merges them: literal constants as a set, every other entry flat.
+        let few = incoming.iter().all(|&(v, _)| matches!(v, Value::Const(_)));
+        let mut lat = Lat::Top;
+        for &(v, _) in incoming.iter().filter(|&&(_, from)| open(i, from)) {
+            let entry = merged(self.solver.lat(v));
+            lat = match few {
+                true => union(lat, entry, &mut self.solver.sets, m, held)?,
+                false => meet(lat, entry),
+            };
+        }
+        Ok(match lat {
+            Lat::Top => Lat::Bottom,
+            lat => lat,
+        })
+    }
+}
+
+/// The entries of a one-block body's PHIs: it has none.
+fn no_phi(_: InstId, _: BlockId) -> bool {
+    false
+}
+
+/// `lat` as another body names it: a set is the solver's own.
+fn outside(lat: Lat) -> Lat {
+    match lat {
+        Lat::Const(_) | Lat::Fc(_) => lat,
+        Lat::Top | Lat::Set(_) | Lat::Bottom => Lat::Bottom,
+    }
+}
+
 /// Make room for `extra` more items on a worklist, charging the capacity the growth adds to the
 /// ledger and to `held`.
 fn room<T>(list: &mut Vec<T>, extra: usize, m: &mut Meter, held: &mut usize) -> Result<(), Error> {
@@ -400,13 +712,7 @@ fn is_defined_arg(
     consts: &ConstTable,
     fcs: &HashMap<GlobalId, FcState>,
 ) -> Option<Option<GlobalId>> {
-    let InstKind::Call(call) = kind else {
-        return None;
-    };
-    let Callee::Air {
-        op: AirIntrinsic::FunctionConstant(FunctionConstant::IsDefined),
-        ..
-    } = call.callee
+    let (_, AirIntrinsic::FunctionConstant(FunctionConstant::IsDefined), call) = kind.air_call()?
     else {
         return None;
     };
@@ -420,18 +726,49 @@ fn is_defined_arg(
     Some(g)
 }
 
-/// What leaves a constant with `value` undefined: its global's state when it is the address of
-/// an unsupplied constant or of a global derived from one, otherwise the lowest among its
-/// operands' (`operand` gives an operand's). [`Solver`]'s rule.
-fn const_taint(
-    value: &Const,
+/// The lanes of a Metal simdgroup, on every Mac GPU.
+const SIMD_WIDTH: u64 = 32;
+
+/// The integer that answers the call `kind` whatever the run computes: a simdgroup's lanes, or
+/// whether a declared constant is supplied.
+fn known_call(
+    kind: &InstKind,
+    consts: &ConstTable,
     fcs: &HashMap<GlobalId, FcState>,
-    operand: impl Fn(ConstId) -> Option<Undefined>,
-) -> Option<Undefined> {
-    match value {
-        Const::GlobalAddr(g) => fcs.get(g).and_then(|f| (!f.supplied).then_some(f.index)),
-        v => v.children().iter().filter_map(|&ch| operand(ch)).min(),
+) -> Option<u64> {
+    if let (_, AirIntrinsic::SimdgroupSize(_), _) = kind.air_call()? {
+        return Some(SIMD_WIDTH);
     }
+    let g = is_defined_arg(kind, consts, fcs)??;
+    Some(u64::from(fcs.get(&g).is_some_and(|f| f.supplied)))
+}
+
+/// Per constant, the [`Undefined`] of the global of `fcs` it is the address of where `named` takes
+/// that global's state, otherwise the lowest among its operands'.
+fn const_taints(
+    consts: &ConstTable,
+    fcs: &HashMap<GlobalId, FcState>,
+    named: impl Fn(&FcState) -> bool,
+    m: &mut Meter,
+    held: &mut usize,
+) -> Result<Vec<Option<Undefined>>, Error> {
+    let mut taint = filled(m, held, consts.len(), None)?;
+    for (c, k) in consts.iter() {
+        m.tick(1)?;
+        let t = match &k.value {
+            Const::GlobalAddr(g) => fcs.get(g).filter(|f| named(f)).map(|f| f.index),
+            v => {
+                let operands = v.children().iter();
+                operands
+                    .filter_map(|ch| taint.get(ch.index()).copied().flatten())
+                    .min()
+            }
+        };
+        if let Some(slot) = taint.get_mut(c.index()) {
+            *slot = t;
+        }
+    }
+    Ok(taint)
 }
 
 /// Whether `kind` is `air.normalize_function_constant_predicate`, which SCCP folds, an undefined
@@ -505,6 +842,15 @@ enum Decision {
     All,
 }
 
+/// Where terminator `kind` goes when its condition is `x`; `None` for one without a condition.
+fn dest(kind: &InstKind, x: u64) -> Option<BlockId> {
+    match kind {
+        InstKind::CondBr { t, f, .. } => Some(if x == 0 { *f } else { *t }),
+        InstKind::Switch { default, cases, .. } => Some(switch_dest(*default, cases, x)),
+        _ => None,
+    }
+}
+
 /// The lattice value of `v` given the instructions' values `val` and the constants' `taint`.
 fn lat_of(val: &[Lat], taint: &[Option<Undefined>], v: Value) -> Lat {
     match v {
@@ -517,14 +863,58 @@ fn lat_of(val: &[Lat], taint: &[Option<Undefined>], v: Value) -> Lat {
     }
 }
 
+/// The control-flow edges, numbered by the block each leaves, in the order of its terminator's
+/// successors.
+#[derive(Default)]
+struct Edges {
+    /// Per block, then one past the last: its first edge.
+    first: Vec<u32>,
+    /// Per edge: whether it is executable.
+    open: Vec<bool>,
+}
+
+impl Edges {
+    /// The edges of `body`, none executable, charged to `held`.
+    fn new(body: &Body, m: &mut Meter, held: &mut usize) -> Result<Edges, Error> {
+        let mut first = filled(m, held, body.blocks.len() + 1, 0u32)?;
+        let mut edges = 0usize;
+        for (b, slot) in body.blocks.ids().zip(&mut first) {
+            m.tick(1)?;
+            *slot = units(edges);
+            edges += body.successors(b).count();
+        }
+        if let Some(slot) = first.last_mut() {
+            *slot = units(edges);
+        }
+        let open = filled(m, held, edges, false)?;
+        Ok(Edges { first, open })
+    }
+
+    /// The edges out of block `b`, whose terminator is `kind`, each with the block it enters.
+    fn of<'k>(
+        &self,
+        b: BlockId,
+        kind: &'k InstKind,
+    ) -> impl Iterator<Item = (u32, BlockId)> + use<'k> {
+        let first = self.first.get(b.index()).copied().unwrap_or(0);
+        (first..).zip(kind.successors())
+    }
+
+    fn is_open(&self, edge: u32) -> bool {
+        self.open.get(edge as usize).copied().unwrap_or(false)
+    }
+}
+
 /// The PHIs' entries, indexed for the incremental meet: by the edge each names and by the
-/// instruction whose value it carries.
+/// instruction whose value it carries. Parallel edges, which one block's terminator names more than
+/// once, are one edge here: a PHI's entries for them carry one value.
 ///
 /// A block's PHIs lead it (a verified body's layout), so PHI `i` of block `b` has slot
 /// `first[b] + (i - start(b))`. Each slot keeps the meet of its entries' values over the
 /// executable edges so far. An entry is met into its PHI when its edge becomes executable
 /// ([`Phis::open`]) and again each time its value changes on an executable edge
 /// ([`Phis::changed`]), one work unit an entry each time.
+#[derive(Default)]
 struct Phis {
     /// Per block, then one past the last: the slot of the block's first PHI.
     first: Vec<u32>,
@@ -533,8 +923,9 @@ struct Phis {
     /// Per PHI slot: whether every entry is a literal constant, whose values it merges as a set
     /// ([`union`]); every other PHI meets flat ([`meet`]).
     constant: Vec<bool>,
-    /// The index of each edge `(pred, block)` some PHI entry names, in first-named order.
-    edge_of: HashMap<(BlockId, BlockId), u32>,
+    /// Per edge of the body ([`Edges`]): the index of the edge the PHI entries name, in
+    /// first-named order; `None` where it enters a block without PHIs.
+    edge_of: Vec<Option<u32>>,
     /// Per edge index: whether the edge is executable.
     open: Vec<bool>,
     /// Per edge index, then one past the last: its first entry in `by_edge`.
@@ -561,31 +952,36 @@ fn units(n: usize) -> u32 {
 }
 
 impl Phis {
-    /// Index the PHIs of `body`, whose blocks' PHI slots `first` gives. A work unit per PHI and
-    /// per entry for each of the two passes; every table is charged to `held`.
-    fn new(body: &Body, first: Vec<u32>, m: &mut Meter, held: &mut usize) -> Result<Phis, Error> {
+    /// Index the PHIs of `body`, whose blocks' PHI slots `first` gives and whose edges are `flow`. A
+    /// work unit per PHI and per entry for each of the two passes, and one per edge; every table is
+    /// charged to `held`.
+    fn new(
+        body: &Body,
+        first: Vec<u32>,
+        flow: &Edges,
+        m: &mut Meter,
+        held: &mut usize,
+    ) -> Result<Phis, Error> {
         let n = body.insts.len();
         let phis = first.last().copied().unwrap_or(0) as usize;
-        // Each PHI's entries, in slot order, with its block.
-        let each = || {
-            body.blocks.iter().flat_map(move |(b, block)| {
-                block
-                    .inst_ids()
-                    .map_while(move |i| match body.insts.get(i).map(|x| &x.kind) {
-                        Some(InstKind::Phi { incoming, .. }) => Some((b, &**incoming)),
-                        _ => None,
-                    })
-            })
+        // The entries of a block's PHIs, in slot order.
+        let entries = move |block: &Block| {
+            block
+                .inst_ids()
+                .map_while(move |i| match body.insts.get(i).map(|x| &x.kind) {
+                    Some(InstKind::Phi { incoming, .. }) => Some(&**incoming),
+                    _ => None,
+                })
         };
-        let total: usize = each().map(|(_, incoming)| incoming.len()).sum();
-        let mut edge_of: HashMap<(BlockId, BlockId), u32> = HashMap::new();
+        let each = || body.blocks.values().flat_map(entries);
+        let total: usize = each().map(<[_]>::len).sum();
         if total == 0 {
             // No entry to index: a function without PHIs holds no table but its slots.
             return Ok(Phis {
                 first,
                 acc: filled(m, held, phis, Lat::Top)?,
                 constant: filled(m, held, phis, false)?,
-                edge_of,
+                edge_of: Vec::new(),
                 open: Vec::new(),
                 edge_start: Vec::new(),
                 by_edge: Vec::new(),
@@ -593,34 +989,57 @@ impl Phis {
                 by_def: Vec::new(),
             });
         }
+        let (enter_start, entering) = entering(body, flow, m, held)?;
+        let mut edge_of = filled(m, held, flow.open.len(), None)?;
+        // Per block: the index of the last edge out of it an entry named, one into the block at hand
+        // where it is not below that block's first.
+        let mut last: Vec<Option<u32>> = filled(m, held, body.blocks.len(), None)?;
+        // Per entry, in slot order: its edge's index.
+        let mut named = filled(m, held, total, 0u32)?;
+        let mut names = named.iter_mut();
         // Counts first, then (inclusive prefix sums) each group's end, then (filling downwards)
         // its start.
         let mut edge_start = filled(m, held, total + 1, 0u32)?;
         let mut def_start = filled(m, held, n + 1, 0u32)?;
         let mut edges = 0u32;
         let mut defs = 0usize;
-        for (b, incoming) in each() {
-            m.tick(units(incoming.len() + 1))?;
-            for &(v, pred) in incoming {
-                let e = match edge_of.get(&(pred, b)) {
-                    Some(&e) => e,
-                    None => {
-                        let bytes = std::mem::size_of::<((BlockId, BlockId), u32)>() * 2;
-                        m.charge(bytes)?;
-                        *held = held.saturating_add(bytes);
-                        edge_of.insert((pred, b), edges);
-                        edges += 1;
-                        edges - 1
-                    }
-                };
-                if let Some(c) = edge_start.get_mut(e as usize) {
-                    *c += 1;
-                }
-                if let Value::Inst(d) = v {
-                    if let Some(c) = def_start.get_mut(d.index()).filter(|_| d.index() < n) {
+        for (b, block) in body.blocks.iter() {
+            let ours = edges;
+            for incoming in entries(block) {
+                m.tick(units(incoming.len() + 1))?;
+                for (&(v, pred), name) in incoming.iter().zip(&mut names) {
+                    let at = last.get_mut(pred.index());
+                    let e = match at.as_deref().copied().flatten().filter(|&e| e >= ours) {
+                        Some(e) => e,
+                        None => {
+                            if let Some(at) = at {
+                                *at = Some(edges);
+                            }
+                            edges += 1;
+                            edges - 1
+                        }
+                    };
+                    *name = e;
+                    if let Some(c) = edge_start.get_mut(e as usize) {
                         *c += 1;
-                        defs += 1;
                     }
+                    if let Value::Inst(d) = v {
+                        if let Some(c) = def_start.get_mut(d.index()).filter(|_| d.index() < n) {
+                            *c += 1;
+                            defs += 1;
+                        }
+                    }
+                }
+            }
+            if edges == ours {
+                continue;
+            }
+            let enters = entering.get(span(&enter_start, b.index()));
+            for &(edge, from) in enters.unwrap_or(&[]) {
+                m.tick(1)?;
+                if let Some(slot) = edge_of.get_mut(edge as usize) {
+                    let e = last.get(from.index()).copied().flatten();
+                    *slot = e.filter(|&e| e >= ours);
                 }
             }
         }
@@ -640,16 +1059,13 @@ impl Phis {
         let mut by_edge = filled(m, held, total, (0u32, Value::Arg(ArgIdx::new(0))))?;
         let mut by_def = filled(m, held, defs, (0u32, 0u32))?;
         let mut constant = filled(m, held, phis, false)?;
-        for ((b, incoming), slot) in each().zip(0u32..) {
+        let mut names = named.iter();
+        for (incoming, slot) in each().zip(0u32..) {
             m.tick(units(incoming.len() + 1))?;
             if let Some(c) = constant.get_mut(slot as usize) {
                 *c = incoming.iter().all(|&(v, _)| matches!(v, Value::Const(_)));
             }
-            for &(v, pred) in incoming {
-                let e = edge_of
-                    .get(&(pred, b))
-                    .copied()
-                    .ok_or_else(|| invariant("a PHI edge left unindexed"))?;
+            for (&(v, _), &e) in incoming.iter().zip(&mut names) {
                 if let Some(at) = edge_start.get_mut(e as usize) {
                     *at -= 1;
                     if let Some(x) = by_edge.get_mut(*at as usize) {
@@ -694,20 +1110,22 @@ impl Phis {
         (lo + k < hi).then_some(lo + k)
     }
 
-    /// Edge `(from, to)` became executable: meet each entry naming it into its PHI.
+    /// Edge `edge` of the body became executable: meet each entry naming it into its PHI. Whether
+    /// a PHI sees one more input: not where a parallel edge is executable already.
     fn open(
         &mut self,
-        (from, to): (BlockId, BlockId),
+        edge: u32,
         (val, taint): (&[Lat], &[Option<Undefined>]),
         sets: &mut Sets,
         m: &mut Meter,
         held: &mut usize,
-    ) -> Result<(), Error> {
-        let Some(&e) = self.edge_of.get(&(from, to)) else {
-            return Ok(());
+    ) -> Result<bool, Error> {
+        let Some(e) = self.edge_of.get(edge as usize).copied().flatten() else {
+            return Ok(false);
         };
-        if let Some(o) = self.open.get_mut(e as usize) {
-            *o = true;
+        match self.open.get_mut(e as usize) {
+            Some(open) if !*open => *open = true,
+            _ => return Ok(false),
         }
         let entries = self
             .by_edge
@@ -724,7 +1142,7 @@ impl Phis {
                 };
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Instruction `d`'s value changed to `now`: meet it into each PHI entry carrying it on an
@@ -749,26 +1167,70 @@ impl Phis {
     }
 }
 
+/// The edges of `body` by the block each enters, with the block it leaves: those into block `b` are
+/// the second list's from the first's `b` to its `b + 1` ([`span`]).
+fn entering(
+    body: &Body,
+    flow: &Edges,
+    m: &mut Meter,
+    held: &mut usize,
+) -> Result<(Vec<u32>, Vec<(u32, BlockId)>), Error> {
+    let edges = || {
+        body.blocks.ids().flat_map(move |b| {
+            let kind = body.terminator(b).map(|t| &t.kind);
+            let out = kind.map(|kind| flow.of(b, kind));
+            out.into_iter()
+                .flatten()
+                .map(move |(edge, to)| (edge, b, to))
+        })
+    };
+    m.tick(units(flow.open.len()))?;
+    let mut start = filled(m, held, body.blocks.len() + 1, 0u32)?;
+    for (_, _, to) in edges() {
+        if let Some(n) = start.get_mut(to.index()) {
+            *n += 1;
+        }
+    }
+    let mut end = 0u32;
+    for n in &mut start {
+        end += *n;
+        *n = end;
+    }
+    let mut entering = filled(m, held, flow.open.len(), (0u32, BlockId::new(0)))?;
+    for (edge, from, to) in edges() {
+        if let Some(n) = start.get_mut(to.index()) {
+            *n -= 1;
+            if let Some(slot) = entering.get_mut(*n as usize) {
+                *slot = (edge, from);
+            }
+        }
+    }
+    Ok((start, entering))
+}
+
 struct Solver<'b> {
     body: &'b Body,
     block_of: Vec<BlockId>,
-    /// Users of each instruction (CSR: `user_start[i]..user_start[i+1]` in `users`).
-    user_start: Vec<u32>,
-    users: Vec<InstId>,
+    users: Users,
+    /// What the first arguments hold; every other one varies.
+    args: &'b [Lat],
     /// Per constant present when SCCP started: the unsupplied function constant it depends on.
-    taint: Vec<Option<Undefined>>,
+    taint: Cow<'b, [Option<Undefined>]>,
+    /// Per constant present when SCCP started: what leaves the global it addresses undefined in
+    /// part ([`FcState::partial`]). Empty where no global is.
+    part: Vec<Option<Undefined>>,
     val: Vec<Lat>,
     /// The sets of constants `val` and the PHIs' slots name.
     sets: Sets,
     exec: Vec<bool>,
-    edges: HashSet<(BlockId, BlockId)>,
+    edges: Edges,
     phis: Phis,
-    /// The two worklists, their capacity charged as they grow.
-    flow: Vec<(BlockId, BlockId)>,
+    /// The two worklists, their capacity charged as they grow: edges, each with the block it enters,
+    /// and instructions.
+    flow: Vec<(u32, BlockId)>,
     ssa: Vec<InstId>,
-    /// Tests only: meet every executable entry of a PHI at each visit, as SCCP once did.
-    #[cfg(test)]
-    full_meet: bool,
+    /// The body is a function's before it is inlined ([`Demand`]).
+    called: bool,
     /// Tests only: at each visit of a PHI, check its slot against the full meet.
     #[cfg(test)]
     check_slots: bool,
@@ -810,73 +1272,39 @@ impl<'b> Solver<'b> {
         if let Some(slot) = first.last_mut() {
             *slot = phis;
         }
-        let mut user_start = filled(m, held, n + 1, 0u32)?;
-        let mut total = 0usize;
-        for inst in body.insts.values() {
-            m.tick(1)?;
-            inst.kind.for_each_value(|v| {
-                if let Value::Inst(d) = v {
-                    if let Some(c) = user_start.get_mut(d.index() + 1) {
-                        *c += 1;
-                        total += 1;
-                    }
-                }
-            });
-        }
-        for i in 1..=n {
-            let prev = user_start.get(i - 1).copied().unwrap_or(0);
-            if let Some(c) = user_start.get_mut(i) {
-                *c += prev;
-            }
-        }
-        let mut users = filled(m, held, total, InstId::new(0))?;
-        let mut next = user_start.clone();
-        *held = held.saturating_add(next.len() * std::mem::size_of::<u32>());
-        m.charge(next.len() * std::mem::size_of::<u32>())?;
-        for (i, inst) in body.insts.iter() {
-            inst.kind.for_each_value(|v| {
-                if let Value::Inst(d) = v {
-                    if let Some(at) = next.get_mut(d.index()) {
-                        if let Some(slot) = users.get_mut(*at as usize) {
-                            *slot = i;
-                        }
-                        *at += 1;
-                    }
-                }
-            });
-        }
-        let consts = &cx.folder.consts;
-        let mut taint = filled(m, held, consts.len(), None)?;
-        for (c, k) in consts.iter() {
-            m.tick(1)?;
-            let t = const_taint(&k.value, cx.fcs, |ch| {
-                taint.get(ch.index()).copied().flatten()
-            });
-            if let Some(slot) = taint.get_mut(c.index()) {
-                *slot = t;
-            }
-        }
+        let users = Users::of(body, m)?;
+        *held = held.saturating_add(users.ledger_bytes());
+        let consts = &*cx.folder.consts;
+        let taint = const_taints(consts, cx.fcs, FcState::undefined, m, held)?;
+        let part = match cx.fcs.values().any(|f| f.partial) {
+            true => const_taints(consts, cx.fcs, |f| f.partial, m, held)?,
+            false => Vec::new(),
+        };
+        let edges = Edges::new(body, m, held)?;
         Ok(Solver {
             body,
             block_of,
-            user_start,
             users,
-            taint,
+            args: &[],
+            taint: Cow::Owned(taint),
+            part,
             val: filled(m, held, n, Lat::Top)?,
             sets: Sets::default(),
             exec: filled(m, held, body.blocks.len(), false)?,
-            edges: HashSet::new(),
-            phis: Phis::new(body, first, m, held)?,
+            phis: Phis::new(body, first, &edges, m, held)?,
+            edges,
             flow: Vec::new(),
             ssa: Vec::new(),
-            #[cfg(test)]
-            full_meet: false,
+            called: false,
             #[cfg(test)]
             check_slots: false,
         })
     }
 
     fn lat(&self, v: Value) -> Lat {
+        if let Value::Arg(a) = v {
+            return self.args.get(a.index()).copied().unwrap_or(Lat::Bottom);
+        }
         lat_of(&self.val, &self.taint, v)
     }
 
@@ -889,7 +1317,7 @@ impl<'b> Solver<'b> {
             Lat::Const(k) => match cx.folder.int(k) {
                 Some(x) => Decision::Taken(x),
                 None => match cx.folder.consts.get(k).map(|c| &c.value) {
-                    Some(Const::Undef | Const::Poison) => Decision::Undef,
+                    Some(Const::Undef | Const::Poison) if !self.called => Decision::Undef,
                     _ => Decision::All,
                 },
             },
@@ -904,24 +1332,21 @@ impl<'b> Solver<'b> {
     ) -> Result<(), Error> {
         self.exec_block(BlockId::new(0), m, held)?;
         loop {
-            if let Some((from, to)) = self.flow.pop() {
+            if let Some((edge, to)) = self.flow.pop() {
                 m.tick(1)?;
-                if !self.edges.insert((from, to)) {
-                    continue;
+                match self.edges.open.get_mut(edge as usize) {
+                    Some(open) if !*open => *open = true,
+                    _ => continue,
                 }
-                let bytes = std::mem::size_of::<(BlockId, BlockId)>() * 2;
-                m.charge(bytes)?;
-                *held = held.saturating_add(bytes);
                 // The PHIs of `to` meet the values the edge brings before any of them is visited.
-                self.phis.open(
-                    (from, to),
-                    (&self.val, &self.taint),
-                    &mut self.sets,
-                    m,
-                    held,
-                )?;
+                let more =
+                    self.phis
+                        .open(edge, (&self.val, &self.taint), &mut self.sets, m, held)?;
                 if self.exec.get(to.index()).copied().unwrap_or(true) {
                     // Newly executable edge into a live block: its PHIs see one more input.
+                    if !more {
+                        continue;
+                    }
                     let phis = span(&self.phis.first, to.index());
                     if let Some(block) = self.body.blocks.get(to) {
                         room(&mut self.ssa, phis.len(), m, held)?;
@@ -966,15 +1391,33 @@ impl<'b> Solver<'b> {
         Ok(())
     }
 
-    /// Push a CFG edge onto the flow worklist.
-    fn flow_to(
+    /// Push the edges out of block `b` that its terminator `kind` may take onto the flow worklist.
+    fn branch(
         &mut self,
-        edge: (BlockId, BlockId),
+        b: BlockId,
+        kind: &InstKind,
+        cx: &Context<'_>,
         m: &mut Meter,
         held: &mut usize,
     ) -> Result<(), Error> {
-        room(&mut self.flow, 1, m, held)?;
-        self.flow.push(edge);
+        let way = match kind {
+            InstKind::CondBr { c: v, .. } | InstKind::Switch { v, .. } => self.decide(*v, cx),
+            _ => Decision::All,
+        };
+        let mut out = self.edges.of(b, kind);
+        match way {
+            Decision::Taken(x) => {
+                let dest = dest(kind, x);
+                room(&mut self.flow, 1, m, held)?;
+                self.flow.extend(out.find(|&(_, to)| Some(to) == dest));
+            }
+            Decision::All => {
+                let count = span(&self.edges.first, b.index()).len();
+                room(&mut self.flow, count, m, held)?;
+                self.flow.extend(out);
+            }
+            Decision::Wait | Decision::Undef => {}
+        }
         Ok(())
     }
 
@@ -991,10 +1434,9 @@ impl<'b> Solver<'b> {
         if let Some(slot) = self.val.get_mut(i.index()) {
             *slot = merged;
         }
-        if let Some(us) = self.users.get(span(&self.user_start, i.index())) {
-            room(&mut self.ssa, us.len(), m, held)?;
-            self.ssa.extend_from_slice(us);
-        }
+        let users = self.users.get(i);
+        room(&mut self.ssa, users.len(), m, held)?;
+        self.ssa.extend_from_slice(users);
         self.phis.changed(i, merged, m)
     }
 
@@ -1027,7 +1469,6 @@ impl<'b> Solver<'b> {
         held: &mut usize,
         fold: impl Fn(&mut Folder<'_>, &[ConstId], &mut Meter) -> Result<Option<ConstId>, Error>,
     ) -> Result<Lat, Error> {
-        let mut members = Vec::with_capacity(ops.len());
         let mut any_top = false;
         let mut any_bottom = false;
         let mut choices = 1usize;
@@ -1038,9 +1479,7 @@ impl<'b> Solver<'b> {
                 Lat::Top => any_top = true,
                 Lat::Bottom => any_bottom = true,
                 lat @ (Lat::Const(_) | Lat::Set(_)) => {
-                    let set = self.sets.of(lat);
-                    choices = choices.saturating_mul(set.as_slice().len());
-                    members.push(set);
+                    choices = choices.saturating_mul(self.sets.of(lat).as_slice().len());
                 }
             }
         }
@@ -1057,16 +1496,17 @@ impl<'b> Solver<'b> {
         if any_bottom || choices > CHOICES {
             return Ok(Lat::Bottom);
         }
-        let mut consts = Vec::with_capacity(members.len());
+        // Most visits end above, at an operand that varies: only one that folds lists its operands.
+        let sets = ops.iter().map(|&v| self.sets.of(self.lat(v)));
         if choices == 1 {
-            consts.extend(
-                members
-                    .iter()
-                    .filter_map(|set| set.as_slice().first().copied()),
-            );
+            let consts: Vec<ConstId> = sets
+                .filter_map(|set| set.as_slice().first().copied())
+                .collect();
             return Ok(fold(&mut cx.folder, &consts, m)?.map_or(Lat::Bottom, Lat::Const));
         }
         m.tick(units(choices))?;
+        let members: Vec<Members> = sets.collect();
+        let mut consts = Vec::with_capacity(members.len());
         let mut answers = [ConstId::new(0); CHOICES];
         for (k, slot) in answers.iter_mut().take(choices).enumerate() {
             // Choice `k` in mixed radix over the operands' member counts.
@@ -1085,6 +1525,50 @@ impl<'b> Solver<'b> {
         }
         self.sets
             .make(answers.get_mut(..choices).unwrap_or(&mut []), m, held)
+    }
+
+    /// The lattice value of an `insertelement`, `insertvalue` or `shufflevector` over `ops`: an
+    /// undefined operand beside constants leaves undefined only the lanes or members it fills
+    /// ([`Folder::parts`]); every other one is [`Solver::pure`]'s.
+    fn placed(
+        &mut self,
+        ops: &[Value],
+        cx: &mut Context<'_>,
+        m: &mut Meter,
+        held: &mut usize,
+        fold: impl Fn(&mut Folder<'_>, &[ConstId], &mut Meter) -> Result<Option<ConstId>, Error>,
+    ) -> Result<Lat, Error> {
+        if !(ops.iter()).any(|&v| matches!(self.lat(v), Lat::Fc(_))) {
+            return self.pure(ops, cx, m, held, fold);
+        }
+        let mut by: Option<Undefined> = None;
+        let mut top = false;
+        let mut parts = Vec::with_capacity(ops.len());
+        for &v in ops {
+            match self.lat(v) {
+                Lat::Const(c) => parts.push(Ok(c)),
+                Lat::Fc(i) => {
+                    by = Some(by.map_or(i, |j| j.min(i)));
+                    parts.push(Err(self.value_ty(v, cx)?));
+                }
+                Lat::Top => top = true,
+                Lat::Set(_) | Lat::Bottom => return self.pure(ops, cx, m, held, fold),
+            }
+        }
+        match by {
+            _ if top => Ok(Lat::Top),
+            None => self.pure(ops, cx, m, held, fold),
+            Some(by) => Ok(match cx.folder.parts(&parts, m, fold)? {
+                Parts::Known(c) => Lat::Const(c),
+                Parts::Undefined | Parts::Unfolded => Lat::Fc(by),
+            }),
+        }
+    }
+
+    /// The type of `v`, an instruction's value or a constant.
+    fn value_ty(&self, v: Value, cx: &Context<'_>) -> Result<TypeId, Error> {
+        let ty = self.body.value_ty(cx.folder.consts, &[], v);
+        ty.ok_or_else(|| invariant("an undefined value without a type"))
     }
 
     /// `a op b` with one operand undefined, where the other can decide it: that operand when it
@@ -1121,6 +1605,9 @@ impl<'b> Solver<'b> {
         cx: &mut Context<'_>,
         m: &mut Meter,
     ) -> Result<Option<Lat>, Error> {
+        if self.called {
+            return Ok(None);
+        }
         let (mut nan, mut zero, mut run) = (None, false, false);
         for &v in ops {
             match self.lat(v) {
@@ -1166,7 +1653,10 @@ impl<'b> Solver<'b> {
             .copied()
             .unwrap_or(BlockId::new(0));
         let ty = inst.ty;
-        let never = |_: &mut Folder<'_>, _: &[ConstId], _: &mut Meter| Ok(None);
+        let globals = cx.globals;
+        let fold = |f: &mut Folder<'_>, c: &[ConstId], m: &mut Meter| {
+            f.inst(&inst.kind, ty, c, globals, m)
+        };
         let new = match &inst.kind {
             InstKind::BinOp { op, fmf, a, b, .. } => {
                 let op = *op;
@@ -1178,85 +1668,32 @@ impl<'b> Solver<'b> {
                 };
                 match folded {
                     Some(lat) => lat,
-                    None => self.pure(&[*a, *b], cx, m, held, |f, c, m| match c {
-                        [x, y] => f.binop(op, ty, *x, *y, m),
-                        _ => Ok(None),
-                    })?,
+                    None => self.pure(&[*a, *b], cx, m, held, fold)?,
                 }
             }
-            InstKind::ICmp { pred, a, b } => {
-                let pred = *pred;
-                self.pure(&[*a, *b], cx, m, held, |f, c, m| match c {
-                    [x, y] => f.icmp(pred, ty, *x, *y, m),
-                    _ => Ok(None),
-                })?
+            InstKind::ICmp { a, b, .. }
+            | InstKind::FCmp { a, b, .. }
+            | InstKind::ExtractElement { vec: a, idx: b } => {
+                self.pure(&[*a, *b], cx, m, held, fold)?
             }
-            InstKind::FCmp { pred, a, b, .. } => {
-                let pred = *pred;
-                self.pure(&[*a, *b], cx, m, held, |f, c, m| match c {
-                    [x, y] => f.fcmp(pred, ty, *x, *y, m),
-                    _ => Ok(None),
-                })?
-            }
-            InstKind::Cast { op, v } => {
-                let op = *op;
-                self.pure(&[*v], cx, m, held, |f, c, m| match c {
-                    [x] => f.cast(op, *x, ty, m),
-                    _ => Ok(None),
-                })?
-            }
-            InstKind::Freeze(v) => self.pure(&[*v], cx, m, held, |f, c, m| match c {
-                [x] => f.freeze(*x, m),
-                _ => Ok(None),
-            })?,
-            InstKind::ExtractElement { vec, idx } => {
-                self.pure(&[*vec, *idx], cx, m, held, |f, c, m| match c {
-                    [v, x] => f.extract_element(*v, *x, m),
-                    _ => Ok(None),
-                })?
-            }
+            InstKind::Cast { v, .. }
+            | InstKind::Freeze(v)
+            | InstKind::FNeg { v, .. }
+            | InstKind::ExtractValue { agg: v, .. } => self.pure(&[*v], cx, m, held, fold)?,
             InstKind::InsertElement { vec, elt, idx } => {
-                self.pure(&[*vec, *elt, *idx], cx, m, held, |f, c, m| match c {
-                    [v, e, x] => f.insert_element(ty, *v, *e, *x, m),
-                    _ => Ok(None),
-                })?
+                self.placed(&[*vec, *elt, *idx], cx, m, held, fold)?
             }
-            InstKind::ExtractValue { agg, indices } => {
-                self.pure(&[*agg], cx, m, held, |f, c, m| match c {
-                    [a] => f.extract_value(*a, indices, m),
-                    _ => Ok(None),
-                })?
+            InstKind::InsertValue { agg: a, val: b, .. } | InstKind::ShuffleVector { a, b, .. } => {
+                self.placed(&[*a, *b], cx, m, held, fold)?
             }
-            InstKind::InsertValue { agg, val, indices } => {
-                self.pure(&[*agg, *val], cx, m, held, |f, c, m| match c {
-                    [a, v] => f.insert_value(*a, *v, indices, m),
-                    _ => Ok(None),
-                })?
-            }
-            InstKind::FNeg { v, .. } => self.pure(&[*v], cx, m, held, never)?,
-            InstKind::ShuffleVector { a, b, mask } => {
-                self.pure(&[*a, *b], cx, m, held, |f, c, m| match c {
-                    [x, y] => f.shuffle(ty, *x, *y, mask, m),
-                    _ => Ok(None),
-                })?
-            }
-            InstKind::Gep {
-                src_ty,
-                base,
-                indices,
-                inbounds,
-            } => match self.lat(*base) {
+            InstKind::Gep { base, indices, .. } => match self.lat(*base) {
                 // An address in an unsupplied constant's global, whatever its indices.
                 Lat::Fc(i) => Lat::Fc(i),
                 _ => {
                     let mut ops = Vec::with_capacity(indices.len() + 1);
                     ops.push(*base);
                     ops.extend_from_slice(indices);
-                    // A field of a constant global SCCP reads is its address constant.
-                    let (gep, globals) = ((*src_ty, *inbounds, ty), cx.globals);
-                    self.pure(&ops, cx, m, held, |f, c, m| {
-                        const_loads::constant_field_address(f, globals, gep, c, m)
-                    })?
+                    self.pure(&ops, cx, m, held, fold)?
                 }
             },
             InstKind::Select { c, t, f, .. } => {
@@ -1271,10 +1708,6 @@ impl<'b> Solver<'b> {
                     },
                     Lat::Set(_) | Lat::Bottom => union(t, f, &mut self.sets, m, held)?,
                 }
-            }
-            #[cfg(test)]
-            InstKind::Phi { incoming, .. } if self.full_meet => {
-                self.full_phi(incoming, b, m, held)?
             }
             InstKind::Phi { .. } => self.phi(i, b)?,
             InstKind::Load {
@@ -1300,9 +1733,8 @@ impl<'b> Solver<'b> {
                             .and_then(|g| g.init)
                             .map_or(Lat::Bottom, Lat::Const)
                     }
-                    // An integer field of a constant global: the initializer's constant there.
-                    _ => const_loads::constant_field_load(&mut cx.folder, cx.globals, k, ty, m)?
-                        .map_or(Lat::Bottom, Lat::Const),
+                    // An integer or pointer field of a constant global: the initializer's constant.
+                    _ => fold(&mut cx.folder, &[k], m)?.map_or(Lat::Bottom, Lat::Const),
                 },
             },
             InstKind::Call(call) if is_normalize(&inst.kind) => match call.args.first() {
@@ -1336,53 +1768,15 @@ impl<'b> Solver<'b> {
             InstKind::Call(call) if is_fma(&inst.kind) => self
                 .float_fold((false, call.fmf), &call.args, ty, cx, m)?
                 .unwrap_or(Lat::Bottom),
-            kind @ InstKind::Call(_) => match is_defined_arg(kind, cx.folder.consts, cx.fcs) {
-                Some(Some(g)) => {
-                    let supplied = cx.fcs.get(&g).is_some_and(|f| f.supplied);
-                    let c = cx.folder.consts.intern(
-                        Constant {
-                            ty,
-                            value: Const::Int(u64::from(supplied)),
-                        },
-                        m,
-                    )?;
-                    Lat::Const(c)
+            kind @ InstKind::Call(_) => match known_call(kind, cx.folder.consts, cx.fcs) {
+                Some(x) => {
+                    let value = Const::Int(x);
+                    Lat::Const(cx.folder.consts.intern(Constant { ty, value }, m)?)
                 }
-                _ => Lat::Bottom,
+                None => Lat::Bottom,
             },
-            InstKind::Br { dest, .. } => return self.flow_to((b, *dest), m, held),
-            InstKind::CondBr { c, t, f, .. } => {
-                match self.decide(*c, cx) {
-                    Decision::Taken(x) => {
-                        self.flow_to((b, if x == 0 { *f } else { *t }), m, held)?
-                    }
-                    Decision::All => {
-                        self.flow_to((b, *t), m, held)?;
-                        self.flow_to((b, *f), m, held)?;
-                    }
-                    Decision::Wait | Decision::Undef => {}
-                }
-                return Ok(());
-            }
-            InstKind::Switch {
-                v, default, cases, ..
-            } => {
-                match self.decide(*v, cx) {
-                    Decision::Taken(x) => {
-                        let dest = cases
-                            .iter()
-                            .find(|&&(case, _)| case == x)
-                            .map_or(*default, |&(_, d)| d);
-                        self.flow_to((b, dest), m, held)?;
-                    }
-                    Decision::All => {
-                        room(&mut self.flow, cases.len() + 1, m, held)?;
-                        self.flow.push((b, *default));
-                        self.flow.extend(cases.iter().map(|&(_, d)| (b, d)));
-                    }
-                    Decision::Wait | Decision::Undef => {}
-                }
-                return Ok(());
+            kind @ (InstKind::Br { .. } | InstKind::CondBr { .. } | InstKind::Switch { .. }) => {
+                return self.branch(b, kind, cx, m, held)
             }
             _ => Lat::Bottom,
         };
@@ -1431,17 +1825,19 @@ impl<'b> Solver<'b> {
         Ok(())
     }
 
-    /// Whether `b`'s edge to `dest` is its only executable one among `succs`. A condition that
-    /// was a constant and then undefined opened its first way too; that branch stays.
-    fn only_edge(
-        &self,
-        b: BlockId,
-        dest: BlockId,
-        succs: impl IntoIterator<Item = BlockId>,
-    ) -> bool {
-        succs
-            .into_iter()
-            .all(|s| s == dest || !self.edges.contains(&(b, s)))
+    /// Whether block `b`'s edge to `dest` is the only executable one its terminator `kind` has. A
+    /// condition that was a constant and then undefined opened its first way too; that branch stays.
+    fn only_edge(&self, b: BlockId, kind: &InstKind, dest: BlockId) -> bool {
+        let mut out = self.edges.of(b, kind);
+        out.all(|(edge, to)| to == dest || !self.edges.is_open(edge))
+    }
+
+    /// Whether an edge from block `from` to block `to` is executable.
+    fn leads(&self, from: BlockId, to: BlockId) -> bool {
+        self.body.terminator(from).is_some_and(|t| {
+            let mut out = self.edges.of(from, &t.kind);
+            out.any(|(edge, dest)| dest == to && self.edges.is_open(edge))
+        })
     }
 
     /// Record in `reads` each unsupplied constant whose undefined value a kept instruction of
@@ -1456,9 +1852,16 @@ impl<'b> Solver<'b> {
         let mut found = Vec::new();
         match kind {
             InstKind::Phi { incoming, .. } => {
+                // Parallel edges' entries lie side by side: their edge is looked up once.
+                let mut last = None;
                 for &(v, p) in incoming.iter() {
-                    if let (true, Lat::Fc(k)) = (self.edges.contains(&(p, b)), self.lat(v)) {
-                        found.push(k);
+                    if let Lat::Fc(k) = self.lat(v) {
+                        let open = match last {
+                            Some((q, open)) if q == p => open,
+                            _ => self.leads(p, b),
+                        };
+                        last = Some((p, open));
+                        found.extend(open.then_some(k));
                     }
                 }
             }
@@ -1487,9 +1890,11 @@ impl<'b> Solver<'b> {
             return Ok(None);
         };
         // The rewritten call is the edit's until the body is rebuilt.
-        let bytes = std::mem::size_of::<Call>().saturating_add(call.heap_bytes());
-        m.charge(bytes)?;
-        *held = held.saturating_add(bytes);
+        hold(
+            m,
+            held,
+            std::mem::size_of::<Call>().saturating_add(call.heap_bytes()),
+        )?;
         let mut args = call.args.clone();
         for a in args.iter_mut() {
             if let Lat::Const(c) = self.lat(*a) {
@@ -1543,7 +1948,7 @@ impl<'b> Solver<'b> {
                     || is_normalize(&inst.kind)
                     || int_op(&inst.kind).is_some()
                     || is_fma(&inst.kind)
-                    || is_defined_arg(&inst.kind, cx.folder.consts, cx.fcs).is_some();
+                    || known_call(&inst.kind, cx.folder.consts, cx.fcs).is_some();
                 match (&inst.kind, lat) {
                     // A field's address constant serves the loads it folds; the instruction stays,
                     // and goes when nothing uses it.
@@ -1573,47 +1978,18 @@ impl<'b> Solver<'b> {
                         Lat::Fc(_) => edit.replace(i, *f),
                         Lat::Top | Lat::Set(_) | Lat::Bottom => {}
                     },
-                    (InstKind::CondBr { c, t, f, hints }, _) => {
-                        if let Decision::Taken(x) = self.decide(*c, cx) {
-                            let dest = if x == 0 { *f } else { *t };
-                            if !self.only_edge(b, dest, [*t, *f]) {
-                                continue;
-                            }
-                            edit.rewrite.insert(
-                                i,
-                                InstKind::Br {
-                                    dest,
-                                    hints: *hints,
-                                },
-                            );
-                        }
-                    }
                     (
-                        InstKind::Switch {
-                            v,
-                            default,
-                            cases,
-                            hints,
-                        },
+                        kind @ (InstKind::CondBr { c: v, hints, .. }
+                        | InstKind::Switch { v, hints, .. }),
                         _,
                     ) => {
                         if let Decision::Taken(x) = self.decide(*v, cx) {
-                            let dest = cases
-                                .iter()
-                                .find(|&&(case, _)| case == x)
-                                .map_or(*default, |&(_, d)| d);
-                            let all =
-                                std::iter::once(*default).chain(cases.iter().map(|&(_, d)| d));
-                            if !self.only_edge(b, dest, all) {
+                            let dest = dest(kind, x).filter(|&to| self.only_edge(b, kind, to));
+                            let Some(dest) = dest else {
                                 continue;
-                            }
-                            edit.rewrite.insert(
-                                i,
-                                InstKind::Br {
-                                    dest,
-                                    hints: *hints,
-                                },
-                            );
+                            };
+                            let hints = *hints;
+                            edit.rewrite.insert(i, InstKind::Br { dest, hints });
                         }
                     }
                     (InstKind::Call(call), _) => {
@@ -1623,6 +1999,19 @@ impl<'b> Solver<'b> {
                     }
                     _ => {}
                 }
+                if !self.part.is_empty() {
+                    // A global undefined in part folds as any constant one: the use of its address
+                    // names what leaves it so.
+                    let mut found = Vec::new();
+                    inst.kind.for_each_value(|v| {
+                        if let Value::Const(c) = v {
+                            found.extend(self.part.get(c.index()).copied().flatten());
+                        }
+                    });
+                    for k in found {
+                        read(&mut reads, k, m)?;
+                    }
+                }
                 let replaced = edit.replace.get(i.index()).is_some_and(Option::is_some);
                 match (&inst.kind, replaced) {
                     // A `select` decided on an undefined condition reads it.
@@ -1630,6 +2019,15 @@ impl<'b> Solver<'b> {
                         if let Lat::Fc(k) = self.lat(*c) {
                             read(&mut reads, k, m)?;
                         }
+                    }
+                    // A constant with a lane or member read as zero from an undefined operand.
+                    (
+                        InstKind::InsertElement { .. }
+                        | InstKind::InsertValue { .. }
+                        | InstKind::ShuffleVector { .. },
+                        true,
+                    ) if matches!(lat, Lat::Const(_)) => {
+                        self.reads_of(b, &inst.kind, &mut reads, m)?;
                     }
                     // An undefined value kept as itself (an address) reads nothing until its own
                     // kept uses do.

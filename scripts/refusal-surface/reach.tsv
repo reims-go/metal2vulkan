@@ -1,26 +1,24 @@
 # Reach marks of docs/REFUSALS.md: section<TAB>variant<TAB>mark<TAB>why. Marks: system (a guest's
 # CoreAnimation, CoreImage or VideoToolbox plausibly reaches it), app (a typical Metal app from
 # public API), rare (specialized public API), none (no public API path). A judgment, kept by hand;
-# refusal_surface.py lists every variant that has none (--missing-reach).
+# refusal_surface.py --check names every variant that has none.
 feature	LibraryKind	none	a metallib file type Apple's toolchain is not seen to write
-feature	Stage	none	a stage outside AIR's public stages
+feature	Stage	none	an intersection function, which no Metal pipeline takes as its stage, or a stage outside AIR's public stages
 feature	AddressSpace	none	Apple's AGX library address spaces
 feature	ModuleRecord	none	LLVM constructs AIR does not emit
 feature	Instruction	none	LLVM instructions AIR does not emit
 feature	Type	none	LLVM types AIR does not emit
 feature	CallingConvention	none	LLVM calling conventions AIR does not use
 feature	UnknownIntrinsic	rare	AIR from a newer compiler (macOS 27 AIR 2.9)
-feature	AgxUnmodeled	rare	Apple's own libraries' AGX intrinsics
-feature	StaticInitializer	none	LLVM initializers AIR does not emit
+feature	AgxUnmodeled	none	AGX intrinsics in Apple's own libraries, which no MSL source can name
+feature	StaticInitializer	rare	a program-scope constant Metal leaves a constructor for, and refuses the function too: one computed from function constants by a maths function, copied from another whole, filled by a loop into a table, or read across members; and, where Metal makes the function, by a division of vectors by zero
 feature	Recursion	rare	recursion through visible functions
-feature	DynamicCall	rare	function pointers and function tables
+feature	DynamicCall	rare	a function pointer stored to a buffer or merged with a data pointer, a table or function pointer that changes between a recursion's activations
 feature	InlineAsm	none	inline assembly other than the empty asm("") decode drops, which MSL refuses to compile
 feature	Linking	rare	dynamic libraries and linked functions
 feature	SimdWidth	app	simdgroup functions on a device whose subgroups cannot run 32 wide for the use
 feature	PartialThreadgroups	app	a dispatchThreads grid that is not whole threadgroups, of a kernel whose partial-threadgroups variant cannot be made
-feature	IrreducibleConvergent	rare	irreducible loops around barriers or simd operations
-feature	ComputeDerivativesWithSimd	rare	derivatives in a kernel
-feature	ComputeDerivatives	rare	derivatives in a kernel
+feature	ComputeDerivatives	none	derivatives in a kernel, which Metal's compiler refuses in every language version it takes (2.3 to 4.1)
 feature	QuadOperations	app	quad shuffles in kernels on devices without quad operations there
 feature	SimdgroupMatrix	rare	simdgroup matrix kernels
 feature	SimdgroupMatrix16x16x16	rare	16x16x16 simdgroup matrix products (Metal: Apple10 GPUs and later)
@@ -28,7 +26,7 @@ feature	ArgumentBufferTextures	app	argument buffers holding textures and sampler
 feature	ArgumentBufferObjects	rare	pipeline states and ICBs in argument buffers
 feature	DereferenceLoadedPointer	app	pointers loaded from argument buffers
 feature	HandleAsPointer	rare	resource handles used as byte pointers
-feature	ConstantGlobalEscaping	rare	a constant global whose address escapes
+feature	ConstantGlobalEscaping	rare	a program-scope constant that holds a function's address beside data a function reads
 feature	ThreadgroupMemorySize	rare	threadgroup memory past a smaller device's limit
 feature	ZeroedThreadgroupMemory	rare	threadgroup memory on a device without shaderZeroInitializeWorkgroupMemory, which Vulkan 1.3 requires
 feature	CoherentMemory	rare	coherent(device) accesses
@@ -38,16 +36,13 @@ feature	DescriptorCount	app	many textures or buffers in one stage on a smaller d
 feature	Float64Arithmetic	rare	doubles (MSL has none outside Apple's own code)
 feature	Format	system	pixel formats a device lacks for a use (CoreVideo's 4:2:x and 10-bit formats among them)
 feature	DivergentImplicitLod	app	implicit-LOD sampling through a dynamically chosen texture
-feature	ImplicitLodOutsideFragment	rare	implicit-LOD sampling outside fragment functions
 feature	MinLodClamp	rare	min_lod_clamp on a device without shaderResourceMinLod
 feature	TexelOffset	app	texel offsets a device cannot apply
 feature	GatherExtended	rare	gathers with dynamic offsets or components
-feature	TwoPlaneBicubic	rare	bicubic samples of a texture of a two-plane format (YCBCR10_420_2P, RGB10A8_2P_XR10)
 feature	StorageImageMultisample	rare	writable multisampled textures
 feature	StorageTextureInVertexStage	rare	writable textures in vertex functions
 feature	CubeArray	rare	cube arrays on a device without imageCubeArray
 feature	SamplerAnisotropy	app	anisotropic samplers on a device without samplerAnisotropy
-feature	SamplerBorderColor	app	border colors a device cannot express
 feature	SamplerLodBias	app	constexpr samplers with an LOD bias
 feature	SamplerCompare	app	compare samplers a device cannot apply to the image
 feature	PixelSamplerCompare	none	Apple's compiler rejects it
@@ -79,15 +74,14 @@ feature	RasterizationRateMap	rare	rasterization rate maps
 feature	GpuEncodedIndirectCommands	rare	indirect command buffers encoded by a kernel
 feature	VulkanVersion	none	a device below Vulkan 1.2
 feature	PushWindow	none	a description whose maxPushConstantsSize is below 128 bytes, less than Vulkan lets a device report
-feature	IdentityDomains	none	the identity domains, which the runtime alone takes and which lower only kernels over buffer slots, textures in slots or argument buffers, and runtime samplers, so far
+feature	IdentityDomains	rare	a function that holds a form the runtime README's known gaps name, such as a program-scope constant table past 64 KiB or an argument buffer's cube read as an array
 feature	Constant	none	LLVM constant forms AIR does not emit
 feature	Attribute	none	LLVM ABI attributes AIR does not use
 feature	BitcodeRecord	none	bitcode records AIR does not emit
 feature	SyncScope	none	synchronization scopes AIR does not use
 feature	SubgroupOperations	app	simdgroup functions in a stage a device's subgroups do not support
 feature	DirectCall	rare	variadic or byval calls the inliner cannot take
-feature	WideSwitchLiteral	rare	64-bit switch literals
-feature	Lowering	system	the catch-all of lowering families not landed: any shader can meet one
+feature	Lowering	system	the catch-all of the lowering families: an operation no other feature names
 feature	SamplerAddressMode	app	mirror-clamp-to-edge on a device without it
 feature	AlphaToOne	rare	alphaToOneEnabled on a device without alphaToOne
 feature	StageStoresAndAtomics	app	stores or atomics in vertex or fragment functions on a device without the feature
@@ -131,9 +125,7 @@ ratemap	SampleCount	rare	a rate map axis of more distinct samples than measured 
 budget	Time	none	a translation past its deadline: a defect of ours to fix on any supported input (AGENTS.md: 20 seconds)
 feature	PrivateRenderState	none	Apple-private pipeline fields of OpenGL on Metal (no public header)
 feature	CommandPredication	none	Apple-private command predication on a device without buffer device addresses
-feature	ProgramScopeResource	app	MSL 3.2 textures, samplers and threadgroup memory bound at program scope (macOS 15 and later)
-feature	ProgramScopeSharedSlot	rare	MSL 3.2 program-scope buffers aliasing another argument of another type at one index
-feature	ProgramScopeLinked	rare	MSL 3.2 program-scope bindings in a linked visible function or a dynamic library
-feature	ProgramScopeRead	none	a read of a program-scope buffer's global that Apple's compiler is not seen to write
+feature	ProgramScopeSharedSlot	rare	MSL 3.2 program-scope arguments aliasing another argument of another type at one index
+feature	ProgramScopeRead	none	a read of a program-scope argument's global that Apple's compiler is not seen to write
+feature	ExternalInitialization	system	a constant of a library of the system's own that takes its value from outside it
 feature	GenericPointer	system	MSL 4.1 generic pointers held in memory or of two spaces (macOS 27 and later)
-feature	WideLines	none	a line under the Apple-private setLineWidth: at a width other than 1 drawn as the band, whose pipeline form the translator does not build (a selected slice or viewport, barycentric weights, multiview, synthesized geometry, too many stage outputs)

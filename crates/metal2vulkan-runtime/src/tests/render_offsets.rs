@@ -5,34 +5,6 @@ use super::{
 use crate::hazard::Access;
 
 #[test]
-fn batch_tail_only_stops_on_device_loss() {
-    use super::{batch_tail, BatchStop, Error};
-    use ash::vk;
-
-    assert!(matches!(batch_tail(Ok(7)), Ok(Some(7))));
-    assert!(matches!(
-        batch_tail::<()>(Err(Error::Vulkan {
-            call: "vkCreateGraphicsPipelines",
-            result: vk::Result::ERROR_OUT_OF_DEVICE_MEMORY,
-        })),
-        Ok(None)
-    ));
-    assert!(matches!(
-        batch_tail::<()>(Err(Error::Vulkan {
-            call: "vkAllocateMemory",
-            result: vk::Result::ERROR_DEVICE_LOST,
-        })),
-        Err(BatchStop::Device {
-            completed: 1,
-            error: Error::Vulkan {
-                call: "vkAllocateMemory",
-                result: vk::Result::ERROR_DEVICE_LOST,
-            },
-        })
-    ));
-}
-
-#[test]
 fn indexes_offset_uses_by_stage_and_slot() {
     let layout = OffsetLayout::new(
         &[
@@ -49,15 +21,28 @@ fn indexes_offset_uses_by_stage_and_slot() {
             binding,
             index,
             stride: BindingStride::Static(16),
+            mask: u64::from(binding) & 3,
+            end: 16,
+            per_vertex: true,
         }),
         &[(FRAGMENT, 3, Access::Read), (VERTEX, 4, Access::Write)],
     );
-    assert!(matches!(layout.uses(VERTEX, 4), [OffsetUse::Vertex(0)]));
+    assert!(matches!(
+        layout.uses(VERTEX, 4),
+        [OffsetUse::Vertex {
+            binding: 0,
+            mask: 3
+        }]
+    ));
     let vertex = layout.uses(VERTEX, 3);
     assert_eq!(vertex.len(), 2);
-    assert!(vertex
-        .iter()
-        .any(|used| matches!(used, OffsetUse::Vertex(1))));
+    assert!(vertex.iter().any(|used| matches!(
+        used,
+        OffsetUse::Vertex {
+            binding: 1,
+            mask: 1
+        }
+    )));
     assert!(vertex
         .iter()
         .any(|used| matches!(used, OffsetUse::Bounds(12))));
@@ -88,10 +73,10 @@ mod on_device {
     use super::super::{fill_push, RenderCommandEncoder};
     use crate::buffer::BufferObject;
     use crate::tests::command::on_device::each_device_in_both_forms;
+    use crate::tests::command::on_device::ran;
     use crate::tests::draw::on_device::{
-        descriptor, examples, library, pass, run, state, target, Buffers,
+        descriptor, examples, library, pass, state, target, Buffers,
     };
-    use crate::tests::labels::Label;
     use crate::{
         Buffer, BufferLayout, CommandBuffer, ComputePipelineDescriptor, Device, DispatchType,
         Error, IndexBuffer, IndexClass, MemoryClass, Refusal, TextureDescriptor, TexturePlace,
@@ -123,10 +108,21 @@ mod on_device {
             (&encoder.tables, encoder.facts.nil, [0; 3]),
             [
                 encoder.alpha_test,
-                encoder.viewport_count as u32,
-                (encoder.viewports[0].znear as f32).to_bits(),
-                ((encoder.viewports[0].zfar - encoder.viewports[0].znear) as f32).to_bits(),
+                encoder.viewport_count.into(),
+                encoder.factor_stride as u32,
+                encoder.factor_scale.to_bits(),
+                encoder.patch_control_points,
             ],
+            (
+                || {
+                    [
+                        encoder.viewports[0].znear,
+                        encoder.viewports[0].zfar - encoder.viewports[0].znear,
+                    ]
+                    .map(|word| word as f32)
+                },
+                || [0.0; 4],
+            ),
             (
                 &encoder.moved,
                 &encoder.shadow_slots,
@@ -170,14 +166,12 @@ mod on_device {
 
     #[test]
     fn draws_from_the_same_buffers_with_new_offsets() {
-        let (Some(examples), Some(colors), Some(attributes)) = (
+        let (examples, colors, attributes) = (
             examples(),
             library(&engine_dir().join("a2c_coverage.ll")),
             library(&engine_dir().join("fca_vertex_unread_attribute.ll")),
-        ) else {
-            return;
-        };
-        each_device_in_both_forms(Label::DrawOffsets, |name, _, device| {
+        );
+        each_device_in_both_forms(|name, _, device| {
             let exercise = || -> Result<(), Box<dyn std::error::Error>> {
                 let format = PixelFormat::RGBA8Unorm;
                 let mut desc = descriptor(&examples, "colored_fragment", format);
@@ -308,7 +302,7 @@ mod on_device {
                 draw(&mut encoder, 3)?;
                 compare_full_push(&encoder);
                 encoder.end_encoding();
-                run(name, &commands);
+                ran(name, &commands);
                 Ok(())
             };
             let result = exercise();
@@ -398,13 +392,13 @@ mod on_device {
         encoder.set_vertex_buffer_offset(32, 0)?;
         encoder.draw_indexed_primitives(triangle, 0, indexed, 1, 0, 0)?;
         assert!(
-            encoder.facts.held && !encoder.push_filled,
-            "{name}: full path"
+            encoder.facts.held && encoder.push_filled,
+            "{name}: Managed index takes the fast path"
         );
+        compare_full_push(&encoder);
         assert_eq!(counters.metrics().over_copies, copies);
 
         draw(&mut encoder, 3)?;
-        assert!(encoder.push_filled);
         encoder.set_vertex_buffer_offset(48, 0)?;
         encoder.draw_indexed_primitives(triangle, 3, indexed, 1, 0, 0)?;
         assert_eq!(counters.metrics().over_copies, copies + 1);
@@ -413,15 +407,19 @@ mod on_device {
         encoder.set_vertex_buffer(Some(&indices), 0, 0)?;
         draw(&mut encoder, 3)?;
         assert!(encoder.facts.managed && encoder.push_filled);
+        let first = encoder.push.clone();
         encoder.set_vertex_buffer_offset(16, 0)?;
         draw(&mut encoder, 0)?;
         assert!(
-            encoder.facts.held && !encoder.push_filled,
-            "{name}: Managed slot"
+            encoder.facts.held && encoder.push_filled && encoder.facts.managed,
+            "{name}: Managed slot takes the fast path"
         );
-        println!("draw_managed_indices: {name}: full path for index and slot, one copy back");
+        assert_ne!(encoder.push, first);
+        compare_full_push(&encoder);
+        draw(&mut encoder, 3)?;
+        println!("draw_managed_indices: {name}: fast path for index and slot, one copy back");
         encoder.end_encoding();
-        run(name, &commands);
+        ran(name, &commands);
         Ok(())
     }
 }

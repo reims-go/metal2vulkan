@@ -9,57 +9,50 @@
 //! original code and reads only the selector value stored on the same path, so every invocation
 //! executes the same sequence of original blocks.
 //!
+//! A loop entered at several places may hold tangled operations. Its source has no iteration that
+//! says which invocations run one together, and neither MSL nor AIR names them. The dispatch
+//! header gives it one: the invocations of the loop meet at `D`, and those that reach a block in
+//! one passage through the body run it together, whatever entry each came by. Invocations that all
+//! run the same blocks, as a barrier asks, stay together throughout.
+//!
 //! A round adds at most `2k + 1` blocks per irreducible loop, so the output is O((n + e)·d) for
 //! irreducible nesting depth `d`. Refusals, all before the round allocates anything:
 //!
-//! - a tangled original block inside an irreducible loop: `Unsupported{IrreducibleConvergent}`
-//!   (`NotRepresentable`: dispatch changes which dynamic instances invocations share, and the
-//!   source defines no reconvergence to preserve), located at that block;
 //! - nesting deeper than `Limit::IrreducibleDepth` (the loop forest refuses it);
 //! - more nodes than `Limit::OutputBlocks` allows for the pruned input (`4(n+e)+1024`).
 //!
 //! Node splitting is never used (worst case exponential, and it would duplicate tangled code).
 
-use super::cfg::{invariant, Block, Content, Node, StructCfg, Term};
-use super::CfgView;
+use super::cfg::{Block, Content, Node, StructCfg, Term};
+use super::loops::LoopGraph;
 use crate::budget::{Meter, IRREDUCIBLE_DEPTH};
-use crate::error::{Error, Feature, Limit, Unsupported};
+use crate::error::{invariant, Error, Limit};
 use crate::graph::{Cfg, LoopForest, LoopId};
 
 /// P1 with the standard output cap for the graph as P0 left it. On error, the ledger holds
 /// exactly what `sc` holds (`sc` may have grown before a later round refused).
 #[cfg(test)]
-pub fn resolve(sc: &mut StructCfg, view: &impl CfgView, meter: &mut Meter) -> Result<(), Error> {
+pub fn resolve(sc: &mut StructCfg, meter: &mut Meter) -> Result<(), Error> {
     let cap = crate::budget::output_blocks_cap(sc.len() as u64, sc.edge_count() as u64);
-    resolve_capped(sc, view, meter, cap)
+    resolve_capped(sc, meter, cap).map(|graph| graph.release(meter))
 }
 
-/// P1 with an explicit output-node cap.
-pub fn resolve_capped(
+/// P1 with an explicit output-node cap. The answer is the control flow and the loops of the graph
+/// it leaves, still charged, which P2 reads ([`super::loops::Loops`]).
+pub(super) fn resolve_capped(
     sc: &mut StructCfg,
-    view: &impl CfgView,
     meter: &mut Meter,
     cap: u64,
-) -> Result<(), Error> {
+) -> Result<LoopGraph, Error> {
     // Each round removes one level of irreducible nesting; the forest refuses deeper nests.
     for _ in 0..=IRREDUCIBLE_DEPTH {
-        let cfg = Cfg::build(&*sc, meter)?;
-        let step = match LoopForest::compute(&cfg, meter) {
-            Ok(forest) => {
-                let step = if forest.is_reducible_graph() {
-                    Ok(true)
-                } else {
-                    round(sc, view, &cfg, &forest, meter, cap).map(|()| false)
-                };
-                meter.release(forest.ledger_bytes());
-                step
-            }
-            Err(e) => Err(e.into()),
-        };
-        meter.release(cfg.ledger_bytes());
-        if step? {
-            return Ok(());
+        let graph = LoopGraph::of(sc, meter)?;
+        if graph.forest.is_reducible_graph() {
+            return Ok(graph);
         }
+        let resolved = round(sc, &graph.cfg, &graph.forest, meter, cap);
+        graph.release(meter);
+        resolved?;
     }
     Err(invariant(
         "irreducible resolution did not converge within the depth cap",
@@ -69,7 +62,6 @@ pub fn resolve_capped(
 /// Resolve every outermost irreducible loop of `forest`.
 fn round(
     sc: &mut StructCfg,
-    view: &impl CfgView,
     cfg: &Cfg<Node>,
     forest: &LoopForest<Node>,
     meter: &mut Meter,
@@ -82,34 +74,12 @@ fn round(
             continue;
         }
         resolved = Some(l);
-        refuse_tangled(sc, view, forest, l, meter)?;
         let k = forest.entries(l).len();
         let added = (sc.len() as u64)
             .saturating_add(2u64.saturating_mul(k as u64))
             .saturating_add(1);
         meter.bound(Limit::OutputBlocks, added, cap)?;
         dispatch(sc, cfg, forest, l, meter)?;
-    }
-    Ok(())
-}
-
-fn refuse_tangled(
-    sc: &StructCfg,
-    view: &impl CfgView,
-    forest: &LoopForest<Node>,
-    l: LoopId,
-    meter: &mut Meter,
-) -> Result<(), Error> {
-    for b in forest.blocks(l) {
-        meter.tick(1)?;
-        if let Content::Code(original) = sc.block(b)?.content {
-            if view.has_tangled(original) {
-                return Err(Error::Unsupported(
-                    Unsupported::not_representable(Feature::IrreducibleConvergent)
-                        .at(view.location(original)),
-                ));
-            }
-        }
     }
     Ok(())
 }

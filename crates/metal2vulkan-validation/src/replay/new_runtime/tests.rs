@@ -188,11 +188,10 @@ fn a_record_without_the_tessellation_key_is_unrecorded() {
     );
 }
 
-/// A tessellation factor scale of 1, Metal's default, plays as nothing, as a float or a double;
-/// any other scale is a skipped render command of its own kind; a scale that is no float is
-/// refused.
+/// A tessellation factor scale plays as the encoder's, stored as a float or a double; a scale that
+/// is no float is refused.
 #[test]
-fn a_tessellation_factor_scale_other_than_1_is_a_skipped_render_command() {
+fn a_tessellation_factor_scale_is_read_as_a_float() {
     let call = |scale: Value| Call {
         selector: "setTessellationFactorScale:".into(),
         receiver: 4,
@@ -201,16 +200,8 @@ fn a_tessellation_factor_scale_other_than_1_is_a_skipped_render_command() {
         answers: Vec::new(),
     };
     let read = |scale| super::render::factor_scale(&call(scale));
-    assert_eq!(read(Value::F32(1.0)).unwrap(), None);
-    assert_eq!(read(Value::F64(1.0)).unwrap(), None);
-    assert_eq!(
-        read(Value::F32(2.0)).unwrap().as_deref(),
-        Some("TessellationFactorScale")
-    );
-    assert_eq!(
-        read(Value::F32(0.5)).unwrap().as_deref(),
-        Some("TessellationFactorScale")
-    );
+    assert_eq!(read(Value::F32(1.0)).unwrap(), 1.0);
+    assert_eq!(read(Value::F64(0.5)).unwrap(), 0.5);
     assert!(read(Value::Uint(1)).is_err());
 }
 
@@ -263,55 +254,6 @@ fn a_fault_s_access_is_placed_among_the_stream_s_buffers_and_heaps() {
     }
     let placed = place(&at(0x5_0000, 0x4), &[], &freed);
     assert_eq!(placed, " outside every buffer and heap of the stream");
-}
-
-/// The `over copies by frame` line: each frame's over-copy bytes by the buffer's memory class and
-/// by cause, as the calls are located, their mean and the largest frame's, with the textures in
-/// an image of their own that frame's calls named, a view as its texture and a released one no
-/// more; the open frame counts once a call of it is located.
-#[test]
-fn over_copies_by_frame_give_the_mean_and_the_largest_frame() {
-    let mut frames = super::over_frames::OverFrames::default();
-    let mut m = rt::Metrics::default();
-    assert_eq!(frames.line(&m), "over copies by frame: no frame");
-    frames.made(5);
-    frames.made(6);
-    frames.viewed(5, 7);
-    // 9 is in no image of its own, nor its view 10.
-    frames.viewed(9, 10);
-    // Frame 0: a pitch copy of a Shared buffer's, of texture 5, named itself and through its view.
-    frames.located();
-    frames.named(&[5, 7, 9, 10]);
-    m.over_copy_bytes = 100;
-    m.over_copy_bytes_shared = 100;
-    m.over_copy_bytes_pitch = 100;
-    frames.ended(&m);
-    // Frame 1: a Private buffer's whose linear image the device does not make, and a dma-buf's,
-    // of textures 5 and 6; 6 is released.
-    frames.located();
-    frames.named(&[6, 5]);
-    m.over_copy_bytes = 400;
-    m.over_copy_bytes_private = 200;
-    m.over_copy_bytes_shared = 200;
-    m.over_copy_bytes_linear = 200;
-    m.over_copy_bytes_dma_buf = 100;
-    frames.released(6);
-    frames.ended(&m);
-    // Frame 2, open: host memory's, a copy at a use and a restore pair, and 6 named once
-    // released.
-    frames.located();
-    frames.named(&[6]);
-    m.over_copy_bytes = 420;
-    m.over_copy_bytes_shared = 220;
-    m.over_copy_bytes_host_memory = 12;
-    m.over_copy_bytes_host_memory_restore = 8;
-    assert_eq!(
-        frames.line(&m),
-        "over copies by frame, 3 frames as the calls played: mean bytes=140 private=66 shared=73 \
-         pitch=33 dma_buf=33 host_memory=6 own_image=66; largest, frame 1 bytes=300 private=200 \
-         shared=100 pitch=0 dma_buf=100 host_memory=0 own_image=200, 2 textures in an image of \
-         their own its calls named"
-    );
 }
 
 /// A render pass descriptor uses an exported surface only while one of its attachments holds a
@@ -379,4 +321,18 @@ fn a_pass_uses_an_exported_surface_only_while_an_attachment_holds_one() {
         3,
         "object 0 clears the resolve texture"
     );
+}
+
+/// A read of the gauges takes them one at a time, so the read during which the last release goes
+/// may hold its texture and no release waiting. A play's gauges have settled only where the read
+/// before found none waiting already.
+#[test]
+fn a_read_during_which_the_last_release_goes_has_not_settled() {
+    let read = |textures: u64, waiting: u64| {
+        crate::replay::Gauges::from([("textures", textures), ("releases_waiting", waiting)])
+    };
+    assert!(!super::settled(&read(12, 1), &read(12, 0)));
+    assert!(!super::settled(&read(12, 0), &read(11, 0)));
+    assert!(!super::settled(&read(12, 0), &read(12, 1)));
+    assert!(super::settled(&read(11, 0), &read(11, 0)));
 }

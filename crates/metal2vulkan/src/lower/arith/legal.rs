@@ -45,7 +45,7 @@ use crate::error::{
 use crate::spirv::builder::{FunctionBuilder, ModuleBuilder};
 use crate::spirv::error::BResult;
 use crate::spirv::ids::{ConstId as SConstId, DemoteTy, ScalarTy, TypeId, Value as SValue};
-use crate::spirv::ir::{ConstBits, Constant, Type as SType};
+use crate::spirv::ir::{Constant, Type as SType};
 
 /// The most scalar leaves (vector lanes counted singly) an aggregate SSA value may expand to. It
 /// bounds the memory of every [`DemoteTy`], [`LoweredConst`], and SPIR-V type or constant this
@@ -198,17 +198,7 @@ pub fn f64_to_f16(x: f64) -> u16 {
 
 /// The value of IEEE half bits `h` (NaNs keep their payload's top bits).
 pub fn f16_to_f64(h: u16) -> f64 {
-    let sign = if h & 0x8000 != 0 { -1.0 } else { 1.0 };
-    let e = i32::from((h >> 10) & 0x1F);
-    let m = f64::from(h & 0x3FF);
-    match e {
-        0 => sign * m * 2f64.powi(-24),
-        31 if m == 0.0 => sign * f64::INFINITY,
-        31 => f64::from(f32::from_bits(
-            (u32::from(h & 0x8000) << 16) | 0x7F80_0000 | (u32::from(h & 0x3FF) << 13),
-        )),
-        _ => sign * (1.0 + m / 1024.0) * 2f64.powi(e - 15),
-    }
+    f64::from(crate::float16::f16_bits_to_f32(h))
 }
 
 /// How one AIR scalar or vector is held: its element and lane count (1 for a scalar).
@@ -544,13 +534,18 @@ pub fn form_on(e: &Entry, p: &DeviceProfile, ty: AirTypeId) -> Result<Form, Erro
 /// attribute"), so such an input is not Metal's, on every profile: `InvalidInput`
 /// (`Abi(RoleTypeMismatch)`), never a capability that would not help.
 pub fn refuse_int64_interface(e: &Entry, ty: AirTypeId) -> Result<(), Error> {
-    if !is_wide_int(e.module.types(), ty) {
-        return Ok(());
+    match is_wide_int(e.module.types(), ty) {
+        true => Err(role_type_mismatch(e)),
+        false => Ok(()),
     }
-    Err(Error::InvalidInput(InputError::new(
+}
+
+/// The refusal of a value of entry `e` whose type its role does not take.
+fn role_type_mismatch(e: &Entry) -> Error {
+    Error::InvalidInput(InputError::new(
         InputErrorKind::Abi(AbiError::RoleTypeMismatch),
         Location::metadata(Some(e.ep.name.clone()), None, None),
-    )))
+    ))
 }
 
 /// Refuse a `bfloat` scalar or vector of AIR type `ty` as a fragment function's color output of
@@ -566,13 +561,10 @@ pub fn refuse_bfloat_color(e: &Entry, ty: AirTypeId) -> Result<(), Error> {
         Some(Type::Vector { elem, .. }) => types.get(*elem),
         other => other,
     };
-    if !matches!(scalar, Some(Type::BFloat)) {
-        return Ok(());
+    match scalar {
+        Some(Type::BFloat) => Err(role_type_mismatch(e)),
+        _ => Ok(()),
     }
-    Err(Error::InvalidInput(InputError::new(
-        InputErrorKind::Abi(AbiError::RoleTypeMismatch),
-        Location::metadata(Some(e.ep.name.clone()), None, None),
-    )))
 }
 
 /// Element form `h`, once profile `p` can hold its scalar ([`check_scalar`]). The element of a
@@ -788,10 +780,7 @@ fn scalar_type(mb: &mut ModuleBuilder, s: ScalarTy) -> BResult<Option<TypeId>> {
         ScalarTy::Bool => mb.ty(SType::Bool)?,
         ScalarTy::Int {
             bits: bits @ (32 | 64),
-        } => mb.ty(SType::Int {
-            width: bits,
-            signed: false,
-        })?,
+        } => mb.uint_ty(bits)?,
         ScalarTy::Float {
             bits: bits @ (16 | 32 | 64),
         } => mb.ty(SType::Float { width: bits })?,
@@ -807,10 +796,7 @@ fn const_id(mb: &mut ModuleBuilder, k: &LoweredConst) -> BResult<Option<SConstId
             let Some(t) = scalar_type(mb, *ty)? else {
                 return Ok(None);
             };
-            mb.constant(Constant::Scalar {
-                ty: t,
-                bits: ConstBits(*bits),
-            })?
+            mb.scalar_const(t, *bits)?
         }
         LoweredConst::Vector { elem, lanes } => {
             let Some(e) = scalar_type(mb, *elem)? else {
@@ -820,10 +806,7 @@ fn const_id(mb: &mut ModuleBuilder, k: &LoweredConst) -> BResult<Option<SConstId
             let ty = mb.ty(SType::Vector { elem: e, len })?;
             let mut parts = Vec::with_capacity(lanes.len());
             for b in lanes.iter() {
-                parts.push(mb.constant(Constant::Scalar {
-                    ty: e,
-                    bits: ConstBits(*b),
-                })?);
+                parts.push(mb.scalar_const(e, *b)?);
             }
             mb.constant(Constant::Composite {
                 ty,

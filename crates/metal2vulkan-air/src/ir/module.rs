@@ -2,14 +2,15 @@
 
 use super::attrs::{FnAttrs, ParamAttrs};
 use super::constant::ConstTable;
-use super::id::{Arena, BlockId, ConstId, FuncId, GlobalId, InstId, MdId, Sym, TypeId};
-use super::inst::{Align, CallConv, Inst};
+use super::id::{Arena, BlockId, ConstId, FuncId, GlobalId, Idx, InstId, MdId, Sym, TypeId};
+use super::inst::{Align, CallConv, Inst, Value};
 use super::layout::DataLayout;
 use super::metadata::{Md, NamedMd};
 use super::symbols::Symbols;
-use super::types::{AddrSpace, TypeTable};
+use super::types::{AddrSpace, Type, TypeTable};
 use crate::budget::Meter;
 use crate::error::Error;
+use std::sync::Arc;
 
 /// Linkage of a global or function.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -196,12 +197,53 @@ pub struct Function {
     pub ret_attrs: ParamAttrs,
     /// One entry per parameter of `ty`.
     pub params: Box<[Param]>,
-    /// The body of a definition; `None` for a declaration.
-    pub body: Option<Body>,
+    /// The body of a definition; `None` for a declaration. Copies of a module share it: a pass
+    /// gives a function another body ([`Function::set_body`]), or takes a copy of its own to
+    /// write in ([`Arc::make_mut`]).
+    pub body: Option<Arc<Body>>,
     /// The section the function is placed in, if any.
     pub section: Option<Section>,
     /// The function's alignment; `None` when the record gives none.
     pub align: Option<Align>,
+}
+
+impl Function {
+    /// The function `name` of function type `ty`, whose `params` parameters are plain: a
+    /// definition of the module's own where it has a `body`, else a declaration.
+    pub(crate) fn plain(
+        (name, ty): (Sym, TypeId),
+        params: usize,
+        body: Option<Body>,
+        m: &mut Meter,
+    ) -> Result<Function, Error> {
+        let mut ps = Vec::new();
+        m.reserve_exact(&mut ps, params)?;
+        ps.resize(params, Param::default());
+        Ok(Function {
+            name,
+            ty,
+            linkage: match body {
+                Some(_) => Linkage::Internal,
+                None => Linkage::External,
+            },
+            visibility: Visibility::Default,
+            unnamed_addr: UnnamedAddr::Significant,
+            cconv: CallConv::C,
+            attrs: FnAttrs::default(),
+            ret_attrs: ParamAttrs::default(),
+            params: ps.into_boxed_slice(),
+            body: body.map(Arc::new),
+            section: None,
+            align: None,
+        })
+    }
+
+    /// Give the function `body`, freeing the one it replaces ([`Body::release_shared`]).
+    pub fn set_body(&mut self, body: Body, m: &mut Meter) {
+        if let Some(replaced) = self.body.replace(Arc::new(body)) {
+            Body::release_shared(replaced, m);
+        }
+    }
 }
 
 /// A function body: blocks in layout order over one instruction arena. Block 0 is the entry.
@@ -251,8 +293,7 @@ impl Block {
 impl Body {
     /// An empty body with room for exactly `insts` instructions and `blocks` blocks, charged to
     /// the ledger: for a pass that knows the size of the body it builds before it pushes (the
-    /// inliner's exact counts, a rewrite's survivors), so the body holds no arena slack beside the
-    /// body it replaces.
+    /// inliner's exact counts), so the body holds no arena slack beside the body it replaces.
     pub fn with_capacity(insts: usize, blocks: usize, m: &mut Meter) -> Result<Body, Error> {
         let mut body = Body::default();
         body.insts.reserve_exact(insts, m)?;
@@ -271,6 +312,23 @@ impl Body {
     pub fn push_inst(&mut self, inst: Inst, m: &mut Meter) -> Result<InstId, Error> {
         m.charge(inst.kind.heap_bytes())?;
         self.insts.push(inst, m)
+    }
+
+    /// The id the next appended instruction takes: where the next block starts.
+    pub fn next_inst(&self) -> Result<InstId, Error> {
+        InstId::from_index(self.insts.len())
+            .ok_or_else(|| crate::error::invariant("instruction ids"))
+    }
+
+    /// Append the block, named `name`, of the instructions appended from `start` on.
+    pub fn push_block(
+        &mut self,
+        start: InstId,
+        name: Option<Sym>,
+        m: &mut Meter,
+    ) -> Result<BlockId, Error> {
+        let end = self.next_inst()?;
+        self.blocks.push(Block { start, end, name }, m)
     }
 
     /// The heap bytes the body holds: its arenas' capacity and every instruction's boxed payload.
@@ -298,6 +356,14 @@ impl Body {
         m.release(bytes);
     }
 
+    /// [`Body::release`] for a function's body. A copy of a module charges for the bodies it
+    /// shares as if it held its own, so each copy returns them as it lets them go.
+    pub fn release_shared(body: Arc<Body>, m: &mut Meter) {
+        let bytes = body.footprint();
+        drop(body);
+        m.release(bytes);
+    }
+
     /// The instructions of `block`, in order.
     pub fn block_insts(&self, block: BlockId) -> impl Iterator<Item = (InstId, &Inst)> + '_ {
         self.blocks
@@ -305,6 +371,38 @@ impl Body {
             .into_iter()
             .flat_map(Block::inst_ids)
             .filter_map(|id| Some((id, self.insts.get(id)?)))
+    }
+
+    /// The block holding instruction `id` (blocks tile the arena in order).
+    pub fn block_of(&self, id: InstId) -> Option<BlockId> {
+        let (mut lo, mut hi) = (0usize, self.blocks.len());
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let b = BlockId::from_index(mid)?;
+            let block = self.blocks.get(b)?;
+            if id < block.start {
+                hi = mid;
+            } else if id >= block.end {
+                lo = mid + 1;
+            } else {
+                return Some(b);
+            }
+        }
+        None
+    }
+
+    /// The type of value `v` of the body, of a function of parameter types `params`.
+    pub(crate) fn value_ty(
+        &self,
+        consts: &ConstTable,
+        params: &[TypeId],
+        v: Value,
+    ) -> Option<TypeId> {
+        match v {
+            Value::Inst(i) => self.insts.get(i).map(|i| i.ty),
+            Value::Arg(a) => params.get(a.index()).copied(),
+            Value::Const(c) => consts.ty(c),
+        }
     }
 
     /// The terminator of `block`.
@@ -345,4 +443,14 @@ pub struct ModuleParts {
     pub source_filename: Option<Sym>,
     /// The target data layout.
     pub data_layout: DataLayout,
+}
+
+impl ModuleParts {
+    /// The parameter types of function `func`.
+    pub(crate) fn params(&self, func: FuncId) -> Option<&[TypeId]> {
+        match self.types.get(self.funcs.get(func)?.ty)? {
+            Type::Function { params, .. } => Some(params),
+            _ => None,
+        }
+    }
 }

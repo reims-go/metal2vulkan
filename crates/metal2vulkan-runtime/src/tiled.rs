@@ -13,7 +13,8 @@
 //!   views). Nothing is copied at the make or at the call.
 //! - **Taken by the first use in queue order.** A command buffer that keeps a tiled texture, as its
 //!   encoders name it (`CommandBuffer::keep_texture`, once a command buffer), notes it in the
-//!   segment it is recording, the run of its commands since its last event wait. As the submit
+//!   segment its last event wait opened, its first where it has none: the segments a signal or a
+//!   heap placement's check opened since hold commands of the same stretch. As the submit
 //!   thread stages that segment, in the device's queue order, it takes the fill of each noted
 //!   texture that owes one ([`stage`]) and records the fills into a command buffer of their own
 //!   ahead of the segment's, in its submit info, as `crate::alias` records the moves a segment's
@@ -46,9 +47,10 @@
 use crate::command::DeviceLoss;
 use crate::counters::{home_moves, Counters, Metric};
 use crate::device::Core;
-use crate::error::Error;
-use crate::record::{end_own, memory_barrier, next_own, Reach, Recorder};
+use crate::pass;
+use crate::record::{end_own, staged, Recorder};
 use crate::texture::{TextureInner, TextureObject};
+use crate::unordered::{IMAGE_ACCESSES, IMAGE_WRITES};
 use ash::vk;
 use metal2vulkan::metal::format as formats;
 use metal2vulkan::metal::PixelFormat;
@@ -134,19 +136,14 @@ impl Fill {
         old: vk::ImageLayout,
         new: vk::ImageLayout,
     ) -> vk::ImageMemoryBarrier2<'static> {
-        vk::ImageMemoryBarrier2::default()
-            .old_layout(old)
-            .new_layout(new)
-            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-            .image(self.image)
-            .subresource_range(vk::ImageSubresourceRange {
-                aspect_mask: self.aspects,
-                base_mip_level: levels.start,
-                level_count: levels.end - levels.start,
-                base_array_layer: 0,
-                layer_count: 1,
-            })
+        let range = vk::ImageSubresourceRange {
+            aspect_mask: self.aspects,
+            base_mip_level: levels.start,
+            level_count: levels.end - levels.start,
+            base_array_layer: 0,
+            layer_count: 1,
+        };
+        pass::moved(self.image, range, old, new)
     }
 
     /// The blit that makes `level` from the one above it, the level whole.
@@ -202,9 +199,9 @@ impl Fill {
 ///
 /// # Safety
 ///
-/// `command` is recording outside any render pass, and it or what it leads keeps each image and
-/// buffer until it retires; where an image has more than one level, its format takes the blits of
-/// its [`Lower`] (with the linear filter, a filterable one), as its make checked.
+/// `command` is recording outside any render pass, nothing in it yet, and it or what it leads keeps
+/// each image and buffer until it retires; where an image has more than one level, its format takes
+/// the blits of its [`Lower`] (with the linear filter, a filterable one), as its make checked.
 pub(crate) unsafe fn record(
     device: &ash::Device,
     command: vk::CommandBuffer,
@@ -218,19 +215,18 @@ pub(crate) unsafe fn record(
         return;
     }
     let levels = fills.iter().map(Fill::chained).max().unwrap_or(1);
-    // Every level is written whole, so each moves from the undefined layout.
+    // Every level is written whole, so each moves from the undefined layout, after every earlier
+    // use of the image. Earlier writes of the buffer are visible already: every command buffer ends
+    // with a barrier that makes its own so.
     let away: Vec<_> = (fills.iter())
         .map(|fill| {
             fill.barrier(0..fill.levels, vk::ImageLayout::UNDEFINED, fill.into_layout)
                 .src_stage_mask(S::ALL_COMMANDS)
-                .src_access_mask(A::MEMORY_WRITE)
+                .src_access_mask(IMAGE_WRITES)
                 .dst_stage_mask(S::COPY | S::BLIT | S::CLEAR)
                 .dst_access_mask(A::TRANSFER_WRITE)
         })
         .collect();
-    // Every earlier command runs first, its writes of the buffer visible to the copies and its
-    // reads of the image done before they overwrite it.
-    let earlier = [memory_barrier(Reach::Commands)];
     let mut barriers: u64 = 1;
     let mut moved = home_moves(&away);
     // SAFETY: the caller's contract; each region lies in its buffer and image, checked at the
@@ -238,9 +234,7 @@ pub(crate) unsafe fn record(
     unsafe {
         device.cmd_pipeline_barrier2(
             command,
-            &vk::DependencyInfo::default()
-                .memory_barriers(&earlier)
-                .image_memory_barriers(&away),
+            &vk::DependencyInfo::default().image_memory_barriers(&away),
         );
         for fill in fills {
             device.cmd_copy_buffer_to_image(
@@ -303,14 +297,14 @@ pub(crate) unsafe fn record(
                         .src_stage_mask(S::BLIT)
                         .src_access_mask(A::NONE)
                         .dst_stage_mask(S::ALL_COMMANDS)
-                        .dst_access_mask(A::MEMORY_READ | A::MEMORY_WRITE)
+                        .dst_access_mask(IMAGE_ACCESSES)
                 });
                 let written = fill
                     .barrier(last..fill.levels, fill.into_layout, fill.home)
                     .src_stage_mask(S::COPY | S::BLIT | S::CLEAR)
                     .src_access_mask(A::TRANSFER_WRITE)
                     .dst_stage_mask(S::ALL_COMMANDS)
-                    .dst_access_mask(A::MEMORY_READ | A::MEMORY_WRITE);
+                    .dst_access_mask(IMAGE_ACCESSES);
                 read.into_iter().chain([written])
             })
             .collect();
@@ -342,15 +336,7 @@ pub(crate) fn stage(
     if fills.is_empty() {
         return Ok(None);
     }
-    let lost = |error: Error| match error {
-        Error::Vulkan { call, result } => DeviceLoss::of(call)(result),
-        error => unreachable!("a recorder fails only in a Vulkan call: {error}"),
-    };
-    let recorder = match recorder {
-        Some(recorder) => recorder,
-        None => recorder.insert(core.recorders.take(&core.device).map_err(lost)?),
-    };
-    let command = next_own(core, recorder).map_err(lost)?;
+    let command = staged(core, recorder)?;
     // SAFETY: the command buffer is recording, and only the submit thread has it; the command
     // buffer it leads keeps each texture, which holds its buffer, until it retires.
     unsafe {

@@ -9,29 +9,42 @@
 //! The test asks the device's queries itself, in the order the runtime asks them, and prints the
 //! form each texture takes, so lavapipe's leg says which one it takes there. Each test runs two
 //! arms: the device's own queries, and the device tests' stand-in for an external image query
-//! that refuses a linear image made for a dma-buf (`Core::linear_dma_buf_refused`), under which
+//! that refuses a linear image made for a dma-buf (`Stands::linear_dma_buf_refused`), under which
 //! a device that offers the explicit modifier image takes it, lavapipe among them.
 
 #[cfg(all(target_os = "linux", any(m2v_gpu, m2v_cpu_icd)))]
 mod on_device {
     use crate::tests::command::on_device::each_device;
-    use crate::tests::draw::on_device::{descriptor, examples, floats, run, state, Buffers};
-    use crate::tests::import::on_device::{memfd, releasing, udmabuf, wait_until};
-    use crate::tests::labels::Label;
+    use crate::tests::command::on_device::ran;
+    use crate::tests::draw::on_device::{descriptor, examples, floats, state, Buffers};
+    use crate::tests::import::on_device::{import_memfd, memfd, releasing, udmabuf, wait_until};
     use crate::tests::real_size::on_device::{kernel_read, Pack, Readers};
+    use crate::tests::skips::skipped;
     use crate::texture::{misread_pitch, TextureObject};
     use crate::{
-        Block, BufferLayout, ColorAttachmentDescriptor, CommandQueue, Device, Error,
-        FunctionDescriptor, IndexClass, Limit, LoadAction, MemoryClass, OverCause, PixelFormat,
-        PlaneLayoutCause, PrimitiveType, RenderCommandEncoder, RenderPassDescriptor,
-        RenderPipelineDescriptor, StageSource, StorageMode, StoreAction, Texture,
-        TextureDescriptor, TexturePlace, TextureType, TextureUsage,
+        Block, BufferLayout, ColorAttachmentDescriptor, CommandQueue, Device, Error, ExportHandle,
+        FunctionDescriptor, IndexClass, Limit, LoadAction, MemoryClass, Metrics, OverCause,
+        PixelFormat, PlaneLayoutCause, PlaneSpec, PrimitiveType, RenderCommandEncoder,
+        RenderPassDescriptor, RenderPipelineDescriptor, StageSource, StorageMode, StoreAction,
+        SurfaceForm, SurfaceSpec, Texture, TextureDescriptor, TexturePlace, TextureType,
+        TextureUsage,
     };
     use ash::vk;
     use std::fs::File;
     use std::os::unix::fs::FileExt;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
+
+    /// The copies `metrics` counts under `OverCause::PlaneLayout`, of whichever
+    /// `PlaneLayoutCause`.
+    fn plane_layout(metrics: &Metrics) -> u64 {
+        (metrics.over(OverCause::PlaneLayout(PlaneLayoutCause::Moved))).copies
+    }
+
+    /// The copies `metrics` counts under `OverCause::Allocations`.
+    fn allocations(metrics: &Metrics) -> u64 {
+        metrics.over(OverCause::Allocations).copies
+    }
 
     /// A texture the tests lay over a dma-buf: its pixel format, the image format the runtime
     /// holds it in, its texel's bytes, and its size.
@@ -100,12 +113,12 @@ mod on_device {
 
     /// The arms each test runs: the device's own queries, and the device tests' stand-in for an
     /// external image query that refuses a linear image made for a dma-buf
-    /// (`Core::linear_dma_buf_refused`), set while the arm runs ([`refusing`]).
+    /// (`Stands::linear_dma_buf_refused`), set while the arm runs ([`refusing`]).
     const ARMS: [(bool, &str); 2] = [(false, "its own query"), (true, "the linear image refused")];
 
     /// Sets the stand-in that refuses a linear image made for a dma-buf (`refused`).
     fn refusing(device: &Device, refused: bool) {
-        (device.core().linear_dma_buf_refused).store(refused, Ordering::Relaxed);
+        (device.core().stands.linear_dma_buf_refused).store(refused, Ordering::Relaxed);
     }
 
     /// The usage of a sampled texture's linear image: sampled, and both transfers, as a blit's
@@ -246,38 +259,6 @@ mod on_device {
         }
     }
 
-    /// A dma-buf of a memfd of `len` bytes, `bytes` written into the memfd first, imported: the
-    /// block, the memfd and the release's flag. `None`, printed, where the host has no
-    /// `/dev/udmabuf`, the device imports no dma-buf, or its rule takes no type for it.
-    fn imported(
-        test: &str,
-        name: &str,
-        device: &Device,
-        bytes: &[u8],
-    ) -> Option<(Block, File, Arc<AtomicBool>)> {
-        let len = bytes.len() as u64;
-        if device.core().imports.dma_buf.is_none() {
-            println!("{test}: {name}: imports no dma-buf; not run");
-            return None;
-        }
-        let memfd = memfd(len);
-        let Some(fd) = udmabuf(&memfd, 0, len) else {
-            println!("{test}: {name}: no /dev/udmabuf here; not run");
-            return None;
-        };
-        let file = File::from(memfd);
-        file.write_all_at(bytes, 0).expect("the CPU's bytes");
-        let (release, released) = releasing();
-        match device.import_dma_buf(fd, len, release) {
-            Ok((block, _)) => Some((block, file, released)),
-            Err(Error::Limit(Limit::ImportType { .. } | Limit::ImportCoherence { .. })) => {
-                println!("{test}: {name}: no type taken for the dma-buf; not run");
-                None
-            }
-            Err(error) => panic!("{name}: the import: {error}"),
-        }
-    }
-
     /// The byte at `at` of the dma-buf in `round`: the low byte of a mix of the two (SplitMix64's
     /// finalizer), so the bytes repeat at no period, and a texture read at one pitch never matches
     /// its texels at another, as a pattern of period 256 bytes would at a pitch 256 bytes off.
@@ -329,7 +310,7 @@ mod on_device {
         ))
         .unwrap_or_else(|error| panic!("{name}: the read: {error}"));
         encoder.end_encoding();
-        run(name, &command_buffer);
+        ran(name, &command_buffer);
         let contents = out.contents().expect("Shared");
         // SAFETY: the buffer's bytes, which no command writes any more.
         unsafe { std::slice::from_raw_parts(contents.as_ptr(), len as usize) }.to_vec()
@@ -344,7 +325,7 @@ mod on_device {
     }
 
     /// The pitch the plane layout test's stand-in for a driver that lays its own pitch
-    /// (`Core::plane_layout_own_pitch`) lays its plane at, as AMDVLK 2025.Q2.1 lays an
+    /// (`Stands::plane_layout_own_pitch`) lays its plane at, as AMDVLK 2025.Q2.1 lays an
     /// `A8Unorm` 96x24 plane, below the [`PAST_PITCH`] asked.
     const DRIVERS_PITCH: u64 = 256;
 
@@ -359,7 +340,7 @@ mod on_device {
 
     /// The forms test's arms: [`ARMS`], then the linear image refused under the device tests'
     /// stand-in for a driver that lays each explicit image's plane at a pitch of its own
-    /// (`Core::plane_layout_own_pitch`), [`FORMS_OWN_PITCH`], no shape's asked pitch.
+    /// (`Stands::plane_layout_own_pitch`), [`FORMS_OWN_PITCH`], no shape's asked pitch.
     const FORMS_ARMS: [(bool, u64, &str); 3] = [
         (ARMS[0].0, 0, ARMS[0].1),
         (ARMS[1].0, 0, ARMS[1].1),
@@ -387,7 +368,7 @@ mod on_device {
     /// bytes, in place with no copy counted.
     #[test]
     fn every_device_lays_a_texture_over_a_dma_buf_in_the_form_its_queries_give() {
-        each_device(Label::DmaBufModifierForms, |name, _, device| {
+        each_device(|name, _, device| {
             let pitches: Vec<u64> = (SHAPES.iter())
                 .map(|shape| {
                     let answer = (device.minimum_linear_texture_alignment(shape.pixel_format))
@@ -400,8 +381,8 @@ mod on_device {
                 .max()
                 .unwrap_or(0);
             let len = (BUFFER_AT + span).next_multiple_of(4096);
-            let test = "dma_buf_modifier forms";
-            let Some((block, file, released)) = imported(test, name, &device, &round_bytes(len, 0))
+            let Some((block, file, released)) =
+                import_memfd(name, &device, &round_bytes(len, 0), len)
             else {
                 return;
             };
@@ -418,7 +399,7 @@ mod on_device {
             let mut round = 0;
             for (refused, own, arm) in FORMS_ARMS {
                 refusing(&device, refused);
-                (device.core().plane_layout_own_pitch).store(own, Ordering::Relaxed);
+                (device.core().stands.plane_layout_own_pitch).store(own, Ordering::Relaxed);
                 let held = counters.gauges().over_imports;
                 // Every texture of the arm lives until its end, so the over imports only rise.
                 let mut textures = Vec::new();
@@ -519,7 +500,7 @@ mod on_device {
                 });
             }
             refusing(&device, false);
-            (device.core().plane_layout_own_pitch).store(0, Ordering::Relaxed);
+            (device.core().stands.plane_layout_own_pitch).store(0, Ordering::Relaxed);
             drop((queue, whole, inner, block));
             wait_until(&device, "the release", || released.load(Ordering::SeqCst));
             drop(file);
@@ -627,15 +608,9 @@ mod on_device {
     /// read.
     #[test]
     fn a_texture_over_a_dma_buf_reads_its_rows_at_its_pitch_in_every_read() {
-        let Some(examples) = examples() else {
-            return;
-        };
-        let Some(kernels) = crate::tests::real_size::on_device::library() else {
-            return;
-        };
-        let Some(overs) = crate::tests::real_size_overs::on_device::library() else {
-            return;
-        };
+        let examples = examples();
+        let kernels = crate::tests::real_size::on_device::library();
+        let overs = crate::tests::real_size_overs::on_device::library();
         let function = |f: &str| {
             StageSource::Function(FunctionDescriptor::new(
                 overs.function(f).expect("the function"),
@@ -653,7 +628,7 @@ mod on_device {
                 (format, own_pixel, centre)
             })
             .collect();
-        each_device(Label::DmaBufModifierPitches, |name, _, device| {
+        each_device(|name, _, device| {
             let test = "dma_buf_modifier pitches";
             let span = (WIDE.iter())
                 .flat_map(|&shape| {
@@ -662,7 +637,8 @@ mod on_device {
                 .max()
                 .unwrap_or(0);
             let len = (FAR + span).next_multiple_of(4096);
-            let Some((block, file, released)) = imported(test, name, &device, &round_bytes(len, 0))
+            let Some((block, file, released)) =
+                import_memfd(name, &device, &round_bytes(len, 0), len)
             else {
                 return;
             };
@@ -801,8 +777,7 @@ mod on_device {
                         reads.push(("draw sample", by_sample == complement, rows));
                         let after = counters.metrics();
                         let copies = after.over_copies - before.over_copies;
-                        let plane =
-                            after.over_copies_plane_layout - before.over_copies_plane_layout;
+                        let plane = plane_layout(&after) - plane_layout(&before);
                         let answers = (reads.iter())
                             .map(|(read, right, rows)| match right {
                                 true => format!("{read} right ({rows})"),
@@ -864,7 +839,7 @@ mod on_device {
             .unwrap_or_else(|error| panic!("{what}: {error}"));
         encode(&mut encoder).unwrap_or_else(|error| panic!("{what}: the draw: {error}"));
         encoder.end_encoding();
-        run(what, &command_buffer);
+        ran(what, &command_buffer);
         read(what, device, queue, &target, shape)
     }
 
@@ -875,7 +850,7 @@ mod on_device {
     /// `VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT`. A driver that validates the plane
     /// lays it where asked or refuses it; AMDVLK 2025.Q2.1 takes the asked place alone and lays
     /// the rows at a pitch of its own. Under the device tests' stand-in for such a driver
-    /// (`Core::plane_layout_own_pitch`), its pitch.
+    /// (`Stands::plane_layout_own_pitch`), its pitch.
     fn drivers_answer(
         name: &str,
         device: &Device,
@@ -926,7 +901,7 @@ mod on_device {
                 // SAFETY: nothing holds the image, bound to nothing.
                 unsafe { core.device.destroy_image(image, None) };
                 // The stand-in for a driver that lays its own pitch answers here too.
-                let pitch = match (core.plane_layout_own_pitch).load(Ordering::Relaxed) {
+                let pitch = match (core.stands.plane_layout_own_pitch).load(Ordering::Relaxed) {
                     0 => laid.row_pitch,
                     own => own,
                 };
@@ -942,10 +917,10 @@ mod on_device {
     enum Stand {
         /// None: the driver answers for itself.
         Off,
-        /// The driver refuses the plane (`Core::plane_layout_refused`).
+        /// The driver refuses the plane (`Stands::plane_layout_refused`).
         Refused,
         /// The driver makes the image and lays its plane at a pitch of its own
-        /// (`Core::plane_layout_moved`).
+        /// (`Stands::plane_layout_moved`).
         Moved,
     }
 
@@ -957,19 +932,19 @@ mod on_device {
     /// whose plane ends past the dma-buf (its place plus its height of rows at its pitch) though
     /// its last row ends within it, is the counted copy under `OverCause::PlaneLayout` of the
     /// cause found first, in the order the making checks them (`PlaneLayoutCause::PastDmaBuf`,
-    /// `Refused`, `Moved`), its copies counted in `Metrics::over_copies_plane_layout`; one the
+    /// `Refused`, `Moved`), its copies counted under `OverCause::PlaneLayout`; one the
     /// driver takes and lays where asked
     /// within the dma-buf is in place. Asked: an `A8Unorm` 96x24 at its tight row of 96 bytes, at
     /// its row rounded up to the linear alignment answer 64 bytes into the dma-buf, at a pitch of
     /// 512 bytes at the dma-buf's first byte, under each stand-in, under the stand-in for a driver
-    /// that lays a pitch of its own (`Core::plane_layout_own_pitch`, [`DRIVERS_PITCH`]) alone and
+    /// that lays a pitch of its own (`Stands::plane_layout_own_pitch`, [`DRIVERS_PITCH`]) alone and
     /// with the moving one, and then without them, and at
     /// that pitch where its plane ends 256 bytes past the dma-buf; the last three places and
     /// pitches are multiples of 256 bytes, as RADV takes a plane. Its texels read exact either
     /// way.
     #[test]
     fn a_texture_over_a_dma_buf_off_its_drivers_plane_layout_is_copied_under_its_cause() {
-        each_device(Label::DmaBufModifierPlaneLayout, |name, _, device| {
+        each_device(|name, _, device| {
             let shape = SHAPES[0];
             let test = "dma_buf_modifier plane layout";
             let answer = (device.minimum_linear_texture_alignment(shape.pixel_format))
@@ -1002,14 +977,15 @@ mod on_device {
             for (refused, arm) in ARMS {
                 let routed = route(&device, shape, refused);
                 if routed != Route::Explicit {
-                    println!(
-                        "{test}: {name}: {arm}: route {routed:?}, not the explicit image; not run"
+                    skipped(
+                        name,
+                        format_args!("{arm}: route {routed:?}, not the explicit image"),
                     );
                     continue;
                 }
                 refusing(&device, refused);
                 let Some((block, file, released)) =
-                    imported(test, name, &device, &round_bytes(len, 0))
+                    import_memfd(name, &device, &round_bytes(len, 0), len)
                 else {
                     refusing(&device, false);
                     return;
@@ -1019,7 +995,7 @@ mod on_device {
                 let counters = device.counters();
                 for (offset, pitch, stand, own) in places {
                     let core = device.core();
-                    (core.plane_layout_own_pitch).store(own, Ordering::Relaxed);
+                    (core.stands.plane_layout_own_pitch).store(own, Ordering::Relaxed);
                     let answer = drivers_answer(name, &device, shape, offset, pitch);
                     let taken_by_driver = answer == Some((offset, pitch));
                     let said = match answer {
@@ -1028,12 +1004,14 @@ mod on_device {
                     };
                     let ends_past = offset + rows * pitch > len;
                     let before = counters.metrics();
-                    (core.plane_layout_refused).store(stand == Stand::Refused, Ordering::Relaxed);
-                    (core.plane_layout_moved).store(stand == Stand::Moved, Ordering::Relaxed);
+                    (core.stands.plane_layout_refused)
+                        .store(stand == Stand::Refused, Ordering::Relaxed);
+                    (core.stands.plane_layout_moved)
+                        .store(stand == Stand::Moved, Ordering::Relaxed);
                     let made = buffer.new_texture(&shape.descriptor(), Some(index), offset, pitch);
-                    (core.plane_layout_refused).store(false, Ordering::Relaxed);
-                    (core.plane_layout_moved).store(false, Ordering::Relaxed);
-                    (core.plane_layout_own_pitch).store(0, Ordering::Relaxed);
+                    (core.stands.plane_layout_refused).store(false, Ordering::Relaxed);
+                    (core.stands.plane_layout_moved).store(false, Ordering::Relaxed);
+                    (core.stands.plane_layout_own_pitch).store(0, Ordering::Relaxed);
                     let texture = made.unwrap_or_else(|error| {
                         panic!("{name}: a texture over the dma-buf: {error}")
                     });
@@ -1073,7 +1051,7 @@ mod on_device {
                          texels"
                     );
                     let after = counters.metrics();
-                    let counted = after.over_copies_plane_layout - before.over_copies_plane_layout;
+                    let counted = plane_layout(&after) - plane_layout(&before);
                     match in_place {
                         true => assert_eq!(counted, 0, "{what}"),
                         false => {
@@ -1151,19 +1129,19 @@ mod on_device {
 
     /// Where the device's queries give a texture over a dma-buf its explicit modifier image
     /// ([`Route::Explicit`]), in either arm ([`ARMS`]), with the driver-bug row
-    /// `DriverBug::LinearPlanePitch` applying (on RADV, `Core::linear_plane_pitch`, and on every
-    /// device under the device tests' stand-in `Core::linear_plane_pitch_row`), a texture whose
+    /// `DriverBug::LinearPlanePitch` applying (on RADV, and on every
+    /// device under the device tests' stand-in `Stands::driver_bugs`), a texture whose
     /// plane the driver takes and lays where asked, its pitch in texels times its rows no multiple
     /// of the slice [`misread_pitch`] names, is the counted copy under
-    /// `OverCause::PlaneLayout(PlaneLayoutCause::Misread)`, its copies counted in
-    /// `Metrics::over_copies_plane_layout`; any other is in place; one the driver refuses or lays
+    /// `OverCause::PlaneLayout(PlaneLayoutCause::Misread)`, its copies counted under
+    /// `OverCause::PlaneLayout`; any other is in place; one the driver refuses or lays
     /// elsewhere keeps that cause (`Refused`, `Moved`), checked first.
     /// Without the row each plane the driver takes and lays where asked is in place. Every texture
     /// reads its texels exact by a blit ([`MISREAD`]'s shapes and pitches, at the dma-buf's first
     /// byte).
     #[test]
     fn a_texture_over_a_dma_buf_at_a_pitch_its_driver_misreads_is_copied_under_misread() {
-        each_device(Label::DmaBufModifierMisread, |name, _, device| {
+        each_device(|name, _, device| {
             let test = "dma_buf_modifier misread";
             let len = (MISREAD.iter())
                 .flat_map(|(shape, pitches)| {
@@ -1177,11 +1155,13 @@ mod on_device {
             let count = u32::try_from(2 * 2 * cases).expect("a count");
             (device.grant_indices(IndexClass::Texture, first, count)).expect("a grant");
             let mut index = first;
-            let drivers_row = device.core().linear_plane_pitch;
+            let drivers_row = device
+                .core()
+                .has_bug(crate::floor::DriverBug::LinearPlanePitch);
             for (refused, arm) in ARMS {
                 refusing(&device, refused);
                 let Some((block, file, released)) =
-                    imported(test, name, &device, &round_bytes(len, 0))
+                    import_memfd(name, &device, &round_bytes(len, 0), len)
                 else {
                     refusing(&device, false);
                     return;
@@ -1192,10 +1172,12 @@ mod on_device {
                 for (shape, pitches) in MISREAD {
                     let routed = route(&device, shape, refused);
                     if routed != Route::Explicit {
-                        println!(
-                            "{test}: {name}: {arm}: {:?}: route {routed:?}, not the explicit \
-                             image; not run",
-                            shape.pixel_format
+                        skipped(
+                            name,
+                            format_args!(
+                                "{arm}: {:?}: route {routed:?}, not the explicit image",
+                                shape.pixel_format
+                            ),
                         );
                         continue;
                     }
@@ -1215,9 +1197,12 @@ mod on_device {
                             Some(_) => None,
                         };
                         let before = counters.metrics();
-                        (core.linear_plane_pitch_row).store(stand, Ordering::Relaxed);
+                        if stand {
+                            crate::device::lock(&core.stands.driver_bugs)
+                                .push(crate::floor::DriverBug::LinearPlanePitch);
+                        }
                         let made = buffer.new_texture(&shape.descriptor(), Some(index), 0, pitch);
-                        (core.linear_plane_pitch_row).store(false, Ordering::Relaxed);
+                        crate::device::lock(&core.stands.driver_bugs).clear();
                         let texture = made.unwrap_or_else(|error| {
                             panic!("{name}: a texture over the dma-buf: {error}")
                         });
@@ -1238,8 +1223,7 @@ mod on_device {
                         let got = read(name, &device, &queue, &texture, shape);
                         let right = got == texels(shape, 0, pitch, 0);
                         let after = counters.metrics();
-                        let counted =
-                            after.over_copies_plane_layout - before.over_copies_plane_layout;
+                        let counted = plane_layout(&after) - plane_layout(&before);
                         println!(
                             "{test}: {what}: the driver's answer: {said}; {taken}, {counted} \
                              copies under PlaneLayout; the blit read {}",
@@ -1265,34 +1249,35 @@ mod on_device {
 
     /// Sets the device tests' stand-in for a process with no fd to spare, which refuses each
     /// duplicate the runtime makes of a dma-buf's fd while it is set
-    /// (`Core::dma_buf_dups_refused`).
+    /// (`Stands::dma_buf_dups_refused`).
     fn sparing_no_fd(device: &Device, refused: bool) {
-        (device.core().dma_buf_dups_refused).store(refused, Ordering::Relaxed);
+        (device.core().stands.dma_buf_dups_refused).store(refused, Ordering::Relaxed);
     }
 
     /// Whether `block`, a dma-buf's one import, holds its own duplicate of the dma-buf's fd
     /// (`memory::Block::dma_buf`).
     fn holds_duplicate(block: &Block) -> bool {
         let (_, held) = block.held().expect("a live block");
-        held.dma_buf.is_some()
+        let (import, _) = held.beneath().expect("the import beneath it");
+        import.dma_buf.is_some()
     }
 
     /// Where the device's queries give a texture over a dma-buf its explicit modifier image
     /// ([`Route::Explicit`]), in either arm ([`ARMS`]), a texture whose own import of the dma-buf
     /// finds no fd to spare is the counted copy under `OverCause::Allocations`, which
-    /// `Buffer::texture_copy_cause` answers before it is made, its copies counted in
-    /// `Metrics::over_copies_allocations`: over a block whose import found no fd to spare, which
+    /// `Buffer::texture_copy_cause` answers before it is made, its copies counted
+    /// under it: over a block whose import found no fd to spare, which
     /// holds no duplicate of the dma-buf's fd, and over a block that holds its duplicate while the
     /// texture's own duplicate finds none. With fds to spare again, the texture over the second
     /// block is in place, and the answer `None`. Where they give the linear image
     /// ([`Route::Linear`]), which takes no fd of its own, each texture is in place. The device
-    /// tests' stand-in for a process with no fd to spare, `Core::dma_buf_dups_refused`, refuses
+    /// tests' stand-in for a process with no fd to spare, `Stands::dma_buf_dups_refused`, refuses
     /// each duplicate while it is set ([`sparing_no_fd`]). A `BGRA8Unorm` 64x16 at the dma-buf's
     /// first byte, its rows 256 bytes apart, as RADV takes a plane; its texels read exact in
     /// every form.
     #[test]
     fn a_texture_over_a_dma_buf_with_no_fd_to_spare_is_copied_under_allocations() {
-        each_device(Label::DmaBufModifierNoSpareFd, |name, _, device| {
+        each_device(|name, _, device| {
             let shape = SHAPES[2];
             let test = "dma_buf_modifier no spare fd";
             let pitch = shape.row().next_multiple_of(256);
@@ -1304,20 +1289,23 @@ mod on_device {
             for (refused, arm) in ARMS {
                 let routed = route(&device, shape, refused);
                 if routed == Route::Copy {
-                    println!("{test}: {name}: {arm}: route {routed:?}, no image in place; not run");
+                    skipped(
+                        name,
+                        format_args!("{arm}: route {routed:?}, no image in place"),
+                    );
                     continue;
                 }
                 refusing(&device, refused);
                 // A block whose import found no fd to spare, and one that found one.
                 sparing_no_fd(&device, true);
-                let spent = imported(test, name, &device, &round_bytes(len, 0));
+                let spent = import_memfd(name, &device, &round_bytes(len, 0), len);
                 sparing_no_fd(&device, false);
                 let Some((spent, spent_file, spent_released)) = spent else {
                     refusing(&device, false);
                     return;
                 };
                 let Some((spare, spare_file, spare_released)) =
-                    imported(test, name, &device, &round_bytes(len, 0))
+                    import_memfd(name, &device, &round_bytes(len, 0), len)
                 else {
                     refusing(&device, false);
                     return;
@@ -1364,8 +1352,7 @@ mod on_device {
                         got == texels(shape, 0, pitch, 0),
                         "{what}: the blit read the CPU's texels"
                     );
-                    let counted =
-                        counters.metrics().over_copies_allocations - before.over_copies_allocations;
+                    let counted = allocations(&counters.metrics()) - allocations(&before);
                     match spends {
                         true => assert!(counted >= 1, "{what}: {counted} copies under Allocations"),
                         false => assert_eq!(counted, 0, "{what}"),
@@ -1399,7 +1386,7 @@ mod on_device {
     #[test]
     fn a_texture_over_a_dma_buf_takes_its_own_import_below_the_allocation_bound_and_the_copy_past_it(
     ) {
-        each_device(Label::DmaBufModifierAllocations, |name, _, device| {
+        each_device(|name, _, device| {
             let shape = SHAPES[0];
             let test = "dma_buf_modifier allocations";
             let answer = (device.minimum_linear_texture_alignment(shape.pixel_format))
@@ -1413,14 +1400,15 @@ mod on_device {
             for (refused, arm) in ARMS {
                 let routed = route(&device, shape, refused);
                 if routed != Route::Explicit {
-                    println!(
-                        "{test}: {name}: {arm}: route {routed:?}, not the explicit image; not run"
+                    skipped(
+                        name,
+                        format_args!("{arm}: route {routed:?}, not the explicit image"),
                     );
                     continue;
                 }
                 refusing(&device, refused);
                 let Some((block, file, released)) =
-                    imported(test, name, &device, &round_bytes(len, 0))
+                    import_memfd(name, &device, &round_bytes(len, 0), len)
                 else {
                     refusing(&device, false);
                     return;
@@ -1435,11 +1423,15 @@ mod on_device {
                     .unwrap_or_else(|error| panic!("{name}: a Private texture: {error}"));
                 index += 1;
                 read(name, &device, &queue, &warm, shape);
-                let before = counters.gauges();
                 let core = std::sync::Arc::clone(device.core());
+                // The block-maker thread's internals made and its makes ahead of need held: the
+                // allocations counted below are the textures' alone.
+                core.pool.await_internals();
+                let _ahead = core.pool.hold_ahead();
+                let before = counters.gauges();
                 let cap = u32::try_from(2 * (before.blocks + 2)).expect("a cap");
                 let bound = u64::from(cap / 2);
-                core.allocation_cap.store(cap, Ordering::Relaxed);
+                core.stands.allocation_cap.store(cap, Ordering::Relaxed);
                 // The textures in place up to the bound, and two past it.
                 let in_place = bound - before.over_imports;
                 let made = u32::try_from(in_place + 2).expect("a count");
@@ -1466,9 +1458,8 @@ mod on_device {
                         "{name}: {arm}: the blit read the CPU's texels"
                     );
                 }
-                let counted =
-                    counters.metrics().over_copies_allocations - metrics.over_copies_allocations;
-                core.allocation_cap.store(0, Ordering::Relaxed);
+                let counted = allocations(&counters.metrics()) - allocations(&metrics);
+                core.stands.allocation_cap.store(0, Ordering::Relaxed);
                 println!(
                     "{test}: {name}: {arm}: route {routed:?}, cap {cap}, bound {bound}: forms \
                      {forms:?}; blocks {} -> {}, over imports {} -> {}, import bytes {} -> {}, surface import bytes \
@@ -1564,17 +1555,17 @@ mod on_device {
     }
 
     /// A dma-buf of `len` bytes, the CPU's bytes of round 0 written, imported
-    /// ([`Device::import_dma_buf`]); `None` where the device or the host takes none, said on
-    /// `test`'s line.
-    fn import_counted(test: &str, name: &str, device: &Device, len: u64) -> Option<Counted> {
+    /// ([`Device::import_dma_buf`]); `None`, said, where the device or the host
+    /// takes none.
+    fn import_counted(name: &str, device: &Device, len: u64) -> Option<Counted> {
         use std::os::unix::fs::MetadataExt;
         if device.core().imports.dma_buf.is_none() {
-            println!("{test}: {name}: imports no dma-buf; not run");
+            skipped(name, "imports no dma-buf");
             return None;
         }
         let memfd = memfd(len);
         let Some(fd) = udmabuf(&memfd, 0, len) else {
-            println!("{test}: {name}: no /dev/udmabuf here; not run");
+            skipped(name, "no /dev/udmabuf here");
             return None;
         };
         let meta = File::from(fd.try_clone().expect("a duplicate"))
@@ -1585,7 +1576,7 @@ mod on_device {
         (file.write_all_at(&round_bytes(len, 0), 0)).expect("the CPU's bytes");
         let (release, released) = releasing();
         let (_, before) = open_fds(of);
-        match device.import_dma_buf(fd, len, release) {
+        match device.import_dma_buf((fd, len), len, release) {
             Ok((block, _)) => Some(Counted {
                 block,
                 file,
@@ -1594,7 +1585,7 @@ mod on_device {
                 before,
             }),
             Err(Error::Limit(Limit::ImportType { .. } | Limit::ImportCoherence { .. })) => {
-                println!("{test}: {name}: no type taken for the dma-buf; not run");
+                skipped(name, "no type taken for the dma-buf");
                 None
             }
             Err(error) => panic!("{name}: the import: {error}"),
@@ -1607,14 +1598,14 @@ mod on_device {
     /// ([`Gauges::blocks`](crate::Gauges::blocks), `Gauges::over_imports`), and the runtime closes
     /// its duplicate of the dma-buf's fd only where that number still names the dma-buf: a driver
     /// that fails the import with the fd left open (the device tests' stand-in,
-    /// `Core::over_import_refused`) leaves the fds naming the dma-buf as they were before the
+    /// `Stands::over_import_refused`) leaves the fds naming the dma-buf as they were before the
     /// texture, the duplicate closed; a driver that fails it after closing the fd, whose number
-    /// another file has taken since (`Core::over_import_fd_reused`, which gives the number to
+    /// another file has taken since (`Stands::over_import_fd_reused`, which gives the number to
     /// `/dev/null`), leaves that number open, naming that file. With neither, the texture is in
     /// place. A `BGRA8Unorm` 64x16 at the dma-buf's first byte, its rows 256 bytes apart.
     #[test]
     fn a_texture_whose_own_dma_buf_import_fails_closes_only_its_own_fd() {
-        each_device(Label::DmaBufModifierImportFailure, |name, _, device| {
+        each_device(|name, _, device| {
             use std::os::fd::{FromRawFd, OwnedFd};
             use std::os::unix::fs::MetadataExt;
             let shape = SHAPES[2];
@@ -1632,8 +1623,9 @@ mod on_device {
             for (refused, arm) in ARMS {
                 let routed = route(&device, shape, refused);
                 if routed != Route::Explicit {
-                    println!(
-                        "{test}: {name}: {arm}: route {routed:?}, not the explicit image; not run"
+                    skipped(
+                        name,
+                        format_args!("{arm}: route {routed:?}, not the explicit image"),
                     );
                     continue;
                 }
@@ -1644,17 +1636,21 @@ mod on_device {
                     released,
                     of,
                     ..
-                }) = import_counted(test, name, &device, len)
+                }) = import_counted(name, &device, len)
                 else {
                     refusing(&device, false);
                     return;
                 };
                 let buffer = (device.new_buffer(block.id, 0, len, None)).expect("a buffer");
                 let core = device.core();
+                // The block-maker thread's internals made and its makes ahead of need held: the
+                // allocations counted below are the textures' alone.
+                core.pool.await_internals();
+                let _ahead = core.pool.hold_ahead();
                 for reused in [false, true] {
                     let stand_in = match reused {
-                        false => &core.over_import_refused,
-                        true => &core.over_import_fd_reused,
+                        false => &core.stands.over_import_refused,
+                        true => &core.stands.over_import_fd_reused,
                     };
                     let (_, dma_buf_before) = open_fds(of);
                     let (_, null_before) = open_fds(null_of);
@@ -1722,9 +1718,118 @@ mod on_device {
                 println!("{test}: {name}: {arm}: route {routed:?}, with neither stand-in: {taken}");
                 refusing(&device, false);
                 drop((texture, buffer, block));
-                wait_until(&device, "the release", || released.load(Ordering::SeqCst));
+                // The texture's own import too, which the block-maker thread frees apart from the
+                // block's: the next arm counts no fall of it.
+                wait_until(&device, "the releases", || {
+                    released.load(Ordering::SeqCst) && counters.gauges().over_imports == 0
+                });
                 drop(file);
             }
+        });
+    }
+
+    /// Where the device makes a dma-buf surface in place, one whose plane's own import of the
+    /// surface's dma-buf fails is refused with the driver's error, holding no allocation and no
+    /// import, and the runtime closes the fd it gave that import only where its number still names
+    /// the dma-buf, under the two stand-ins of
+    /// `a_texture_whose_own_dma_buf_import_fails_closes_only_its_own_fd`: the process holds as many
+    /// fds after the refusal as before, and one more where the driver closed the fd and
+    /// `/dev/null` took its number, which stays open. With neither, the surface is in place again.
+    /// One `BGRA8Unorm` plane of 64x16.
+    #[test]
+    fn a_surface_whose_own_dma_buf_import_fails_closes_only_its_own_fd() {
+        each_device(|name, _, device| {
+            use std::os::fd::{FromRawFd, OwnedFd};
+            use std::os::unix::fs::MetadataExt;
+            let test = "dma_buf surface import failure";
+            let null = std::fs::metadata("/dev/null").expect("/dev/null");
+            let null_of = (null.dev(), null.ino());
+            let planes = [PlaneSpec {
+                descriptor: SHAPES[2].descriptor(),
+                index: None,
+                rows_below: 0,
+            }];
+            let spec = SurfaceSpec::new(ExportHandle::DmaBuf, &planes);
+            let form = || {
+                let (_surface, export) = match device.new_exported_surface(&spec) {
+                    Ok(made) => made,
+                    Err(Error::Limit(limit)) => {
+                        println!("{test}: {name}: {limit:?}");
+                        return None;
+                    }
+                    Err(error) => panic!("{name}: a surface: {error}"),
+                };
+                Some(export.form)
+            };
+            let first = form();
+            if first != Some(SurfaceForm::InPlace) {
+                skipped(
+                    name,
+                    format_args!("no dma-buf surface in place ({first:?})"),
+                );
+                return;
+            }
+            let core = device.core();
+            let counters = device.counters();
+            let held = || {
+                let gauges = counters.gauges();
+                (gauges.surface_imports, gauges.surface_import_bytes)
+            };
+            wait_until(&device, "the first surface's free", || held() == (0, 0));
+            core.pool.await_internals();
+            let _ahead = core.pool.hold_ahead();
+            for reused in [false, true] {
+                let stand_in = match reused {
+                    false => &core.stands.over_import_refused,
+                    true => &core.stands.over_import_fd_reused,
+                };
+                let blocks = counters.gauges().blocks;
+                let (fds, null_before) = open_fds(null_of);
+                stand_in.store(true, Ordering::Relaxed);
+                let made = device.new_exported_surface(&spec);
+                stand_in.store(false, Ordering::Relaxed);
+                let (fds_after, null_after) = open_fds(null_of);
+                let taken: Vec<i32> = (null_after.iter())
+                    .filter(|number| !null_before.contains(number))
+                    .copied()
+                    .collect();
+                // The numbers `/dev/null` took are the test's to close.
+                for &number in &taken {
+                    // SAFETY: an fd no one else owns: the stand-in opened it, and the runtime left
+                    // it open.
+                    drop(unsafe { OwnedFd::from_raw_fd(number) });
+                }
+                let what = format!(
+                    "{name}: the driver closed the fd and another file took its number: {reused}"
+                );
+                let error = match made {
+                    Ok(_) => panic!("{what}: the surface was made"),
+                    Err(error) => error,
+                };
+                assert!(
+                    matches!(
+                        error,
+                        Error::Vulkan {
+                            result: vk::Result::ERROR_INVALID_EXTERNAL_HANDLE,
+                            ..
+                        }
+                    ),
+                    "{what}: refused with the driver's error: {error}"
+                );
+                assert_eq!(
+                    (counters.gauges().blocks, held()),
+                    (blocks, (0, 0)),
+                    "{what}: the allocations and the surface's imports"
+                );
+                assert_eq!(
+                    (taken.len(), fds_after),
+                    (usize::from(reused), fds + usize::from(reused)),
+                    "{what}: the numbers left open naming /dev/null ({taken:?}), and the \
+                     process's fds"
+                );
+                println!("{test}: {what}: refused: {error}; numbers left open {taken:?}");
+            }
+            assert_eq!(form(), Some(SurfaceForm::InPlace), "{name}: with neither");
         });
     }
 
@@ -1733,7 +1838,7 @@ mod on_device {
     /// duplicate of the dma-buf's fd, its own (`memory::Block::dma_buf`): an fd that names the
     /// dma-buf, at a number no fd held just before the import. The fds a driver keeps of an
     /// import are counted on a control import made in each arm ([`ARMS`]) with no fd to spare
-    /// (the device tests' stand-in, `Core::dma_buf_dups_refused`), whose block holds no
+    /// (the device tests' stand-in, `Stands::dma_buf_dups_refused`), whose block holds no
     /// duplicate. Counted exactly against it, with the dma-buf's fd alone naming it before the
     /// import: the import leaves the control's count and one; a texture over it in place over
     /// the explicit image ([`Route::Explicit`]) adds the control's count, its own duplicate handed
@@ -1744,13 +1849,13 @@ mod on_device {
     /// their drops, the process's open fds are as many after the 100th as after the 200th.
     #[test]
     fn a_dma_buf_import_holds_one_fd_of_its_own_while_it_or_a_texture_over_it_lives() {
-        each_device(Label::DmaBufModifierFds, |name, _, device| {
+        each_device(|name, _, device| {
             use std::os::fd::AsRawFd;
             let shape = SHAPES[0];
             let test = "dma_buf_modifier fds";
             let core = device.core();
             if !(core.exports.foreign && core.exports.modifiers) {
-                println!("{test}: {name}: no foreign queue family or modifier extension; not run");
+                skipped(name, "no foreign queue family or modifier extension");
                 return;
             }
             let answer = (device.minimum_linear_texture_alignment(shape.pixel_format))
@@ -1765,7 +1870,7 @@ mod on_device {
                 refusing(&device, refused);
                 // The control: the fds the driver keeps of an import, with no duplicate of ours.
                 sparing_no_fd(&device, true);
-                let control = import_counted(test, name, &device, len);
+                let control = import_counted(name, &device, len);
                 sparing_no_fd(&device, false);
                 let Some(control) = control else {
                     refusing(&device, false);
@@ -1801,7 +1906,7 @@ mod on_device {
                         released,
                         of,
                         before,
-                    }) = import_counted(test, name, &device, len)
+                    }) = import_counted(name, &device, len)
                     else {
                         refusing(&device, false);
                         return;
@@ -1815,7 +1920,8 @@ mod on_device {
                     let (_, imported) = open_fds(of);
                     let duplicate = {
                         let (_, held) = block.held().expect("a live block");
-                        (held.dma_buf.as_ref()).map(AsRawFd::as_raw_fd)
+                        let (import, _) = held.beneath().expect("the import beneath it");
+                        (import.dma_buf.as_ref()).map(AsRawFd::as_raw_fd)
                     };
                     let duplicate = duplicate.expect("the block's duplicate");
                     assert!(

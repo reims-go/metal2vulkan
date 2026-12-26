@@ -1,20 +1,12 @@
 //! The consumer guide's example: `examples/api_preview.rs` runs, and every code block of
 //! `docs/API.md` is quoted from it, so the guide's code compiles and runs in the gate.
 
-use std::path::Path;
-use std::process::Command;
-
 #[path = "../examples/api_preview.rs"]
 mod example;
 
-/// The example runs to completion on the committed profiles, or is skipped visibly without
-/// `llvm-as` (the owned fixtures are LLVM text).
+/// The example runs to completion on the committed profiles.
 #[test]
 fn the_api_preview_example_runs() {
-    if let Err(e) = Command::new("llvm-as").arg("--version").output() {
-        eprintln!("SKIPPED: llvm-as not on PATH: {e}");
-        return;
-    }
     if let Err(e) = example::main() {
         panic!("examples/api_preview.rs failed: {e}");
     }
@@ -33,7 +25,7 @@ fn lines(text: &str) -> Vec<&str> {
 /// blank lines.
 #[test]
 fn the_guide_quotes_the_example() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let root = metal2vulkan_devtools::workspace_dir().join("crates/metal2vulkan");
     let guide = std::fs::read_to_string(root.join("../../docs/API.md")).expect("docs/API.md");
     let source = std::fs::read_to_string(root.join("examples/api_preview.rs")).expect("example");
     let source = lines(&source);

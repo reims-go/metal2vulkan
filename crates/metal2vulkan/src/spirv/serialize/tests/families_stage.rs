@@ -13,9 +13,9 @@ use crate::spirv::builder::{FunctionBuilder, ModuleBuilder};
 use crate::spirv::error::{BuildError, GlobalRule, TypeRule};
 use crate::spirv::ids::{GlobalId, TypeId, Value};
 use crate::spirv::ir::{
-    natural_layout, BinOp, ConstBits, Constant, DerivOp, ExecMode, ExecModel, GlslOp,
-    ImageOperands, ImageUsage, Interpolation, IoDecor, IoDir, LayoutRule, MemAccess, Sampling,
-    StorageClass, TexelMemory, Type, TypedModule,
+    natural_layout, BinOp, ConstBits, Constant, ExecMode, ExecModel, GlslOp, ImageOperands,
+    ImageUsage, Interpolation, IoDecor, IoDir, LayoutRule, MemAccess, Sampling, StorageClass,
+    TexelMemory, Type, TypedModule,
 };
 use crate::spv::BuiltIn;
 
@@ -677,35 +677,6 @@ fn compute_modes() {
 }
 
 #[test]
-fn derivative_group_compute() {
-    let mut b = ModuleBuilder::new();
-    let t = tys(&mut b);
-    let smp = sampler(&mut b, 0);
-    let tex_ty = image_ty(&mut b, t.f32_, SAMPLED_2D);
-    let tex = texture(&mut b, 0, tex_ty);
-    let main = compute(&mut b, |f| {
-        let x = cval(f, t.f32_, 0);
-        let c = f.composite_construct(t.vec2, &[x, x]).expect("coord");
-        f.derivative(DerivOp::DPdx, c).expect("dpdx");
-        let img = load_global(f, tex);
-        let s = load_global(f, smp);
-        let si = f.sampled_image(img, s).expect("si");
-        f.sample(si, c, None, false, &ImageOperands::default())
-            .expect("implicit sample");
-    });
-    b.entry(
-        ExecModel::GLCompute,
-        main,
-        vec![
-            ExecMode::DerivativeGroupLinear,
-            ExecMode::LocalSize { x: 8, y: 8, z: 1 },
-        ],
-    )
-    .expect("entry");
-    assert_spirv_valid(b.finalize().expect("finalize"));
-}
-
-#[test]
 fn spec_constants() {
     let mut b = ModuleBuilder::new();
     let t = tys(&mut b);
@@ -834,7 +805,7 @@ fn push_constants_uniform_buffers_and_layouts() {
         .expect("push uvec4");
     let push = b.push_global().expect("push block");
     let four = scalar(&mut b, t.u32_, 4);
-    // std140 UBO with a matrix and a vec4 array.
+    // A UBO of a vec4, a vec4 array and a float.
     let arr16 = b
         .ty(Type::Array {
             elem: t.vec4,
@@ -842,11 +813,15 @@ fn push_constants_uniform_buffers_and_layouts() {
             stride: Some(16),
         })
         .expect("vec4 array");
-    let ubo140 = laid(&mut b, LayoutRule::Std140, true, &[t.mat4, arr16, t.f32_]);
-    let u140 = b
-        .resource(slot(ResourceKind::Buffer, 0), StorageClass::Uniform, ubo140)
-        .expect("std140 ubo");
-    // std430 `u32[]`-style UBO view (needs uniformBufferStandardLayout).
+    let ubo_vec4 = laid(&mut b, LayoutRule::Std430, true, &[t.vec4, arr16, t.f32_]);
+    let u_vec4 = b
+        .resource(
+            slot(ResourceKind::Buffer, 0),
+            StorageClass::Uniform,
+            ubo_vec4,
+        )
+        .expect("vec4 ubo");
+    // A `u32[]`-style UBO view.
     let arr4 = b
         .ty(Type::Array {
             elem: t.u32_,
@@ -854,10 +829,14 @@ fn push_constants_uniform_buffers_and_layouts() {
             stride: Some(4),
         })
         .expect("u32 array");
-    let ubo430 = laid(&mut b, LayoutRule::Std430, true, &[arr4]);
-    let u430 = b
-        .resource(slot(ResourceKind::Buffer, 1), StorageClass::Uniform, ubo430)
-        .expect("std430 ubo");
+    let ubo_u32 = laid(&mut b, LayoutRule::Std430, true, &[arr4]);
+    let u_u32 = b
+        .resource(
+            slot(ResourceKind::Buffer, 1),
+            StorageClass::Uniform,
+            ubo_u32,
+        )
+        .expect("u32 ubo");
     // Scalar-layout SSBO with a vec3 followed by a float (needs scalarBlockLayout).
     let rta = b
         .ty(Type::RuntimeArray {
@@ -893,9 +872,9 @@ fn push_constants_uniform_buffers_and_layouts() {
         };
         m(f, push, &[zero]);
         m(f, push, &[one]);
-        m(f, u140, &[zero]);
-        m(f, u140, &[one, two]);
-        m(f, u430, &[zero, one]);
+        m(f, u_vec4, &[zero]);
+        m(f, u_vec4, &[one, two]);
+        m(f, u_u32, &[zero, one]);
         let v3 = m(f, ssbo_scalar, &[zero]);
         let base = f.module().global_value(ssbo_scalar).expect("base");
         let p = f.access_chain(base, &[zero]).expect("chain");

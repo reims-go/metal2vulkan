@@ -12,8 +12,9 @@
 //! - the part of a plan the device profile alone decides (its form, the formats its image lists
 //!   and whether it is extended for their storage: `crate::texture`'s `form` and `listed`), for
 //!   each pixel format, texture type, usage, swizzle, sample count and extension asked
-//!   ([`FormKey`]), the descriptor's fields those read. A form the profile refuses is not kept:
-//!   its refusal is asked again.
+//!   ([`FormKey`]), the descriptor's fields those read; and the form alone for each class of view
+//!   of a texture's image, which lists no formats. A form the profile refuses is not kept: its
+//!   refusal is asked again.
 //!
 //! Neither holds anything that depends on an image or its memory: the extent, levels and layers
 //! of each texture are compared against the kept answer's limits at each make, and memory
@@ -30,7 +31,7 @@
 //! device's teardown forgets them.
 
 use crate::counters::{Counters, Gauge};
-use crate::device::lock;
+use crate::device::{lock, Core};
 use crate::kernel_map::Lru;
 use crate::texture::Plan;
 use ash::vk;
@@ -59,7 +60,36 @@ impl ImageQuery {
     /// The device's answer to the query, asked now: what it makes of such an image, `None` where
     /// it makes none.
     pub(crate) fn ask(&self, instance: &ash::Instance, physical: vk::PhysicalDevice) -> Answer {
+        (self.answer(instance, physical, None).ok()).map(|(_, made)| made)
+    }
+
+    /// The device's answer for such an image over memory shared through `handle`, asked now and
+    /// not kept: what it says of that memory, and what it makes of the image, or the query's
+    /// error. An image of a DRM format modifier's tiling is asked for `modifier`; one of another
+    /// tiling reads none.
+    pub(crate) fn external(
+        &self,
+        core: &Core,
+        handle: vk::ExternalMemoryHandleTypeFlags,
+        modifier: u64,
+    ) -> Result<(vk::ExternalMemoryProperties, vk::ImageFormatProperties), vk::Result> {
+        self.answer(core.instance.vk(), core.physical, Some((handle, modifier)))
+    }
+
+    /// [`ask`](Self::ask)'s answer, or, with a handle type and a modifier,
+    /// [`external`](Self::external)'s.
+    fn answer(
+        &self,
+        instance: &ash::Instance,
+        physical: vk::PhysicalDevice,
+        shared: Option<(vk::ExternalMemoryHandleTypeFlags, u64)>,
+    ) -> Result<(vk::ExternalMemoryProperties, vk::ImageFormatProperties), vk::Result> {
+        let (handle, modifier) = shared.unwrap_or_default();
         let mut list = vk::ImageFormatListCreateInfo::default().view_formats(&self.view_formats);
+        let mut external = vk::PhysicalDeviceExternalImageFormatInfo::default().handle_type(handle);
+        let mut modifier = vk::PhysicalDeviceImageDrmFormatModifierInfoEXT::default()
+            .drm_format_modifier(modifier)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
         let mut info = vk::PhysicalDeviceImageFormatInfo2::default()
             .format(self.format)
             .ty(self.ty)
@@ -69,14 +99,23 @@ impl ImageQuery {
         if !self.view_formats.is_empty() {
             info = info.push_next(&mut list);
         }
-        let mut properties = vk::ImageFormatProperties2::default();
-        // SAFETY: the physical device is the instance's, which is Vulkan 1.3; the chain is the
-        // format list alone.
-        unsafe {
-            instance.get_physical_device_image_format_properties2(physical, &info, &mut properties)
+        if self.tiling == vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT {
+            info = info.push_next(&mut modifier);
         }
-        .ok()
-        .map(|()| properties.image_format_properties)
+        let mut memory = vk::ExternalImageFormatProperties::default();
+        let mut made = vk::ImageFormatProperties2::default();
+        if shared.is_some() {
+            info = info.push_next(&mut external);
+            made = made.push_next(&mut memory);
+        }
+        // SAFETY: the physical device is the instance's, which is Vulkan 1.3; a handle's extension
+        // is enabled where a caller names one, and the modifier extension where the tiling is a
+        // modifier's.
+        unsafe {
+            instance.get_physical_device_image_format_properties2(physical, &info, &mut made)
+        }?;
+        let made = made.image_format_properties;
+        Ok((memory.external_memory_properties, made))
     }
 }
 
@@ -94,8 +133,9 @@ pub(crate) struct FormKey {
     pub(crate) usage: TextureUsage,
     pub(crate) swizzle: TextureSwizzleChannels,
     pub(crate) sample_count: u32,
-    /// Whether the plan is extended for its views' storage where it takes it (`Plan::extended`).
-    pub(crate) extend: bool,
+    /// Whether the plan is extended for its views' storage where it takes it (`Plan::extended`),
+    /// or `None` for the form alone, a view's of another texture's image.
+    pub(crate) extend: Option<bool>,
 }
 
 /// The device's kept answers ([module docs](self)).

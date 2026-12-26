@@ -19,45 +19,38 @@
 //! (`rows_read_write`), store a texture's size (`rows_size`), sample and read one
 //! (`rows_never_sample`), read at coordinates in and out of bounds (`rows_oob_read`) and write at
 //! them (`rows_oob_write`); `rows_copy` runs once more with its source declared through
-//! `use_resource`. Each answer is checked against the CPU's: the texels written land at the
+//! `use_resource`. `rows_beside_handle` reads one texture at a slot, which takes the rows, and
+//! another through a handle, which keeps its copy; and, under `use_heap` alone, a heap's texture
+//! both ways, which no declaration names, so neither use of it takes the rows. Each answer is checked against the CPU's: the texels written land at the
 //! texture's pitch and no byte between rows or past them changes, a read past the width or the
 //! height is zero and a write there is dropped. Each command buffer's copies
 //! (`Metrics::over_copies`) are counted with its read-back: none for a use that takes the rows
 //! but over a Managed buffer's device copy, whose capture of a `did_modify_range` copies every
 //! texture over the range in, one copy in for a copied use that reads, and a copy back too for one
-//! that writes.
-//!
-//! Under the same runs, draws of the owned fixture `examples/icb_direct_arguments.ll`'s functions,
-//! each a triangle over its target of a texture over a buffer of each class, with the buffer's
-//! bytes as the host wrote them (the submission's leading copy) and then after a fill of the
-//! buffer in the same command buffer (a copy at the draw): the copies into the texture's image
-//! that `Metrics::over_copies_draw_rows` counts, of `Metrics::over_copies`. A draw that reads
-//! the texture at `texture_fragment`'s slot alone, which may take rows, counts its copy where
-//! the texture is under the Shared rules and its rows would take the read; none where the draw
-//! samples it (`sampler_fragment`), reaches it at a slot that may take rows and at one that
-//! samples it (`texture_vertex` with `sampler_fragment`), renders it as its pass's attachment,
-//! or declares it through `use_resource` too.
-//!
-//! `llvm-as` assembles the fixtures; without it the tests skip visibly.
+//! that writes. A texture over a heap's buffer that a kernel reaches through a handle under
+//! `use_heap` alone takes one copy in after each write of a Private buffer and none in a command
+//! buffer behind which nothing wrote it, and over a Shared one a copy in each command buffer.
+//! The kernels run once more on each device as one that writes and reads no storage
+//! texel buffer without a format answers, as the UHD Graphics 630's Windows driver does: a use
+//! that writes takes the copies there.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
     use crate::buffer::BufferObject;
     use crate::counters::{OverCause, PlaneLayoutCause};
-    use crate::tests::command::on_device::{each_device_in_both_forms, finished};
-    use crate::tests::draw::on_device as draw;
-    use crate::tests::labels::Label;
+    use crate::tests::command::on_device::{each_device_in_both_forms_with, ran};
     use crate::tests::managed::on_device::new_managed;
+    use crate::tests::texture_buffers::on_device::{described, no_formatless_texel_buffers};
     use crate::texture::TextureObject;
     use crate::{
-        Block, Buffer, ColorAttachmentDescriptor, CommandQueue, ComputePipelineDescriptor,
-        ComputePipelineState, Device, DispatchType, FunctionDescriptor, IndexClass, Library,
-        LoadAction, MemoryClass, PixelFormat, PrimitiveType, RenderPassDescriptor,
-        RenderPipelineDescriptor, RenderPipelineState, Resource, ResourceUsage, SamplerDescriptor,
-        SamplerState, StageSource, Texture, TextureDescriptor, TextureType, TextureUsage,
+        Block, BlockId, Buffer, CommandQueue, ComputePipelineDescriptor, ComputePipelineState,
+        Device, DeviceOptions, DispatchType, FunctionDescriptor, HeapRange, IndexClass, Library,
+        MemoryClass, PixelFormat, Resource, ResourceUsage, SamplerDescriptor, SamplerState,
+        StageSource, Texture, TextureDescriptor, TextureType, TextureUsage,
     };
+    use metal2vulkan::device::FormatUsage;
     use metal2vulkan::metal::format::{texel_buffer_form, TexelBufferForm};
-    use metal2vulkan_devtools::{fixtures_dir, llvm_assemble, AssembleError};
+    use metal2vulkan_devtools::{fixtures_dir, llvm_assemble};
     use std::cell::Cell;
 
     const WIDTH: u32 = 16;
@@ -68,7 +61,7 @@ mod on_device {
     /// memory alignment and every texel-buffer offset alignment.
     const REGION: u64 = 65_536;
     /// The regions of each block.
-    const REGIONS: u64 = 16;
+    const REGIONS: u64 = 18;
     /// What every byte of a buffer outside its texture's texels holds, before and after.
     const SENTINEL: u8 = 0xC3;
     /// The coordinates `rows_oob_read` reads at and `rows_oob_write` writes at, in and out of
@@ -122,6 +115,7 @@ mod on_device {
         sample: ComputePipelineState,
         oob_read: ComputePipelineState,
         oob_write: ComputePipelineState,
+        beside: ComputePipelineState,
     }
 
     impl States {
@@ -141,6 +135,7 @@ mod on_device {
                 sample: state("rows_never_sample"),
                 oob_read: state("rows_oob_read"),
                 oob_write: state("rows_oob_write"),
+                beside: state("rows_beside_handle"),
             }
         }
     }
@@ -181,10 +176,23 @@ mod on_device {
 
         /// A new buffer of the run's class holding `bytes`.
         fn buffer(&self, bytes: &[u8]) -> Buffer {
+            self.placed(bytes, false)
+        }
+
+        /// A new buffer of the run's class holding `bytes`, a heap's of its own where `heap`
+        /// (which a Managed buffer is not).
+        fn placed(&self, bytes: &[u8], heap: bool) -> Buffer {
             let region = self.next.get();
             self.next.set(region + 1);
+            let in_heap = |block: BlockId| {
+                let (offset, len) = (region * REGION, REGION);
+                let heap = HeapRange { block, offset, len };
+                (self.device.new_heap_buffer(heap, 0, REGION))
+                    .unwrap_or_else(|error| panic!("{}: a heap's buffer: {error}", self.name))
+            };
             let name = &self.name;
             let buffer = match self.class {
+                Class::Shared if heap => in_heap(self.shared.id),
                 Class::Shared => self.shared_at(region),
                 Class::Managed => {
                     let at = region * REGION;
@@ -193,6 +201,11 @@ mod on_device {
                 }
                 Class::Private => {
                     let block = self.private.as_ref().expect("the Private block");
+                    if heap {
+                        let buffer = in_heap(block.id);
+                        self.blit(&self.staged(bytes), &buffer);
+                        return buffer;
+                    }
                     (self
                         .device
                         .new_buffer(block.id, region * REGION, REGION, None))
@@ -207,12 +220,17 @@ mod on_device {
                         .unwrap_or_else(|error| panic!("{name}: {error}"));
                 }
                 Class::Private => {
-                    let staging = self.shared_at(2);
-                    write(&staging, bytes);
-                    self.blit(&staging, &buffer);
+                    self.blit(&self.staged(bytes), &buffer);
                 }
             }
             buffer
+        }
+
+        /// The staging region holding `bytes`.
+        fn staged(&self, bytes: &[u8]) -> Buffer {
+            let staging = self.shared_at(2);
+            write(&staging, bytes);
+            staging
         }
 
         /// Copies `source`'s bytes into `target` by a blit, in a command buffer of its own.
@@ -222,9 +240,7 @@ mod on_device {
             (blit.copy_from_buffer_to_buffer(source, 0, target, 0, REGION))
                 .unwrap_or_else(|error| panic!("{}: a blit: {error}", self.name));
             blit.end_encoding();
-            command_buffer.commit().expect("a commit");
-            finished(&self.name, &command_buffer);
-            assert_eq!(command_buffer.error(), None, "{}: a blit", self.name);
+            ran(&format!("{}: a blit", self.name), &command_buffer);
         }
 
         /// The bytes shaders reach of `buffer`, read back through a blit.
@@ -246,11 +262,11 @@ mod on_device {
         }
 
         /// Whether `texture` takes the rows for a use that reads, writes, or both: copied for its
-        /// pitch, of a format the device holds as its own texel-buffer view for its usage, over
-        /// bytes of a device-local memory type, or on a device with unified memory, or written
-        /// alone; and not
-        /// written over a Managed buffer's device copy, whose image takes its copies in at
-        /// Metal's Managed events alone.
+        /// pitch, of a format the device holds as its own texel-buffer view for its usage and,
+        /// for a use that writes, writes (and reads, where it reads too) as a storage texel buffer
+        /// without a format, over bytes of a device-local memory type, or on a device with unified
+        /// memory, or written alone; and not written over a Managed buffer's device copy, whose
+        /// image takes its copies in at Metal's Managed events alone.
         fn rows(&self, texture: &Texture, (reads, writes): (bool, bool)) -> bool {
             let cause = texture.copied_over().map(|(_, copy)| copy.kind.cause);
             let pitch = matches!(
@@ -268,6 +284,13 @@ mod on_device {
                 texel_buffer_form(d.pixel_format, d.usage, profile),
                 Some(TexelBufferForm::View(_))
             );
+            // A use that writes reaches the storage texel buffer, declared without a format.
+            let formatless = {
+                let format = metal2vulkan::vk::Format::from_raw(texture.format().as_raw());
+                let has = |usage| profile.supports_format(format, usage);
+                (!writes || has(FormatUsage::StorageTexelBufferWriteWithoutFormat))
+                    && (!(reads && writes) || has(FormatUsage::StorageTexelBufferReadWithoutFormat))
+            };
             // The memory shaders reach of its buffer: its block's, or a Managed buffer's device
             // copy's, whose memory type's flag says whether it is device-local.
             let buffer = texture.over_buffer().expect("a texture over a buffer");
@@ -275,7 +298,7 @@ mod on_device {
             let memory = copy.map_or(&block.memory, |copy| copy.memory());
             let local = self.device.has_unified_memory() || memory.device_local();
             let device_copy = texture.managed_over().is_some();
-            pitch && view && (local || !reads) && !(device_copy && writes)
+            pitch && view && formatless && (local || !reads) && !(device_copy && writes)
         }
 
         /// The copies a command's use of `texture` makes: none in place; as rows (where `rows`
@@ -312,6 +335,9 @@ mod on_device {
             if let Some(sampler) = dispatch.sampler {
                 (compute.set_sampler_state(Some(sampler), 0)).expect("a sampler");
             }
+            if let Some(heap) = dispatch.heap {
+                compute.use_heap(heap).expect("a heap's declaration");
+            }
             if let Some(texture) = dispatch.declared {
                 (compute.use_resource(Resource::Texture(texture), ResourceUsage::READ))
                     .expect("a declaration");
@@ -320,9 +346,7 @@ mod on_device {
             (compute.dispatch_threads(grid, group))
                 .unwrap_or_else(|error| panic!("{name}: {what}: {error}"));
             compute.end_encoding();
-            command_buffer.commit().expect("a commit");
-            finished(name, &command_buffer);
-            assert_eq!(command_buffer.error(), None, "{name}: {what}");
+            ran(&format!("{name}: {what}"), &command_buffer);
             then();
             let after = counters.metrics().over_copies;
             assert_eq!(
@@ -334,7 +358,8 @@ mod on_device {
     }
 
     /// One dispatch of a kernel: its state, the textures, buffers and sampler bound at their
-    /// slots from 0, a texture declared read through `use_resource` first, its grid and
+    /// slots from 0, a texture declared read through `use_resource` and a
+    /// heap through `use_heap` first, its grid and
     /// threadgroup in threads, and the copies it makes.
     struct Dispatch<'a> {
         what: &'a str,
@@ -343,6 +368,7 @@ mod on_device {
         buffers: &'a [&'a Buffer],
         sampler: Option<&'a SamplerState>,
         declared: Option<&'a Texture>,
+        heap: Option<BlockId>,
         grid: ([u32; 3], [u32; 3]),
         copies: u64,
     }
@@ -420,6 +446,7 @@ mod on_device {
                 buffers: &[&results],
                 sampler: None,
                 declared: declared.then_some(&a),
+                heap: None,
                 grid: groups,
                 copies,
             };
@@ -452,6 +479,7 @@ mod on_device {
             buffers: &[],
             sampler: None,
             declared: None,
+            heap: None,
             grid: groups,
             copies: run.copies(&d, (true, true), true),
         };
@@ -471,6 +499,7 @@ mod on_device {
             buffers: &[&results],
             sampler: None,
             declared: None,
+            heap: None,
             grid: ([1, 1, 1], [1, 1, 1]),
             copies: run.copies(&e, (true, false), true),
         };
@@ -489,6 +518,7 @@ mod on_device {
             buffers: &[&results],
             sampler: Some(sampler),
             declared: None,
+            heap: None,
             grid: groups,
             copies: run.copies(&c, (true, false), false),
         };
@@ -522,6 +552,7 @@ mod on_device {
             buffers: &[&points, &results],
             sampler: None,
             declared: None,
+            heap: None,
             grid: line,
             copies: run.copies(&f, (true, false), true),
         };
@@ -547,6 +578,7 @@ mod on_device {
             buffers: &[&points],
             sampler: None,
             declared: None,
+            heap: None,
             grid: line,
             copies: run.copies(&g, (false, true), true),
         };
@@ -557,17 +589,135 @@ mod on_device {
             });
             assert!(run.bytes(&bytes) == expected, "{name}: {what}: the bytes");
         });
+        beside(run, &states.beside, &results);
+        by_heap(run, &states.beside, &results);
+    }
+
+    /// `rows_beside_handle` over a texture at a slot and one over a heap's buffer through a handle,
+    /// with the heap alone declared: the handle's takes one copy in a command buffer. Over a Private
+    /// buffer that is one after each write of the buffer alone, so none in a second command buffer;
+    /// over a Shared one, whose bytes the host may write unseen, each command buffer's.
+    fn by_heap(run: &Run<'_>, state: &ComputePipelineState, results: &Buffer) {
+        if run.class == Class::Managed {
+            return;
+        }
+        let name = &run.name;
+        let other = |x: u32, y: u32| texel(WIDTH - 1 - x, HEIGHT - 1 - y);
+        let usage = TextureUsage::SHADER_READ;
+        let bytes = run.buffer(&laid(run.pitch, texel));
+        let slot = run.over(&bytes, PixelFormat::RGBA8Unorm, usage);
+        let bytes = run.placed(&laid(run.pitch, texel), true);
+        let handle = run.over(&bytes, PixelFormat::RGBA8Unorm, usage);
+        let held = run.shared_at(3);
+        write(&held, &handle.gpu_resource_id().to_bits().to_le_bytes());
+        let [at_slot, by_handle] = [(&slot, true), (&handle, false)]
+            .map(|(texture, rows)| run.copies(texture, (true, false), rows));
+        let private = run.class == Class::Private;
+        for (what, written) in [
+            ("a heap's texture by its declaration, first", true),
+            ("a heap's texture by its declaration, again", false),
+            ("a heap's texture by its declaration, written since", true),
+        ] {
+            let again = what.ends_with("since");
+            if again {
+                run.blit(&run.staged(&laid(run.pitch, other)), &bytes);
+            }
+            let copies = match private {
+                // The slot's buffer is written before its first use alone.
+                true => u64::from(written) * by_handle + u64::from(written && !again) * at_slot,
+                false => at_slot + by_handle,
+            };
+            write(results, &[0; 4096]);
+            let dispatch = Dispatch {
+                what,
+                state,
+                textures: &[&slot],
+                buffers: &[&held, results],
+                sampler: None,
+                declared: None,
+                heap: Some(bytes.block()),
+                grid: ([WIDTH, HEIGHT, 1], [4, 4, 1]),
+                copies,
+            };
+            run.dispatch(dispatch, || {});
+            let got = floats(&read(results, 64 * 16 * HEIGHT as usize));
+            for (x, y) in (0..HEIGHT).flat_map(|y| (0..WIDTH).map(move |x| (x, y))) {
+                let (s, h) = (texel(x, y), if again { other(x, y) } else { texel(x, y) });
+                let expected: Vec<f32> = (0..4).map(|c| unorm(s[c]) + unorm(h[c])).collect();
+                let at = (y * 64 + x) as usize * 4;
+                let texel = format!("{what} at ({x}, {y})");
+                assert_close(name, &texel, &got[at..at + 4], &expected);
+            }
+        }
+    }
+
+    /// `rows_beside_handle` over a texture at a slot and another through a handle, declared through
+    /// `use_resource`: the slot's takes the rows, the handle's its copy. Then over one texture of a
+    /// heap both ways, with the heap alone declared: it takes its copy.
+    fn beside(run: &Run<'_>, state: &ComputePipelineState, results: &Buffer) {
+        let name = &run.name;
+        let other = |x: u32, y: u32| texel(WIDTH - 1 - x, HEIGHT - 1 - y);
+        let usage = TextureUsage::SHADER_READ;
+        let held = run.shared_at(3);
+        let mut cases = vec![false];
+        if run.class != Class::Managed {
+            cases.push(true);
+        }
+        for heap in cases {
+            let what = match heap {
+                false => "rows_beside_handle",
+                true => "rows_beside_handle, one texture of a heap",
+            };
+            write(results, &[0; 4096]);
+            let bytes = run.placed(&laid(run.pitch, texel), heap);
+            let slot = run.over(&bytes, PixelFormat::RGBA8Unorm, usage);
+            let beside = (!heap).then(|| {
+                let bytes = run.buffer(&laid(run.pitch, other));
+                run.over(&bytes, PixelFormat::RGBA8Unorm, usage)
+            });
+            let handle = beside.as_ref().unwrap_or(&slot);
+            write(&held, &handle.gpu_resource_id().to_bits().to_le_bytes());
+            let copies = run.copies(&slot, (true, false), !heap)
+                + beside
+                    .as_ref()
+                    .map_or(0, |t| run.copies(t, (true, false), false));
+            let dispatch = Dispatch {
+                what,
+                state,
+                textures: &[&slot],
+                buffers: &[&held, results],
+                sampler: None,
+                declared: beside.as_ref(),
+                heap: heap.then(|| bytes.block()),
+                grid: ([WIDTH, HEIGHT, 1], [4, 4, 1]),
+                copies,
+            };
+            run.dispatch(dispatch, || {});
+            let got = floats(&read(results, 64 * 16 * HEIGHT as usize));
+            for y in 0..HEIGHT {
+                for x in 0..WIDTH {
+                    let (s, h) = match heap {
+                        true => (texel(x, y), texel(x, y)),
+                        false => (texel(x, y), other(x, y)),
+                    };
+                    let expected: Vec<f32> = (0..4).map(|c| unorm(s[c]) + unorm(h[c])).collect();
+                    let at = (y * 64 + x) as usize * 4;
+                    let texel = format!("{what} at ({x}, {y})");
+                    assert_close(name, &texel, &got[at..at + 4], &expected);
+                }
+            }
+        }
     }
 
     /// Runs `uses` on every device of the cfg's kind and through the two-copy view, once for each
     /// class of buffer, its textures at indices of their own, with what `setup` made for the
-    /// device first.
+    /// device first, each device opened with `options`.
     fn each_class<S>(
-        label: Label,
+        options: impl Fn() -> DeviceOptions,
         setup: impl Fn(&str, &Device) -> S,
         uses: impl Fn(&Run<'_>, &S),
     ) {
-        each_device_in_both_forms(label, |name, _, device| {
+        each_device_in_both_forms_with(options, |name, _, device| {
             let made = setup(name, &device);
             let answer = (device.minimum_linear_texture_alignment(PixelFormat::RGBA8Unorm))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
@@ -615,174 +765,19 @@ mod on_device {
     #[test]
     fn every_device_reads_writes_and_sizes_a_texture_as_rows_of_its_buffer() {
         let path = fixtures_dir().join("rows").join("rows.ll");
-        let library = match llvm_assemble(&path) {
-            Ok(bitcode) => Library::from_air(&bitcode).expect("the library"),
-            Err(AssembleError::Missing(why)) => {
-                eprintln!("SKIPPED: {why}");
-                return;
-            }
-            Err(error) => panic!("rows.ll: {error:?}"),
-        };
+        let library = Library::from_air(&llvm_assemble(&path)).expect("the library");
         let setup = |name: &str, device: &Device| {
             (States::of(name, device, &library), sampler(name, device))
         };
-        each_class(Label::TextureRows, setup, |run, (states, (sampler, _))| {
-            uses(run, states, sampler);
-        });
-    }
-
-    /// How a draw reaches a texture at slot 0.
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    enum Reach {
-        /// At `texture_fragment`'s slot alone, which may take rows.
-        Rows,
-        /// At `sampler_fragment`'s, which samples it.
-        Sampled,
-        /// At `texture_vertex`'s, which may take rows, and at `sampler_fragment`'s.
-        ImageSlot,
-        /// At `texture_fragment`'s, the texture the pass's colour attachment.
-        PassTarget,
-        /// At `texture_fragment`'s, declared through `use_resource` too.
-        Declared,
-    }
-
-    /// The draws' states, each of one triangle over its target: `plain_vertex` with
-    /// `texture_fragment` (`reads`) and with `sampler_fragment` (`samples`), and
-    /// `texture_vertex` with `sampler_fragment` (`both`).
-    struct DrawStates {
-        reads: RenderPipelineState,
-        samples: RenderPipelineState,
-        both: RenderPipelineState,
-    }
-
-    impl DrawStates {
-        fn of(name: &str, device: &Device, library: &Library) -> DrawStates {
-            let function = |entry| {
-                StageSource::Function(FunctionDescriptor::new(
-                    library.function(entry).expect("the function"),
-                ))
-            };
-            let state = |vertex, fragment| {
-                let mut d = RenderPipelineDescriptor::new(function(vertex));
-                d.fragment = Some(function(fragment));
-                d.color_attachments[0] =
-                    Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA8Unorm));
-                draw::state(&format!("{name}: {vertex}, {fragment}"), device, &d)
-            };
-            DrawStates {
-                reads: state("plain_vertex", "texture_fragment"),
-                samples: state("plain_vertex", "sampler_fragment"),
-                both: state("texture_vertex", "sampler_fragment"),
-            }
-        }
-    }
-
-    /// Each reach's draw of a texture over a buffer of the run's class, in a command buffer of its
-    /// own: of the bytes the host wrote, then after a fill of the buffer that leads the draw in the
-    /// command buffer. Each takes one copy into the texture's image (at the submission's leading
-    /// copy, at the draw after the fill, or at the capture over a Managed buffer's device copy),
-    /// but a pass that renders the texture, which takes its copy back too; of them,
-    /// `Metrics::over_copies_draw_rows` counts the reach at a slot that may take rows alone,
-    /// where the texture is under the Shared rules and its rows would take the read.
-    fn draw_copies(run: &Run<'_>, states: &DrawStates, sampler: &SamplerState) {
-        let (name, device) = (&run.name, run.device);
-        let counters = device.counters();
-        let packed = laid(run.pitch, texel);
-        for fill in [false, true] {
-            for reach in [
-                Reach::Rows,
-                Reach::Sampled,
-                Reach::ImageSlot,
-                Reach::PassTarget,
-                Reach::Declared,
-            ] {
-                let what = match fill {
-                    false => format!("{reach:?}, the leading copy"),
-                    true => format!("{reach:?}, after a fill"),
-                };
-                let buffer = run.buffer(&packed);
-                let usage = match reach {
-                    Reach::PassTarget => TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET,
-                    _ => TextureUsage::SHADER_READ,
-                };
-                let texture = run.over(&buffer, PixelFormat::RGBA8Unorm, usage);
-                let color = match reach {
-                    Reach::PassTarget => texture.clone(),
-                    _ => draw::target(device, PixelFormat::RGBA8Unorm, TextureUsage::RENDER_TARGET),
-                };
-                let before = counters.metrics();
-                let command_buffer = run.queue.command_buffer().expect("a command buffer");
-                if fill {
-                    let mut blit = command_buffer.blit_command_encoder().expect("an encoder");
-                    (blit.fill_buffer(&buffer, 0..REGION, SENTINEL))
-                        .unwrap_or_else(|error| panic!("{name}: {what}: a fill: {error}"));
-                    blit.end_encoding();
-                }
-                let mut pass = RenderPassDescriptor::default();
-                pass.color_attachments[0].texture = Some(color);
-                pass.color_attachments[0].load_action = LoadAction::Load;
-                let mut encoder = (command_buffer.render_command_encoder(&pass))
-                    .unwrap_or_else(|error| panic!("{name}: {what}: {error}"));
-                let ok = |result: Result<(), crate::Error>| {
-                    result.unwrap_or_else(|error| panic!("{name}: {what}: {error}"))
-                };
-                let state = match reach {
-                    Reach::Sampled => &states.samples,
-                    Reach::ImageSlot => &states.both,
-                    _ => &states.reads,
-                };
-                ok(encoder.set_render_pipeline_state(state));
-                ok(encoder.set_fragment_texture(Some(&texture), 0));
-                if matches!(reach, Reach::Sampled | Reach::ImageSlot) {
-                    ok(encoder.set_fragment_sampler_state(Some(sampler), 0));
-                }
-                if reach == Reach::ImageSlot {
-                    ok(encoder.set_vertex_texture(Some(&texture), 0));
-                }
-                if reach == Reach::Declared {
-                    ok(encoder.use_resource(Resource::Texture(&texture), ResourceUsage::READ));
-                }
-                ok(encoder.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0));
-                encoder.end_encoding();
-                draw::run(&format!("{name}: {what}"), &command_buffer);
-                let after = counters.metrics();
-                if reach != Reach::PassTarget {
-                    assert_eq!(
-                        after.over_copies - before.over_copies,
-                        1,
-                        "{name}: {what}: the copies"
-                    );
-                }
-                let shared_rules = texture.managed_over().is_none();
-                let counted =
-                    reach == Reach::Rows && shared_rules && run.rows(&texture, (true, false));
-                assert_eq!(
-                    after.over_copies_draw_rows - before.over_copies_draw_rows,
-                    u64::from(counted),
-                    "{name}: {what}: the copies a draw at rows slots takes"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn every_device_counts_the_copies_draws_take_at_slots_rows_would_serve() {
-        let path = fixtures_dir().join("examples/icb_direct_arguments.ll");
-        let Some(library) = draw::library(&path) else {
-            return;
-        };
-        let setup = |name: &str, device: &Device| {
-            (
-                DrawStates::of(name, device, &library),
-                sampler(name, device),
-            )
-        };
         each_class(
-            Label::TextureRowsDrawCopies,
+            DeviceOptions::default,
             setup,
-            |run, (states, (sampler, _))| {
-                draw_copies(run, states, sampler);
-            },
+            |run, (states, (sampler, _))| uses(run, states, sampler),
+        );
+        each_class(
+            described(no_formatless_texel_buffers),
+            setup,
+            |run, (states, (sampler, _))| uses(run, states, sampler),
         );
     }
 }

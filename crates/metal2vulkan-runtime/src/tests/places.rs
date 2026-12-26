@@ -6,7 +6,11 @@
 //! teardown; the pool's allocations are 16 MiB of either class, a take is a range of one rounded
 //! up to 64 KiB, a longer take an allocation of its own, and a texture of 32 MiB takes a texture
 //! block of its own length; and the gauges count the texture blocks and the consumer's Private
-//! allocations apart, each held whole, what is placed in them, and the sparse ones.
+//! allocations apart, each held whole, what is placed in them, and the sparse ones. A block taken
+//! while another came to serve its place, by a place freed there or by another thread's take, goes
+//! back to the pool, so no block is held once every place is freed. No image starts in the 256
+//! bytes another ends in, in a block or by a heap's answers, and a small image's copy leaves what
+//! is written behind it.
 
 use crate::places::Ranges;
 
@@ -90,24 +94,24 @@ fn ranges_under_load_never_overlap_and_end_whole() {
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
-    use crate::memory::{IDLE_AGE_NANOS, IDLE_EVENTS};
-    use crate::tests::command::on_device::{pass_events, PATIENCE};
+    use crate::counters::Site;
+    use crate::memory::{GateAt, IDLE_AGE_NANOS, IDLE_EVENTS};
+    use crate::places::IMAGE_UNIT;
+    use crate::tests::blit::on_device::pattern;
+    use crate::tests::command::on_device::{
+        each_device, idle_clock_held, pass_events, ran, stocked, within, PATIENCE,
+    };
     use crate::tests::devices_of_the_cfgs_kind;
+    use crate::tests::skips::skipped;
+    use crate::tests::surface::on_device::{bytes_of, fill, shared};
     use crate::texture::TextureObject;
     use crate::{
-        Device, DeviceOptions, Gauges, IndexClass, MemoryClass, PixelFormat, TextureDescriptor,
-        TextureType,
+        BufferLayout, Device, DeviceOptions, Gauges, IndexClass, MemoryClass, PixelFormat,
+        StorageMode, Texture, TextureDescriptor, TexturePlace, TextureType, TextureUsage,
     };
+    use std::sync::mpsc;
     use std::thread;
     use std::time::{Duration, Instant};
-
-    fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(120);
-        while !done() {
-            assert!(Instant::now() < deadline, "timed out waiting for {what}");
-            thread::sleep(Duration::from_millis(1));
-        }
-    }
 
     #[test]
     fn every_device_places_textures_in_blocks() {
@@ -120,10 +124,8 @@ mod on_device {
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             let core = device.core();
             let counters = device.counters();
-            core.pool.await_internals();
-            wait_until("a wholly free unit in each class", || {
-                core.pool.stocked(MemoryClass::Private) && core.pool.stocked(MemoryClass::Shared)
-            });
+            // The idle clock held until the test moves it on: nothing idle is freed before.
+            let clock = stocked(core).clock;
             let base = counters.gauges().blocks;
             let made = counters.metrics().blocks_made;
             let most = 2 * MemoryClass::Private.block_len() / MIB;
@@ -153,16 +155,15 @@ mod on_device {
                 "{name}: the first block held {in_first} textures of 1 MiB"
             );
             // Each block an allocation whole, after which the block-maker thread made the next.
-            wait_until("the pool's next two allocations", || {
+            within("the pool's next two allocations", || {
                 counters.metrics().blocks_made == made + 2
             });
             assert_eq!(counters.gauges().blocks, base + 2, "{name}: two blocks");
 
             // Released: both blocks back to the pool, free ranges of their allocations at once,
             // kept idle while the idle clock is held.
-            let clock = core.pool.hold_idle_clock();
             drop(textures);
-            wait_until("the textures freed", || {
+            within("the textures freed", || {
                 counters.gauges().textures == 0 && core.places.blocks() == 0
             });
 
@@ -176,7 +177,7 @@ mod on_device {
                     .unwrap_or_else(|error| panic!("{name}: round {round}: {error}"));
                 drop(texture);
             }
-            wait_until("the small textures freed", || {
+            within("the small textures freed", || {
                 counters.gauges().textures == 0 && core.places.blocks() == 0
             });
             assert_eq!(
@@ -187,13 +188,13 @@ mod on_device {
             // Passed over, the idle allocations past the class's reserve go.
             clock.advance(IDLE_AGE_NANOS);
             pass_events(&device, IDLE_EVENTS);
-            wait_until("the released blocks' allocations freed", || {
+            within("the released blocks' allocations freed", || {
                 counters.gauges().blocks == base
             });
             drop(clock);
 
             drop(device);
-            wait_until("the teardown", || counters.gauges() == Gauges::default());
+            within("the teardown", || counters.gauges() == Gauges::default());
             println!(
                 "places: {name}: {in_first} textures of 1 MiB in the first block; metrics {:?}",
                 counters.metrics()
@@ -214,7 +215,7 @@ mod on_device {
         let devices = devices_of_the_cfgs_kind(&instance);
         assert!(!devices.is_empty(), "no device of this cfg's kind");
         for (name, physical) in &devices {
-            let device = Device::new(physical, DeviceOptions::default())
+            let device = Device::new(physical, idle_clock_held())
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             let core = device.core();
             let counters = device.counters();
@@ -229,7 +230,7 @@ mod on_device {
                     "{name}: a small {class:?} block of {} bytes",
                     small.len
                 );
-                wait_until("the class's next unit", || {
+                within("the class's next unit", || {
                     counters.metrics().blocks_made == made + 1 && core.pool.stocked(class)
                 });
                 let long = (device.take_block(class, 16 * MIB + 1))
@@ -262,7 +263,7 @@ mod on_device {
                 "{name}: a texture of 32 MiB in a texture block"
             );
             drop(texture);
-            wait_until("the texture freed", || counters.gauges().textures == 0);
+            within("the texture freed", || counters.gauges().textures == 0);
         }
     }
 
@@ -285,6 +286,11 @@ mod on_device {
             gauges.texture_block_sparse_bytes,
             gauges.texture_block_sparse_blocks,
         ]
+    }
+
+    /// The length of the place of `texture`'s image: its size rounded up to [`IMAGE_UNIT`].
+    fn placed_len(texture: &Texture) -> u64 {
+        texture.image_size().next_multiple_of(IMAGE_UNIT)
     }
 
     /// The Private units that hold a block, of either kind, and the bytes in use inside them.
@@ -344,7 +350,7 @@ mod on_device {
             let tiny = TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA8Unorm, 32, 32);
             let first = (device.new_texture(&tiny, Some(4096)))
                 .unwrap_or_else(|error| panic!("{name}: a small texture: {error}"));
-            let size = first.image_size();
+            let size = placed_len(&first);
             let gauges = counters.gauges();
             assert_eq!(
                 (texture_blocks(&gauges), units(&gauges)),
@@ -354,7 +360,7 @@ mod on_device {
             let d = TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA8Unorm, 512, 512);
             let second = (device.new_texture(&d, Some(4097)))
                 .unwrap_or_else(|error| panic!("{name}: a texture of 1 MiB: {error}"));
-            let placed = size + second.image_size();
+            let placed = size + placed_len(&second);
             let gauges = counters.gauges();
             assert_eq!(
                 (texture_blocks(&gauges), takes(&gauges), units(&gauges)),
@@ -383,7 +389,7 @@ mod on_device {
                 .unwrap_or_else(|error| panic!("{name}: a release: {error}"));
 
             drop((first, second));
-            wait_until("the textures freed", || counters.gauges().textures == 0);
+            within("the textures freed", || counters.gauges().textures == 0);
             let gauges = counters.gauges();
             assert_eq!(
                 (texture_blocks(&gauges), units(&gauges)),
@@ -394,7 +400,7 @@ mod on_device {
                 (device.release_block(block))
                     .unwrap_or_else(|error| panic!("{name}: a release: {error}"));
             }
-            wait_until("the takes given back", || {
+            within("the takes given back", || {
                 takes(&counters.gauges()) == [0; 4]
             });
             assert_eq!(
@@ -403,7 +409,7 @@ mod on_device {
                 "{name}: no unit holds a block"
             );
             drop(device);
-            wait_until("the teardown", || counters.gauges() == Gauges::default());
+            within("the teardown", || counters.gauges() == Gauges::default());
         }
     }
 
@@ -448,18 +454,18 @@ mod on_device {
                     break;
                 }
                 drop(long);
-                wait_until("the shape's texture freed", || {
+                within("the shape's texture freed", || {
                     counters.gauges().textures == 0
                 });
             }
             let Some((long, held)) = found else {
-                println!("places: {name}: no long texture leaves room past it in its block");
+                skipped(name, "no long texture leaves room past it in its block");
                 continue;
             };
             // The shapes' long blocks freed once passed over.
             clock.advance(IDLE_AGE_NANOS);
             pass_events(&device, IDLE_EVENTS);
-            wait_until("the shapes' blocks freed", || {
+            within("the shapes' blocks freed", || {
                 let gauges = counters.gauges();
                 gauges.private_idle_bytes == gauges.private_reserve_bytes
             });
@@ -467,7 +473,7 @@ mod on_device {
             let tiny = TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA8Unorm, 32, 32);
             let small = (device.new_texture(&tiny, Some(4097)))
                 .unwrap_or_else(|error| panic!("{name}: a small texture: {error}"));
-            let size = small.image_size();
+            let size = placed_len(&small);
             println!(
                 "places: {name}: a long texture of {} bytes in a block of {held}, {free} free \
                  past it; a small texture of {size} bytes",
@@ -481,11 +487,11 @@ mod on_device {
             );
             assert_eq!(
                 texture_blocks(&counters.gauges()),
-                [held + unit, long.image_size() + size, unit, 1],
+                [held + unit, placed_len(&long) + size, unit, 1],
                 "{name}: the long block, and the small texture's block of the block length"
             );
             // The small texture took the reserve: its next unit, so the allocations settle.
-            wait_until("the next unit", || core.pool.stocked(MemoryClass::Private));
+            within("the next unit", || core.pool.stocked(MemoryClass::Private));
             let allocated = counters.gauges().private_allocation_bytes;
             let frees = core.pool.frees().len();
             drop(long);
@@ -493,7 +499,7 @@ mod on_device {
             // release has given the emptied block back to the pool (`crate::reaper::free`), so the
             // count is waited for: past it the block is back, its idle time started, and every
             // gauge read below has moved for the long texture.
-            wait_until("the long texture freed", || counters.gauges().textures == 1);
+            within("the long texture freed", || counters.gauges().textures == 1);
             assert_eq!(
                 counters.gauges().texture_block_held_bytes,
                 unit,
@@ -501,11 +507,11 @@ mod on_device {
             );
             clock.advance(IDLE_AGE_NANOS);
             pass_events(&device, IDLE_EVENTS);
-            wait_until("the long block's allocation freed", || {
+            within("the long block's allocation freed", || {
                 counters.gauges().private_allocation_bytes == allocated - held
             });
             // The free lowers the gauge before it pushes its record, so the record is waited for too.
-            wait_until("the long block's free recorded", || {
+            within("the long block's free recorded", || {
                 core.pool.frees().len() > frees
             });
             let freed = core.pool.frees();
@@ -525,12 +531,245 @@ mod on_device {
                 "{name}: the small texture still live in its block"
             );
             drop(small);
-            wait_until("the small texture freed", || {
+            within("the small texture freed", || {
                 counters.gauges().textures == 0
             });
             drop(clock);
             drop(device);
-            wait_until("the teardown", || counters.gauges() == Gauges::default());
+            within("the teardown", || counters.gauges() == Gauges::default());
+        }
+    }
+
+    /// A small image and what lies behind it keep their own bytes: one command buffer copies a
+    /// buffer into each slice of a small 2D texture, then into the slices of a 1D array texture
+    /// placed next in the same block, whose alignment is a few bytes on a device that lays it out
+    /// in rows, and the 1D array reads back whole. Every image starts at a multiple of 256 bytes
+    /// and past the 256 the one before it ends in, and a heap's answer for each has such a size
+    /// ([`IMAGE_UNIT`]).
+    #[test]
+    fn every_device_keeps_what_is_written_behind_a_small_image() {
+        const WIDTH: u32 = 64;
+        const SLICES: u32 = 3;
+        each_device(|name, _, device| {
+            let _stocked = stocked(device.core());
+            let queue = device.new_command_queue(4).expect("a queue");
+            let of = |ty, format, width, height, slices, usage| {
+                let mut d = TextureDescriptor::new(ty, format, width, height);
+                (d.array_length, d.usage, d.storage_mode) = (slices, usage, StorageMode::Private);
+                d
+            };
+            let (read, target) = (TextureUsage::SHADER_READ, TextureUsage::RENDER_TARGET);
+            let array = TextureType::Type2DArray;
+            use PixelFormat as Format;
+            let small = [
+                (
+                    of(TextureType::Type2D, Format::RGBA8Unorm, 4, 4, 1, read),
+                    4,
+                ),
+                (
+                    of(TextureType::Type2D, Format::RGBA8Unorm, 9, 5, 1, target),
+                    4,
+                ),
+                (of(array, Format::RGBA8Unorm, 8, 4, 3, read), 4),
+                (of(array, Format::RGBA16Float, 8, 4, 2, target), 8),
+                (of(array, Format::R8Unorm, 9, 5, 5, target), 1),
+                (of(array, Format::Depth32Float, 8, 4, 3, target), 4),
+                (of(array, Format::Stencil8, 8, 4, 3, target), 1),
+            ];
+            let place_of = |slice, offset, bytes_per_row| {
+                let layout = BufferLayout {
+                    offset,
+                    bytes_per_row,
+                    bytes_per_image: 0,
+                };
+                let at = TexturePlace {
+                    slice,
+                    ..TexturePlace::default()
+                };
+                (layout, at)
+            };
+            let row = u64::from(WIDTH) * 4;
+            let rows = of(
+                TextureType::Type1DArray,
+                Format::RGBA8Unorm,
+                WIDTH,
+                1,
+                SLICES,
+                read,
+            );
+            let want = pattern((row * u64::from(SLICES)) as usize, 0x80);
+            for (d, texel) in small {
+                let case = format!("{name}: behind {:?} {:?}", d.texture_type, d.pixel_format);
+                let texture = |d: &TextureDescriptor| {
+                    (device.new_texture_for_views(d))
+                        .unwrap_or_else(|error| panic!("{case}: {error}"))
+                };
+                let (first, behind) = (texture(&d), texture(&rows));
+                let place = |texture: &Texture| {
+                    TextureObject::place(texture)
+                        .unwrap_or_else(|| panic!("{case}: an image of no place"))
+                };
+                let ((block, at), (behind_block, behind_at)) = (place(&first), place(&behind));
+                assert_eq!(block, behind_block, "{case}: one block");
+
+                let size = first.image_size();
+                let texels = u64::from(d.width * d.height) * texel;
+                let len = row * u64::from(SLICES) + texels;
+                let (_shared, source) = shared(&device, len);
+                fill(&source, |bytes| {
+                    bytes[..want.len()].copy_from_slice(&want);
+                    bytes[want.len()..].copy_from_slice(&pattern(texels as usize, 3));
+                });
+                let command_buffer = queue.command_buffer().expect("a command buffer");
+                let mut encoder = command_buffer.blit_command_encoder().expect("an encoder");
+                let mut copy = |texture, slice, offset, bytes_per_row, size| {
+                    let (layout, at) = place_of(slice, offset, bytes_per_row);
+                    (encoder.copy_from_buffer(&source, layout, size, texture, at))
+                        .unwrap_or_else(|error| panic!("{case}: slice {slice}: {error}"));
+                };
+                for slice in 0..d.array_length {
+                    let row = u64::from(d.width) * texel;
+                    copy(&first, slice, len - texels, row, [d.width, d.height, 1]);
+                }
+                for slice in 0..SLICES {
+                    copy(&behind, slice, u64::from(slice) * row, row, [WIDTH, 1, 1]);
+                }
+                encoder.end_encoding();
+                ran(&case, &command_buffer);
+
+                let command_buffer = queue.command_buffer().expect("a command buffer");
+                let mut encoder = command_buffer.blit_command_encoder().expect("an encoder");
+                for slice in 0..SLICES {
+                    let (layout, at) = place_of(slice, u64::from(slice) * row, row);
+                    let size = [WIDTH, 1, 1];
+                    (encoder.copy_from_texture_to_buffer(&behind, at, size, &source, layout))
+                        .unwrap_or_else(|error| panic!("{case}: out of slice {slice}: {error}"));
+                }
+                encoder.end_encoding();
+                fill(&source, |bytes| bytes[..want.len()].fill(0));
+                ran(&case, &command_buffer);
+                let read = &bytes_of(&source)[..want.len()];
+                let lost: Vec<usize> = (0..want.len()).filter(|&i| read[i] != want[i]).collect();
+                println!(
+                    "{case}: {size} bytes at {at}, the 1D array at {behind_at}, bytes lost {}",
+                    lost.len()
+                );
+                assert_eq!(lost, [0; 0], "{case}: the bytes lost, of the 1D array's");
+
+                let fits = [&d, &rows].map(|d| {
+                    (device.heap_texture_size_and_align(d))
+                        .unwrap_or_else(|error| panic!("{case}: {error}"))
+                });
+                assert!(
+                    fits.iter().all(|fit| fit.size.is_multiple_of(IMAGE_UNIT)),
+                    "{case}: a heap's answers {fits:?}"
+                );
+                assert_eq!(
+                    behind_at,
+                    (at + size).next_multiple_of(fits[1].align.max(IMAGE_UNIT)),
+                    "{case}: the first room past {size} bytes at {at}"
+                );
+                drop((first, behind));
+                within("the textures freed", || {
+                    device.counters().gauges().textures == 0
+                });
+            }
+        });
+    }
+
+    /// A place freed in an earlier texture block while a thread takes a new one serves that
+    /// thread's place, and the block it took goes back to the pool: two places of half a block fill
+    /// one, a third finds no room and its take is held before it makes its allocation, one of the
+    /// two is freed, and the take goes on. Every place freed, no texture block is held.
+    #[test]
+    fn every_device_gives_back_a_texture_block_a_freed_place_made_needless() {
+        let unit = MemoryClass::Private.block_len();
+        let instance = crate::tests::validation::instance(&[]);
+        let devices = devices_of_the_cfgs_kind(&instance);
+        assert!(!devices.is_empty(), "no device of this cfg's kind");
+        for (name, physical) in &devices {
+            let device = Device::new(physical, DeviceOptions::default())
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let core = device.core();
+            let _stocked = stocked(core);
+            let half = || {
+                (core.places.place(core, unit / 2, 1 << 16))
+                    .unwrap_or_else(|error| panic!("{name}: a place of half a block: {error}"))
+                    .0
+            };
+            let (first, second) = (half(), half());
+            assert_eq!(first.block(), second.block(), "{name}: one block");
+            let (arrived, at_gate) = mpsc::channel();
+            let (go, gate) = mpsc::channel();
+            core.pool.gate(GateAt::Miss, (arrived, gate));
+            let third = thread::scope(|scope| {
+                let third = scope.spawn(half);
+                (at_gate.recv_timeout(PATIENCE)).expect("the third place's take, with no unit");
+                core.places.release(core, first);
+                drop(go);
+                third.join().expect("the third place")
+            });
+            assert_eq!(third.block(), second.block(), "{name}: the place freed");
+            for place in [second, third] {
+                core.places.release(core, place);
+            }
+            let held = (
+                core.places.blocks(),
+                device.counters().gauges().texture_block_held_bytes,
+            );
+            println!("places: {name}: every place freed, texture blocks and bytes held {held:?}");
+            assert_eq!(held, (0, 0), "{name}: held with no place");
+        }
+    }
+
+    /// Two threads that each find no room and each take a texture block place both in the block the
+    /// first of them brings, and the second's goes back to the pool: both takes are held before they
+    /// make their allocations, then go on one after the other. Both places freed, no texture block is
+    /// held.
+    #[test]
+    fn every_device_gives_back_a_texture_block_another_thread_s_made_needless() {
+        let unit = MemoryClass::Private.block_len();
+        let instance = crate::tests::validation::instance(&[]);
+        let devices = devices_of_the_cfgs_kind(&instance);
+        assert!(!devices.is_empty(), "no device of this cfg's kind");
+        for (name, physical) in &devices {
+            let device = Device::new(physical, DeviceOptions::default())
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let core = device.core();
+            let _stocked = stocked(core);
+            // The one wholly free unit, so that each thread's take makes an allocation.
+            let taken = (core.take_memory(MemoryClass::Private, unit, Site::PrivateTake))
+                .unwrap_or_else(|error| panic!("{name}: the free unit: {error}"));
+            let place = || {
+                (core.places.place(core, unit / 16, 1 << 16))
+                    .unwrap_or_else(|error| panic!("{name}: a place: {error}"))
+                    .0
+            };
+            let places = thread::scope(|scope| {
+                let held = [(); 2].map(|()| {
+                    let (arrived, at_gate) = mpsc::channel();
+                    let (go, gate) = mpsc::channel();
+                    core.pool.gate(GateAt::Miss, (arrived, gate));
+                    let thread = scope.spawn(place);
+                    (at_gate.recv_timeout(PATIENCE)).expect("a thread's take, with no unit");
+                    (go, thread)
+                });
+                held.map(|(go, thread)| {
+                    drop(go);
+                    thread.join().expect("a thread's place")
+                })
+            });
+            assert_eq!(places[0].block(), places[1].block(), "{name}: one block");
+            for place in places {
+                core.places.release(core, place);
+            }
+            core.pool.give_back(taken);
+            let held = (
+                core.places.blocks(),
+                device.counters().gauges().texture_block_held_bytes,
+            );
+            println!("places: {name}: both places freed, texture blocks and bytes held {held:?}");
+            assert_eq!(held, (0, 0), "{name}: held with no place");
         }
     }
 
@@ -638,7 +877,7 @@ mod on_device {
                 "{name}: nothing placed"
             );
             drop(device);
-            wait_until("the teardown", || counters.gauges() == Gauges::default());
+            within("the teardown", || counters.gauges() == Gauges::default());
         }
     }
 }

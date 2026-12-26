@@ -32,11 +32,21 @@
 use crate::budget::Meter;
 use crate::error::{DiagName, Location};
 use crate::error::{Error, Feature, Limit, Unsupported};
-use crate::ir::{Arena, Block, BlockId, Body, Callee, Const, ConstTable, Constant, FuncId};
-use crate::ir::{Call, FastMath, ModuleParts, TailKind, Value};
-use crate::ir::{Function, Idx, Inst, InstId, InstKind, Symbols, Type, TypeId, TypeTable};
+use crate::intrinsics::{AirIntrinsic, TexOp};
+use crate::ir::{Arena, BlockId, Body, Callee, Const, ConstTable, Constant, FuncId};
+use crate::ir::{Call, ModuleParts, Value};
+use crate::ir::{Function, Idx, Inst, InstId, InstKind, Symbols};
+use crate::ir::{Type, TypeId, TypeTable};
+use crate::tensor_ops::MatMul2dFn;
 
-use super::rewrite::{filled, invariant, scoped};
+use super::out::Blocks;
+use super::rewrite::{filled, hold, invariant, scoped};
+
+#[cfg(test)]
+thread_local! {
+    /// Tests only: the instructions of the inlined bodies this thread has built.
+    pub(super) static INLINED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
 /// Inline every direct call to a defined function into `entry`'s body. `None` when the body
 /// calls no defined function. A refused call is located in the function that makes it and names
@@ -54,9 +64,12 @@ pub(super) fn inline(
         };
         let insts = sizes.insts(entry)?;
         m.cap(Limit::InlinedInstructions, insts)?;
+        #[cfg(test)]
+        INLINED.with(|n| n.set(n.get().saturating_add(insts)));
         let tables = Tables::build(funcs, types, &sizes, m, held)?;
         // The counts are exact: the inlined body holds no arena slack.
         let out = Body::with_capacity(usize_of(insts)?, usize_of(sizes.blocks(entry)?)?, m)?;
+        let out = Blocks::new(out);
         let e = Emit {
             funcs,
             types,
@@ -64,56 +77,162 @@ pub(super) fn inline(
             sizes: &sizes,
             tables: &tables,
             out,
-            open: None,
         };
         e.run(entry, m, held).map(Some)
     })
 }
 
-/// The entry `func`'s `body` with each call of `calls` (its instruction, and the function an
-/// expansion built for it, whose parameters are the call's operands) made a direct call of that
-/// function, then inlined: the entry's new body. `calls` was charged to `m` by its capacity;
-/// `what` names the expansion in an invariant's error.
-pub(super) fn inline_calls(
+/// Which families of calls, each expanded by a pass of its own, a module declares a function of.
+/// Every call of one names its declaration, so where there is none the pass need not read the
+/// entry's instructions. No expansion makes a call of another's family.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct Families {
+    /// `matmul2d` ABI functions and tensor intrinsics ([`super::matmul2d`]).
+    pub matmul2d: bool,
+    /// Simdgroup asynchronous copies ([`super::async_copy`]).
+    pub async_copy: bool,
+    /// Block reads ([`super::block_read`]).
+    pub block_read: bool,
+    /// OpenCL C's vector data loads and stores ([`super::vector_data`]).
+    pub vector_data: bool,
+    /// OpenCL C's `shuffle` and `shuffle2` ([`super::shuffle`]).
+    pub shuffle: bool,
+    /// OpenCL C's work-group copies and their events ([`super::group_copy`]).
+    pub group_copy: bool,
+    /// OpenCL C's maths functions that MSL has not ([`super::opencl_math`]).
+    pub opencl_math: bool,
+    /// MSL 4.1's packed numbers ([`super::packed_numbers`]).
+    pub packed_numbers: bool,
+    /// Operations of 1D textures OpenCL widens ([`super::opencl_1d`]).
+    pub opencl_1d: bool,
+}
+
+impl Families {
+    /// The families `parts` declares a function of.
+    pub fn of(parts: &ModuleParts, m: &mut Meter) -> Result<Families, Error> {
+        let mut out = Families::default();
+        for f in parts.funcs.values() {
+            m.tick(1)?;
+            let Some(name) = parts.symbols.get(f.name).filter(|_| f.body.is_none()) else {
+                continue;
+            };
+            out.matmul2d |= MatMul2dFn::of_function(&parts.symbols, f).is_some();
+            let op = std::str::from_utf8(name).ok().and_then(AirIntrinsic::parse);
+            match op {
+                Some(AirIntrinsic::Tensor(_)) => out.matmul2d = true,
+                Some(AirIntrinsic::AsyncCopy(_)) => out.async_copy = true,
+                Some(AirIntrinsic::VectorData(_)) => out.vector_data = true,
+                Some(AirIntrinsic::Shuffle(_)) => out.shuffle = true,
+                Some(AirIntrinsic::OpenClMath(_)) => out.opencl_math = true,
+                Some(AirIntrinsic::GroupCopy(_)) => out.group_copy = true,
+                Some(AirIntrinsic::PackedNumbers(_)) => out.packed_numbers = true,
+                Some(AirIntrinsic::Texture(t)) => {
+                    out.block_read |= t.op == TexOp::BlockRead;
+                    out.opencl_1d |= super::opencl_1d::widened(t).is_some();
+                }
+                _ => {}
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Whether `parts` declares `name` with `params` parameters.
+pub(super) fn declares(parts: &ModuleParts, name: &str, params: usize) -> bool {
+    parts.funcs.values().any(|f| {
+        f.body.is_none()
+            && parts.symbols.get(f.name) == Some(name.as_bytes())
+            && matches!(parts.types.get(f.ty), Some(Type::Function { params: p, .. }) if p.len() == params)
+    })
+}
+
+/// The name, type, return type and parameter types of the function `decl` declares.
+pub(super) fn declared(
+    parts: &ModuleParts,
+    decl: FuncId,
+) -> Result<(&str, TypeId, TypeId, Vec<TypeId>), Error> {
+    let f = (parts.funcs.get(decl)).ok_or_else(|| invariant("a declaration out of range"))?;
+    let name = (parts.symbols.get(f.name))
+        .and_then(|n| std::str::from_utf8(n).ok())
+        .ok_or_else(|| invariant("an intrinsic's name"))?;
+    match parts.types.get(f.ty) {
+        Some(Type::Function {
+            ret,
+            params,
+            vararg: false,
+        }) => Ok((name, f.ty, *ret, params.to_vec())),
+        _ => Err(invariant("an intrinsic is not a function")),
+    }
+}
+
+/// The entry `func`'s `body` with each instruction `key` answers, a call, made a call of the
+/// function `build` makes for the key, then inlined. Calls of one key share a function, whose
+/// parameters are the call's operands; the functions are built in the order of the calls.
+pub(super) fn inline_built<K: Copy + PartialEq>(
+    body: Body,
+    parts: &mut ModuleParts,
+    func: FuncId,
+    key: impl Fn(&ModuleParts, &Body, &InstKind) -> Option<K>,
+    build: impl Fn(&mut ModuleParts, K, &Call, &mut Meter) -> Result<FuncId, Error>,
+    m: &mut Meter,
+) -> Result<Body, Error> {
+    let mut calls: Vec<(InstId, K)> = Vec::new();
+    for (id, inst) in body.insts.iter() {
+        m.tick(1)?;
+        if let Some(key) = key(parts, &body, &inst.kind) {
+            m.grow(&mut calls, 1)?;
+            calls.push((id, key));
+        }
+    }
+    inline_keyed(body, parts, func, calls, |_| [].as_slice(), build, m)
+}
+
+/// The entry `func`'s `body` with each of `calls`, a call and its key, made a call of the function
+/// `build` makes for the key, then inlined. Calls of one key share a function, whose parameters are
+/// the call's operands and then those `more` gives for the key; the functions are built in the
+/// order of `calls`, which was charged to `m` by its capacity.
+pub(super) fn inline_keyed<'a, K: Copy + PartialEq>(
     mut body: Body,
     parts: &mut ModuleParts,
     func: FuncId,
-    calls: Vec<(InstId, FuncId)>,
-    what: &'static str,
+    calls: Vec<(InstId, K)>,
+    more: impl Fn(K) -> &'a [Value],
+    build: impl Fn(&mut ModuleParts, K, &Call, &mut Meter) -> Result<FuncId, Error>,
     m: &mut Meter,
 ) -> Result<Body, Error> {
-    for &(id, f) in &calls {
+    if calls.is_empty() {
+        return Ok(body);
+    }
+    let mut made: Vec<(K, FuncId)> = Vec::new();
+    for &(id, key) in &calls {
         m.tick(1)?;
-        let inst = body
-            .insts
-            .get_mut(id)
-            .ok_or_else(|| invariant("a planned call out of range"))?;
-        let InstKind::Call(call) = &mut inst.kind else {
+        let Some(InstKind::Call(call)) = body.insts.get_mut(id).map(|i| &mut i.kind) else {
             return Err(invariant("a planned call is not a call"));
         };
-        let direct = Call {
-            callee: Callee::Direct(f),
-            args: call.args.clone(),
-            fmf: FastMath::NONE,
-            tail: TailKind::None,
-            attrs: None,
-            range: None,
+        let f = match made.iter().find(|(k, _)| *k == key) {
+            Some(&(_, f)) => f,
+            None => {
+                let f = build(parts, key, call, m)?;
+                m.grow(&mut made, 1)?;
+                made.push((key, f));
+                f
+            }
         };
+        let args: Vec<Value> = call.args.iter().chain(more(key)).copied().collect();
+        let direct = Call::plain(Callee::Direct(f), args);
         m.charge(direct.heap_bytes())?;
         m.release(call.heap_bytes());
         **call = direct;
     }
-    m.release(calls.capacity() * std::mem::size_of::<(InstId, FuncId)>());
+    m.release(made.capacity() * std::mem::size_of::<(K, FuncId)>());
+    drop(made);
+    m.release(calls.capacity() * std::mem::size_of::<(InstId, K)>());
     drop(calls);
-    if let Some(replaced) = parts
+    parts
         .funcs
         .get_mut(func)
         .ok_or_else(|| invariant("entry out of range"))?
-        .body
-        .replace(body)
-    {
-        replaced.release(m);
-    }
+        .set_body(body, m);
     inline(
         &parts.funcs,
         (&parts.types, &parts.symbols),
@@ -121,12 +240,12 @@ pub(super) fn inline_calls(
         func,
         m,
     )?
-    .ok_or_else(|| invariant(what))
+    .ok_or_else(|| invariant("an expanded call was not inlined"))
 }
 
 /// The body of a defined function, or `None`.
 fn body_of(funcs: &Arena<FuncId, Function>, f: FuncId) -> Option<&Body> {
-    funcs.get(f).and_then(|f| f.body.as_ref())
+    funcs.get(f).and_then(|f| f.body.as_deref())
 }
 
 /// The defined function `kind` calls directly, if any: a call the inliner replaces.
@@ -194,11 +313,7 @@ impl Sizes {
                         let bytes = funcs.get(f).and_then(|f| symbols.get(f.name));
                         DiagName::new(String::from_utf8_lossy(bytes.unwrap_or(b"?")))
                     };
-                    let block = body
-                        .blocks
-                        .iter()
-                        .find(|(_, b)| b.start <= at && at < b.end)
-                        .map(|(b, _)| b.raw());
+                    let block = body.block_of(at).map(|b| b.raw());
                     Unsupported::not_implemented(feature)
                         .naming(name(g))
                         .at(Location::function(name(f), block, Some(at.raw())))
@@ -220,9 +335,7 @@ impl Sizes {
                 if let Some(s) = state.get_mut(g.index()) {
                     *s = 1;
                 }
-                let bytes = std::mem::size_of::<(FuncId, u32)>();
-                m.charge(bytes)?;
-                *held = held.saturating_add(bytes);
+                hold(m, held, std::mem::size_of::<(FuncId, u32)>())?;
                 stack.push((g, 0));
                 continue;
             }
@@ -280,7 +393,12 @@ impl Sizes {
 /// Whether the inliner can take a call to `g`: not variadic, no `byval` parameter or argument (a
 /// callee's private copy of its argument, which `byval::explicit` makes before inlining wherever
 /// it can, dropping the attribute).
-fn takes(funcs: &Arena<FuncId, Function>, types: &TypeTable, g: FuncId, call: &InstKind) -> bool {
+pub(super) fn takes(
+    funcs: &Arena<FuncId, Function>,
+    types: &TypeTable,
+    g: FuncId,
+    call: &InstKind,
+) -> bool {
     let Some(f) = funcs.get(g) else {
         return false;
     };
@@ -322,7 +440,7 @@ impl Tables {
         held: &mut usize,
     ) -> Result<Tables, Error> {
         let mut of: Vec<Option<Table>> = Vec::new();
-        m.reserve(&mut of, sizes.of.len())?;
+        m.reserve_exact(&mut of, sizes.of.len())?;
         *held = held.saturating_add(sizes.of.len() * std::mem::size_of::<Option<Table>>());
         for (index, size) in sizes.of.iter().enumerate() {
             let (Some(_), Some(f)) = (size, FuncId::from_index(index)) else {
@@ -415,9 +533,8 @@ struct Emit<'a> {
     consts: &'a mut ConstTable,
     sizes: &'a Sizes,
     tables: &'a Tables,
-    out: Body,
-    /// The open segment: its first instruction and its name.
-    open: Option<(InstId, Option<crate::ir::Sym>)>,
+    /// The output, each of its blocks a segment of an old one.
+    out: Blocks,
 }
 
 impl<'a> Emit<'a> {
@@ -446,29 +563,6 @@ impl<'a> Emit<'a> {
             at,
             resume: None,
         })
-    }
-
-    fn next_inst(&self) -> Result<u32, Error> {
-        u32::try_from(self.out.insts.len()).map_err(|_| invariant("instruction ids"))
-    }
-
-    fn next_block(&self) -> Result<u32, Error> {
-        u32::try_from(self.out.blocks.len()).map_err(|_| invariant("block ids"))
-    }
-
-    fn close(&mut self, m: &mut Meter) -> Result<(), Error> {
-        let (start, name) = self
-            .open
-            .take()
-            .ok_or_else(|| invariant("no open segment"))?;
-        let end = InstId::new(self.next_inst()?);
-        self.out.blocks.push(Block { start, end, name }, m)?;
-        Ok(())
-    }
-
-    fn push(&mut self, ty: TypeId, kind: InstKind, m: &mut Meter) -> Result<(), Error> {
-        self.out.push_inst(Inst { ty, kind }, m)?;
-        Ok(())
     }
 
     /// The output value of `v`, an operand in `fr`.
@@ -535,36 +629,12 @@ impl<'a> Emit<'a> {
             (InstKind::Ret(_), Some(dest)) => return Ok(InstKind::Br { dest, hints: None }),
             (k, _) => k.clone(),
         };
-        let mut ops = Vec::new();
-        kind.for_each_value(|v| ops.push(v));
-        let mut mapped = Vec::with_capacity(ops.len());
-        for v in ops {
-            mapped.push(self.map(fr, v, m)?);
-        }
-        let mut next = mapped.into_iter();
-        kind.for_each_value_mut(|v| {
-            if let Some(n) = next.next() {
-                *v = n;
+        kind.try_map_values(|v| self.map(fr, v, m))?;
+        kind.try_map_successors(|b| Self::target(fr, b, false))?;
+        if let InstKind::Phi { incoming, .. } = &mut kind {
+            for (_, p) in incoming.iter_mut() {
+                *p = Self::target(fr, *p, true)?;
             }
-        });
-        match &mut kind {
-            InstKind::Br { dest, .. } => *dest = Self::target(fr, *dest, false)?,
-            InstKind::CondBr { t, f, .. } => {
-                *t = Self::target(fr, *t, false)?;
-                *f = Self::target(fr, *f, false)?;
-            }
-            InstKind::Switch { default, cases, .. } => {
-                *default = Self::target(fr, *default, false)?;
-                for (_, b) in cases.iter_mut() {
-                    *b = Self::target(fr, *b, false)?;
-                }
-            }
-            InstKind::Phi { incoming, .. } => {
-                for (_, p) in incoming.iter_mut() {
-                    *p = Self::target(fr, *p, true)?;
-                }
-            }
-            _ => {}
         }
         Ok(kind)
     }
@@ -582,7 +652,7 @@ impl<'a> Emit<'a> {
             _ => return Err(invariant("the entry's type is not a function")),
         };
         let mut args = Vec::new();
-        m.reserve(&mut args, params)?;
+        m.reserve_exact(&mut args, params)?;
         *held = held.saturating_add(params.saturating_mul(std::mem::size_of::<Value>()));
         for k in 0..params {
             let k = u32::try_from(k).map_err(|_| invariant("parameters"))?;
@@ -618,33 +688,26 @@ impl<'a> Emit<'a> {
                 }
                 continue;
             };
-            if self.open.is_none() {
-                let name = match top.resume.take() {
+            if !self.out.is_open() {
+                match top.resume.take() {
                     Some(r) => {
-                        if r.cont != self.next_block()? {
+                        if self.out.open(None)?.raw() != r.cont {
                             return Err(invariant("inlined block offsets disagree"));
                         }
-                        let start = InstId::new(self.next_inst()?);
-                        self.open = Some((start, None));
                         if let Some(ty) = r.phi {
                             let kind = InstKind::Phi {
                                 incoming: r.incoming.into_boxed_slice(),
                                 fmf: crate::ir::FastMath::NONE,
                             };
-                            self.push(ty, kind, m)?;
+                            self.out.push(ty, kind, m)?;
                         }
-                        None
                     }
                     None => {
                         let expect = Self::target(top, BlockId::new(top.block), false)?;
-                        if expect.raw() != self.next_block()? {
+                        if self.out.open(block.name)? != expect {
                             return Err(invariant("inlined block offsets disagree"));
                         }
-                        Some(block.name)
                     }
-                };
-                if let Some(name) = name {
-                    self.open = Some((InstId::new(self.next_inst()?), name));
                 }
             }
             let mut call = None;
@@ -665,15 +728,15 @@ impl<'a> Emit<'a> {
                     .get(i.index())
                     .copied()
                     .ok_or_else(|| invariant("instruction out of range"))?;
-                if top.ib.checked_add(off) != Some(self.next_inst()?) {
+                if top.ib.checked_add(off) != Some(self.out.body.next_inst()?.raw()) {
                     return Err(invariant("inlined instruction offsets disagree"));
                 }
                 let kind = self.rewrite(top, inst, m)?;
-                self.push(inst.ty, kind, m)?;
+                self.out.push(inst.ty, kind, m)?;
             }
             let Some((g, inst)) = call else {
                 // The block's terminator is out.
-                self.close(m)?;
+                self.out.close(m)?;
                 top.block += 1;
                 if let Some(b) = body.blocks.get(BlockId::new(top.block)) {
                     top.at = b.start;
@@ -681,8 +744,8 @@ impl<'a> Emit<'a> {
                 continue;
             };
             // A call to `g`: branch into its inlined body, which follows this segment.
-            let callee_bb = self.next_block()? + 1;
-            self.push(
+            let callee_bb = self.out.current()?.raw() + 1;
+            self.out.push(
                 void,
                 InstKind::Br {
                     dest: BlockId::new(callee_bb),
@@ -690,15 +753,15 @@ impl<'a> Emit<'a> {
                 },
                 m,
             )?;
-            self.close(m)?;
+            self.out.close(m)?;
             let c = self.sizes.get(g)?;
-            let callee_ib = self.next_inst()?;
+            let callee_ib = self.out.body.next_inst()?.raw();
             let cont = u64::from(callee_bb) + c.blocks;
             let InstKind::Call(call) = &inst.kind else {
                 return Err(invariant("a call that is not a call"));
             };
             let mut args = Vec::new();
-            m.reserve(&mut args, call.args.len())?;
+            m.reserve_exact(&mut args, call.args.len())?;
             *held = held.saturating_add(std::mem::size_of_val::<[Value]>(&call.args));
             for &a in call.args.iter() {
                 args.push(self.map(top, a, m)?);
@@ -713,9 +776,9 @@ impl<'a> Emit<'a> {
             stack.push(callee);
         }
         let expect = self.sizes.insts(entry)?;
-        if self.out.insts.len() as u64 != expect {
+        if self.out.body.insts.len() as u64 != expect {
             return Err(invariant("the inlined body is not the measured size"));
         }
-        Ok(self.out)
+        Ok(self.out.body)
     }
 }

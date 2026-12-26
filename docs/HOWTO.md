@@ -21,8 +21,9 @@ export METAL2VULKAN_LLVM_AS=/path/to/llvm-as
 export METAL2VULKAN_SPIRV_VAL=/path/to/spirv-val
 ```
 
-The runtime opens the Vulkan loader when it makes a device (or takes the consumer's
-`vkGetInstanceProcAddr` when it adopts one). Nothing links against Vulkan at build time.
+The runtime opens the Vulkan loader when it makes an instance: the system's (`Instance::new`), or
+the loader and drivers the consumer names (`Instance::with_drivers`). Nothing links against Vulkan
+at build time.
 
 ## 2. Compile
 
@@ -40,28 +41,9 @@ walks the flow in the order a consumer meets it:
 Every `air.simd_*` operation keeps Metal's 32-lane simdgroup; there is no option to use the
 driver's subgroup width instead.
 
-A `half` computed in `float` rounds through the device's conversion to 16 bits and back, Metal's
-`half(float)` under the float controls the entry declares, where the driver keeps that pair (ANV,
-RADV). Elsewhere it rounds through the device's own conversion, or its `OpQuantizeToF16` alone
-without `shaderFloat16` (which may flush a value below the smallest normal `half`), and the
-pipeline records `NativeHalfConversion` or `NativeHalfQuantize`. NVIDIA's driver (615.71.09) folds the pair even under the float controls, so its
-rounding there is the device's conversion, or none; its pipelines still declare the float controls
-and compute a `half` `+`, `-`, `*`, `/` and `sqrt` with the device's 16-bit instructions, as ANV's
-and RADV's do. RADV's compiler fuses a `float` addition, subtraction, multiply or fused
-multiply-add into the conversion of its result and rounds the exact result once. On a device
-`Device::from_queries` made (`metal2vulkan-runtime`), which reads no driver identity, every device with
-the float controls takes the pair, NVIDIA's included, and every pipeline that rounds through it
-records `NativeHalfConversion`, as a driver's compiler may fold the pair or fuse the operation so.
-A device with `shaderFloat16` and the 16-bit `RoundingModeRTE` and `SignedZeroInfNanPreserve`
-controls but not the 16-bit `DenormPreserve` (lavapipe) computes `half` the same way under those
-two, and every pipeline that declares them there records `DeviceHalfDenormals`: a half denormal
-may flush to zero. A `half` read from memory or from its bits is the device's widening on every device (an
-`OpFConvert` of the bits read as a 16-bit float with `shaderFloat16`, `GLSL.std.450
-UnpackHalf2x16` without it), and a `half` stored or reinterpreted as bits, unless they are the
-bits it was loaded from, the device's narrowing (an `OpFConvert` to 16 bits, `GLSL.std.450
-PackHalf2x16` without `shaderFloat16`); the pipeline records `NativeNanEncoding` (a NaN's bits)
-and, where that conversion is not under the float controls, `NativeHalfConversion` (a denormal the
-device may flush).
+How a `half` rounds, keeps its denormals and encodes a NaN on each device is in the notes
+`NativeHalfConversion`, `DeviceHalfDenormals`, `NativeHalfQuantize` and `NativeNanEncoding`
+([API.md](API.md), section 9).
 
 To read AIR without translating it (list a metallib's functions, decode a module into typed IR,
 read its entry points' bindings, canonicalize an entry under function-constant values), depend on
@@ -73,10 +55,8 @@ pins it exactly; the translator's input errors are that crate's types.
 The translator keeps no cache; it gives you keys and encodings to keep one
 ([API.md section 7](API.md#7-caching)):
 
-- A key is a SHA-256 of the inputs, `cache::SEMANTICS_VERSION` and the device's profile
-  fingerprint, known before compiling.
-- A decode checks the format and semantics versions, the key, the profile fingerprint and a
-  checksum. Every `ArtifactError` is a cache miss: compile again and replace the entry.
+- [API.md](API.md#7-caching) has the keys, and what a decode checks. Every `ArtifactError` is a
+  cache miss: compile again and replace the entry.
 - The versions move independently: the crate's (the API), `SEMANTICS_VERSION` (the output; a bump
   misses every cached artifact), `ARTIFACT_FORMAT_VERSION` (the encoding) and `RUNTIME_VERSION`
   (what the runtime does with an unchanged artifact).
@@ -141,6 +121,14 @@ it: host memory by its address (`Device::import_host_memory`) or, on Linux, a dm
 (`Device::import_dma_buf`) or several (`Device::import_dma_bufs`). Which to try first, and what to
 do where they refuse, is the consumer's; every refusal comes before any allocation is attempted,
 with nothing imported ([its README](../crates/metal2vulkan-runtime/README.md), "Imported blocks").
+
+A consumer that will take an import's device address again in a later process pads its dma-bufs to a
+multiple of `Device::dma_buf_replay_granule`, where that is `Some`, with pages of its own, and names
+the memory's own length apart (the same README, "Replaying a block's address").
+
+A consumer that keeps many small dma-buf imports may move them into one
+(`Device::move_blocks`, the same README, "Moved blocks"), where the driver's submission costs more
+the more imports live.
 
 ## 7. Memory another API writes
 

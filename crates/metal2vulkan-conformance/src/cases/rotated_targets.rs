@@ -17,7 +17,7 @@
 //! Metal renders format 84 on this M3 Max: the pipeline is made, the pass completes, and the texels
 //! read back. Over 64 texels of pseudo-random destinations and tie-heavy drawn values, unblended
 //! and under straight alpha, every `ARGB8Unorm` texel held the `RGBA8Unorm` texel's bytes rotated,
-//! byte for byte (`probes/rotated_tiles_and_argb.m`). The cases below widen that to thirteen
+//! byte for byte (`probes/rotated_tiles_and_argb.m`). The cases below widen that to fourteen
 //! write-mask and blend states over 8,192 texels and record both legs.
 //!
 //! # The shape
@@ -34,6 +34,10 @@
 //! computes Metal's blend itself over the texel it reads, on a device that orders that read, so the
 //! case asks a different path of ours the same question.
 //!
+//! One more (`by_turns`) draws blends of the blend color's own channels and of its alpha in turn
+//! into one `ARGB8Unorm` target, in one pass, whose constants the device holds in another order for
+//! each.
+//!
 //! Nothing here can fault a GPU: single-sampled targets of the case's own extent, one full-screen
 //! triangle a pass, no loop, and every fetch inside its buffer.
 
@@ -43,14 +47,13 @@ use crate::degradation::Degradation;
 use crate::recording::ShaderRef;
 use crate::render::{
     Blend, BlendColorChannels, ColorState, PassColor, Plane, ReadAt, RenderPass,
-    RenderPipelineSpec, RenderStep, RenderWork, TargetSpec,
+    RenderPipelineSpec, RenderStep, RenderWork, ScissorBox, TargetSpec,
 };
-use crate::transcript::{Node, Observed, Sites, Value};
+use crate::scene::{Bench, Scene};
+use crate::transcript::{Element, Node, Observed, Sites, Value};
 use metal2vulkan::metal::{BlendFactor, BlendOperation, ColorWriteMask, PixelFormat};
 
-use super::extended_range_targets::{
-    fixture, fixture_inputs, not_read, program, shader_refs, shape, VERTEX,
-};
+use super::extended_range_targets::{fixture, fixture_inputs, program, shader_refs, shape, VERTEX};
 
 /// The target's extent, the one `extended_range_blends` uses, so a reader comparing the two
 /// families reads one shape. 8,192 texels of each format is 64 KiB of recording a case.
@@ -178,7 +181,7 @@ struct State {
     blend: Option<[(BlendFactor, BlendFactor, BlendOperation); 2]>,
 }
 
-/// The thirteen states the family sweeps: every write mask and blend, in order.
+/// The fourteen states the family sweeps: every write mask and blend, in order.
 fn states() -> Vec<State> {
     use BlendFactor as F;
     use BlendOperation as O;
@@ -222,6 +225,15 @@ fn states() -> Vec<State> {
             Some([
                 (F::BlendAlpha, F::OneMinusBlendAlpha, O::Add),
                 (F::BlendAlpha, F::OneMinusBlendAlpha, O::Add),
+            ]),
+        ),
+        state(
+            "argb8-targets-blend-color",
+            "blend-color",
+            ALL,
+            Some([
+                (F::BlendColor, F::OneMinusBlendColor, O::Add),
+                (F::BlendColor, F::OneMinusBlendColor, O::Add),
             ]),
         ),
         state(
@@ -307,6 +319,10 @@ pub fn all() -> Vec<Box<dyn Case>> {
         cases.push(Box::new(RotatedTarget { state }));
     }
     cases.push(Box::new(destination_alpha()));
+    cases.push(Box::new(
+        Scene::new("argb8-blend-colors-by-turns", by_turns)
+            .announcing(&[Degradation::RotatedBlendRounding]),
+    ));
     cases
 }
 
@@ -461,27 +477,17 @@ fn draw_into(
 /// The layout both formats' texels are read under: one row of the layout per row of texels, so a
 /// diff names the texel by its position and prints the bytes it stored.
 fn layout() -> crate::transcript::ByteLayout {
-    use crate::transcript::{Aspect, ByteLayout, Element, Gaps, Region};
+    use crate::transcript::{Aspect, ByteLayout, Element, Gaps};
     let pitch = WIDTH * TEXEL;
-    ByteLayout {
-        region: Region::Texture {
-            level: 0,
-            slice: 0,
-            aspect: Aspect::Color,
-            sample: 0,
-            origin: [0, 0, 0],
-            size: [WIDTH, HEIGHT, 1],
-        },
-        element: Element::U8,
-        row_offset: 0,
-        row_elements: pitch,
-        row_pitch: pitch,
-        rows: HEIGHT,
-        image_pitch: pitch * HEIGHT,
-        images: 1,
-        // The rows are packed, so the sites cover every byte and there is no gap.
-        gaps: Gaps::Ignored,
-    }
+    // The rows are packed, so the sites cover every byte and there is no gap.
+    ByteLayout::image(
+        Aspect::Color,
+        [WIDTH, HEIGHT],
+        Element::U8,
+        pitch,
+        pitch,
+        Gaps::Ignored,
+    )
 }
 
 impl Case for RotatedTarget {
@@ -540,10 +546,7 @@ impl Case for RotatedTarget {
     }
 
     fn run(&self, side: &mut dyn Side, sites: &mut Sites) -> Result<(), Abort> {
-        let fills = fixture(FILLS, VERTEX)
-            .loaded()
-            .map_err(|why| not_read("library/fills", why))?;
-        let library = made(sites, "library/fills", side.library(&fills.source()))?;
+        let library = fixture(FILLS, VERTEX).library(side, sites, "library/fills")?;
         let values = made(sites, "buffer/values", side.buffer(&float_bytes()))?;
         let extent = made(sites, "buffer/shape", side.buffer(&shape(WIDTH, 1)))?;
         let shared = Shared {
@@ -572,7 +575,7 @@ impl Case for RotatedTarget {
 /// Metal runs the draw.
 ///
 /// It is its own case so its route, and anything that route does differently, is one case's rows
-/// of the ledger rather than folded into the thirteen states. Metal's leg records normally: the
+/// of the ledger rather than folded into the fourteen states. Metal's leg records normally: the
 /// pipeline and the draw are public calls, and the case reads back what Metal stored.
 pub fn destination_alpha() -> RotatedTarget {
     RotatedTarget {
@@ -594,4 +597,56 @@ pub fn destination_alpha() -> RotatedTarget {
             ]),
         },
     }
+}
+
+// ---- Blend colors by turns ----------------------------------------------------------------------
+
+/// Four draws of one pass into an `ARGB8Unorm` target, each into a quarter of its own: by the blend
+/// color's own channels, by its alpha, then each again under another blend color. Every channel's
+/// answer lies a tenth of a code or more from a tie.
+fn by_turns(b: &mut Bench<'_>) {
+    const SIZE: u32 = 8;
+    const HALF: u64 = SIZE as u64 / 2;
+    let parts = |channels: [u8; 4]| channels.map(|channel| f32::from(channel) / 64.0);
+    b.row("quarters", |b| {
+        use BlendFactor as F;
+        let format = PixelFormat::ARGB8Unorm;
+        let mut blending = |source, destination| {
+            let term = (source, destination, BlendOperation::Add);
+            let colors = [Some(
+                ColorState::new(format).blended(Blend::separate(term, term)),
+            )];
+            b.pipeline(FILLS, &RenderPipelineSpec::new(VERTEX, FILL_FLOAT, &colors))
+        };
+        let channels = blending(F::BlendColor, F::OneMinusBlendColor)?;
+        let alphas = blending(F::BlendAlpha, F::OneMinusBlendAlpha)?;
+        let drawn = b.floats(&parts([56, 41, 21, 47]).repeat((SIZE * SIZE) as usize))?;
+        let extent = b.buffer(&shape(SIZE, 1))?;
+        let target = b.target(&TargetSpec::read(format, [SIZE; 2]))?;
+        let mut steps = vec![
+            RenderStep::fragment_buffer(drawn, 0),
+            RenderStep::fragment_buffer(extent, 1),
+        ];
+        let (first, second) = ([11, 5, 48, 45], [34, 58, 14, 43]);
+        let quarters = [
+            (channels, first),
+            (alphas, first),
+            (channels, second),
+            (alphas, second),
+        ];
+        for (at, (pipeline, color)) in (0..).zip(quarters) {
+            let (x, y) = (at % 2 * HALF, at / 2 * HALF);
+            steps.extend([
+                RenderStep::Pipeline(pipeline),
+                RenderStep::BlendColor(BlendColorChannels::new(parts(color))),
+                RenderStep::Scissor(ScissorBox::new(x, y, HALF, HALF)),
+                RenderStep::triangle(),
+            ]);
+        }
+        let cleared = parts([49, 24, 22, 40]).map(f64::from);
+        b.render(&[RenderWork::Pass(
+            RenderPass::clearing(vec![PassColor::cleared(target, cleared)]).drawing(steps),
+        )])?;
+        b.shows_texels("texels", target, [SIZE; 2], Element::U8, 4)
+    });
 }

@@ -1,9 +1,8 @@
 //! Dynamic roots: which roots are wide.
 //!
 //! **Wide roots.** A buffer pointer whose root set contains `Dynamic` (a pointer loaded from
-//! memory or made from an integer) is a *wide* fat pointer `(root, at, host, size: u64)`, `at`
-//! being the 64-bit Metal displacement from the allocation's start and `host` and `size` its root
-//! entry's (`lower::access::dynamic`). Every value of a
+//! memory or made from an integer) is a *wide* pointer, one `u64`: the device address it names
+//! (`lower::access::dynamic`). Every value of a
 //! phi, `select`, GEP, or cast has an operand whose root set shares a root with its own, so the
 //! width is decided per **component**: two roots are connected when some buffer pointer's root
 //! set holds both, and every root of a component that holds `Dynamic` is wide
@@ -17,11 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::provenance::{map_entry_bytes, Root};
 use super::union_find::UnionFind;
 use crate::budget::Meter;
-use crate::error::{Error, InternalError, InternalKind};
-use crate::spirv::builder::FunctionBuilder;
-use crate::spirv::error::BResult;
-use crate::spirv::ids::{TypeId, Value};
-use crate::spirv::ir::{ConstBits, Constant, Type};
+use crate::error::{invariant, Error};
 
 /// The wide roots (the module docs' rule): every root of a component, over the given buffer
 /// pointer root sets, that holds `Dynamic`.
@@ -98,27 +93,6 @@ impl Components {
         self.index.insert(r, i);
         Ok(i)
     }
-}
-
-fn invariant(detail: &str) -> Error {
-    Error::Internal(InternalError::new(InternalKind::Invariant, detail))
-}
-
-fn u64_ty(fb: &mut FunctionBuilder<'_>) -> BResult<TypeId> {
-    fb.module().ty(Type::Int {
-        width: 64,
-        signed: false,
-    })
-}
-
-/// A `u64` constant.
-pub fn k64(fb: &mut FunctionBuilder<'_>, v: u64) -> BResult<Value> {
-    let ty = u64_ty(fb)?;
-    let c = fb.module().constant(Constant::Scalar {
-        ty,
-        bits: ConstBits(v),
-    })?;
-    fb.module().const_value(c)
 }
 
 #[cfg(test)]
@@ -208,8 +182,8 @@ mod tests {
     }
 
     /// Every root read and every find step is a work unit: a cap below the chain's work stops it
-    /// with `LimitExceeded(WorkUnits)`. The code previously ticked once per set and per root of the
-    /// final pass (2^12 + 1 and 2^12 + 2 here), so this cap admitted it.
+    /// with `LimitExceeded(WorkUnits)`. One tick per set and per root of the final pass (2^12 + 1
+    /// and 2^12 + 2 here) would pass this cap.
     #[test]
     fn the_union_find_is_stopped_by_the_work_cap() {
         let n = 1 << 12;

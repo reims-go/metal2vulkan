@@ -11,23 +11,25 @@
 //! read through a 2D view of its first slice, then a 512 by 512 array of one layer written through
 //! a 2D view and read through another, in one command buffer and across two. Each read is the
 //! texels its texture's last write wrote, as on a Mac, whose heap textures alias by the same rules.
+//! And a render target over the bytes of another that a pass of its command buffer rendered moves
+//! once, whether the first pass into it began or the one after it did.
 //!
 //! Vulkan's memory aliasing asks that an image over bytes another image wrote move from
-//! `VK_IMAGE_LAYOUT_UNDEFINED` before it is used; a device that keeps a compression state beside
-//! an image's bytes may read another image's state without that move. `llvm-as` assembles the
-//! kernels' libraries; without it the tests are skipped, visibly.
+//! `VK_IMAGE_LAYOUT_UNDEFINED` before it is used; a device that keeps a compression state beside an
+//! image's bytes may read another image's state without that move.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 pub(crate) mod on_device {
-    use crate::tests::command::on_device::{each_device, finished};
-    use crate::tests::draw::on_device::{examples, library};
-    use crate::tests::labels::Label;
+    use crate::tests::command::on_device::{each_device, finished, private_heap, ran};
+    use crate::tests::draw::on_device::{examples, library, pass, SIDE};
     use crate::{
         Block, Buffer, CommandBuffer, ComputePipelineDescriptor, ComputePipelineState, Device,
-        DispatchType, FunctionDescriptor, HeapRange, IndexClass, Library, MemoryClass, PixelFormat,
-        StageSource, StorageMode, Texture, TextureDescriptor, TextureType, TextureUsage,
+        DispatchType, Error, FunctionDescriptor, HeapRange, IndexClass, Library, MemoryClass,
+        PixelFormat, StageSource, StorageMode, Texture, TextureDescriptor, TextureType,
+        TextureUsage,
     };
     use metal2vulkan_devtools::fixtures_dir;
+    use std::sync::atomic::Ordering::Relaxed;
 
     /// Each Shared buffer's place in its block: past the largest buffer, at a multiple of every
     /// memory alignment.
@@ -49,15 +51,15 @@ pub(crate) mod on_device {
     /// The kernels: `rows_write` and `rows_read` of `examples/texel_rows`, and `invert_texels` of
     /// the runtime's examples.
     pub(crate) struct Kernels {
-        write: ComputePipelineState,
-        read: ComputePipelineState,
+        pub(crate) write: ComputePipelineState,
+        pub(crate) read: ComputePipelineState,
         invert: ComputePipelineState,
     }
 
-    /// The libraries, or None where `llvm-as` is missing.
-    pub(crate) fn libraries() -> Option<(Library, Library)> {
-        let rows = library(&fixtures_dir().join("examples/texel_rows.ll"))?;
-        Some((rows, examples()?))
+    /// The libraries.
+    pub(crate) fn libraries() -> (Library, Library) {
+        let rows = library(&fixtures_dir().join("examples/texel_rows.ll"));
+        (rows, examples())
     }
 
     pub(crate) fn kernels(
@@ -164,14 +166,21 @@ pub(crate) mod on_device {
         unsafe { std::slice::from_raw_parts(contents.as_ptr().cast::<f32>(), len) }.to_vec()
     }
 
+    /// The bytes `buffer` holds, which no command writes while the test reads them.
+    fn bytes(buffer: &Buffer) -> &[u8] {
+        let contents = buffer.contents().expect("Shared");
+        // SAFETY: the buffer's bytes, which live with it.
+        unsafe { std::slice::from_raw_parts(contents.as_ptr(), buffer.length() as usize) }
+    }
+
     /// A heap texture: its number, format and extent, the texture and its view.
     pub(crate) struct Placed {
         t: u32,
         format: PixelFormat,
-        width: u32,
-        height: u32,
+        pub(crate) width: u32,
+        pub(crate) height: u32,
         pub(crate) texture: Texture,
-        view: Texture,
+        pub(crate) view: Texture,
     }
 
     /// Texture `t` of `format`, `width` by `height`, at offset 0 of `heap`, at index `index`, and
@@ -320,14 +329,7 @@ pub(crate) mod on_device {
     /// itself in turn: in one command buffer where `one`, else each write and each read in a
     /// command buffer of its own. A line for each texture whose read is not its write.
     fn six(name: &str, device: &Device, kernels: &Kernels, one: bool) -> Vec<String> {
-        let len = MemoryClass::Private.block_len();
-        let block = (device.take_block(MemoryClass::Private, len))
-            .unwrap_or_else(|error| panic!("{name}: {error}"));
-        let heap = HeapRange {
-            block: block.id,
-            offset: 0,
-            len,
-        };
+        let (block, heap) = private_heap(name, device);
         let first = 4200;
         let _grant = (device.grant_indices(IndexClass::Texture, first, 12))
             .unwrap_or_else(|error| panic!("{name}: {error}"));
@@ -434,9 +436,7 @@ pub(crate) mod on_device {
         write(name, &cb, kernels, &c, c_buffer);
         read(name, &cb, kernels, &c, &c_out);
         read(name, &cb, kernels, &b, &b_out);
-        cb.commit().expect("a commit");
-        finished(name, &cb);
-        assert_eq!(cb.error(), None, "{name}");
+        ran(name, &cb);
         // B holds A's texels inverted: `invert_texels` writes 1 - rgb and keeps alpha.
         let inverted: Vec<f32> = (a_in.as_chunks::<4>().0.iter())
             .flat_map(|&[r, g, b, alpha]| [1.0 - r, 1.0 - g, 1.0 - b, alpha])
@@ -505,14 +505,7 @@ pub(crate) mod on_device {
     /// `one`, else the arrays' steps in one and the last array's in a second. A line for each
     /// read that is not its write.
     fn arrays(name: &str, device: &Device, kernels: &Kernels, one: bool) -> Vec<String> {
-        let len = MemoryClass::Private.block_len();
-        let block = (device.take_block(MemoryClass::Private, len))
-            .unwrap_or_else(|error| panic!("{name}: {error}"));
-        let heap = HeapRange {
-            block: block.id,
-            offset: 0,
-            len,
-        };
+        let (block, heap) = private_heap(name, device);
         let first = 4400;
         let count = ARRAYS.len() as u32 + 1;
         let _grant = (device.grant_indices(IndexClass::Texture, first, 3 * count))
@@ -577,10 +570,8 @@ pub(crate) mod on_device {
     /// itself in turn in one command buffer: each read is its write.
     #[test]
     fn every_device_reads_each_aliased_heap_texture_s_write_in_one_command_buffer() {
-        let Some(libraries) = libraries() else {
-            return;
-        };
-        each_device(Label::HeapAliasOne, |name, _, device| {
+        let libraries = libraries();
+        each_device(|name, _, device| {
             let kernels = kernels(name, &device, &libraries);
             let wrong = six(name, &device, &kernels, true);
             assert!(wrong.is_empty(), "{name}: {wrong:#?}");
@@ -591,10 +582,8 @@ pub(crate) mod on_device {
     /// As in one command buffer, with each write and each read in a command buffer of its own.
     #[test]
     fn every_device_reads_each_aliased_heap_texture_s_write_across_command_buffers() {
-        let Some(libraries) = libraries() else {
-            return;
-        };
-        each_device(Label::HeapAliasAcross, |name, _, device| {
+        let libraries = libraries();
+        each_device(|name, _, device| {
             let kernels = kernels(name, &device, &libraries);
             let wrong = six(name, &device, &kernels, false);
             assert!(wrong.is_empty(), "{name}: {wrong:#?}");
@@ -606,10 +595,8 @@ pub(crate) mod on_device {
     /// buffer: C reads its write, and B reads A's texels inverted.
     #[test]
     fn every_device_reads_a_program_s_aliased_steps_in_separate_encoders() {
-        let Some(libraries) = libraries() else {
-            return;
-        };
-        each_device(Label::HeapAliasSteps, |name, _, device| {
+        let libraries = libraries();
+        each_device(|name, _, device| {
             let kernels = kernels(name, &device, &libraries);
             let wrong = steps(name, &device, &kernels);
             assert!(wrong.is_empty(), "{name}: {wrong:#?}");
@@ -621,10 +608,8 @@ pub(crate) mod on_device {
     /// write.
     #[test]
     fn every_device_reads_each_aliased_array_s_write_in_one_command_buffer() {
-        let Some(libraries) = libraries() else {
-            return;
-        };
-        each_device(Label::HeapAliasArraysOne, |name, _, device| {
+        let libraries = libraries();
+        each_device(|name, _, device| {
             let kernels = kernels(name, &device, &libraries);
             let wrong = arrays(name, &device, &kernels, true);
             assert!(wrong.is_empty(), "{name}: {wrong:#?}");
@@ -635,10 +620,8 @@ pub(crate) mod on_device {
     /// As in one command buffer, with the last array's steps in a second.
     #[test]
     fn every_device_reads_each_aliased_array_s_write_across_command_buffers() {
-        let Some(libraries) = libraries() else {
-            return;
-        };
-        each_device(Label::HeapAliasArraysAcross, |name, _, device| {
+        let libraries = libraries();
+        each_device(|name, _, device| {
             let kernels = kernels(name, &device, &libraries);
             let wrong = arrays(name, &device, &kernels, false);
             assert!(wrong.is_empty(), "{name}: {wrong:#?}");
@@ -714,14 +697,7 @@ pub(crate) mod on_device {
     /// wrote. A line for each read that is not its write, naming its run, the first 16; and a
     /// printed count of the runs that read one.
     fn hand_overs(name: &str, device: &Device, kernels: &Kernels, how: HandOver) -> Vec<String> {
-        let len = MemoryClass::Private.block_len();
-        let block = (device.take_block(MemoryClass::Private, len))
-            .unwrap_or_else(|error| panic!("{name}: {error}"));
-        let heap = HeapRange {
-            block: block.id,
-            offset: 0,
-            len,
-        };
+        let (block, heap) = private_heap(name, device);
         let first = 4500;
         let _grant = (device.grant_indices(IndexClass::Texture, first, 4))
             .unwrap_or_else(|error| panic!("{name}: {error}"));
@@ -742,9 +718,15 @@ pub(crate) mod on_device {
                 )
             };
             let mut buffers = Buffers::apart(name, device, 4, BIG);
-            let floats = [input(&a_place()), input(&b_place())];
-            let inputs = [0, 1].map(|at| buffers.of(name, device, &floats[at]));
-            let outs = [0, 1].map(|at| buffers.of(name, device, &vec![f32::NAN; floats[at].len()]));
+            let made = |p: Placed| {
+                let floats = input(&p);
+                let want = reads(&p, &floats);
+                (floats, want)
+            };
+            let ((a_in, a_want), (b_in, b_want)) = (made(a_place()), made(b_place()));
+            let inputs = [&a_in, &b_in].map(|floats| buffers.of(name, device, floats));
+            let wants = [a_want, b_want];
+            let outs = [0, 1].map(|at| buffers.of(name, device, &vec![f32::NAN; wants[at].len()]));
             let (a, mut b) = match how {
                 HandOver::OtherQueue => (None, None),
                 _ => (Some(a_place()), Some(b_place())),
@@ -763,8 +745,19 @@ pub(crate) mod on_device {
                 finished(name, cb);
                 assert_eq!(cb.error(), None, "{name}: {what}");
             };
-            let check = |what: &str, p: &Placed, at: usize| {
-                wrong(what, p, &outs[at], &reads(p, &floats[at]))
+            // The bytes of each texture's last read found right: a run that reads them again is
+            // right too, and only another's are compared value by value.
+            let mut right = [Vec::new(), Vec::new()];
+            let mut check = |what: &str, p: &Placed, at: usize| {
+                let got = bytes(&outs[at]);
+                if got == right[at] {
+                    return None;
+                }
+                let line = wrong(what, p, &outs[at], &wants[at]);
+                if line.is_none() {
+                    right[at] = got.to_vec();
+                }
+                line
             };
             let mut runs_wrong = 0;
             for run in 0..RUNS {
@@ -826,10 +819,8 @@ pub(crate) mod on_device {
     /// run after run, each read is its write.
     #[test]
     fn every_device_reads_each_aliased_write_in_one_serial_encoder_run_after_run() {
-        let Some(libraries) = libraries() else {
-            return;
-        };
-        each_device(Label::HeapAliasOneEncoder, |name, _, device| {
+        let libraries = libraries();
+        each_device(|name, _, device| {
             let kernels = kernels(name, &device, &libraries);
             let lines = hand_overs(name, &device, &kernels, HandOver::OneEncoder);
             assert!(lines.is_empty(), "{name}: {lines:#?}");
@@ -839,10 +830,8 @@ pub(crate) mod on_device {
     /// As in one serial encoder, with B in the next command buffer of the same queue.
     #[test]
     fn every_device_reads_each_aliased_write_in_the_next_command_buffer_run_after_run() {
-        let Some(libraries) = libraries() else {
-            return;
-        };
-        each_device(Label::HeapAliasNextCommandBuffer, |name, _, device| {
+        let libraries = libraries();
+        each_device(|name, _, device| {
             let kernels = kernels(name, &device, &libraries);
             let lines = hand_overs(name, &device, &kernels, HandOver::NextCommandBuffer);
             assert!(lines.is_empty(), "{name}: {lines:#?}");
@@ -852,10 +841,8 @@ pub(crate) mod on_device {
     /// As in one serial encoder, with A released and B placed and used on another queue.
     #[test]
     fn every_device_reads_each_aliased_write_on_another_queue_run_after_run() {
-        let Some(libraries) = libraries() else {
-            return;
-        };
-        each_device(Label::HeapAliasOtherQueue, |name, _, device| {
+        let libraries = libraries();
+        each_device(|name, _, device| {
             let kernels = kernels(name, &device, &libraries);
             let lines = hand_overs(name, &device, &kernels, HandOver::OtherQueue);
             assert!(lines.is_empty(), "{name}: {lines:#?}");
@@ -878,14 +865,7 @@ pub(crate) mod on_device {
     /// second command buffer reads A, then writes B. A line for each read of A that is not A's
     /// write, and a printed line for each pair.
     fn moved_over(name: &str, device: &Device, kernels: &Kernels) -> Vec<String> {
-        let len = MemoryClass::Private.block_len();
-        let block = (device.take_block(MemoryClass::Private, len))
-            .unwrap_or_else(|error| panic!("{name}: {error}"));
-        let heap = HeapRange {
-            block: block.id,
-            offset: 0,
-            len,
-        };
+        let (block, heap) = private_heap(name, device);
         let first = 4520;
         let _grant = (device.grant_indices(IndexClass::Texture, first, 4))
             .unwrap_or_else(|error| panic!("{name}: {error}"));
@@ -906,9 +886,7 @@ pub(crate) mod on_device {
             let a_out = buffers.of(name, device, &vec![f32::NAN; a_in.len()]);
             let cb = queue.command_buffer().expect("a command buffer");
             write(name, &cb, kernels, &a, &a_buffer);
-            cb.commit().expect("a commit");
-            finished(name, &cb);
-            assert_eq!(cb.error(), None, "{name}: A's write");
+            ran(&format!("{name}: A's write"), &cb);
             // B over A's bytes, made after A's write completed: its first command buffer reads A,
             // then writes B.
             let b = place(
@@ -923,9 +901,7 @@ pub(crate) mod on_device {
             let cb = queue.command_buffer().expect("a command buffer");
             read(name, &cb, kernels, &a, &a_out);
             write(name, &cb, kernels, &b, &b_buffer);
-            cb.commit().expect("a commit");
-            finished(name, &cb);
-            assert_eq!(cb.error(), None, "{name}: A's read, then B's write");
+            ran(&format!("{name}: A's read, then B's write"), &cb);
             let what = format!("A read before B ({format:?} {width}x{height}) is first written");
             let lost = wrong(&what, &a, &a_out, &reads(&a, &a_in));
             println!(
@@ -947,13 +923,78 @@ pub(crate) mod on_device {
     /// that move ran ahead of the read, as RADV and ANV did not.
     #[test]
     fn every_device_reads_an_older_texture_before_a_newer_one_over_its_bytes_is_written() {
-        let Some(libraries) = libraries() else {
-            return;
-        };
-        each_device(Label::HeapAliasMovedOver, |name, _, device| {
+        let libraries = libraries();
+        each_device(|name, _, device| {
             let kernels = kernels(name, &device, &libraries);
             let lines = moved_over(name, &device, &kernels);
             assert!(lines.is_empty(), "{name}: {lines:#?}");
+        });
+    }
+
+    /// A pass whose command buffer cannot begin marks no heap texture: one command buffer renders
+    /// the older of two targets over the same bytes and signals an event, and the pass into the
+    /// newer, in the segment the signal begins, fails once at the begin of its command buffer
+    /// (`Stands::fail_begins`) with [`Error::Vulkan`]. The same pass encoded again moves the newer
+    /// from undefined before it renders it, so the command buffer's moves (`Metrics::heap_moves`)
+    /// are as many as where the first pass began. Under the validation layer a target rendered
+    /// without its move raises a message.
+    #[test]
+    fn every_device_moves_a_heap_target_past_a_pass_that_could_not_begin() {
+        each_device(|name, _, device| {
+            let block = (device.take_block(MemoryClass::Private, MemoryClass::Private.block_len()))
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            let _textures = (device.grant_indices(IndexClass::Texture, 1, 4))
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            let queue = device.new_command_queue(4).expect("a queue");
+            let mut d =
+                TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA8Unorm, SIDE, SIDE);
+            d.usage = TextureUsage::RENDER_TARGET | TextureUsage::SHADER_READ;
+            d.storage_mode = StorageMode::Private;
+            let fit =
+                (device.heap_texture_size_and_align(&d)).unwrap_or_else(|e| panic!("{name}: {e}"));
+            let heap = HeapRange {
+                block: block.id,
+                offset: 0,
+                len: fit.size,
+            };
+            let stands = &device.core().stands;
+            let counts = [(1, false), (3, true)].map(|(first, fails)| {
+                let [older, newer] = [first, first + 1].map(|index| {
+                    (device.new_heap_texture(&d, Some(index), heap, 0))
+                        .unwrap_or_else(|e| panic!("{name}: {e}"))
+                });
+                let event = device.new_shared_event().expect("a shared event");
+                let before = device.counters().metrics().heap_moves;
+                let command_buffer = queue.command_buffer().expect("a command buffer");
+                (command_buffer.render_command_encoder(&pass(&older, None)))
+                    .unwrap_or_else(|e| panic!("{name}: the older one's pass: {e}"))
+                    .end_encoding();
+                (command_buffer.encode_signal_event(event.as_event(), 1)).expect("a signal");
+                if fails {
+                    stands.fail_begins.store(1, Relaxed);
+                    let failed =
+                        (command_buffer.render_command_encoder(&pass(&newer, None))).map(drop);
+                    assert_eq!(
+                        stands.fail_begins.load(Relaxed),
+                        0,
+                        "{name}: the pass's begin failed"
+                    );
+                    assert!(
+                        matches!(failed, Err(Error::Vulkan { .. })),
+                        "{name}: the pass fails at its begin: {failed:?}"
+                    );
+                }
+                (command_buffer.render_command_encoder(&pass(&newer, None)))
+                    .unwrap_or_else(|e| panic!("{name}: the newer one's pass: {e}"))
+                    .end_encoding();
+                ran(name, &command_buffer);
+                device.counters().metrics().heap_moves - before
+            });
+            println!("heap alias: {name}: the moves, and past a failed begin: {counts:?}");
+            assert!(counts[0] > 0, "{name}: {counts:?}");
+            assert_eq!(counts[1], counts[0], "{name}: the newer one's move");
+            drop(queue);
+            (device.release_block(block)).unwrap_or_else(|e| panic!("{name}: {e}"));
         });
     }
 }

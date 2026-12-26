@@ -7,11 +7,29 @@
 //! does, whichever signed zero the device's `OpQuantizeToF16` gives below the smallest normal
 //! half).
 
+use super::super::narrow::HalfUse;
 use super::*;
+use crate::float16::{f16_bits_to_f32, f32_to_f16_bits};
 use crate::spirv::ir::UnOp;
+
+/// The `f32` bits of the value of the half with bits `h` (its low 16 bits).
+fn f32_of_half_bits(h: u32) -> u32 {
+    f16_bits_to_f32(h as u16).to_bits()
+}
+
+/// The bits of the half nearest the `f32` with bits `b`.
+fn half_bits_of_f32(b: u32) -> u32 {
+    u32::from(f32_to_f16_bits(f32::from_bits(b)))
+}
 
 fn half() -> Form {
     float(16)
+}
+
+/// What `m` does with `half` values on the device's instructions.
+fn halves(m: &TypedModule) -> HalfUse {
+    let mut meter = crate::budget::Meter::new(&crate::budget::Budget::default());
+    HalfUse::of(m, &mut meter).expect("a budget")
 }
 
 /// The value of narrow format bits `b`.
@@ -154,7 +172,7 @@ fn narrow_members_move_as_bits_through_structs() {
                 "construct",
                 &|fb, x| {
                     let st = pair(fb, x[0])?;
-                    let k = k32(fb, 7)?;
+                    let k = fb.u32_value(7)?;
                     let s = fb.composite_construct(st, &[x[0], k])?;
                     fb.composite_extract(s, &[0])
                 },
@@ -165,7 +183,7 @@ fn narrow_members_move_as_bits_through_structs() {
                 &|fb, x| {
                     let st = pair(fb, x[0])?;
                     let u = fb.undef(st)?;
-                    let k = k32(fb, 7)?;
+                    let k = fb.u32_value(7)?;
                     let s = fb.composite_insert(x[0], u, &[0])?;
                     let s = fb.composite_insert(k, s, &[1])?;
                     fb.composite_extract(s, &[0])
@@ -176,7 +194,7 @@ fn narrow_members_move_as_bits_through_structs() {
                 "nested",
                 &|fb, x| {
                     let st = pair(fb, x[0])?;
-                    let k = k32(fb, 7)?;
+                    let k = fb.u32_value(7)?;
                     let inner = fb.composite_construct(st, &[x[0], k])?;
                     let outer_ty = fb.module().ty(Type::Struct {
                         members: vec![st, st].into(),
@@ -193,7 +211,7 @@ fn narrow_members_move_as_bits_through_structs() {
                 "replaced",
                 &|fb, x| {
                     let st = pair(fb, x[0])?;
-                    let k = k32(fb, 7)?;
+                    let k = fb.u32_value(7)?;
                     let s = fb.composite_construct(st, &[x[0], k])?;
                     let s = fb.composite_insert(x[1], s, &[0])?;
                     fb.composite_extract(s, &[0])
@@ -305,7 +323,6 @@ fn a_half_round_trip_through_its_bits_is_compact() {
 /// the same instructions whether the module's rounding is native or not.
 #[test]
 fn an_unrounded_half_is_the_devices_narrowing_at_its_store() {
-    use super::super::narrow::f32_of_half_bits;
     use crate::spirv::builder::QuantizeForm;
     let mut bits: Vec<u32> = vec![
         0x7F7F_FFFF,
@@ -376,10 +393,10 @@ fn an_unrounded_half_is_the_devices_narrowing_at_its_store() {
 /// `QuantizeForm::Device` (no `shaderFloat16`), `GLSL.std.450 PackHalf2x16` of each lane beside a
 /// zero (one a lane, and no 16-bit type). Every half value, on one to four lanes, encodes to its
 /// own bits zero-extended but a NaN, which encodes to a NaN (`PrecisionNote::NativeNanEncoding`),
-/// and `narrow::encodes_bits` finds the narrowing.
+/// and `HalfUse::encodes` finds the narrowing.
 #[test]
 fn a_half_encode_is_the_devices_narrowing_in_every_form() {
-    use super::super::narrow::{encodes_bits, f32_of_half_bits, half_bits_of_f32, to_bits};
+    use super::super::narrow::to_bits;
     use crate::spirv::builder::QuantizeForm;
     use crate::spirv::ir::Contraction;
     let lanes_of = |n: u32| -> Vec<Case> {
@@ -417,12 +434,7 @@ fn a_half_encode_is_the_devices_narrowing_in_every_form() {
             let (ins, out) = ([vec(float(32), lanes)], vec(int(32), lanes));
             let m = kernel_with(&ins, out, &body, true, false)
                 .unwrap_or_else(|e| panic!("{what}: build: {e:?}"));
-            let budget = crate::budget::Budget::default();
-            let mut meter = crate::budget::Meter::new(&budget);
-            assert!(
-                encodes_bits(&m, &mut meter).expect("encodes_bits"),
-                "{what}: encodes_bits"
-            );
+            assert!(halves(&m).encodes, "{what}: encodes");
             let insts = || m.blocks().iter().flat_map(|b| &b.insts);
             let integer_encode = insts().any(|n| {
                 matches!(
@@ -484,7 +496,6 @@ fn a_half_encode_is_the_devices_narrowing_in_every_form() {
 /// two halves) is not folded.
 #[test]
 fn narrow_constant_bits_fold_exactly() {
-    use super::super::narrow::{f32_of_half_bits, half_bits_of_f32};
     for h in 0..=0xFFFFu32 {
         let x = f32_of_half_bits(h);
         let want = nval(half(), u64::from(h)) as f32;
@@ -773,7 +784,7 @@ fn narrow_vector_decodes_and_encodes_are_offered() {
         let widened = |h: u64| {
             let h = h as u32;
             u64::from(if f == half() {
-                super::super::narrow::f32_of_half_bits(h)
+                f32_of_half_bits(h)
             } else {
                 h << 16
             })
@@ -1055,11 +1066,10 @@ fn narrow_float_functions_on(f: Form, vals: &[u64]) {
                         let below = 1.0 - 2f64.powi(if is_half { -11 } else { -8 });
                         q(x(0) - x(0).floor()).min(below)
                     }
-                    // The device's `FSign`, undefined at a NaN; a zero keeps its sign.
-                    FloatFn::Sign if x(0).is_nan() => return None,
                     FloatFn::Sign if x(0) > 0.0 => 1.0,
                     FloatFn::Sign if x(0) < 0.0 => -1.0,
-                    FloatFn::Sign => x(0),
+                    // `+0` of either zero and of a NaN.
+                    FloatFn::Sign => 0.0,
                     FloatFn::Saturate if x(0) > 0.0 => x(0).min(1.0),
                     FloatFn::Saturate => 0.0,
                     FloatFn::Min => x(0).min(x(1)),
@@ -1239,7 +1249,7 @@ fn converted_half_rounding_is_the_exactly_rounded_half() {
                 rest.iter().all(|c| c.2 == held),
                 "{name} {q:?}: the rest {rest:?}"
             );
-            let quantizes = crate::lower::arith::narrow::quantizes(&m);
+            let quantizes = halves(&m).quantizes;
             let rounds_even = m.blocks().iter().flat_map(|b| &b.insts).any(|n| {
                 matches!(
                     n.inst,
@@ -1367,10 +1377,7 @@ fn device_half_rounding_is_the_quantize_alone() {
         let what = format!("device round on {lanes:?}");
         let m = kernel_with(&[input], lanes, &body, true, false)
             .unwrap_or_else(|e| panic!("{what}: build: {e:?}"));
-        assert!(
-            crate::lower::arith::narrow::quantizes(&m),
-            "{what}: OpQuantizeToF16"
-        );
+        assert!(halves(&m).quantizes, "{what}: OpQuantizeToF16");
         let arm = m.blocks().iter().flat_map(|b| &b.insts).any(|n| {
             matches!(
                 n.inst,
@@ -1900,8 +1907,14 @@ fn integers_round_to_half_once_by_integer_arithmetic() {
             let m = kernel_with(&[fi], half(), &body, true, false)
                 .unwrap_or_else(|e| panic!("{what}: build: {e:?}"));
             assert!(
-                !super::super::narrow::quantizes(&m),
+                !halves(&m).quantizes,
                 "{what}: the module holds OpQuantizeToF16"
+            );
+            // Every 8-bit integer is a `half`: its conversion to `f32` takes no rounding.
+            assert_eq!(
+                count(&m, BinOp::UGreaterThan),
+                usize::from(ibits > 8),
+                "{what}"
             );
             check(
                 &what,
@@ -1934,7 +1947,7 @@ fn integers_round_to_half_once_by_integer_arithmetic() {
         |fb: &mut FunctionBuilder<'_>, x: &[Value]| ops::cast(fb, CastKind::SiToFp, fi, to, x[0]);
     let m = kernel_with(&[fi], to, &body, true, false).expect("build");
     assert!(
-        !super::super::narrow::quantizes(&m),
+        !halves(&m).quantizes,
         "int4 to half4: the module holds OpQuantizeToF16"
     );
     check(
@@ -2131,19 +2144,19 @@ fn srgb_packs_read_no_table() {
 }
 
 /// A `half` `fadd`, `fsub` or `fmul` takes the device's 16-bit arithmetic, on one to four lanes,
-/// exactly where the profile computes under the 16-bit float controls (by the Vulkan spec, with no
-/// fact; NVIDIA's profiles too, whose driver folds only the conversion's round trip); `fdiv`,
+/// exactly where the profile has `shaderFloat16` (NVIDIA's profiles too, whose driver folds only the
+/// conversion's round trip, and MoltenVK's, which cannot declare 16-bit `RoundingModeRTE`); `fdiv`,
 /// `frem`, other formats, and a chunk wider than four lanes never do.
 #[test]
 fn half_arithmetic_on_the_device_follows_the_profile() {
-    let mut controlled = 0;
+    let mut taking = 0;
     for (stem, p) in committed_profiles().expect("profiles") {
-        let controls = super::super::narrow::half_controls(&p);
+        let sixteen_bits = super::super::narrow::half_in_16_bits(&p);
         for op in [AirBin::FAdd, AirBin::FSub, AirBin::FMul] {
             for lanes in 1..=4 {
                 assert_eq!(
                     super::super::f16_arithmetic(&p, op, vec(half(), lanes)),
-                    controls,
+                    sixteen_bits,
                     "{stem}: {op:?} on {lanes} lanes"
                 );
             }
@@ -2160,12 +2173,9 @@ fn half_arithmetic_on_the_device_follows_the_profile() {
                 "{stem}: {op:?}"
             );
         }
-        controlled += usize::from(controls);
+        taking += usize::from(sixteen_bits);
     }
-    assert!(
-        controlled >= 2,
-        "the float-controls profiles take it, by the spec"
-    );
+    assert!(taking >= 3, "every profile with 16-bit floats takes it");
 }
 
 /// The device's `half` `+ - *` ([`ops::f16_binary`]) is the exact result rounded once to `half`, on
@@ -2254,18 +2264,19 @@ fn half_arithmetic_on_the_device_is_the_rounded_result() {
 /// (`Contraction::Allowed`), an undecorated `OpFAdd`, `OpFSub` or `OpFMul`, and no `Fma`.
 #[test]
 fn half_arithmetic_on_the_device_is_one_16_bit_instruction() {
+    use crate::pipeline::testing::spirv_insts;
     use crate::spirv::serialize::serialize;
     use std::collections::BTreeSet;
     // SPIR-V opcodes, `GLSL.std.450 Fma` and the `NoContraction` decoration.
-    const OP_TYPE_FLOAT: u32 = 22;
-    const OP_TYPE_VECTOR: u32 = 23;
-    const OP_EXT_INST: u32 = 12;
-    const OP_DECORATE: u32 = 71;
-    const OP_FCONVERT: u32 = 115;
-    const OP_FADD: u32 = 129;
-    const OP_FSUB: u32 = 131;
-    const OP_FMUL: u32 = 133;
-    const OP_FDIV: u32 = 136;
+    const OP_TYPE_FLOAT: u32 = crate::spv::Op::TypeFloat as u32;
+    const OP_TYPE_VECTOR: u32 = crate::spv::Op::TypeVector as u32;
+    const OP_EXT_INST: u32 = crate::spv::Op::ExtInst as u32;
+    const OP_DECORATE: u32 = crate::spv::Op::Decorate as u32;
+    const OP_FCONVERT: u32 = crate::spv::Op::FConvert as u32;
+    const OP_FADD: u32 = crate::spv::Op::FAdd as u32;
+    const OP_FSUB: u32 = crate::spv::Op::FSub as u32;
+    const OP_FMUL: u32 = crate::spv::Op::FMul as u32;
+    const OP_FDIV: u32 = crate::spv::Op::FDiv as u32;
     const NO_CONTRACTION: u32 = 42;
     const FMA: u32 = 50;
     let h = half();
@@ -2278,19 +2289,12 @@ fn half_arithmetic_on_the_device_is_one_16_bit_instruction() {
                 ops::f16_binary(fb, op, lanes, contract, x[0], x[1])
             })
             .expect("kernel");
-            let mut meter = crate::budget::Meter::new(&crate::budget::Budget::default());
-            assert!(
-                !crate::lower::arith::narrow::rounds_by_conversion(&m, &mut meter).expect("scan"),
-                "{what}: a conversion barrier"
-            );
+            assert!(!halves(&m).rounds, "{what}: a conversion barrier");
             let words = serialize(m).expect("serialize").words;
             let insts = || {
                 let mut out = Vec::new();
-                let mut i = 5;
-                while i < words.len() {
-                    let n = ((words[i] >> 16) as usize).max(1);
-                    out.push(&words[i..(i + n).min(words.len())]);
-                    i += n;
+                for inst in spirv_insts(&words) {
+                    out.push(inst);
                 }
                 out
             };
@@ -2359,10 +2363,10 @@ fn half_arithmetic_on_the_device_is_one_16_bit_instruction() {
 /// `QuantizeForm::Device` (no `shaderFloat16`), `GLSL.std.450 UnpackHalf2x16` of each lane's word
 /// (one a lane, and no 16-bit type). Every half bit pattern, with junk above its 16 bits, reads as
 /// its exact `f32` value but a NaN, which reads as a NaN, on one to four lanes, and
-/// `narrow::widens_bits` finds the widening.
+/// `HalfUse::widens` finds the widening.
 #[test]
 fn a_half_decode_is_the_devices_widening_in_every_form() {
-    use super::super::narrow::{f32_of_half_bits, from_bits, widens_bits};
+    use super::super::narrow::from_bits;
     use crate::spirv::builder::QuantizeForm;
     let junk = |h: u32| u64::from(h | NARROW_JUNK);
     let lanes_of = |n: u32| -> Vec<Case> {
@@ -2395,10 +2399,7 @@ fn a_half_decode_is_the_devices_widening_in_every_form() {
             let (ins, out) = ([vec(int(32), lanes)], vec(float(32), lanes));
             let m = kernel_with(&ins, out, &body, true, false)
                 .unwrap_or_else(|e| panic!("{what}: build: {e:?}"));
-            let budget = crate::budget::Budget::default();
-            let mut meter = crate::budget::Meter::new(&budget);
-            let widens = widens_bits(&m, &mut meter).expect("widens_bits");
-            assert!(widens, "{what}: widens_bits");
+            assert!(halves(&m).widens, "{what}: widens");
             let insts = || m.blocks().iter().flat_map(|b| &b.insts);
             let decodes = insts().any(|n| {
                 matches!(

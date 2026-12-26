@@ -8,18 +8,17 @@
 //! `examples/size_queries`' `size_vertex` and `size_fragment` ask texture 0's width, height and
 //! level count and write them as a colour, in steps of 1/255; `size_object` asks its width and
 //! `size_mesh` its height and level count; `corner_vertex` and `seen_fragment` touch no texture.
-//! `llvm-as` assembles them; without it the test skips visibly.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
     use crate::tests::blit::on_device::settled;
     use crate::tests::command::on_device::each_device;
-    use crate::tests::draw::on_device::{library, read, readable, run, state, texels, SIDE};
-    use crate::tests::labels::Label;
+    use crate::tests::command::on_device::ran;
+    use crate::tests::draw::on_device::{library, put, read, readable, state, texels, SIDE};
     use crate::tests::layouts::{feedback_moves, Recording};
     use crate::{
         ColorAttachmentDescriptor, Error, FunctionDescriptor, IndexClass, LoadAction,
-        MeshPipelineDescriptor, PixelFormat, PrimitiveType, Region, RenderPassDescriptor,
+        MeshPipelineDescriptor, PixelFormat, PrimitiveType, RenderPassDescriptor,
         RenderPipelineDescriptor, StageSource, StoreAction,
     };
     use metal2vulkan_devtools::fixtures_dir;
@@ -37,9 +36,7 @@ mod on_device {
     #[test]
     fn every_device_takes_a_size_query_of_its_attachment_as_no_read() {
         let _recording = Recording::start();
-        let Some(library) = library(&fixtures_dir().join("examples/size_queries.ll")) else {
-            return;
-        };
+        let library = library(&fixtures_dir().join("examples/size_queries.ll"));
         let function = |name: &str| {
             StageSource::Function(FunctionDescriptor::new(
                 library.function(name).expect("the function"),
@@ -58,8 +55,8 @@ mod on_device {
         by_mesh.fragment = Some(function("seen_fragment"));
         by_mesh.color_attachments[0] =
             Some(ColorAttachmentDescriptor::new(PixelFormat::RGBA8Unorm));
-        each_device(Label::SizeQueryReads, |name, _, device| {
-            let looped = device.core().feedback_loop;
+        each_device(|name, _, device| {
+            let looped = device.core().capabilities.feedback_loop;
             let handle = device.core().device.handle();
             (device.grant_indices(IndexClass::Texture, 4096, 1))
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
@@ -77,11 +74,6 @@ mod on_device {
             });
             let color = readable(&device, PixelFormat::RGBA8Unorm, 1, 4096);
             let red = texels(|_, _| [1.0, 0.0, 0.0, 1.0]);
-            let row = u64::from(SIDE * 4);
-            let whole = Region {
-                origin: [0; 3],
-                size: [SIDE, SIDE, 1],
-            };
             let mut d = RenderPassDescriptor::default();
             let c = &mut d.color_attachments[0];
             c.texture = Some(color.clone());
@@ -94,15 +86,7 @@ mod on_device {
             // One loaded pass over the target, red before it, of `record`'s draws: what it moved,
             // read through the loop, copied and interrupted, once every texel holds the sizes.
             let pass = |what: &str, record: &dyn Fn(&mut crate::RenderCommandEncoder)| {
-                (color.replace_region(
-                    whole,
-                    0,
-                    0,
-                    crate::HostBytes::from(&red[..]),
-                    row,
-                    row * u64::from(SIDE),
-                ))
-                .unwrap_or_else(|error| panic!("{name}: {error}"));
+                put(&color, 0, 0, &red);
                 settled(&device);
                 let before = counters.metrics();
                 let moves = feedback_moves(handle);
@@ -111,7 +95,7 @@ mod on_device {
                     .unwrap_or_else(|error| panic!("{name}: {error}"));
                 record(&mut encoder);
                 encoder.end_encoding();
-                run(name, &command_buffer);
+                ran(name, &command_buffer);
                 let after = counters.metrics();
                 let grown = |m: fn(&crate::Metrics) -> u64| m(&after) - m(&before);
                 let seen = (

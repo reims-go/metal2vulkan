@@ -8,7 +8,7 @@
 //! prints the count and requires one. The loop whose threads leave a barrier loop early is walked
 //! predicated, so its module holds no such store. It times nothing.
 
-use crate::candidate::engine::{ComputeCase, ComputeOutput};
+use crate::candidate::engine::{ComputeCase, FunctionOutput};
 use metal2vulkan::bind::Dispatch;
 use metal2vulkan::library::FunctionConstantValues;
 use metal2vulkan_devtools::loop_kernels::{self, BOUNDS, LOOP_LEAVER, NESTED_EXITS, TRIP_EXITS};
@@ -69,6 +69,7 @@ fn run(entry: &str, bitcode: &[u8], n: u32, limits: [u32; 2]) -> (Vec<u32>, usiz
         stage_input: None,
         stage_in_region: None,
         stage_input_locations: BTreeMap::new(),
+        bound_strides: BTreeMap::new(),
         entry: entry.into(),
         constants: FunctionConstantValues::defaults(),
         buffers: BTreeMap::from([
@@ -86,7 +87,7 @@ fn run(entry: &str, bitcode: &[u8], n: u32, limits: [u32; 2]) -> (Vec<u32>, usiz
             threads: [n, 1, 1],
             threads_per_group: [n, 1, 1],
         },
-        output: ComputeOutput::Buffer {
+        output: FunctionOutput::Buffer {
             binding: 1,
             offset: 0,
             length,
@@ -134,8 +135,8 @@ fn loop_exits_read_the_values_their_own_trips_defined_on_the_device() {
         }),
     ];
     for (name, body, answer) in kernels {
-        let bitcode = super::gpu_fuzz::device::assemble(name, &loop_kernels::module(name, body))
-            .expect("assemble");
+        let bitcode =
+            super::gpu_fuzz::device::assemble(&loop_kernels::module(name, body)).expect("assemble");
         let mut ran = 0;
         for n in [32, 64] {
             for limits in BOUNDS {
@@ -158,7 +159,7 @@ fn loop_exits_read_the_values_their_own_trips_defined_on_the_device() {
 #[test]
 fn a_thread_that_leaves_a_vote_loop_early_keeps_its_value_on_the_device() {
     let name = "loop_leaver_k";
-    let bitcode = super::gpu_fuzz::device::assemble(name, &loop_kernels::module(name, LOOP_LEAVER))
+    let bitcode = super::gpu_fuzz::device::assemble(&loop_kernels::module(name, LOOP_LEAVER))
         .expect("assemble");
     for n in [8, 32, 40, 64, 96, 128] {
         let (out, stores) = run(name, &bitcode, n, [0, 0]);

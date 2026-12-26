@@ -15,8 +15,6 @@
 //!   (`FindILsb`), its color the last pass's (`PrecisionNote::LoopedSampleOutputs`). Its interface
 //!   says so (`CoverageLoop::Looped`); compiled on its own it says `Unlooped`, and link asks for
 //!   `multisampled` (`NeedsInput(Multisampled)`) at four samples.
-//! - `coverage_outputs`' memory writers return a color, one also a sample mask, without a sample
-//!   index: they run as the device runs them, with no loop, recording `DeviceFragmentRuns`.
 //! - `rt6_mark_sample` runs per sample without reading the coverage: no loop.
 //! - `coverage_loop`'s memory writers read `[[sample_id]]` and loop at four samples wherever the
 //!   device makes them; each of
@@ -27,16 +25,12 @@
 //!
 //! - `coverage_natural`'s functions read no `[[position]]` beside a sample index or varying: each
 //!   that reads one loops, and each that reads neither runs as the device runs it.
-//! - The looping functions' sample-qualified varyings are read at every sample a pipeline of the
-//!   device may have, by constant, before the loop, where the whole quad runs, on every profile.
 //!
-//! Every pipeline that compiles passes L3 (`spirv-val` and requirements within the profile).
-//! `llvm-as` assembles the fixtures; a missing tool skips visibly. No GPU is used.
-
-use std::path::Path;
+//! Every pipeline that compiles passes L3 (`spirv-val` and requirements within the profile). No GPU
+//! is used.
 
 use crate::budget::Budget;
-use crate::device::{Device, DeviceDescription};
+use crate::device::Device;
 use crate::error::{Error, Feature, Needs, RuntimeInput, Unsupported};
 use crate::library::Library;
 use crate::metal::PixelFormat;
@@ -46,7 +40,7 @@ use crate::pipeline::descriptor::{
 };
 use crate::pipeline::lower_inputs::LoweringInputs;
 use crate::pipeline::stage_io::{CoverageLoop, CoverageLoopRefusal};
-use crate::pipeline::testing::{engine_dir, llvm_assemble, AssembleError};
+use crate::pipeline::testing::{description, engine_dir, llvm_assemble, spirv_insts};
 use crate::pipeline::RenderPipeline;
 use crate::spirv::testing::check_words_valid;
 
@@ -79,10 +73,10 @@ const COV_REFUSED: [(&str, CoverageLoopRefusal); 5] = [
 ];
 
 /// SPIR-V opcodes, decorations, builtins, capabilities, and `GLSL.std.450` numbers read here.
-const OP_CAPABILITY: u32 = 17;
-const OP_EXT_INST: u32 = 12;
-const OP_DECORATE: u32 = 71;
-const OP_LOOP_MERGE: u32 = 246;
+const OP_CAPABILITY: u32 = crate::spv::Op::Capability as u32;
+const OP_EXT_INST: u32 = crate::spv::Op::ExtInst as u32;
+const OP_DECORATE: u32 = crate::spv::Op::Decorate as u32;
+const OP_LOOP_MERGE: u32 = crate::spv::Op::LoopMerge as u32;
 const DECORATION_SAMPLE: u32 = 17;
 const DECORATION_BUILTIN: u32 = 11;
 const BUILTIN_SAMPLE_ID: u32 = 18;
@@ -91,34 +85,19 @@ const BUILTIN_FRAG_COORD: u32 = 15;
 const CAPABILITY_SAMPLE_RATE_SHADING: u32 = 35;
 const FIND_ILSB: u32 = 73;
 const INTERPOLATE_AT_SAMPLE: u32 = 77;
-const OP_CONSTANT: u32 = 43;
+const OP_CONSTANT: u32 = crate::spv::Op::Constant as u32;
 
-fn library(name: &str) -> Option<Library> {
-    match llvm_assemble(&engine_dir().join(format!("{name}.ll"))) {
-        Ok(b) => Some(Library::from_air(&b).expect("library")),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(AssembleError::Rejected(why)) => panic!("llvm-as rejected {name}.ll: {why}"),
-    }
-}
-
-fn description(stem: &str) -> DeviceDescription {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../metal2vulkan-validation/profiles")
-        .join(format!("{stem}.json"));
-    let text = std::fs::read_to_string(path).expect("profile");
-    DeviceDescription::from_khronos_json(&text, None).expect("description")
+fn library(name: &str) -> Library {
+    Library::from_air(&llvm_assemble(&engine_dir().join(format!("{name}.ll")))).expect("library")
 }
 
 fn device(stem: &str) -> Device {
-    Device::from_queries(description(stem)).expect("device")
+    Device::from_queries(description(stem).expect("description")).expect("device")
 }
 
 /// Every committed profile's stem, sorted.
 fn stems() -> Vec<String> {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../metal2vulkan-validation/profiles");
+    let dir = metal2vulkan_devtools::profiles_dir();
     let mut out: Vec<String> = std::fs::read_dir(&dir)
         .unwrap_or_else(|e| panic!("{}: {e}", dir.display()))
         .map(|e| e.expect("profile directory entry").path())
@@ -179,10 +158,9 @@ struct Shape {
 
 fn shape(words: &[u32]) -> Shape {
     let mut s = Shape::default();
-    let mut i = 5;
-    while let Some(&w) = words.get(i) {
-        let (len, op) = ((w >> 16) as usize, w & 0xFFFF);
-        let at = |k: usize| words.get(i + k).copied().unwrap_or(u32::MAX);
+    for inst in spirv_insts(words) {
+        let op = inst[0] & 0xFFFF;
+        let at = |k: usize| inst.get(k).copied().unwrap_or(u32::MAX);
         match op {
             OP_DECORATE if at(2) == DECORATION_BUILTIN => {
                 s.sample_id |= at(3) == BUILTIN_SAMPLE_ID;
@@ -198,10 +176,6 @@ fn shape(words: &[u32]) -> Shape {
             }
             _ => {}
         }
-        if len == 0 {
-            break;
-        }
-        i += len;
     }
     s
 }
@@ -211,12 +185,11 @@ fn shape(words: &[u32]) -> Shape {
 fn interpolated_samples(words: &[u32]) -> Vec<Option<u32>> {
     let mut constants = std::collections::BTreeMap::new();
     let mut reads = Vec::new();
-    let mut i = 5;
-    while let Some(&w) = words.get(i) {
-        let (len, op) = ((w >> 16) as usize, w & 0xFFFF);
-        let at = |k: usize| words.get(i + k).copied().unwrap_or(u32::MAX);
+    for inst in spirv_insts(words) {
+        let op = inst[0] & 0xFFFF;
+        let at = |k: usize| inst.get(k).copied().unwrap_or(u32::MAX);
         match op {
-            OP_CONSTANT if len == 4 => {
+            OP_CONSTANT if inst.len() == 4 => {
                 constants.insert(at(2), at(3));
             }
             OP_EXT_INST if at(4) == INTERPOLATE_AT_SAMPLE => {
@@ -224,10 +197,6 @@ fn interpolated_samples(words: &[u32]) -> Vec<Option<u32>> {
             }
             _ => {}
         }
-        if len == 0 {
-            break;
-        }
-        i += len;
     }
     reads
 }
@@ -244,9 +213,7 @@ fn noted(p: &RenderPipeline, note: PrecisionNote) -> bool {
 /// never as not representable. At one sample it compiles the same, recording nothing of its runs.
 #[test]
 fn a_coverage_reading_memory_writer_runs_as_the_device_runs_it() {
-    let Some(lib) = library("rt6_attachmentless") else {
-        return;
-    };
+    let lib = library("rt6_attachmentless");
     let mut plain = 0;
     for stem in stems() {
         let dev = device(&stem);
@@ -299,9 +266,7 @@ fn a_coverage_reading_memory_writer_runs_as_the_device_runs_it() {
 /// anywhere.
 #[test]
 fn a_multisampled_coverage_reader_announces_the_split() {
-    let Some(lib) = library("rt6_attachmentless") else {
-        return;
-    };
+    let lib = library("rt6_attachmentless");
     let note = PrecisionNote::ClippedCoverageSplit;
     let notes = |p: &RenderPipeline| -> Vec<PrecisionNote> {
         p.stages
@@ -336,9 +301,7 @@ fn a_multisampled_coverage_reader_announces_the_split() {
 /// `multisample_centroid_at_sample`), which reads the varying at its own sample.
 #[test]
 fn a_multisampled_centroid_reader_at_the_pixel_announces_the_split() {
-    let (Some(a21), Some(ms)) = (library("air_2_1_front_end"), library("multisample")) else {
-        return;
-    };
+    let (a21, ms) = (library("air_2_1_front_end"), library("multisample"));
     let note = PrecisionNote::ClippedCoverageSplit;
     let mut noted = 0;
     for stem in stems() {
@@ -385,11 +348,7 @@ fn a_multisampled_centroid_reader_at_the_pixel_announces_the_split() {
 /// looping function with a color output records `PrecisionNote::LoopedSampleOutputs`.
 #[test]
 fn the_interface_states_the_coverage_loop() {
-    let (Some(attachmentless), Some(sample_rate)) =
-        (library("rt6_attachmentless"), library("sample_rate"))
-    else {
-        return;
-    };
+    let (attachmentless, sample_rate) = (library("rt6_attachmentless"), library("sample_rate"));
     let dev = device("amd-780m-radv");
     let mut multisampled = LoweringInputs::new();
     multisampled.multisampled = true;
@@ -510,9 +469,7 @@ fn l3(dev: &Device, p: &RenderPipeline, what: &str) {
 /// function by its reason.
 #[test]
 fn the_loop_refuses_each_function_it_does_not_fit_by_its_reason() {
-    let Some(lib) = library("coverage_loop") else {
-        return;
-    };
+    let lib = library("coverage_loop");
     let looped = Shape {
         sample_mask: true,
         loops: true,
@@ -599,11 +556,7 @@ fn the_loop_refuses_each_function_it_does_not_fit_by_its_reason() {
 /// interpolation functions among them), never for the loop.
 #[test]
 fn the_natural_functions_loop_where_they_read_a_sample() {
-    let (Some(natural_lib), Some(vertex_lib)) =
-        (library("coverage_natural"), library("coverage_loop"))
-    else {
-        return;
-    };
+    let (natural_lib, vertex_lib) = (library("coverage_natural"), library("coverage_loop"));
     let mut compiled = 0;
     for stem in stems() {
         let dev = device(&stem);
@@ -651,11 +604,7 @@ fn the_natural_functions_loop_where_they_read_a_sample() {
 /// `PrecisionNote::ExtrapolatedInterpolation`.
 #[test]
 fn a_looping_function_reads_its_sample_varying_at_every_sample_before_the_loop() {
-    let (Some(loop_lib), Some(natural_lib)) =
-        (library("coverage_loop"), library("coverage_natural"))
-    else {
-        return;
-    };
+    let (loop_lib, natural_lib) = (library("coverage_loop"), library("coverage_natural"));
     let mut before = 0;
     for stem in stems() {
         let dev = device(&stem);
@@ -698,17 +647,12 @@ fn a_looping_function_reads_its_sample_varying_at_every_sample_before_the_loop()
 /// the module writes one.
 fn sample_mask_decorations(words: &[u32]) -> usize {
     let mut n = 0;
-    let mut i = 5;
-    while let Some(&w) = words.get(i) {
-        let (len, op) = ((w >> 16) as usize, w & 0xFFFF);
-        let at = |k: usize| words.get(i + k).copied().unwrap_or(u32::MAX);
+    for inst in spirv_insts(words) {
+        let op = inst[0] & 0xFFFF;
+        let at = |k: usize| inst.get(k).copied().unwrap_or(u32::MAX);
         n += usize::from(
             op == OP_DECORATE && at(2) == DECORATION_BUILTIN && at(3) == BUILTIN_SAMPLE_MASK,
         );
-        if len == 0 {
-            break;
-        }
-        i += len;
     }
     n
 }
@@ -722,9 +666,7 @@ fn sample_mask_decorations(words: &[u32]) -> usize {
 /// `SampleMask` output beside the input.
 #[test]
 fn coverage_reading_color_writers_run_as_the_device_runs_them() {
-    let Some(lib) = library("coverage_outputs") else {
-        return;
-    };
+    let lib = library("coverage_outputs");
     let mut plain = 0;
     for stem in stems() {
         let dev = device(&stem);
@@ -767,4 +709,181 @@ fn coverage_reading_color_writers_run_as_the_device_runs_them() {
         }
     }
     assert!(plain >= 12, "{plain} compiled as written");
+}
+
+/// `runs_f4` counts its runs in a buffer and returns a color, reading neither `[[sample_mask]]`
+/// nor a sample index.
+const RUNS_F4: &str = r#"
+target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
+target triple = "air64_v28-apple-macosx26.0.0"
+declare i32 @air.atomic.global.add.u.i32(ptr addrspace(1), i32, i32, i32, i1)
+define <4 x float> @runs_f4(ptr addrspace(1) noundef %0) {
+  %r = tail call i32 @air.atomic.global.add.u.i32(ptr addrspace(1) %0, i32 1, i32 0, i32 2, i1 true)
+  ret <4 x float> <float 5.000000e-01, float 2.500000e-01, float 0.000000e+00, float 5.000000e-01>
+}
+!air.fragment = !{!0}
+!air.version = !{!5}
+!air.language_version = !{!6}
+!0 = !{ptr @runs_f4, !1, !3}
+!1 = !{!2}
+!2 = !{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4"}
+!3 = !{!4}
+!4 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.struct_type_info", !7, !"air.arg_type_size", i32 4, !"air.arg_type_align_size", i32 4, !"air.arg_type_name", !"metal::_atomic", !"air.arg_name", !"out"}
+!5 = !{i32 2, i32 8, i32 0}
+!6 = !{!"Metal", i32 4, i32 0, i32 0}
+!7 = !{i32 0, i32 4, i32 0, !"uint", !"__s"}
+"#;
+
+/// A blend the function computes over its own read of the attachment runs the function per sample
+/// (`SampleId`), where Vulkan's blend runs it as the device chooses. A function that writes memory
+/// records `PrecisionNote::DeviceFragmentRuns` at four samples under either, and at one sample
+/// under neither: a 32-bit float target's blend on lavapipe with and without native blending, and
+/// `BGR10_XR`'s blend of the source's color with and without `dualSrcBlend`. None is refused.
+#[test]
+fn a_memory_writer_whose_blend_the_function_computes_records_the_devices_runs() {
+    use crate::cache::VariantKey;
+    use crate::device::requirements::VkFeature;
+    use crate::metal::BlendFactor;
+    use crate::pipeline::StageEntries;
+    use crate::vk::{Format, FormatFeatureFlags2};
+    let cover = library("rt6_attachmentless");
+    let air = metal2vulkan_devtools::llvm_assemble_text(RUNS_F4);
+    let lib = Library::from_air(&air).expect("library");
+    let device = |in_function: bool| {
+        let mut d = description("lavapipe").expect("description");
+        d.features.remove(&VkFeature::AttachmentFeedbackLoopLayout);
+        if in_function {
+            d.features.remove(&VkFeature::DualSrcBlend);
+            let f = d.formats.formats.get_mut(&Format::R32G32_SFLOAT);
+            let tiling = &mut f.expect("RG32Float").optimal_tiling;
+            *tiling = tiling.difference(FormatFeatureFlags2::COLOR_ATTACHMENT_BLEND);
+        }
+        Device::from_queries(d).expect("device")
+    };
+    let budget = Budget::standard();
+    for (format, factor) in [
+        (PixelFormat::RG32Float, BlendFactor::OneMinusSourceAlpha),
+        (PixelFormat::BGR10XR, BlendFactor::OneMinusSourceColor),
+    ] {
+        for in_function in [false, true] {
+            let dev = device(in_function);
+            for samples in [1, 4] {
+                let what = format!("{format:?} in the function {in_function} at {samples}");
+                let mut d = render(&cover, function(&lib, "runs_f4"), samples, false);
+                let mut c = ColorAttachmentDescriptor::new(format);
+                c.blending_enabled = true;
+                c.destination_rgb_blend_factor = factor;
+                d.color_attachments[0] = Some(c);
+                let mut variant = VariantKey::new();
+                variant.input_attachments = crate::pipeline::IN_PLACE_COLORS as u8;
+                let inputs = dev
+                    .render_variant_key(&d, &variant, &budget, &StageEntries::new())
+                    .expect("keys")
+                    .fragment_inputs
+                    .expect("the fragment function's inputs");
+                let f = FunctionDescriptor::new(lib.function("runs_f4").expect("function"));
+                let f = dev
+                    .compile_function(&f, &inputs, &budget)
+                    .unwrap_or_else(|e| panic!("{what}: {e}"));
+                assert_eq!(
+                    f.artifact().interface.in_place_colors,
+                    if in_function { vec![0] } else { Vec::new() },
+                    "{what}"
+                );
+                d.fragment = Some(StageSource::Compiled(f));
+                let p = dev
+                    .compile_render_pipeline(&d, &budget)
+                    .unwrap_or_else(|e| panic!("{what}: {e}"));
+                assert_eq!(
+                    shape(fragment_words(&p)).sample_id,
+                    in_function && samples > 1,
+                    "{what}"
+                );
+                assert_eq!(
+                    noted(&p, PrecisionNote::DeviceFragmentRuns),
+                    samples > 1,
+                    "{what}"
+                );
+                for m in &p.stages {
+                    check_words_valid(&m.spirv, &p.requirements, dev.profile())
+                        .unwrap_or_else(|e| panic!("{what} {:?}: L3: {e}", m.stage));
+                }
+            }
+        }
+    }
+}
+
+/// A fragment function that reads `[[sample_mask]]` and `[[sample_id]]`, so runs its body from a
+/// loop over its covered samples, and reads its `float4` interpolant in its first block by `read`
+/// (an interpolation call that defines `%v`).
+fn looping_interpolant(read: &str) -> String {
+    format!(
+        r#"target triple = "air64-apple-macosx14.0.0"
+
+define <4 x float> @looped(ptr addrspace(1) %color, i32 %mask, i32 %sample) {{
+{read}  %b = or i32 %mask, %sample
+  %m = uitofp i32 %b to float
+  %c = insertelement <4 x float> %v, float %m, i64 3
+  ret <4 x float> %c
+}}
+declare <4 x float> @air.interpolate_sample_perspective.v4f32(ptr addrspace(1), i32)
+declare <4 x float> @air.interpolate_offset_perspective.v4f32(ptr addrspace(1), <2 x float>)
+!air.fragment = !{{!0}}
+!air.language_version = !{{!6}}
+!0 = !{{ptr @looped, !1, !3}}
+!1 = !{{!2}}
+!2 = !{{!"air.render_target", i32 0, i32 0, !"air.arg_type_name", !"float4", !"air.arg_name", !"out"}}
+!3 = !{{!4, !5, !7}}
+!4 = !{{i32 0, !"air.fragment_input", !"generated(5colorDv4_f)", !"air.interpolation_function", !"air.perspective", !"air.arg_type_name", !"float4", !"air.arg_name", !"color"}}
+!5 = !{{i32 1, !"air.sample_mask_in", !"air.arg_type_name", !"uint", !"air.arg_name", !"mask"}}
+!6 = !{{!"Metal", i32 4, i32 0, i32 0}}
+!7 = !{{i32 2, !"air.sample_id", !"air.arg_type_name", !"uint", !"air.arg_name", !"sample"}}
+"#
+    )
+}
+
+/// A looping function's interpolant read at a sample, a run-time or a constant one, in its first
+/// block, which runs inside the loop, where the helper invocations of a partly covered quad have
+/// left: it is read at every sample a pipeline of the device may have, by constant, before the
+/// loop, as a sample-qualified varying is. One read at an offset, whose operand is the body's, has
+/// its plane read there: at the pixel's center, an offset of 0, and at no sample.
+#[test]
+fn a_looping_function_reads_its_interpolant_at_every_sample_before_the_loop() {
+    use crate::pipeline::testing::{compile_with, link_and_validate, llvm_assemble_text};
+    let at_sample = |i: &str| {
+        format!("  %v = call <4 x float> @air.interpolate_sample_perspective.v4f32(ptr addrspace(1) %color, i32 {i})\n")
+    };
+    let at_offset = "  %v = call <4 x float> @air.interpolate_offset_perspective.v4f32(ptr addrspace(1) %color, <2 x float> <float 2.500000e-01, float 2.500000e-01>)\n";
+    let mut inputs = LoweringInputs::new();
+    inputs.multisampled = true;
+    for (what, read, sampled) in [
+        ("run-time", at_sample("%sample"), true),
+        ("constant", at_sample("1"), true),
+        ("offset", at_offset.to_owned(), false),
+    ] {
+        let bc = llvm_assemble_text(&looping_interpolant(&read));
+        let mut checked = 0;
+        for (stem, p) in crate::spirv::testing::committed_profiles().expect("profiles") {
+            let what = format!("{what} on {stem}");
+            let a = match compile_with(&bc, "looped", &p, &inputs) {
+                Ok(a) => a,
+                Err(Error::Unsupported(_)) => continue,
+                Err(e) => panic!("{what}: {e}"),
+            };
+            let (_, words) = link_and_validate(&a, &p).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert!(shape(&words).loops, "{what}: no loop");
+            let reads = interpolated_samples(&words);
+            let every: Vec<Option<u32>> = (0..reads.len() as u32).map(Some).collect();
+            assert_eq!(reads.len() >= 4, sampled, "{what}: {reads:?}");
+            let planes = super::engine_interpolate_flow::interpolations(&words, true);
+            assert_eq!(
+                planes,
+                (usize::from(!sampled), 0),
+                "{what}: the plane's read"
+            );
+            assert_eq!(reads, every, "{what}");
+            checked += 1;
+        }
+        assert!(checked >= 6, "{what}: {checked} profiles");
+    }
 }

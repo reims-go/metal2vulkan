@@ -3,19 +3,18 @@
 //! The finalize verifier derives a module's [`Requirements`] from what it contains; this check
 //! says whether the profile enabled all of it. A failure after `select` is a translator bug
 //! (`Internal(RequirementsExceedProfile)`), because selection only chooses what the profile has.
-//! The knowledge is ported from `src/vulkan.rs` (`VulkanTarget::validate`) and
-//! `src/vulkan/float_controls.rs`: every feature must be enabled, every property present, and the
-//! float-controls independence must admit the modes each entry point declares. SPIR-V
-//! capability/extension enablement is not re-derived here: `spirv::requirements` expresses it as
-//! the features, extensions, and properties it needs.
+//! Every feature must be enabled, every property present, and the float-controls independence must
+//! admit the modes each entry point declares. The SPIR-V capabilities and extensions are not
+//! looked at here: `spirv::requirements` states them as the features, extensions and properties
+//! they need.
 
 use crate::device::derive::{usage_class, UsageClass};
+use crate::device::enables::stage_flag_feature;
 use crate::device::profile::{DeviceProfile, Independence};
 use crate::device::requirements::{
-    FormatUsage, Requirements, StageCreateFlag, VkFeature, VkLimit, VkProperty,
-    WITHOUT_FORMAT_CAPABILITIES,
+    FormatUsage, Requirements, VkLimit, VkProperty, WITHOUT_FORMAT_CAPABILITIES,
 };
-use crate::error::Capability;
+use crate::error::{Capability, Error, Feature, Unsupported};
 use crate::vk;
 
 /// How a limit compares with a requirement.
@@ -85,17 +84,8 @@ impl DeviceProfile {
             }
         }
         for (&limit, &required) in &req.limits {
-            let (available, direction) = self.limit(limit);
-            let ok = match direction {
-                Direction::AtLeast => available >= required,
-                Direction::AtMost => available <= required,
-            };
-            if !ok {
-                return Err(Capability::Limit {
-                    limit,
-                    required,
-                    available,
-                });
+            if let Some(over) = self.over(limit, required) {
+                return Err(over);
             }
         }
         for &(format, usage) in &req.formats {
@@ -104,10 +94,7 @@ impl DeviceProfile {
             }
         }
         for flag in &req.stage_flags {
-            let feature = match flag {
-                StageCreateFlag::RequireFullSubgroups => VkFeature::ComputeFullSubgroups,
-                StageCreateFlag::AllowVaryingSubgroupSize => VkFeature::SubgroupSizeControl,
-            };
+            let feature = stage_flag_feature(*flag);
             if !f.enabled.features.contains(&feature) {
                 return Err(Capability::Feature(feature));
             }
@@ -129,6 +116,35 @@ impl DeviceProfile {
             .is_some_and(|usages| usages.contains(&usage))
     }
 
+    /// What the profile lacks where `required` is past its `limit`: the limit, `required`, and the
+    /// device's value, in the unit [`Requirements::limits`] uses.
+    pub(crate) fn over(&self, limit: VkLimit, required: u64) -> Option<Capability> {
+        let (available, direction) = self.limit(limit);
+        let ok = match direction {
+            Direction::AtLeast => available >= required,
+            Direction::AtMost => available <= required,
+        };
+        (!ok).then_some(Capability::Limit {
+            limit,
+            required,
+            available,
+        })
+    }
+
+    /// `required` within the profile's `limit`, else `feature`'s refusal naming what
+    /// [`over`](Self::over) states.
+    pub(crate) fn within(
+        &self,
+        feature: Feature,
+        limit: VkLimit,
+        required: u64,
+    ) -> Result<(), Error> {
+        match self.over(limit, required) {
+            Some(over) => Err(Unsupported::needs(feature, over).into()),
+            None => Ok(()),
+        }
+    }
+
     /// A limit's value, in the unit [`Requirements::limits`] uses, and how requirements compare
     /// with it. Signed offset minima are reported as magnitudes (a requirement of 8 means
     /// "offsets down to -8"); float limits are reported rounded down to an integer.
@@ -142,30 +158,19 @@ impl DeviceProfile {
             (if v > 0.0 { v.floor() as u64 } else { 0 }, AtLeast)
         };
         let magnitude = |v: i32| (u64::from(v.unsigned_abs()), AtLeast);
-        let float_magnitude = |bits: u32| {
-            let v = f32::from_bits(bits).abs();
-            (v.floor() as u64, AtLeast)
-        };
         match limit {
             VkLimit::MaxComputeWorkGroupSize(axis) => up(l
                 .max_compute_work_group_size
                 .get(usize::from(axis))
                 .copied()
                 .unwrap_or(0)),
-            VkLimit::MaxComputeWorkGroupCount(axis) => up(l
-                .max_compute_work_group_count
-                .get(usize::from(axis))
-                .copied()
-                .unwrap_or(0)),
             VkLimit::MaxComputeWorkGroupInvocations => up(l.max_compute_work_group_invocations),
             VkLimit::MaxComputeSharedMemorySize => up(l.max_compute_shared_memory_size),
-            VkLimit::MaxComputeWorkgroupSubgroups => up(sg.max_compute_workgroup_subgroups),
             // `minSubgroupSize` and `maxSubgroupSize` are the device's, the size range of every
             // stage that can pin a size; a device that can pin none has only its API size.
             VkLimit::MinSubgroupSize => (u64::from(sg.pinnable_sizes().min), AtMost),
             VkLimit::MaxSubgroupSize => up(sg.pinnable_sizes().max),
             VkLimit::MaxPushConstantsSize => up(l.max_push_constants_size),
-            VkLimit::MaxPushDescriptors => up(l.max_push_descriptors),
             VkLimit::MaxBoundDescriptorSets => up(l.max_bound_descriptor_sets),
             VkLimit::MaxPerStageDescriptorSamplers => up(l.max_per_stage_descriptor_samplers),
             VkLimit::MaxPerStageDescriptorUniformBuffers => {
@@ -181,28 +186,13 @@ impl DeviceProfile {
                 up(l.max_per_stage_descriptor_storage_images)
             }
             VkLimit::MaxPerStageResources => up(l.max_per_stage_resources),
-            VkLimit::MaxDescriptorSetSamplers => up(l.max_descriptor_set_samplers),
             VkLimit::MaxDescriptorSetUniformBuffers => up(l.max_descriptor_set_uniform_buffers),
             VkLimit::MaxDescriptorSetStorageBuffers => up(l.max_descriptor_set_storage_buffers),
-            VkLimit::MaxDescriptorSetSampledImages => up(l.max_descriptor_set_sampled_images),
-            VkLimit::MaxDescriptorSetStorageImages => up(l.max_descriptor_set_storage_images),
-            VkLimit::MaxDescriptorSetUpdateAfterBindSamplers => {
-                up(l.max_descriptor_set_update_after_bind_samplers)
-            }
-            VkLimit::MaxDescriptorSetUpdateAfterBindSampledImages => {
-                up(l.max_descriptor_set_update_after_bind_sampled_images)
-            }
-            VkLimit::MaxDescriptorSetUpdateAfterBindStorageImages => {
-                up(l.max_descriptor_set_update_after_bind_storage_images)
-            }
-            VkLimit::MaxPerStageDescriptorUpdateAfterBindSamplers => {
-                up(l.max_per_stage_descriptor_update_after_bind_samplers)
-            }
             VkLimit::MaxPerStageDescriptorUpdateAfterBindSampledImages => {
                 up(l.max_per_stage_descriptor_update_after_bind_sampled_images)
             }
-            VkLimit::MaxPerStageDescriptorUpdateAfterBindStorageImages => {
-                up(l.max_per_stage_descriptor_update_after_bind_storage_images)
+            VkLimit::MaxDescriptorSetUpdateAfterBindSampledImages => {
+                up(l.max_descriptor_set_update_after_bind_sampled_images)
             }
             VkLimit::MaxPerStageUpdateAfterBindResources => {
                 up(l.max_per_stage_update_after_bind_resources)
@@ -210,33 +200,13 @@ impl DeviceProfile {
             VkLimit::MaxUpdateAfterBindDescriptorsInAllPools => {
                 up(l.max_update_after_bind_descriptors_in_all_pools)
             }
-            VkLimit::MaxStorageBufferRange => up(l.max_storage_buffer_range),
-            VkLimit::MaxUniformBufferRange => up(l.max_uniform_buffer_range),
-            VkLimit::MinStorageBufferOffsetAlignment => {
-                (l.min_storage_buffer_offset_alignment, AtMost)
-            }
-            VkLimit::MinUniformBufferOffsetAlignment => {
-                (l.min_uniform_buffer_offset_alignment, AtMost)
-            }
-            VkLimit::MinTexelBufferOffsetAlignment => (l.min_texel_buffer_offset_alignment, AtMost),
-            VkLimit::MaxTexelBufferElements => up(l.max_texel_buffer_elements),
             VkLimit::MaxSamplerLodBias => float(l.max_sampler_lod_bias_bits),
-            VkLimit::MaxSamplerAnisotropy => float(l.max_sampler_anisotropy_bits),
             VkLimit::MinTexelOffset => magnitude(l.min_texel_offset),
             VkLimit::MaxTexelOffset => up(l.max_texel_offset),
             VkLimit::MinTexelGatherOffset => magnitude(l.min_texel_gather_offset),
             VkLimit::MaxTexelGatherOffset => up(l.max_texel_gather_offset),
-            VkLimit::MinInterpolationOffset => float_magnitude(l.min_interpolation_offset_bits),
-            VkLimit::MaxInterpolationOffset => float(l.max_interpolation_offset_bits),
-            VkLimit::MaxImageDimension1D => up(l.max_image_dimension_1d),
-            VkLimit::MaxImageDimension2D => up(l.max_image_dimension_2d),
-            VkLimit::MaxImageDimension3D => up(l.max_image_dimension_3d),
-            VkLimit::MaxImageDimensionCube => up(l.max_image_dimension_cube),
-            VkLimit::MaxImageArrayLayers => up(l.max_image_array_layers),
             VkLimit::MaxVertexInputAttributes => up(l.max_vertex_input_attributes),
             VkLimit::MaxVertexInputBindings => up(l.max_vertex_input_bindings),
-            VkLimit::MaxVertexInputAttributeOffset => up(l.max_vertex_input_attribute_offset),
-            VkLimit::MaxVertexInputBindingStride => up(l.max_vertex_input_binding_stride),
             VkLimit::MaxVertexOutputComponents => up(l.max_vertex_output_components),
             VkLimit::MaxTessellationGenerationLevel => up(l.max_tessellation_generation_level),
             VkLimit::MaxTessellationEvaluationOutputComponents => {
@@ -245,67 +215,29 @@ impl DeviceProfile {
             VkLimit::MaxFragmentInputComponents => up(l.max_fragment_input_components),
             VkLimit::MaxFragmentOutputAttachments => up(l.max_fragment_output_attachments),
             VkLimit::MaxFragmentDualSrcAttachments => up(l.max_fragment_dual_src_attachments),
-            VkLimit::MaxFragmentCombinedOutputResources => {
-                up(l.max_fragment_combined_output_resources)
-            }
             VkLimit::MaxColorAttachments => up(l.max_color_attachments),
             VkLimit::MaxClipDistances => up(l.max_clip_distances),
             VkLimit::MaxCullDistances => up(l.max_cull_distances),
             VkLimit::MaxCombinedClipAndCullDistances => up(l.max_combined_clip_and_cull_distances),
             VkLimit::MaxVertexAttribDivisor => up(l.max_vertex_attrib_divisor),
             VkLimit::MaxMultiviewViewCount => up(l.max_multiview_view_count),
-            VkLimit::MaxMultiviewInstanceIndex => up(l.max_multiview_instance_index),
             VkLimit::MaxPerStageDescriptorAccelerationStructures => {
                 up(l.max_per_stage_descriptor_acceleration_structures)
             }
             VkLimit::MaxDescriptorSetAccelerationStructures => {
                 up(l.max_descriptor_set_acceleration_structures)
             }
-            VkLimit::MaxFramebufferWidth => up(l.max_framebuffer_width),
-            VkLimit::MaxFramebufferHeight => up(l.max_framebuffer_height),
-            VkLimit::MaxFramebufferLayers => up(l.max_framebuffer_layers),
-            VkLimit::MaxDrawIndexedIndexValue => up(l.max_draw_indexed_index_value),
-            VkLimit::MaxTessellationPatchSize => up(l.max_tessellation_patch_size),
-            VkLimit::MaxGeometryInputComponents => up(l.max_geometry_input_components),
-            VkLimit::MaxGeometryOutputComponents => up(l.max_geometry_output_components),
-            VkLimit::MaxGeometryTotalOutputComponents => up(l.max_geometry_total_output_components),
-            VkLimit::FunctionStorageBytesPerThread => {
-                (self.fields().function_storage.bytes(), AtLeast)
-            }
+            VkLimit::FunctionStorageBytesPerThread => (self.fields().function_storage, AtLeast),
             VkLimit::MaxMeshOutputVertices => up(l.mesh.max_mesh_output_vertices),
             VkLimit::MaxMeshOutputPrimitives => up(l.mesh.max_mesh_output_primitives),
             VkLimit::MaxMeshOutputComponents => up(l.mesh.max_mesh_output_components),
             VkLimit::MaxTaskSharedMemorySize => up(l.mesh.max_task_shared_memory_size),
             VkLimit::MaxMeshSharedMemorySize => up(l.mesh.max_mesh_shared_memory_size),
-            VkLimit::MaxMeshWorkGroupCount(axis) => up(l
-                .mesh
-                .max_mesh_work_group_count
-                .get(usize::from(axis))
-                .copied()
-                .unwrap_or(0)),
-            VkLimit::MaxMeshWorkGroupTotalCount => up(l.mesh.max_mesh_work_group_total_count),
-            VkLimit::MaxMeshWorkGroupSize(axis) => up(l
-                .mesh
-                .max_mesh_work_group_size
-                .get(usize::from(axis))
-                .copied()
-                .unwrap_or(0)),
-            VkLimit::MaxMeshWorkGroupInvocations => up(l.mesh.max_mesh_work_group_invocations),
             VkLimit::MaxMeshOutputLayers => up(l.mesh.max_mesh_output_layers),
-            VkLimit::MaxTaskWorkGroupCount(axis) => up(l
-                .mesh
-                .max_task_work_group_count
-                .get(usize::from(axis))
-                .copied()
-                .unwrap_or(0)),
-            VkLimit::MaxTaskWorkGroupTotalCount => up(l.mesh.max_task_work_group_total_count),
-            VkLimit::MaxTaskWorkGroupSize(axis) => up(l
-                .mesh
-                .max_task_work_group_size
-                .get(usize::from(axis))
-                .copied()
-                .unwrap_or(0)),
-            VkLimit::MaxTaskWorkGroupInvocations => up(l.mesh.max_task_work_group_invocations),
+            VkLimit::MaxMeshOutputMemorySize => up(l.mesh.max_mesh_output_memory_size),
+            VkLimit::MaxMeshPayloadAndOutputMemorySize => {
+                up(l.mesh.max_mesh_payload_and_output_memory_size)
+            }
             VkLimit::MaxTaskPayloadSize => up(l.mesh.max_task_payload_size),
             VkLimit::MaxTaskPayloadAndSharedMemorySize => {
                 up(l.mesh.max_task_payload_and_shared_memory_size)

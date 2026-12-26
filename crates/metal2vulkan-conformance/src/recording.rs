@@ -54,8 +54,9 @@ pub const APPLE_M4: &str = "apple-m4";
 pub const AMD_RADEON_PRO_5300M: &str = "amd-radeon-pro-5300m";
 
 /// The integrated Mac GPU, beside the 5300M in the same Mac, that the tiled textures family's
-/// over-Managed row was measured on ([`crate::cases::tiled_textures`]): it keeps one copy of a
-/// Managed buffer and makes the tiled form over one, where the 5300M answers nil.
+/// over-Managed row was measured on ([`crate::cases::tiled_textures`]), and the Managed-buffer
+/// family's reader through an address over one copy ([`crate::cases::managed_naming`]): it keeps
+/// one copy of a Managed buffer and makes the tiled form over one, where the 5300M answers nil.
 pub const INTEL_UHD_GRAPHICS_630: &str = "intel-uhd-graphics-630";
 
 /// The macOS release this round records on, as macOS names it.
@@ -299,14 +300,6 @@ pub struct Recording {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shaders: Vec<ShaderRef>,
     pub answers: Vec<Answer>,
-    /// What Metal's calls cost in time over the case, per venue and machine ([`crate::times`]):
-    /// the per-call and per-case figures a `times` run measured.
-    ///
-    /// It is here because **Metal's own cost on a given macOS build cannot be re-taken later**:
-    /// what Metal charged for a call on 26A434 is gone the moment the machine updates. Nothing
-    /// compares a stored figure with a live one.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub times: Vec<crate::times::TimeRecord>,
 }
 
 impl Recording {
@@ -318,38 +311,7 @@ impl Recording {
             suite_version: SUITE_VERSION,
             shaders,
             answers,
-            times: Vec::new(),
         }
-    }
-
-    /// `self`, a recording already written, with everything a fresh run of Metal **measures**
-    /// taken from `fresh` and everything else kept.
-    ///
-    /// The carry is inverted on purpose: keeping is the default and dropping takes an explicit
-    /// line here. Listing the halves to keep instead is the shape that loses one: a half added
-    /// later would be dropped by every re-record with nothing in any output saying so. A half
-    /// measured by another command is the normal case and not the exception: the answers come
-    /// from `record`, the times from `times`, and nothing re-taken here refreshes or invalidates
-    /// the rest.
-    #[must_use]
-    pub fn carrying_the_answers_of(mut self, fresh: Recording) -> Recording {
-        self.format = fresh.format;
-        self.suite_version = fresh.suite_version;
-        self.case = fresh.case;
-        self.shaders = fresh.shaders;
-        self.answers = fresh.answers;
-        self
-    }
-
-    /// The same recording with the times half dropped: **Metal's answer alone**.
-    ///
-    /// A time is a measurement of a run, written by the `times` command. A case states nothing
-    /// about it, so a test that ties a committed recording to the answer its case states compares
-    /// this and not the whole file.
-    #[must_use]
-    pub fn without_times(mut self) -> Self {
-        self.times = Vec::new();
-        self
     }
 
     /// The answer at the release the committed answers are of ([`MACOS_RELEASE`]), or why there
@@ -484,6 +446,19 @@ pub fn read(case: &str) -> Result<Recording, String> {
     let text =
         std::fs::read_to_string(&path).map_err(|error| format!("{}: {error}", path.display()))?;
     serde_json::from_str(&text).map_err(|error| format!("{}: {error}", path.display()))
+}
+
+/// The transcript of `case`'s recording, for a test that reads what Metal answered: the recording
+/// is there and every run of it answered alike.
+#[cfg(test)]
+pub(crate) fn only_outcome(case: &str) -> Transcript {
+    let recording = read(case).unwrap_or_else(|why| panic!("{case}: no recording ({why})"));
+    let answer = recording
+        .answers
+        .first()
+        .unwrap_or_else(|| panic!("{case}: no answer"));
+    assert_eq!(answer.outcomes.len(), 1, "{case}: more than one outcome");
+    answer.outcomes[0].transcript.clone()
 }
 
 /// Write `recording` to the file [`recording_path`] names, pretty-printed so a diff of a

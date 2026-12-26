@@ -35,8 +35,6 @@
 //! reaches keeps its device address). On the CPU interpreter, lavapipe's address form, with the
 //! arm's condition off and `k` bound shorter than the load (its mapping ending there), the load
 //! reads nothing outside it.
-//!
-//! `llvm-as` assembles the kernels; without it the tests skip visibly.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -44,10 +42,9 @@ use super::engine_identity_contain::accesses;
 use super::engine_word_phases::{bound_identity_profiles, identity_profiles, slot_word};
 use crate::lower::dispatch::region_bytes;
 use crate::lower::select::LowerInputs;
-use crate::pipeline::interface::PushLoc;
-use crate::pipeline::sym::{PushField, SlotClass, SlotRef, Stage};
+use crate::pipeline::sym::PushField;
 use crate::pipeline::testing::{
-    compile_kept, compile_kept_with, link_and_validate, llvm_assemble, AssembleError,
+    buffer_ref, compile_kept, compile_kept_with, link_and_validate, llvm_assemble_text,
 };
 use crate::spirv::interp::{run, Buffer, Config, Resources};
 
@@ -184,36 +181,9 @@ join:\n\
         .replace("ARM", arm)
 }
 
-/// The hoist kernel assembled in a scratch directory of its own, removed once `llvm-as` is done.
-fn assemble() -> Option<Vec<u8>> {
-    assemble_text("hoist", &hoist_kernel())
-}
-
-/// Kernel `text` (`name`) assembled in a scratch directory of its own, removed once `llvm-as` is
-/// done.
-fn assemble_text(name: &str, text: &str) -> Option<Vec<u8>> {
-    let dir = std::env::temp_dir().join(format!("m2v-{name}-contain-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("scratch");
-    let ll = dir.join("k.ll");
-    std::fs::write(&ll, text).expect("write");
-    let r = llvm_assemble(&ll);
-    let _ = std::fs::remove_dir_all(&dir);
-    match r {
-        Ok(b) => Some(b),
-        Err(AssembleError::Missing(why)) => {
-            eprintln!("SKIPPED: {why}");
-            None
-        }
-        Err(e) => panic!("{name}: {e:?}"),
-    }
-}
-
-fn slot(index: u32) -> SlotRef {
-    SlotRef {
-        stage: Stage::Kernel,
-        class: SlotClass::Buffer,
-        index,
-    }
+/// The hoist kernel assembled.
+fn assemble() -> Vec<u8> {
+    llvm_assemble_text(&hoist_kernel())
 }
 
 /// That `extra`'s hoisted load is checked in module `words` of push fields `fields`: the slot is
@@ -223,11 +193,11 @@ fn slot(index: u32) -> SlotRef {
 /// storage view's elsewhere.
 fn assert_checked(what: &str, fields: &BTreeSet<PushField>, words: &[u32], flag_addressed: bool) {
     assert!(
-        fields.contains(&PushField::SlotGuestBase(slot(1))),
+        fields.contains(&PushField::SlotGuestBase(buffer_ref(1))),
         "{what}: extra is not reached by its device address"
     );
     assert!(
-        fields.contains(&PushField::SlotBounds(slot(1))),
+        fields.contains(&PushField::SlotBounds(buffer_ref(1))),
         "{what}: the hoisted load's slot reads no bounds"
     );
     assert!(
@@ -242,9 +212,7 @@ fn assert_checked(what: &str, fields: &BTreeSet<PushField>, words: &[u32], flag_
 /// profile under the identity domains.
 #[test]
 fn a_hoisted_load_is_checked_in_the_address_form() {
-    let Some(bc) = assemble() else {
-        return;
-    };
+    let bc = assemble();
     let profiles = identity_profiles();
     assert!(!profiles.is_empty());
     for (stem, p) in &profiles {
@@ -260,16 +228,14 @@ fn a_hoisted_load_is_checked_in_the_address_form() {
 /// it is a storage view, unchecked in the shader as before.
 #[test]
 fn a_word_bound_slot_checks_its_hoisted_load_and_a_bound_view_does_not() {
-    let Some(bc) = assemble() else {
-        return;
-    };
+    let bc = assemble();
     let profiles: Vec<_> = bound_identity_profiles()
         .into_iter()
         .filter(|(_, p)| p.binds_kernel_buffers())
         .collect();
     assert!(!profiles.is_empty(), "no committed profile binds");
     let mut word_bound = LowerInputs::new();
-    word_bound.word_bound_buffers = [slot(1)].into();
+    word_bound.word_bound_buffers = [buffer_ref(1)].into();
     for (stem, p) in &profiles {
         let what = format!("{stem}, extra bound below its alignment");
         let (a, plan, _) = compile_kept_with(&bc, "hoist", p, &word_bound)
@@ -282,8 +248,8 @@ fn a_word_bound_slot_checks_its_hoisted_load_and_a_bound_view_does_not() {
         link_and_validate(&a, p).unwrap_or_else(|e| panic!("{stem}: L3: {e}"));
         let fields: BTreeSet<PushField> = plan.push.fields.iter().map(|f| f.field).collect();
         for f in [
-            PushField::SlotGuestBase(slot(1)),
-            PushField::SlotBounds(slot(1)),
+            PushField::SlotGuestBase(buffer_ref(1)),
+            PushField::SlotBounds(buffer_ref(1)),
             PushField::ZeroAddress,
         ] {
             assert!(!fields.contains(&f), "{stem}: the bound view pushes {f:?}");
@@ -305,7 +271,7 @@ enum Extra {
 /// One dispatch on lavapipe's address form with `flag`'s word `flag` and `extra` bound as
 /// `extra`: `out`'s words, or the trap the interpreter caught.
 fn dispatch(bc: &[u8], flag: u32, extra: Extra) -> Result<Vec<u32>, String> {
-    let (stem, p) = identity_profiles()
+    let (_, p) = identity_profiles()
         .into_iter()
         .find(|(stem, _)| stem == "lavapipe")
         .expect("lavapipe");
@@ -324,30 +290,23 @@ fn dispatch(bc: &[u8], flag: u32, extra: Extra) -> Result<Vec<u32>, String> {
         _ => extra_bytes.len() as u32,
     };
     let out_bytes = 4 * THREADS;
-    let mut push = vec![0u8; plan.push.push_range.map_or(0, |(_, end)| end as usize)];
-    for f in &plan.push.fields {
-        let PushLoc::Push { offset } = f.loc else {
-            panic!("{stem}: {f:?} spilled");
-        };
-        let o = offset as usize;
-        match f.field {
-            PushField::SlotGuestBase(s) => {
-                let at = [FLAG, extra_at, OUT][s.index as usize];
-                push[o..o + 8].copy_from_slice(&slot_word(at).to_le_bytes());
-            }
-            PushField::SlotBounds(s) => {
-                let length = [4, extra_len, out_bytes][s.index as usize];
-                push[o..o + 4].copy_from_slice(&0u32.to_le_bytes());
-                push[o + 4..o + 8].copy_from_slice(&length.to_le_bytes());
-            }
-            PushField::ZeroAddress => push[o..o + 8].copy_from_slice(&ZERO.to_le_bytes()),
-            PushField::DispatchRegion => {
-                let region = region_bytes([0; 3], [THREADS, 1, 1], [THREADS, 1, 1]).expect("packs");
-                push[o..o + 32].copy_from_slice(&region);
-            }
-            _ => panic!("{stem}: unexpected push field {f:?}"),
+    let push = super::identity_harness::push_block(&plan, |field| match field {
+        PushField::ZeroAddress => Some(ZERO.to_le_bytes().to_vec()),
+        PushField::SlotGuestBase(s) => {
+            let at = [FLAG, extra_at, OUT][s.index as usize];
+            Some(slot_word(at).to_le_bytes().to_vec())
         }
-    }
+        PushField::SlotBounds(s) => {
+            let length = [4, extra_len, out_bytes][s.index as usize];
+            Some([0u32.to_le_bytes(), length.to_le_bytes()].concat())
+        }
+        PushField::DispatchRegion => Some(
+            region_bytes([0; 3], [THREADS, 1, 1], [THREADS, 1, 1])
+                .expect("packs")
+                .to_vec(),
+        ),
+        _ => None,
+    });
     let buffer = |address: u64, bytes: Vec<u8>| Buffer {
         slot: None,
         address: Some(address),
@@ -376,9 +335,7 @@ fn dispatch(bc: &[u8], flag: u32, extra: Extra) -> Result<Vec<u32>, String> {
 /// binding, short or unbound, and `out` keeps its words; with the flag on it reads the word.
 #[test]
 fn a_hoisted_load_reads_nothing_outside_a_short_or_unbound_binding() {
-    let Some(bc) = assemble() else {
-        return;
-    };
+    let bc = assemble();
     let cases = [
         ("flag on, extra whole", 1, Extra::Whole, VALUE),
         ("flag off, extra whole", 0, Extra::Whole, SENTINEL),
@@ -411,16 +368,14 @@ fn a_hoisted_load_reads_nothing_outside_a_short_or_unbound_binding() {
 /// identity domains; the hoist leaves it where it is, behind the store to `out`.
 #[test]
 fn a_speculated_arms_constant_reference_load_is_checked_in_the_address_form() {
-    let Some(bc) = assemble_text("spec", &spec_kernel()) else {
-        return;
-    };
+    let bc = llvm_assemble_text(&spec_kernel());
     let profiles = identity_profiles();
     assert!(!profiles.is_empty());
     for (stem, p) in &profiles {
         let (a, plan, _) = compile_kept(&bc, "spec", p).unwrap_or_else(|e| panic!("{stem}: {e}"));
         link_and_validate(&a, p).unwrap_or_else(|e| panic!("{stem}: L3: {e}"));
         let fields: BTreeSet<PushField> = plan.push.fields.iter().map(|f| f.field).collect();
-        for f in [PushField::SlotBounds(slot(1)), PushField::ZeroAddress] {
+        for f in [PushField::SlotBounds(buffer_ref(1)), PushField::ZeroAddress] {
             assert!(fields.contains(&f), "{stem}: no {f:?}");
         }
         // `k`'s load, the only one, reads through a selected address.
@@ -432,15 +387,10 @@ fn a_speculated_arms_constant_reference_load_is_checked_in_the_address_form() {
     }
 }
 
-/// The `wide` kernel of each form: its name and its bitcode, `None` where `llvm-as` is missing.
-fn wide_kernels() -> Option<Vec<(&'static str, Vec<u8>)>> {
+/// The `wide` kernel of each form: its name and its bitcode.
+fn wide_kernels() -> [(&'static str, Vec<u8>); 2] {
     [("wide, word", false), ("wide, pointer", true)]
-        .into_iter()
-        .map(|(what, pointer)| {
-            let name = if pointer { "wide-pointer" } else { "wide-word" };
-            assemble_text(name, &wide_kernel(pointer)).map(|bc| (what, bc))
-        })
-        .collect()
+        .map(|(what, pointer)| (what, llvm_assemble_text(&wide_kernel(pointer))))
 }
 
 /// A speculated arm's load of `k` through a wide pointer, of a word or of a pointer, is checked
@@ -450,9 +400,7 @@ fn wide_kernels() -> Option<Vec<(&'static str, Vec<u8>)>> {
 /// no pointer loaded through a wide pointer).
 #[test]
 fn a_speculated_arms_load_through_a_wide_pointer_is_checked() {
-    let Some(kernels) = wide_kernels() else {
-        return;
-    };
+    let kernels = wide_kernels();
     let profiles: Vec<(String, _)> = (identity_profiles().into_iter())
         .chain(
             (bound_identity_profiles().into_iter())
@@ -468,8 +416,8 @@ fn a_speculated_arms_load_through_a_wide_pointer_is_checked() {
             link_and_validate(&a, p).unwrap_or_else(|e| panic!("{at}: L3: {e}"));
             let fields: BTreeSet<PushField> = plan.push.fields.iter().map(|f| f.field).collect();
             for f in [
-                PushField::SlotGuestBase(slot(1)),
-                PushField::SlotBounds(slot(1)),
+                PushField::SlotGuestBase(buffer_ref(1)),
+                PushField::SlotBounds(buffer_ref(1)),
                 PushField::ZeroAddress,
             ] {
                 assert!(fields.contains(&f), "{at}: no {f:?}");
@@ -508,7 +456,7 @@ const W_AT: u64 = 0x4_0000_0000;
 /// One dispatch of `wide` kernel `bc` (`k` of `bytes` bytes) on lavapipe's address form, with
 /// `src`'s flag `flag` and `k` bound as `k`: `out`'s words, or the trap the interpreter caught.
 fn dispatch_wide(bc: &[u8], bytes: usize, flag: u32, k: K) -> Result<Vec<u32>, String> {
-    let (stem, p) = identity_profiles()
+    let (_, p) = identity_profiles()
         .into_iter()
         .find(|(stem, _)| stem == "lavapipe")
         .expect("lavapipe");
@@ -527,30 +475,23 @@ fn dispatch_wide(bc: &[u8], bytes: usize, flag: u32, k: K) -> Result<Vec<u32>, S
         _ => k_bytes.len() as u32,
     };
     let out_bytes = 4 * THREADS;
-    let mut push = vec![0u8; plan.push.push_range.map_or(0, |(_, end)| end as usize)];
-    for f in &plan.push.fields {
-        let PushLoc::Push { offset } = f.loc else {
-            panic!("{stem}: {f:?} spilled");
-        };
-        let o = offset as usize;
-        match f.field {
-            PushField::SlotGuestBase(s) => {
-                let at = [OUT, k_at, SRC][s.index as usize];
-                push[o..o + 8].copy_from_slice(&slot_word(at).to_le_bytes());
-            }
-            PushField::SlotBounds(s) => {
-                let length = [out_bytes, k_len, 16][s.index as usize];
-                push[o..o + 4].copy_from_slice(&0u32.to_le_bytes());
-                push[o + 4..o + 8].copy_from_slice(&length.to_le_bytes());
-            }
-            PushField::ZeroAddress => push[o..o + 8].copy_from_slice(&ZERO.to_le_bytes()),
-            PushField::DispatchRegion => {
-                let region = region_bytes([0; 3], [THREADS, 1, 1], [THREADS, 1, 1]).expect("packs");
-                push[o..o + 32].copy_from_slice(&region);
-            }
-            _ => panic!("{stem}: unexpected push field {f:?}"),
+    let push = super::identity_harness::push_block(&plan, |field| match field {
+        PushField::ZeroAddress => Some(ZERO.to_le_bytes().to_vec()),
+        PushField::SlotGuestBase(s) => {
+            let at = [OUT, k_at, SRC][s.index as usize];
+            Some(slot_word(at).to_le_bytes().to_vec())
         }
-    }
+        PushField::SlotBounds(s) => {
+            let length = [out_bytes, k_len, 16][s.index as usize];
+            Some([0u32.to_le_bytes(), length.to_le_bytes()].concat())
+        }
+        PushField::DispatchRegion => Some(
+            region_bytes([0; 3], [THREADS, 1, 1], [THREADS, 1, 1])
+                .expect("packs")
+                .to_vec(),
+        ),
+        _ => None,
+    });
     let buffer = |address: u64, bytes: Vec<u8>| Buffer {
         slot: None,
         address: Some(address),
@@ -585,9 +526,7 @@ fn dispatch_wide(bc: &[u8], bytes: usize, flag: u32, k: K) -> Result<Vec<u32>, S
 /// and the `select`'s load).
 #[test]
 fn a_speculated_arms_load_through_a_wide_pointer_reads_nothing_outside_a_short_binding() {
-    let Some(kernels) = wide_kernels() else {
-        return;
-    };
+    let kernels = wide_kernels();
     let off = 7777 + W_WORD;
     let cases = [
         ("flag on, k whole", 1, K::Whole, 2 * K_WORD),

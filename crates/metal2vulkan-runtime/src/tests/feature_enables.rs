@@ -1,14 +1,13 @@
 //! What the translator's profile reads against what device creation enables: the translator's
 //! description of a device states every feature and extension creation enables that the
 //! translator names, and the translator's profile reads no feature a device reports that creation
-//! does not enable, but those the README's `Not enabled` table records (`## Floor`), each with the
-//! form or the refusal a program meets without it.
+//! does not enable, but those the README's `Enabled, not stated` table records (`## Floor`).
 
 use super::floor::{at_the_floor, table};
 use crate::floor::{
-    creation_extensions, decide, enable_set, shader_enables, shader_extension, vulkan_name,
-    Capabilities, Queried, DEVICE_EXTENSIONS, ENABLED, LEVEL_ELEMENTS, SAMPLER_DESCRIPTORS,
-    TEXTURES,
+    self, creation_extensions, decide, enable_set, shader_enables, shader_extension, vulkan_name,
+    Capabilities, Queried, DEVICE_EXTENSIONS, INDIRECT_COMMANDS, LEVEL_ELEMENTS,
+    SAMPLER_DESCRIPTORS, TEXTURES,
 };
 use ash::vk;
 use metal2vulkan::device::{
@@ -63,28 +62,6 @@ fn unstated(kind: &str) -> BTreeSet<String> {
     .collect()
 }
 
-/// The README's `Not enabled` table: each feature it records, by the translator's name.
-fn recorded() -> BTreeSet<VkFeature> {
-    readme_table("Not enabled", &["Feature", "Structure", "Without it"])
-        .into_iter()
-        .map(|row| {
-            vocabulary(&row[0])
-                .unwrap_or_else(|| panic!("{}: not a feature the translator names", row[0]))
-        })
-        .collect()
-}
-
-/// Each feature of a table device creation enables, by the translator's name, where it names
-/// one.
-fn creation_features() -> BTreeSet<VkFeature> {
-    ENABLED
-        .iter()
-        .copied()
-        .flatten()
-        .filter_map(|feature| vocabulary(&vulkan_name(feature.member)))
-        .collect()
-}
-
 /// Every entry of a table device creation enables carries the translator's name for its member,
 /// where the translator names it, so a feature creation enables reaches the translator's
 /// description wherever creation enables it; and a device that reports every one of them gives
@@ -95,7 +72,7 @@ fn every_feature_creation_enables_reaches_the_translator() {
     let unstated = unstated("feature");
     let mut met = BTreeSet::new();
     let mut device = at_the_floor();
-    for feature in ENABLED.iter().copied().flatten() {
+    for feature in floor::creation_features() {
         *(feature.field)(&mut device.features) = vk::TRUE;
     }
     device.extensions = creation_extensions().map(CStr::to_owned).collect();
@@ -105,7 +82,7 @@ fn every_feature_creation_enables_reaches_the_translator() {
     let capabilities = decide(&device).unwrap_or_else(|below| panic!("{below}"));
     let enables = shader_enables(&capabilities);
     let mut named = 0;
-    for feature in ENABLED.iter().copied().flatten() {
+    for feature in floor::creation_features() {
         let member = vulkan_name(feature.member);
         let name = vocabulary(&member);
         if unstated.contains(&member) {
@@ -188,11 +165,13 @@ fn a_portability_device_gives_the_translator_each_portability_feature_it_states(
 
 /// The enable set is the union of what creation states to the translator. A device with
 /// everything takes the feedback loop. The same device without local reads takes the render
-/// pass path, which alone enables rasterization-order colour attachment access.
+/// pass path, which alone enables rasterization-order colour attachment access. Without generated
+/// commands it runs an indirect command buffer's commands as multi-draws, whose two features it
+/// then enables.
 #[test]
 fn the_enable_set_is_the_union_of_creation_with_and_without_the_feedback_loop() {
     let mut device = at_the_floor();
-    for feature in ENABLED.iter().copied().flatten() {
+    for feature in floor::creation_features() {
         *(feature.field)(&mut device.features) = vk::TRUE;
     }
     device.extensions = creation_extensions().map(CStr::to_owned).collect();
@@ -205,7 +184,7 @@ fn the_enable_set_is_the_union_of_creation_with_and_without_the_feedback_loop() 
     let images = 3 * TEXTURES + 2 * TEXTURES + LEVEL_ELEMENTS;
     // The fragment stage's attachments, or the compute stage's kernel storage buffers.
     descriptors.max_per_stage_update_after_bind_resources =
-        images + (device.limits.max_color_attachments).max(KERNEL_BUFFER_BINDINGS);
+        images + (device.properties.limits.max_color_attachments).max(KERNEL_BUFFER_BINDINGS);
     descriptors.max_update_after_bind_descriptors_in_all_pools = images + SAMPLER_DESCRIPTORS;
     let capabilities = decide(&device).unwrap_or_else(|below| panic!("{below}"));
     assert!(capabilities.feedback_loop, "the attachment reads' room");
@@ -233,6 +212,21 @@ fn the_enable_set_is_the_union_of_creation_with_and_without_the_feedback_loop() 
             .collect::<Vec<_>>(),
         [VkExtension::ExtRasterizationOrderAttachmentAccess]
     );
+
+    (device.extensions).retain(|listed| !INDIRECT_COMMANDS.contains(&listed.as_c_str()));
+    let draws = shader_enables(&decide(&device).unwrap_or_else(|below| panic!("{below}")));
+    assert_eq!(
+        draws
+            .features
+            .difference(&ordered.features)
+            .copied()
+            .collect::<Vec<_>>(),
+        // The other, `multiDrawIndirect`, came with the mesh stages.
+        [VkFeature::DrawIndirectCount]
+    );
+    assert!(draws.features.contains(&VkFeature::MultiDrawIndirect));
+    assert!(draws.extensions.is_subset(&ordered.extensions));
+    union.features.extend(draws.features);
     union.features.extend(ordered.features);
     union.extensions.extend(ordered.extensions);
     assert_eq!(union, enable_set());
@@ -312,7 +306,7 @@ fn queried(doc: &Value, description: &DeviceDescription) -> Queried {
         .map(|blocks| blocks.values().filter_map(Value::as_object).collect())
         .unwrap_or_default();
     let mut device = at_the_floor();
-    device.version = vk::make_api_version(
+    device.properties.api_version = vk::make_api_version(
         0,
         description.api_version.major,
         description.api_version.minor,
@@ -331,7 +325,7 @@ fn queried(doc: &Value, description: &DeviceDescription) -> Queried {
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    for feature in ENABLED.iter().copied().flatten() {
+    for feature in floor::creation_features() {
         let member = vulkan_name(feature.member);
         let stated = blocks
             .iter()
@@ -471,13 +465,11 @@ fn committed_profiles() -> Vec<(String, String)> {
 
 /// The features creation never enables that the translator's profile reads: on each committed
 /// device profile at or above the floor, each feature the device reports that creation does not
-/// enable, whose enabling changes the profile, is one the README's `Not enabled` table records;
-/// and each recorded feature is one no table of creation's enables, and one the profile reads
-/// where a profile reports it.
+/// enable, whose enabling changes the profile, is one the README's `Enabled, not stated` table
+/// records.
 #[test]
 fn the_profile_reads_no_feature_creation_withholds_unrecorded() {
     let mut read = BTreeMap::new();
-    let mut reported = BTreeSet::new();
     let mut checked = Vec::new();
     let mut failures = Vec::new();
     for (name, text) in committed_profiles() {
@@ -488,7 +480,6 @@ fn the_profile_reads_no_feature_creation_withholds_unrecorded() {
         let Ok(capabilities) = decide(&queried(&doc, &description)) else {
             continue;
         };
-        reported.extend(description.features.iter().copied());
         match read_but_withheld(&name, &description, &capabilities, &mut read) {
             Ok(()) => checked.push(name),
             Err(failure) => failures.push(failure),
@@ -497,51 +488,25 @@ fn the_profile_reads_no_feature_creation_withholds_unrecorded() {
     println!("feature-enables: profiles checked {checked:?}");
     assert!(failures.is_empty(), "{failures:#?}");
     assert!(checked.len() >= 5, "{checked:?}");
-    judge(&read, &reported);
+    all_recorded(&read);
 }
 
-/// Each feature `read` names is in the README's `Not enabled` table or its `Enabled, not stated`
-/// one: a feature creation enables only where its own rule says, and never states, is withheld
-/// wherever that rule does not hold.
+/// Each feature `read` names is in the README's `Enabled, not stated` table: a feature creation
+/// enables only where its own rule says, and never states, is withheld wherever that rule does not
+/// hold.
 fn all_recorded(read: &BTreeMap<VkFeature, Vec<String>>) {
     for (feature, devices) in read {
         println!("feature-enables: {feature:?} changes the profile on {devices:?}");
     }
-    let recorded = recorded();
     let unstated: BTreeSet<VkFeature> = unstated("feature")
         .iter()
         .filter_map(|member| vocabulary(member))
         .collect();
-    let unrecorded: Vec<&VkFeature> = read
-        .keys()
-        .filter(|f| !recorded.contains(f) && !unstated.contains(f))
-        .collect();
+    let unrecorded: Vec<&VkFeature> = read.keys().filter(|f| !unstated.contains(f)).collect();
     assert!(
         unrecorded.is_empty(),
-        "read by the translator's profile, withheld by creation and in neither the README's `Not \
-         enabled` table nor its `Enabled, not stated` one: {unrecorded:?}"
-    );
-}
-
-/// Each feature `read` names is recorded in the README's `Not enabled` table or its `Enabled, not
-/// stated` one, and each feature `Not enabled` records is not a feature creation enables, and is
-/// in `read` wherever some device reports it.
-fn judge(read: &BTreeMap<VkFeature, Vec<String>>, reported: &BTreeSet<VkFeature>) {
-    let recorded = recorded();
-    all_recorded(read);
-    let creation = creation_features();
-    let enabled: Vec<&VkFeature> = recorded.intersection(&creation).collect();
-    assert!(
-        enabled.is_empty(),
-        "recorded as not enabled, but creation enables {enabled:?}"
-    );
-    let unread: Vec<&VkFeature> = recorded
-        .iter()
-        .filter(|f| reported.contains(f) && !read.contains_key(f))
-        .collect();
-    assert!(
-        unread.is_empty(),
-        "recorded as not enabled, reported by a device, and not read by the profile: {unread:?}"
+        "read by the translator's profile, withheld by creation and not in the README's \
+         `Enabled, not stated` table: {unrecorded:?}"
     );
 }
 

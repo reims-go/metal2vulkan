@@ -16,6 +16,9 @@
 //! | `ycbcr-converted-targets-420v-709-read-back` | a 64 x 32 texture cleared and drawn with random colours, then read by a second pass of the same command buffer into an `RGBA32Float` target, read back whole |
 //! | `ycbcr-converted-targets-x420-709`, `ycbcr-converted-targets-xf20-601`, `ycbcr-converted-targets-x420-2020`, `ycbcr-converted-targets-xf20-709` | the sweep over `x420` under BT.709 and BT.2020 and `xf20` under BT.601 and BT.709 |
 //! | `ycbcr-converted-targets-444v-709`, `ycbcr-converted-targets-444v-2020`, `ycbcr-converted-targets-444f-2020`, `ycbcr-converted-targets-444f-601` | the sweep over `444v` under BT.709 and BT.2020 and `444f` under BT.2020 and BT.601 |
+//! | `ycbcr-converted-targets-<surface>-<matrix>-srgb` | the sweep into the `_sRGB` twin of the surface's format, which stores the codes of the sRGB-encoded colour: `444v` under BT.601, `420f` under BT.709 and `x420` under BT.601 |
+//! | `ycbcr-converted-targets-x420-601-srgb-halves` | a 128 x 96 texture of the `_sRGB` twin cleared, then every texel drawn a gray of its own, each `half` from 0 up to 1/8 in turn, whose steps the sweep's grid skips |
+//! | `ycbcr-converted-targets-<surface>-<matrix>-srgb-<kind>` | the float (`444f` under BT.601), load (`420v` under BT.601), load-draw (`420f` under BT.709, `444f` under BT.601, `x420` under BT.601), clear (`420v` under BT.709) and blend (`420f` under BT.601) cases above into the `_sRGB` twin: what a load decodes, and that a blend takes linear values |
 //! | `ycbcr-converted-targets-<surface>-<matrix>-pin` | a 64 x 32 texture cleared, then every 2 x 2 group drawn whole with a colour at which the open tables of one conversion row store different codes (`pin_colours`): `420f` under BT.601 and BT.2020 (luma), `420v` under BT.2020 (Cr) and BT.709 (Cb) |
 //! | `ycbcr-converted-targets-<surface>-601-partial` | a 128 x 128 texture over random codes loaded, then drawn with random colours through the 4 x 4 scissor at `(40, 40)` alone, so the planes say which texels outside the draw the store rewrites: over `x420`, whose rewritten words lose their low bits, and `420v` |
 //!
@@ -30,8 +33,8 @@
 //! The rows are exactly as long as their codes, so no byte lies between them. A surface the work
 //! does not load holds `PAD` in every byte before it; a loaded one holds random codes
 //! (`Surface::bytes`), a 10-bit code's low six bits `100101`. A loaded case that draws part of
-//! the target leaves unchecked the codes of the 32 x 32 tiles its draw touches outside the box its
-//! scissor covers, which Metal rewrites and the runtime keeps (`docs/API.md`'s accepted
+//! the target lets the codes of the 32 x 32 tiles its draw touches outside the box its scissor
+//! covers, which Metal rewrites and the runtime keeps, be the loaded ones (`docs/API.md`'s accepted
 //! difference `LOADED_BOX`); every other code compares exactly.
 //!
 //! **The sweep's colours.** A sweep texture is 64 x 98 groups of 2 x 2 texels, filled in order:
@@ -73,8 +76,8 @@ use metal2vulkan::metal::format::{ycbcr_format, YCbCrMatrix, YCbCrRange};
 use metal2vulkan::metal::{BlendFactor, PixelFormat, PrimitiveType};
 
 use super::extended_range_targets::{
-    fixture, fixture_inputs, half_bits, not_read, program, shader_refs, shape, FILLS, FILL_FLOAT,
-    FILL_HALF, VERTEX,
+    fixture, fixture_inputs, half_bits, program, shader_refs, shape, FILLS, FILL_FLOAT, FILL_HALF,
+    VERTEX,
 };
 
 /// The owned fixture of the rectangle, the solid colour and the read.
@@ -147,6 +150,10 @@ const CLEAR_SIZE: [u32; 2] = [64, 16];
 const PAIR_SIZE: [u32; 2] = [64, 32];
 const PIN_SIZE: [u32; 2] = [64, 32];
 const PARTIAL_SIZE: [u32; 2] = [128, 128];
+
+/// The extent of the halves case: a texel for each `half` from 0 up to `1 / 8`, whose bits are
+/// `0x3000`.
+const HALVES_SIZE: [u32; 2] = [128, 96];
 
 /// The partial cases' scissor: `x`, `y`, width and height.
 const PARTIAL_SCISSOR: [u64; 4] = [40, 40, 4, 4];
@@ -356,6 +363,9 @@ enum Kind {
     Pin(&'static Open),
     /// Loaded over random codes, then drawn with random colours through [`PARTIAL_SCISSOR`].
     Partial,
+    /// Cleared, then every texel drawn a gray, the texel's index the `half`'s bits
+    /// ([`HALVES_SIZE`]).
+    Halves,
 }
 
 impl Kind {
@@ -368,6 +378,7 @@ impl Kind {
             Kind::Blend | Kind::ReadBack => PAIR_SIZE,
             Kind::Pin(_) => PIN_SIZE,
             Kind::Partial => PARTIAL_SIZE,
+            Kind::Halves => HALVES_SIZE,
         }
     }
 
@@ -398,8 +409,11 @@ pub struct YCbCrConvertedTarget {
 }
 
 /// Every case of the family: its name, surface and kind.
-const CASES: [(&str, Surface, Kind); 33] = {
-    use PixelFormat::{YCBCR104202P as TEN, YCBCR84202P as F420, YCBCR84442P as F444};
+const CASES: [(&str, Surface, Kind); 44] = {
+    use PixelFormat::{
+        YCBCR104202P as TEN, YCBCR104202PSRGB as TEN_SRGB, YCBCR84202P as F420,
+        YCBCR84202PSRGB as F420_SRGB, YCBCR84442P as F444, YCBCR84442PSRGB as F444_SRGB,
+    };
     use YCbCrMatrix::{Bt2020, Bt601, Bt709};
     const fn case(
         name: &'static str,
@@ -574,6 +588,61 @@ const CASES: [(&str, Surface, Kind); 33] = {
             surface(b"420v", F420, Bt601),
             Kind::Partial,
         ),
+        case(
+            "ycbcr-converted-targets-444v-601-srgb",
+            surface(b"444v", F444_SRGB, Bt601),
+            Kind::Sweep,
+        ),
+        case(
+            "ycbcr-converted-targets-420f-709-srgb",
+            surface(b"420f", F420_SRGB, Bt709),
+            Kind::Sweep,
+        ),
+        case(
+            "ycbcr-converted-targets-x420-601-srgb",
+            surface(b"x420", TEN_SRGB, Bt601),
+            Kind::Sweep,
+        ),
+        case(
+            "ycbcr-converted-targets-420f-709-srgb-load-draw",
+            surface(b"420f", F420_SRGB, Bt709),
+            Kind::LoadDraw,
+        ),
+        case(
+            "ycbcr-converted-targets-444f-601-srgb-load-draw",
+            surface(b"444f", F444_SRGB, Bt601),
+            Kind::LoadDraw,
+        ),
+        case(
+            "ycbcr-converted-targets-x420-601-srgb-load-draw",
+            surface(b"x420", TEN_SRGB, Bt601),
+            Kind::LoadDraw,
+        ),
+        case(
+            "ycbcr-converted-targets-420v-601-srgb-load",
+            surface(b"420v", F420_SRGB, Bt601),
+            Kind::Load,
+        ),
+        case(
+            "ycbcr-converted-targets-420f-601-srgb-blend",
+            surface(b"420f", F420_SRGB, Bt601),
+            Kind::Blend,
+        ),
+        case(
+            "ycbcr-converted-targets-x420-601-srgb-halves",
+            surface(b"x420", TEN_SRGB, Bt601),
+            Kind::Halves,
+        ),
+        case(
+            "ycbcr-converted-targets-444f-601-srgb-float",
+            surface(b"444f", F444_SRGB, Bt601),
+            Kind::Float,
+        ),
+        case(
+            "ycbcr-converted-targets-420v-709-srgb-clear",
+            surface(b"420v", F420_SRGB, Bt709),
+            Kind::Clear,
+        ),
     ]
 };
 
@@ -722,6 +791,15 @@ fn pin_colours(open: &Open, size: [u32; 2], random: &mut Random) -> Vec<[f32; 4]
     colours
 }
 
+/// The value of the `half` of bits `bits`, below 1 and not negative.
+fn half_value(bits: u16) -> f32 {
+    let mantissa = f32::from(bits & 0x3ff);
+    match bits >> 10 {
+        0 => mantissa * 2f32.powi(-24),
+        e => (1024.0 + mantissa) * 2f32.powi(i32::from(e) - 25),
+    }
+}
+
 /// The float cases' colours ([module docs](self)) of a texture of `size`, texel by texel.
 fn float_colours(size: [u32; 2]) -> Vec<[f32; 4]> {
     let count = (size[0] * size[1]) as usize;
@@ -812,6 +890,9 @@ impl YCbCrConvertedTarget {
             Kind::LoadDraw | Kind::Blend | Kind::ReadBack | Kind::Partial => (0..count)
                 .map(|_| opaque([0; 3].map(|_| random.unit())))
                 .collect(),
+            Kind::Halves => (0..count as u16)
+                .map(|bits| opaque([half_value(bits); 3]))
+                .collect(),
             Kind::Load | Kind::Clear => Vec::new(),
         }
     }
@@ -886,7 +967,8 @@ impl YCbCrConvertedTarget {
     }
 
     /// A loaded pass's declarations of the codes of the tiles its draw touches outside the box
-    /// its scissor covers, one an element of `target-planes`, unchecked ([`LOADED_BOX`]); none
+    /// its scissor covers, one an element of `target-planes`: each may be the code the surface held
+    /// before the pass and no other in place of Metal's ([`LOADED_BOX`]); none
     /// where the pass draws the whole target. The chroma plane's are its pairs in those tiles
     /// outside the box at the plane's size, a halved axis's box rounded out to even. Every other
     /// code compares exactly: the box's, and those of the tiles the draw does not touch.
@@ -917,10 +999,14 @@ impl YCbCrConvertedTarget {
         };
         let code = u64::from(self.code_bytes());
         let [luma_row, chroma_row] = self.rows();
-        let unchecked = |plane: &str, offset: u64| {
+        let surface = self.bytes();
+        let kept = |plane: &str, start: u64, offset: u64| {
+            let first = (start + offset) as usize;
+            let held = &surface[first..first + code as usize];
+            let held = (held.iter().rev()).fold(0, |word, byte| word << 8 | u64::from(*byte));
             Allowance::new(
                 format!("case/target-planes/{plane}/{offset}"),
-                Loosening::Unchecked,
+                Loosening::AnyOf(vec![Value::Uint(held)]),
                 Justification::accepted(LOADED_BOX),
             )
         };
@@ -928,7 +1014,7 @@ impl YCbCrConvertedTarget {
         for py in tiles[1][0]..tiles[1][1] {
             for px in tiles[0][0]..tiles[0][1] {
                 if outside(drawn, [px, py]) {
-                    allowances.push(unchecked("luma", py * luma_row + px * code));
+                    allowances.push(kept("luma", 0, py * luma_row + px * code));
                 }
             }
         }
@@ -938,7 +1024,7 @@ impl YCbCrConvertedTarget {
                 if outside(chroma_drawn, [px, py]) {
                     for c in 0..2 {
                         let offset = py * chroma_row + (2 * px + c) * code;
-                        allowances.push(unchecked("chroma", offset));
+                        allowances.push(kept("chroma", self.chroma_at(), offset));
                     }
                 }
             }
@@ -973,24 +1059,14 @@ impl YCbCrConvertedTarget {
     /// The read-back's layout: the second pass's target, row by row.
     fn read_back_layout(&self) -> ByteLayout {
         let [width, height] = self.size();
-        ByteLayout {
-            region: Region::Texture {
-                level: 0,
-                slice: 0,
-                aspect: Aspect::Color,
-                sample: 0,
-                origin: [0, 0, 0],
-                size: [width, height, 1],
-            },
-            element: Element::F32,
-            row_offset: 0,
-            row_elements: 4 * width,
-            row_pitch: 16 * width,
-            rows: height,
-            image_pitch: 16 * width * height,
-            images: 1,
-            gaps: Gaps::Compared,
-        }
+        ByteLayout::image(
+            Aspect::Color,
+            [width, height],
+            Element::F32,
+            4 * width,
+            16 * width,
+            Gaps::Compared,
+        )
     }
 
     /// The corners' bytes, as `psb_rect` reads them.
@@ -1097,13 +1173,7 @@ impl Case for YCbCrConvertedTarget {
                 Kind::Blend => SOLID,
                 _ => READ,
             };
-            for extension in [RUNTIME_TEXT, METAL_TEXT] {
-                shaders.push(ShaderRef {
-                    fixture: format!("{RECTS}{extension}"),
-                    entry: format!("{RECT}+{entry}"),
-                    source_sha256: crate::sha256_hex(rects.text(extension)?.as_bytes()),
-                });
-            }
+            shaders.extend(rects.shaders(&[&format!("{RECT}+{entry}")])?);
         }
         Ok(shaders)
     }
@@ -1166,10 +1236,7 @@ impl Case for YCbCrConvertedTarget {
         )?;
         let mut steps = Vec::new();
         if self.kind.fills() {
-            let fills = fixture(FILLS, VERTEX)
-                .loaded()
-                .map_err(|why| not_read("library/fills", why))?;
-            let library = made(sites, "library/fills", side.library(&fills.source()))?;
+            let library = fixture(FILLS, VERTEX).library(side, sites, "library/fills")?;
             let colors = self.fill_colors();
             let pipeline = made(
                 sites,
@@ -1202,17 +1269,7 @@ impl Case for YCbCrConvertedTarget {
             steps.push(RenderStep::triangle());
         }
         let rects = match self.rects() {
-            true => {
-                let loaded = Fixture::new(RECTS).loaded().map_err(|why| Abort {
-                    at: "library/rects".to_owned(),
-                    failure: Failure::named("FixtureNotRead", why),
-                })?;
-                Some(made(
-                    sites,
-                    "library/rects",
-                    side.library(&loaded.source()),
-                )?)
-            }
+            true => Some(Fixture::new(RECTS).library(side, sites, "library/rects")?),
             false => None,
         };
         if let (Kind::Blend, Some(library)) = (self.kind, rects) {
@@ -1380,8 +1437,15 @@ mod tests {
                 Kind::ReadBack => "-read-back",
                 Kind::Pin(_) => "-pin",
                 Kind::Partial => "-partial",
+                Kind::Halves => "-halves",
             };
-            let expected = format!("ycbcr-converted-targets-{ostype}-{matrix}{kind}");
+            let twin = match s.format {
+                PixelFormat::YCBCR84202PSRGB
+                | PixelFormat::YCBCR84442PSRGB
+                | PixelFormat::YCBCR104202PSRGB => "-srgb",
+                _ => "",
+            };
+            let expected = format!("ycbcr-converted-targets-{ostype}-{matrix}{twin}{kind}");
             assert_eq!(case.name, expected);
         }
     }

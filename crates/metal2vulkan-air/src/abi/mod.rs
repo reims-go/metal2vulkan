@@ -24,15 +24,16 @@
 //! sampler table passed as an `array_ref` is a thread-space pointer, and a read-only `device`
 //! buffer may be a constant-space pointer), and the outputs agree with
 //! the return type; likewise each `!air.visible` function binds every parameter once and has an
-//! output exactly when it returns a value, and each `!air.ci` Core Image kernel also binds every
-//! parameter once, with a role that agrees with the parameter's type, and has a scalar or vector
-//! output exactly when it returns a value. For typed-pointer bitcode, the `air.arg_type_size` of an
-//! argument buffer, a threadgroup argument, a buffer with a struct layout or a Core Image pointer
-//! equals the allocation size of its pointee under the DataLayout; a plain buffer's states its
-//! declared type, which may differ from the pointee (Apple's OpenGL front end declares byte buffers
-//! behind typed pointers). A buffer's `air.buffer_size` is a multiple of its declared type's size
-//! (a reference to an array), and every `air.struct_type_info` member starts inside its container,
-//! with arrays and nested structs wholly inside. `air.arg_type_align_size` is Metal's alignment, which the LLVM type does not carry
+//! output exactly when it returns a value, each `!air.intersection` function binds every parameter
+//! once and has an output for each value it returns, and each `!air.ci` Core Image kernel also binds
+//! every parameter once, with a role that agrees with the parameter's type, and has a scalar or
+//! vector output exactly when it returns a value. For typed-pointer bitcode, the
+//! `air.arg_type_size` of an argument buffer, a threadgroup argument, a buffer with a struct layout
+//! or a Core Image pointer equals the allocation size of its pointee under the DataLayout; a plain
+//! buffer's states its declared type, which may differ from the pointee (Apple's OpenGL front end
+//! declares byte buffers behind typed pointers). A buffer's `air.buffer_size` is a multiple of its
+//! declared type's size (a reference to an array), and every `air.struct_type_info` member starts
+//! inside its container, with arrays and nested structs wholly inside. `air.arg_type_align_size` is Metal's alignment, which the LLVM type does not carry
 //! (clang lowers many structs packed), so it is only required to be a power of two. A metallib
 //! function's container metadata is cross-checked by [`AirAbi::check_container`].
 //!
@@ -50,6 +51,7 @@
 mod args;
 mod check;
 mod core_image;
+mod intersection;
 mod keys;
 mod md;
 mod module;
@@ -94,9 +96,47 @@ pub fn decode(
             meter,
         )?)
     };
-    let abi = module::decode(module, pointees, layouts.as_ref(), meter)?;
+    let mut abi = module::decode(module, pointees, layouts.as_ref(), meter)?;
     check::module(module, pointees, layouts.as_ref(), &abi, meter)?;
+    if abi.air_version.is_some_and(|v| v < MARKS_UNUSED) {
+        for ep in &mut abi.entries {
+            mark_unread(module, ep, meter)?;
+        }
+    }
     Ok(abi)
+}
+
+/// The first AIR whose compiler writes `air.arg_unused` (macOS 12's).
+const MARKS_UNUSED: Version = Version {
+    major: 2,
+    minor: 4,
+    patch: 0,
+};
+
+/// Marks each parameter of `ep` that no instruction of its body names, as the compiler of a newer
+/// library marks it `air.arg_unused` and as Metal answers for a library of any version
+/// (the conformance cases `reflection-of-a-library-for-macos-*`). An explicit imageblock is read
+/// through its intrinsics, which name no parameter.
+fn mark_unread(module: &Module, ep: &mut EntryPoint, meter: &mut Meter) -> Result<(), Error> {
+    let Some(body) = module.func(ep.func).and_then(|f| f.body.as_ref()) else {
+        return Ok(());
+    };
+    let mut named = vec![false; ep.params.len()];
+    for inst in body.insts.values() {
+        meter.tick(1)?;
+        inst.kind.for_each_value(|v| {
+            if let crate::ir::Value::Arg(a) = v {
+                if let Some(named) = named.get_mut(a.raw() as usize) {
+                    *named = true;
+                }
+            }
+        });
+    }
+    for p in &mut ep.params {
+        let named = named.get(p.param as usize).copied().unwrap_or(true);
+        p.unused |= !named && !matches!(p.role, ParamRole::Imageblock(_));
+    }
+    Ok(())
 }
 
 /// The decoded AIR metadata ABI of one module.
@@ -119,10 +159,16 @@ pub struct AirAbi {
     pub static_samplers: Vec<StaticSampler>,
     /// `!air.global_bindings`: the program-scope bindings, in list order.
     pub global_bindings: Vec<GlobalBinding>,
+    /// `!air.external_initializations`: the program-scope constants that take their values from
+    /// outside the module, in list order.
+    pub external_initializations: Vec<ExternalInitialization>,
     /// `!air.visible_function_references`.
     pub visible_function_refs: Vec<VisibleFunctionRef>,
     /// `!air.visible`: the functions this module exports to the Metal linker, in list order.
     pub visible_functions: Vec<VisibleFunction>,
+    /// `!air.intersection`: the `[[intersection(...)]]` functions this module defines, in list
+    /// order.
+    pub intersection_functions: Vec<IntersectionFunction>,
     /// `!air.ci`: the Core Image kernels this module exports, in list order.
     pub core_image_kernels: Vec<CoreImageKernel>,
     /// `!air.signature`: stitching or linked-constant signatures (how the module was produced;
@@ -964,6 +1010,9 @@ pub enum Builtin {
     /// `[[dispatch_simdgroups_per_threadgroup]]`: the number of SIMD-groups in a threadgroup of
     /// the size the dispatch states.
     DispatchSimdgroupsPerThreadgroup,
+    /// `[[dispatch_quadgroups_per_threadgroup]]`: the number of quad-groups in a threadgroup of
+    /// the size specified at dispatch.
+    DispatchQuadgroupsPerThreadgroup,
     /// `[[grid_size]]` (`air.stage_in_grid_size`): the stage-in region's size.
     StageInGridSize,
     /// `[[grid_origin]]` (`air.stage_in_grid_origin`): the stage-in region's origin.
@@ -1210,6 +1259,21 @@ pub struct GlobalBinding {
     pub name: Option<DiagName>,
 }
 
+/// A program-scope constant that takes its value from outside the module, one entry of
+/// `!air.external_initializations`. Metal documents no way for a program to give one, and what the
+/// module's own initializer holds (null, for a pointer) is not that value: a function that reads the
+/// constant is refused (`Feature::ExternalInitialization`), and one that does not is a function as
+/// any other.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExternalInitialization {
+    /// The constant's global.
+    pub global: GlobalId,
+    /// The constant's type as the metadata spells it, for diagnostics.
+    pub type_name: DiagName,
+    /// The constant's name, for diagnostics.
+    pub name: DiagName,
+}
+
 /// What an `air.visible_function_reference` names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum VisibleTarget {
@@ -1246,6 +1310,8 @@ pub struct VisibleFunction {
     pub outputs: Vec<VisibleOutput>,
     /// `air.stitching_info`: present for a `[[stitchable]]` function.
     pub stitching: Option<Stitching>,
+    /// `air.user_annotation`: the string `[[user_annotation("...")]]` passes.
+    pub user_annotation: Option<DiagName>,
     /// The function's name, for diagnostics.
     pub name: DiagName,
 }
@@ -1268,6 +1334,9 @@ pub enum VisibleParamKind {
         type_name: Option<DiagName>,
         /// `air.arg_name`, for diagnostics.
         name: Option<DiagName>,
+        /// `air.arg_unused`: the function does not read the parameter. It is one of its parameters
+        /// all the same, and every call passes it.
+        unused: bool,
     },
     /// `air.visible_padding`: a parameter the MSL signature does not have.
     Padding,
@@ -1301,11 +1370,25 @@ pub struct StitchingArgument {
 }
 
 /// One `air.stitching_type`: the four helper-function operands in metadata order (`None`: a
-/// `null` operand). Their roles are not established; they are recorded, not interpreted.
+/// `null` operand, or the last one of AIR 2.3's form, which has three). Their roles are not
+/// established; they are recorded, not interpreted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct StitchingType {
     /// The four helper functions, in metadata order (`None`: a `null` operand).
     pub helpers: [Option<FuncId>; 4],
+}
+
+/// One `!air.intersection` entry: a function an intersection function table holds, which decides
+/// whether a ray's candidate is a hit. No translation of this module lowers one: its declaration is
+/// read (what it states it takes and returns, against its signature) and not kept.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IntersectionFunction {
+    /// The function.
+    pub func: FuncId,
+    /// `air.user_annotation`: the string `[[user_annotation("...")]]` passes.
+    pub user_annotation: Option<DiagName>,
+    /// The function's name, for diagnostics.
+    pub name: DiagName,
 }
 
 /// One `!air.ci` entry: a function the module exports as a Core Image kernel. The declaration
@@ -1330,6 +1413,9 @@ pub struct CoreImageParam {
     pub param: u32,
     /// The parameter's `air.ci_<role>` and its role attributes.
     pub role: CoreImageRole,
+    /// `air.arg_unused`: the function does not read the parameter. It is one of its parameters all
+    /// the same.
+    pub unused: bool,
     /// `air.arg_type_name`, for diagnostics.
     pub type_name: Option<DiagName>,
     /// `air.arg_name`, for diagnostics.
@@ -1364,6 +1450,8 @@ pub enum CoreImageRole {
         size: u32,
         /// `air.arg_type_align_size`: Metal's alignment of the pointee.
         align: u32,
+        /// `air.struct_type_info`: the layout of the struct it points to.
+        layout: Option<StructRef>,
     },
 }
 

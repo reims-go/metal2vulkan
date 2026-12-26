@@ -363,7 +363,7 @@ impl Case for NanIntegerConversions {
     fn allowances(&self) -> Vec<Allowance> {
         let mut allowances = Vec::new();
         // A `long` of either infinity, the one answer past a range where Metal on the M3 Max
-        // (job m3-max-55436) does not saturate: it answers 0, and the translator the bound. MSL
+        // (job 55436) does not saturate: it answers 0, and the translator the bound. MSL
         // states no answer past the range, so the two elements of each `long` column hold either,
         // under docs/API.md's accepted difference; every other element compares exactly.
         for program in &PROGRAMS {
@@ -386,17 +386,11 @@ impl Case for NanIntegerConversions {
     fn shaders(&self) -> Result<Vec<ShaderRef>, String> {
         let mut shaders = Vec::new();
         for program in &PROGRAMS {
-            for entry in [program.kernel, program.vertex, program.fragment] {
-                for extension in [RUNTIME_TEXT, METAL_TEXT] {
-                    shaders.push(ShaderRef {
-                        fixture: format!("{}{extension}", program.fixture),
-                        entry: entry.to_owned(),
-                        source_sha256: crate::sha256_hex(
-                            program.fixture().text(extension)?.as_bytes(),
-                        ),
-                    });
-                }
-            }
+            shaders.extend(program.fixture().shaders(&[
+                program.kernel,
+                program.vertex,
+                program.fragment,
+            ])?);
         }
         Ok(shaders)
     }
